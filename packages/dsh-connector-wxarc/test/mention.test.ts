@@ -1527,3 +1527,156 @@ test('prepareMention cleans up owned draft and quote on Shift+2/typeText failure
   assert.ok(actions.some((a) => a.m === 'pressKey' && a.p.key === 'Escape'));
   assert.ok(actions.some((a) => a.m === 'pressKey' && a.p.key === 'Backspace'));
 });
+
+test('mention with whitespace types first non-whitespace token to keep WeChat picker open while matching full display name and cleaning up on missed click', async () => {
+  let input = '';
+  let quote = false;
+  let sent = false;
+  let count = 0;
+  let body = '';
+  let insertOnClick = true;
+  const typedTexts: string[] = [];
+  const searchedTexts: string[] = [];
+  const actions: ActionEntry[] = [];
+  const target: WxarcEvent = {
+    ...incoming(1),
+    text: '必须给好评 @knight',
+    sender: 'Leo Ren',
+    senderId: 'traveler123',
+    senderIdentity: {
+      id: 'traveler123',
+      nickname: 'Leo Ren',
+      uiName: 'Leo Ren',
+      groupNickname: '',
+      uniqueUiName: true,
+    },
+  };
+  const quoteText = '引用 Leo Ren 的消息 : ' + target.text;
+  const job = {
+    event: incoming(1),
+    quoteEvent: target,
+    rule: { title: '群' },
+    decision: { action: 'reply' as const, text: '好评我嘴上给', replyTo: 'current' },
+    mention: { id: 'traveler123', name: 'Leo Ren' },
+  };
+  const runner = async (_path: string, args: string[]) => {
+    const m = args.at(-2) ?? '';
+    const p = JSON.parse(args.at(-1) ?? '{}') as Record<string, unknown>;
+    actions.push({ m, p });
+    if (m === 'getAppState') {
+      return {
+        stdout: JSON.stringify({
+          state: {
+            info: {
+              frontmostApp: 'com.tencent.xinWeChat',
+              permissions: { accessibility: true },
+              window: { id: 1, bounds: { x: 0, y: 0, width: 800, height: 800 } },
+            },
+            accessibility: {
+              nodes: [
+                { identifier: 'current_chat_name_label', value: '群' },
+                {
+                  identifier: 'chat_input_field',
+                  index: 33,
+                  value: input,
+                  states: ['focused'],
+                  frame: { x: 300, y: 600, width: 400, height: 60 },
+                },
+                { identifier: 'chat_message_list', frame: { x: 300, y: 100, width: 400, height: 450 } },
+                {
+                  identifier: 'chat_bubble_item_view',
+                  title: target.text,
+                  frame: { x: 300, y: 200, width: 400, height: 60 },
+                },
+                ...(quote
+                  ? [
+                      { role: 'AXGroup', title: quoteText, frame: { x: 300, y: 670, width: 300, height: 30 } },
+                      { role: 'AXButton', title: '删除引用消息', frame: { x: 700, y: 670, width: 20, height: 20 } },
+                    ]
+                  : []),
+                { role: 'AXButton', title: '发送', frame: { x: 700, y: 730, width: 60, height: 20 } },
+                ...(sent
+                  ? [{ identifier: 'chat_bubble_item_view', title: '\u2005@Leo Ren\u2005好评我嘴上给\n' + quoteText }]
+                  : []),
+              ],
+            },
+          },
+        }),
+      };
+    }
+    if (m === 'findText') {
+      if (p.text === '' && p.limit === 60) {
+        return {
+          stdout: JSON.stringify({
+            matches: [{ windowId: 1, confidence: 1, text: '引用', rect: { x: 400, y: 400, width: 40, height: 20 } }],
+          }),
+        };
+      }
+      if (p.text === target.text!.slice(0, 4)) {
+        return {
+          stdout: JSON.stringify({
+            matches: [{ windowId: 1, confidence: 1, text: target.text, rect: { x: 320, y: 220, width: 180, height: 20 } }],
+          }),
+        };
+      }
+      searchedTexts.push(String(p.text ?? ''));
+      return {
+        stdout: JSON.stringify({
+          matches: [
+            { windowId: 1, confidence: 0.99, text: 'Leo Wang', rect: { x: 305, y: 540, width: 80, height: 20 } },
+            { windowId: 1, confidence: 0.99, text: 'Leo Ren', rect: { x: 305, y: 565, width: 80, height: 20 } },
+          ],
+        }),
+      };
+    }
+    if (m === 'click' && p.y === 410) quote = true;
+    if (m === 'click' && p.y === 680) quote = false;
+    if (m === 'pressKey' && p.key === 'Shift+2') input = '@';
+    if (m === 'pressKey' && p.key === 'Cmd+c') count++;
+    if (m === 'typeText') {
+      const typed = String(p.text ?? '');
+      typedTexts.push(typed);
+      input += typed;
+      if (!input.startsWith('@')) body = typed;
+    }
+    if (m === 'click' && p.y === 575) {
+      if (insertOnClick) input = '\uFFFC';
+    }
+    if (m === 'pressKey' && p.key === 'Backspace') {
+      input = '';
+      body = '';
+    }
+    if (m === 'click' && p.y === 740) {
+      sent = true;
+      input = '';
+      quote = false;
+    }
+    return { stdout: '{}' };
+  };
+  const clipboard: ClipboardFn = async (r) =>
+    r.action === 'snapshot'
+      ? { count, items: [] }
+      : r.action === 'read'
+        ? { count, text: '\u2005@Leo Ren\u2005' + body }
+        : { restored: true };
+  const cua = new SwiftCua('/fake', runner, async () => {}, clipboard);
+  const commit = await cua.prepare(job, AbortSignal.timeout(5000));
+  assert.equal(typedTexts[0], 'Leo');
+  assert.equal(searchedTexts[0], 'Leo Ren');
+  assert.deepEqual(await commit(AbortSignal.timeout(5000)), { confirmed: true });
+
+  insertOnClick = false;
+  sent = false;
+  actions.length = 0;
+  await assert.rejects(
+    cua.prepare(job, AbortSignal.timeout(5000)),
+    (err: unknown) => {
+      assert.ok(err instanceof Error);
+      assert.match(err.message, /微信没有插入原生 @ 成员对象；已清理本次未发送的 @ 查询和引用/);
+      assert.equal((err as { mentionId?: string }).mentionId, 'traveler123');
+      return true;
+    },
+  );
+  assert.equal(input, '');
+  assert.equal(quote, false);
+});

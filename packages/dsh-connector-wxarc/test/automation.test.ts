@@ -1127,3 +1127,170 @@ test('deliverOne avoids infinite loop on unknown failed mentionId and discards p
   );
   assert.equal(discarded, 1);
 });
+
+test('deliver falls back to direct reply when native @ fails to insert object after safe cleanup, but still fails closed if cleanup failed', async (t) => {
+  const f = fixture(t);
+  f.auto.save(policy({ mode: 'send', allChats: true, rules: [] }), 0);
+  f.auto.resolveTarget = async () => ({
+    kind: 'text',
+    sourceId: 'room@chatroom',
+    title: '测试群',
+    search: '测试群',
+    wechatId: '',
+    route: 'group',
+    uniqueTitle: true,
+  });
+  f.auto.resolveSource = (_home: string, ev: any) => ({
+    ...ev,
+    account: '/data/wxid_me_abcd/db_storage',
+    senderId: ev.senderId || 'traveler123',
+    sourceKey: ev.sourceKey || 'k-leo',
+  });
+  f.auto.identify = async (ev: any) => ({
+    ...ev,
+    senderIdentity: {
+      id: 'traveler123',
+      nickname: 'Leo Ren',
+      groupNickname: '',
+      uiName: 'Leo Ren',
+      uniqueUiName: true,
+    },
+    groupMembers: [
+      { id: 'traveler123', nickname: 'Leo Ren', groupNickname: '', uiName: 'Leo Ren', uniqueUiName: true },
+    ],
+    mentions: {
+      status: 'verified',
+      sourceKey: ev.sourceKey || 'k-leo',
+      recipients: ['wxid_me'],
+      toSelf: true,
+    },
+  });
+  const seenMentions: string[][] = [];
+  f.args.cua.prepare = async (job: any) => {
+    const ids = (job.mentions || []).map((m: { id: string }) => m.id);
+    seenMentions.push(ids);
+    if (ids.includes('traveler123')) {
+      throw Object.assign(
+        new Error('微信没有插入原生 @ 成员对象；已清理本次未发送的 @ 查询和引用'),
+        { mentionId: 'traveler123' },
+      );
+    }
+    return async () => ({ confirmed: true, detail: job.deliveryDetail });
+  };
+  f.store.commit(
+    'text',
+    0,
+    [
+      {
+        id: 1,
+        kind: 'text',
+        session: 'room@chatroom',
+        session_name: '测试群',
+        sender: 'Leo Ren',
+        text: '必须给好评 @knight',
+        ts: 1000,
+        local_type: 1,
+      },
+    ],
+    100,
+  );
+  await f.auto.collect();
+  f.auto.state(1, 'draft', '', { action: 'reply', text: '好评我嘴上给', replyTo: 'message:1' });
+  const stored = f.auto.job(1);
+  f.store.db
+    .prepare('UPDATE automation_jobs SET event=? WHERE id=1')
+    .run(
+      JSON.stringify({
+        ...stored.event,
+        senderId: 'traveler123',
+        sourceKey: 'k-leo',
+        mentions: { status: 'verified', sourceKey: 'k-leo', recipients: ['wxid_me'], toSelf: true },
+      }),
+    );
+  await f.auto.deliver(f.auto.job(1), AbortSignal.timeout(5000));
+  assert.deepEqual(seenMentions, [['traveler123'], []]);
+  const done = f.auto.job(1);
+  assert.equal(done.status, 'sent');
+  assert.ok(done.detail.includes('微信没有插入原生 @ 成员对象，已取消原生 @ 并直接回复'));
+  assert.equal(done.event.deliveryMentions, undefined);
+
+  const f2 = fixture(t);
+  f2.auto.save(policy({ mode: 'send', allChats: true, rules: [] }), 0);
+  f2.auto.resolveTarget = async () => ({
+    kind: 'text',
+    sourceId: 'room@chatroom',
+    title: '测试群',
+    search: '测试群',
+    wechatId: '',
+    route: 'group',
+    uniqueTitle: true,
+  });
+  f2.auto.resolveSource = (_home: string, ev: any) => ({
+    ...ev,
+    account: '/data/wxid_me_abcd/db_storage',
+    senderId: ev.senderId || 'traveler123',
+    sourceKey: ev.sourceKey || 'k-leo-2',
+  });
+  f2.auto.identify = async (ev: any) => ({
+    ...ev,
+    senderIdentity: {
+      id: 'traveler123',
+      nickname: 'Leo Ren',
+      groupNickname: '',
+      uiName: 'Leo Ren',
+      uniqueUiName: true,
+    },
+    groupMembers: [
+      { id: 'traveler123', nickname: 'Leo Ren', groupNickname: '', uiName: 'Leo Ren', uniqueUiName: true },
+    ],
+    mentions: {
+      status: 'verified',
+      sourceKey: ev.sourceKey || 'k-leo-2',
+      recipients: ['wxid_me'],
+      toSelf: true,
+    },
+  });
+  f2.store.commit(
+    'text',
+    0,
+    [
+      {
+        id: 1,
+        kind: 'text',
+        session: 'room@chatroom',
+        session_name: '测试群',
+        sender: 'Leo Ren',
+        text: '再试一次 @knight',
+        ts: 1001,
+        local_type: 1,
+      },
+    ],
+    101,
+  );
+  await f2.auto.collect();
+  f2.auto.state(1, 'draft', '', { action: 'reply', text: '收到', replyTo: 'message:1' });
+  const stored2 = f2.auto.job(1);
+  f2.store.db
+    .prepare('UPDATE automation_jobs SET event=? WHERE id=1')
+    .run(
+      JSON.stringify({
+        ...stored2.event,
+        senderId: 'traveler123',
+        sourceKey: 'k-leo-2',
+        mentions: { status: 'verified', sourceKey: 'k-leo-2', recipients: ['wxid_me'], toSelf: true },
+      }),
+    );
+  let uncleanedCalls = 0;
+  f2.args.cua.prepare = async () => {
+    uncleanedCalls++;
+    throw Object.assign(
+      new Error('微信没有插入原生 @ 成员对象；半成品草稿无法安全清理，请核对微信输入框'),
+      { mentionId: 'traveler123' },
+    );
+  };
+  await assert.rejects(
+    f2.auto.deliver(f2.auto.job(1), AbortSignal.timeout(5000)),
+    /半成品草稿无法安全清理/,
+  );
+  assert.equal(uncleanedCalls, 1);
+});

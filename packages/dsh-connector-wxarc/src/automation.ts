@@ -2566,7 +2566,8 @@ export class Automation {
               : [];
           if (
             currentMentions.length > 0 &&
-            msg.includes('无法唯一核对微信 @ 成员菜单') &&
+            (msg.includes('无法唯一核对微信 @ 成员菜单') ||
+              msg.includes('微信没有插入原生 @ 成员对象')) &&
             msg.includes('已清理本次未发送的 @ 查询和引用')
           ) {
             const remaining = failedId

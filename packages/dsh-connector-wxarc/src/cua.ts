@@ -228,6 +228,13 @@ const markCleanupHandled = (
 const isCleanupHandled = (error: unknown): boolean =>
   Boolean(error && typeof error === 'object' && DRAFT_CLEANUP_HANDLED in error);
 
+const mentionSearchQuery = (name: string): string => {
+  const trimmed = name.trim();
+  if (!trimmed) return name;
+  const match = trimmed.match(/^[^\s]+/);
+  return match ? match[0] : trimmed;
+};
+
 class QuoteUnavailableError extends Error {
   readonly menuOpened: boolean;
   readonly clickedMenu: boolean;
@@ -1511,7 +1518,8 @@ export class SwiftCua {
   ): Promise<CuaAppState> {
     const mention = mentionOverride ?? job.mention;
     if (!mention) throw Error('原生 @ 缺少可核对的成员身份');
-    const typed = axPrefixSoFar + '@' + mention.name;
+    const query = mentionSearchQuery(mention.name);
+    const typed = axPrefixSoFar + '@' + query;
     const norm = (text?: string): string => (text || '').normalize('NFKC').replace(/\s/g, '');
     const targetName = norm(mention.name);
     let chat = this.chat(state, job.rule.title);
@@ -1723,7 +1731,8 @@ export class SwiftCua {
     for (let i = 0; i < mentions.length; i++) {
       const mention = mentions[i];
       const names = resolvedNames[i];
-      const typed = axPrefixSoFar + '@' + mention.name;
+      const query = mentionSearchQuery(mention.name);
+      const typed = axPrefixSoFar + '@' + query;
       let state: CuaAppState;
       let chat: { nodes: CuaNode[]; input: CuaNode };
       let startedTyping = false;
@@ -1736,7 +1745,7 @@ export class SwiftCua {
         this.verifyQuoteState(state, job);
         startedTyping = true;
         await this.call('pressKey', { key: 'Shift+2' }, signal, true);
-        await this.call('typeText', { text: mention.name }, signal, true);
+        await this.call('typeText', { text: query }, signal, true);
         await this.pause(250, signal);
         state = await this.state(signal);
         chat = this.chat(state, job.rule.title);
