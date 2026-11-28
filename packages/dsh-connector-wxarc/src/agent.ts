@@ -1364,7 +1364,7 @@ export class AgentBridge {
     );
     const groupCrossReadGuidance = isGroupChat
       ? isOwnerGroupCrossReadTurn
-        ? `\n【当前群聊身份与本轮跨群只读查档规则】你当前所在的微信群聊是「${roomName}」（群 ID：${currentChat}）。本轮由经核验的主人亲自 @ 你触发，系统已在本轮临时开放只读跨群查询权限（仅限本轮有效，轮次结束自动撤销；仅开放只读查询，不放宽写文件、终端命令、跨群发消息或跨群改便签）。如果主人点名询问另一个群（名称与当前群「${roomName}」不同）或私聊聊了什么，你必须先调用只读工具去查那个目标群（优先调用 wxarc_nas_search：session 填目标群名、query 可留空、按需填 since/until 覆盖目标日期；也可配合 wxarc_targets、vault_search 查本地缓存），严禁不调工具、更严禁把当前群「${roomName}」的聊天记录张冠李戴冒充目标群。如果目标群在本地和 NAS 都查不到对应日期的消息，必须如实说明未查到或给出最新记录时间，绝不编造。回复时只围绕主人所问要点精炼总结，避免顺带泄露无关私人信息。`
+        ? `\n【当前群聊身份与本轮跨群只读查档规则】你当前所在的微信群聊是「${roomName}」（群 ID：${currentChat}）。本轮由经核验的主人亲自 @ 你触发，系统已在本轮临时开放只读跨群查询权限（仅限本轮有效，轮次结束自动撤销；仅开放只读查询，不放宽写文件、终端命令、跨群发消息或跨群改便签）。如果主人点名询问另一个群（名称与当前群「${roomName}」不同）或私聊聊了什么，你必须先调用只读工具去查那个目标群（优先调用 wxarc_nas_search：session 填目标群名、query 可留空、按需填 since/until 覆盖目标日期或精确时段，若返回 hasMore 为 true 可带 cursor=nextCursor 继续翻页；也可配合 wxarc_targets、vault_search 查本地缓存），严禁不调工具、更严禁把当前群「${roomName}」的聊天记录张冠李戴冒充目标群。如果目标群在本地和 NAS 都查不到对应日期的消息，必须如实说明未查到或给出最新记录时间，绝不编造。回复时只围绕主人所问要点精炼总结，避免顺带泄露无关私人信息。`
         : `\n【当前群聊身份与防张冠李戴规则】你当前仅在微信群聊「${roomName}」（群 ID：${currentChat}）中，无权查看其他微信群或私聊的历史记录。如果有人询问别的群（名称与当前群「${roomName}」不同）或私聊里聊了什么，请直接如实回复群里看不了其他群的记录、请私聊问你，严禁拿当前群「${roomName}」的聊天记录张冠李戴充数。`
       : '';
     const isAdminDmTurn = Boolean(this.trusted(row) && !activeEvent?.memoTrigger && !isPreview);

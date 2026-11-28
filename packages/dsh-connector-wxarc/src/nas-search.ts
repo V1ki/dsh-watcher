@@ -6,8 +6,15 @@ import { WxarcBridgeHttpError, WxarcBridgeSecurityError, type FetchLike, type Fe
 export const DEFAULT_NAS_ARCHIVE_URL = '';
 export const DEFAULT_NAS_SEARCH_LIMIT = 15;
 export const MAX_NAS_SEARCH_LIMIT = 50;
-const MAX_NAS_PAGES = 5;
-const NAS_PAGE_SIZE = 50;
+const NAS_FETCH_PAGE_SIZE = 100;
+const MAX_NAS_SKIP_PAGES = 40;
+const MAX_NAS_WINDOW_PAGES = 8;
+const MAX_NAS_TOTAL_PAGES = 50;
+const MAX_NAS_COUNT_LOOKAHEAD_PAGES = 4;
+const MAX_NAS_CURSOR_LENGTH = 512;
+const NAS_CURSOR_PREFIX = 'nas1_';
+const LOCAL_SQLITE_CHUNK_SIZE = 1000;
+const MAX_LOCAL_SQLITE_ROWS = 50_000;
 const NAS_SESSIONS_CACHE_TTL_MS = 60_000;
 const DEFAULT_NAS_CONTEXT_WINDOW = 5;
 const MAX_NAS_CONTEXT_WINDOW = 15;
@@ -43,6 +50,7 @@ export interface NasSearchInput {
   since?: string | number;
   until?: string | number;
   limit?: number;
+  cursor?: string;
 }
 
 export interface NasSearchItem {
@@ -55,6 +63,15 @@ export interface NasSearchItem {
   ts?: number;
 }
 
+export interface NasScannedRange {
+  oldestTs?: number;
+  newestTs?: number;
+  oldest?: string;
+  newest?: string;
+  pagesFetched: number;
+  hitPageCap?: boolean;
+}
+
 export interface NasSearchResult {
   ok: true;
   readOnly: true;
@@ -65,7 +82,86 @@ export interface NasSearchResult {
   count: number;
   limit: number;
   truncated: boolean;
+  hasMore: boolean;
+  totalMatched?: number;
+  remaining?: number;
+  remainingAtLeast?: number;
+  nextCursor?: string;
+  scannedRange?: NasScannedRange;
   items: NasSearchItem[];
+}
+
+export interface NasSearchCompactItem {
+  id?: string | number;
+  session?: string;
+  sender?: string;
+  senderId?: string;
+  text: string;
+  ts?: number;
+}
+
+export interface NasSearchToolOutput {
+  ok: true;
+  readOnly: true;
+  source: 'nas_wxarc_archive';
+  untrustedReferenceMaterial: true;
+  warning: string;
+  query: string;
+  count: number;
+  limit: number;
+  truncated: boolean;
+  hasMore: boolean;
+  totalMatched?: number;
+  remaining?: number;
+  remainingAtLeast?: number;
+  nextCursor?: string;
+  scannedRange?: NasScannedRange;
+  session?: string;
+  sessionName?: string;
+  sessions?: Record<string, string>;
+  senders?: Record<string, string>;
+  items: NasSearchCompactItem[];
+}
+
+interface NasCursorPayload {
+  v: 1;
+  b?: string | null;
+  m?: Record<string, string | null>;
+  ct?: number;
+  ci?: string | number;
+  cs?: string;
+  ck?: string;
+  o?: number;
+}
+
+interface LocalArchiveSearchOutput {
+  items: NasSearchItem[];
+  truncated: boolean;
+  hasMore: boolean;
+  totalMatched?: number;
+  remaining?: number;
+  remainingAtLeast?: number;
+  nextCursor?: string;
+  scannedRange?: NasScannedRange;
+}
+
+interface TrackedNasItem {
+  item: NasSearchItem;
+  targetSession: string;
+  pageStartCursor: string | null;
+  pageNextCursor: string | null;
+  pageIndex: number;
+}
+
+interface TargetScanState {
+  session: string;
+  initialCursor: string | null;
+  lastServerNext: string | null;
+  pagesFetched: number;
+  reachedEndOfWindow: boolean;
+  reachedEndOfStream: boolean;
+  hitCap: boolean;
+  tracked: TrackedNasItem[];
 }
 
 export interface NasSearchOptions {
@@ -222,6 +318,336 @@ function singleAsiaShanghaiDate(sinceMs: number | null, untilMs: number | null):
   const startDay = new Date(sinceMs + offsetMs).toISOString().slice(0, 10);
   const endDay = new Date(untilMs + offsetMs).toISOString().slice(0, 10);
   return startDay === endDay ? startDay : null;
+}
+
+function formatAsiaShanghaiIso(ms: number): string {
+  const shifted = new Date(ms + 8 * 60 * 60 * 1000);
+  return `${shifted.toISOString().slice(0, 19)}+08:00`;
+}
+
+function buildScannedRange(
+  oldestMs: number | null,
+  newestMs: number | null,
+  pagesFetched: number,
+  hitPageCap: boolean,
+): NasScannedRange {
+  return {
+    ...(oldestMs !== null
+      ? { oldestTs: Math.floor(oldestMs / 1000), oldest: formatAsiaShanghaiIso(oldestMs) }
+      : {}),
+    ...(newestMs !== null
+      ? { newestTs: Math.floor(newestMs / 1000), newest: formatAsiaShanghaiIso(newestMs) }
+      : {}),
+    pagesFetched,
+    ...(hitPageCap ? { hitPageCap: true } : {}),
+  };
+}
+
+function compareIds(a: string | number, b: string | number): number {
+  const aStr = String(a);
+  const bStr = String(b);
+  if (/^-?\d+$/.test(aStr) && /^-?\d+$/.test(bStr)) {
+    const aBig = BigInt(aStr);
+    const bBig = BigInt(bStr);
+    return aBig < bBig ? -1 : aBig > bBig ? 1 : 0;
+  }
+  return aStr < bStr ? -1 : aStr > bStr ? 1 : 0;
+}
+
+function compareItemsDesc(a: NasSearchItem, b: NasSearchItem): number {
+  const aMs = itemTimestampMs(a.ts) ?? 0;
+  const bMs = itemTimestampMs(b.ts) ?? 0;
+  if (aMs !== bMs) {
+    return bMs - aMs;
+  }
+  if (a.id !== undefined && b.id !== undefined) {
+    const idCmp = compareIds(b.id, a.id);
+    if (idCmp !== 0) {
+      return idCmp;
+    }
+  } else if (a.id !== undefined || b.id !== undefined) {
+    return a.id !== undefined ? -1 : 1;
+  }
+  const aSess = a.session || '';
+  const bSess = b.session || '';
+  if (aSess !== bSess) {
+    return aSess < bSess ? 1 : -1;
+  }
+  if (a.text !== b.text) {
+    return a.text < b.text ? 1 : -1;
+  }
+  return 0;
+}
+
+function makeItemFingerprint(item: NasSearchItem): string {
+  return `${item.ts ?? 0}:${item.session || ''}:${item.senderId || item.sender || ''}:${item.text.slice(0, 48)}`;
+}
+
+function buildCutoffFields(
+  item: NasSearchItem,
+): Pick<NasCursorPayload, 'ct' | 'ci' | 'cs' | 'ck'> {
+  return {
+    ...(typeof item.ts === 'number' && Number.isFinite(item.ts) && item.ts > 0
+      ? { ct: item.ts }
+      : {}),
+    ...(item.id !== undefined ? { ci: item.id } : { ck: makeItemFingerprint(item) }),
+    ...(item.session ? { cs: item.session } : {}),
+  };
+}
+
+function encodeNasCursor(payload: NasCursorPayload): string {
+  const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  return `${NAS_CURSOR_PREFIX}${encoded}`;
+}
+
+function decodeNasCursor(raw: string): NasCursorPayload {
+  if (raw.length > MAX_NAS_CURSOR_LENGTH || !raw.startsWith(NAS_CURSOR_PREFIX)) {
+    throw new TypeError('wxarc_nas_search cursor is invalid or malformed');
+  }
+  const body = raw.slice(NAS_CURSOR_PREFIX.length);
+  if (!body || !/^[A-Za-z0-9_-]+$/.test(body)) {
+    throw new TypeError('wxarc_nas_search cursor is invalid or malformed');
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(Buffer.from(body, 'base64url').toString('utf8'));
+  } catch {
+    throw new TypeError('wxarc_nas_search cursor is invalid or malformed');
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new TypeError('wxarc_nas_search cursor is invalid or malformed');
+  }
+  const rec = parsed as Record<string, unknown>;
+  if (rec.v !== 1) {
+    throw new TypeError('wxarc_nas_search cursor version is unsupported');
+  }
+  const out: NasCursorPayload = { v: 1 };
+  let hasDirective = false;
+  if ('b' in rec) {
+    if (rec.b !== null && (typeof rec.b !== 'string' || rec.b.length === 0)) {
+      throw new TypeError('wxarc_nas_search cursor has invalid b field');
+    }
+    out.b = rec.b;
+    hasDirective = true;
+  }
+  if ('m' in rec) {
+    if (!rec.m || typeof rec.m !== 'object' || Array.isArray(rec.m)) {
+      throw new TypeError('wxarc_nas_search cursor has invalid m field');
+    }
+    const mEntries = Object.entries(rec.m as Record<string, unknown>);
+    if (mEntries.length === 0 || mEntries.length > MAX_RESOLVED_SESSIONS) {
+      throw new TypeError('wxarc_nas_search cursor has invalid m field');
+    }
+    const mOut: Record<string, string | null> = Object.create(null);
+    for (const [k, v] of mEntries) {
+      if (!k || k === '__proto__' || k === 'constructor' || k === 'prototype') {
+        throw new TypeError('wxarc_nas_search cursor has invalid m key');
+      }
+      if (v !== null && (typeof v !== 'string' || v.length === 0)) {
+        throw new TypeError('wxarc_nas_search cursor has invalid m value');
+      }
+      mOut[k] = v;
+    }
+    out.m = mOut;
+    hasDirective = true;
+  }
+  if ('ct' in rec) {
+    if (typeof rec.ct !== 'number' || !Number.isFinite(rec.ct) || rec.ct <= 0) {
+      throw new TypeError('wxarc_nas_search cursor has invalid ct field');
+    }
+    out.ct = rec.ct;
+    hasDirective = true;
+  }
+  if ('ci' in rec) {
+    if (
+      (typeof rec.ci !== 'number' || !Number.isFinite(rec.ci)) &&
+      (typeof rec.ci !== 'string' || rec.ci.length === 0)
+    ) {
+      throw new TypeError('wxarc_nas_search cursor has invalid ci field');
+    }
+    out.ci = rec.ci;
+    hasDirective = true;
+  }
+  if ('cs' in rec) {
+    if (typeof rec.cs !== 'string' || rec.cs.length === 0) {
+      throw new TypeError('wxarc_nas_search cursor has invalid cs field');
+    }
+    out.cs = rec.cs;
+  }
+  if ('ck' in rec) {
+    if (typeof rec.ck !== 'string' || rec.ck.length === 0) {
+      throw new TypeError('wxarc_nas_search cursor has invalid ck field');
+    }
+    out.ck = rec.ck;
+    hasDirective = true;
+  }
+  if ('o' in rec) {
+    if (typeof rec.o !== 'number' || !Number.isSafeInteger(rec.o) || rec.o < 0) {
+      throw new TypeError('wxarc_nas_search cursor has invalid o field');
+    }
+    out.o = rec.o;
+    hasDirective = true;
+  }
+  if (!hasDirective) {
+    throw new TypeError('wxarc_nas_search cursor is empty');
+  }
+  return out;
+}
+
+function hasCursorCutoff(cursor: NasCursorPayload | null): boolean {
+  return Boolean(
+    cursor && (cursor.ci !== undefined || cursor.ct !== undefined || cursor.ck !== undefined),
+  );
+}
+
+function matchesCursorCutoff(item: NasSearchItem, cursor: NasCursorPayload): boolean {
+  if (cursor.cs && item.session && item.session !== cursor.cs) {
+    return false;
+  }
+  if (cursor.ci !== undefined) {
+    return item.id !== undefined && String(item.id) === String(cursor.ci);
+  }
+  if (cursor.ck !== undefined) {
+    return makeItemFingerprint(item) === cursor.ck;
+  }
+  return false;
+}
+
+function isStrictlyAfterCutoff(item: NasSearchItem, cursor: NasCursorPayload): boolean {
+  const cutoffTsMs = itemTimestampMs(cursor.ct);
+  const itemTsMs = itemTimestampMs(item.ts);
+  if (cutoffTsMs !== null && itemTsMs !== null) {
+    if (itemTsMs !== cutoffTsMs) {
+      return itemTsMs < cutoffTsMs;
+    }
+  } else if (cutoffTsMs !== null && itemTsMs === null) {
+    return true;
+  } else if (cutoffTsMs === null && itemTsMs !== null) {
+    return false;
+  }
+  if (cursor.ci !== undefined && item.id !== undefined) {
+    const idCmp = compareIds(item.id, cursor.ci);
+    if (idCmp !== 0) {
+      return idCmp < 0;
+    }
+  }
+  if (cursor.cs !== undefined && item.session !== undefined && item.session !== cursor.cs) {
+    return item.session < cursor.cs;
+  }
+  if (cursor.ck !== undefined) {
+    const fp = makeItemFingerprint(item);
+    if (fp !== cursor.ck) {
+      return fp < cursor.ck;
+    }
+  }
+  return false;
+}
+
+function findExactCutoffIndex(items: NasSearchItem[], cursor: NasCursorPayload): number {
+  for (let i = 0; i < items.length; i += 1) {
+    if (matchesCursorCutoff(items[i]!, cursor)) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+export function formatNasSearchToolOutput(result: NasSearchResult): NasSearchToolOutput {
+  const sessionMap = new Map<string, string>();
+  const standaloneSessionNames = new Set<string>();
+  const sendersMap: Record<string, string> = {};
+  const senderIdsByName = new Map<string, Set<string>>();
+
+  for (const item of result.items) {
+    if (item.session) {
+      const existing = sessionMap.get(item.session) || '';
+      if (!existing && item.sessionName) {
+        sessionMap.set(item.session, item.sessionName);
+      } else if (!sessionMap.has(item.session)) {
+        sessionMap.set(item.session, item.sessionName || '');
+      }
+    } else if (item.sessionName) {
+      standaloneSessionNames.add(item.sessionName);
+    }
+
+    if (item.senderId) {
+      const displayName = item.sender || item.senderId;
+      sendersMap[item.senderId] = displayName;
+      let idSet = senderIdsByName.get(displayName);
+      if (!idSet) {
+        idSet = new Set();
+        senderIdsByName.set(displayName, idSet);
+      }
+      idSet.add(item.senderId);
+    }
+  }
+
+  const collidingNames = new Set<string>();
+  for (const [displayName, idSet] of senderIdsByName.entries()) {
+    if (idSet.size > 1) {
+      collidingNames.add(displayName);
+    }
+  }
+
+  const isMultiSession = sessionMap.size > 1;
+  let hoistedSession: string | undefined;
+  let hoistedSessionName: string | undefined;
+  let hoistedSessions: Record<string, string> | undefined;
+
+  if (sessionMap.size === 1) {
+    const firstEntry = sessionMap.entries().next().value as [string, string];
+    hoistedSession = firstEntry[0];
+    if (firstEntry[1]) {
+      hoistedSessionName = firstEntry[1];
+    }
+  } else if (isMultiSession) {
+    hoistedSessions = {};
+    for (const [sessionId, sessionName] of sessionMap.entries()) {
+      hoistedSessions[sessionId] = sessionName || sessionId;
+    }
+  } else if (standaloneSessionNames.size === 1) {
+    hoistedSessionName = standaloneSessionNames.values().next().value as string;
+  }
+
+  const compactItems: NasSearchCompactItem[] = result.items.map((item) => {
+    const displayName = item.sender || item.senderId;
+    const keepSenderId = Boolean(item.senderId && displayName && collidingNames.has(displayName));
+    return {
+      ...(item.id !== undefined ? { id: item.id } : {}),
+      ...(isMultiSession && item.session ? { session: item.session } : {}),
+      ...(displayName ? { sender: displayName } : {}),
+      ...(keepSenderId ? { senderId: item.senderId } : {}),
+      text: item.text,
+      ...(item.ts !== undefined ? { ts: item.ts } : {}),
+    };
+  });
+
+  const hasSenders = Object.keys(sendersMap).length > 0;
+
+  return {
+    ok: result.ok,
+    readOnly: result.readOnly,
+    source: result.source,
+    untrustedReferenceMaterial: result.untrustedReferenceMaterial,
+    warning: result.warning,
+    query: result.query,
+    count: result.count,
+    limit: result.limit,
+    truncated: result.truncated,
+    hasMore: result.hasMore,
+    ...(result.totalMatched !== undefined ? { totalMatched: result.totalMatched } : {}),
+    ...(result.remaining !== undefined ? { remaining: result.remaining } : {}),
+    ...(result.remainingAtLeast !== undefined
+      ? { remainingAtLeast: result.remainingAtLeast }
+      : {}),
+    ...(result.nextCursor !== undefined ? { nextCursor: result.nextCursor } : {}),
+    ...(result.scannedRange !== undefined ? { scannedRange: result.scannedRange } : {}),
+    ...(hoistedSession !== undefined ? { session: hoistedSession } : {}),
+    ...(hoistedSessionName !== undefined ? { sessionName: hoistedSessionName } : {}),
+    ...(hoistedSessions !== undefined ? { sessions: hoistedSessions } : {}),
+    ...(hasSenders ? { senders: sendersMap } : {}),
+    items: compactItems,
+  };
 }
 
 function normalizeNasItem(raw: unknown): NasSearchItem | null {
@@ -511,6 +937,51 @@ async function loginNasSession(
   return cookie;
 }
 
+function paginateLocalSortedItems(
+  allMatched: NasSearchItem[],
+  limit: number,
+  parsedCursor: NasCursorPayload | null,
+  oldestMs: number | null,
+  newestMs: number | null,
+  pagesFetched: number,
+): LocalArchiveSearchOutput {
+  let startIdx = 0;
+  if (parsedCursor) {
+    if (hasCursorCutoff(parsedCursor)) {
+      const exactIdx = findExactCutoffIndex(allMatched, parsedCursor);
+      if (exactIdx >= 0) {
+        startIdx = exactIdx + 1;
+      } else {
+        const afterIdx = allMatched.findIndex((item) => isStrictlyAfterCutoff(item, parsedCursor));
+        startIdx = afterIdx >= 0 ? afterIdx : allMatched.length;
+      }
+    } else if (parsedCursor.o !== undefined) {
+      startIdx = Math.min(allMatched.length, parsedCursor.o);
+    }
+  }
+  const items = allMatched.slice(startIdx, startIdx + limit);
+  const remaining = Math.max(0, allMatched.length - (startIdx + items.length));
+  const hasMore = remaining > 0;
+  let nextCursor: string | undefined;
+  if (hasMore && items.length > 0) {
+    const lastItem = items[items.length - 1]!;
+    nextCursor = encodeNasCursor({
+      v: 1,
+      ...buildCutoffFields(lastItem),
+      o: startIdx + items.length,
+    });
+  }
+  return {
+    items,
+    truncated: hasMore,
+    hasMore,
+    ...(!parsedCursor ? { totalMatched: allMatched.length } : {}),
+    remaining,
+    ...(nextCursor ? { nextCursor } : {}),
+    scannedRange: buildScannedRange(oldestMs, newestMs, pagesFetched, false),
+  };
+}
+
 function searchLocalArchive(
   archivePath: string,
   query: string,
@@ -519,7 +990,8 @@ function searchLocalArchive(
   sinceMs: number | null,
   untilMs: number | null,
   limit: number,
-): { items: NasSearchItem[]; truncated: boolean } {
+  parsedCursor: NasCursorPayload | null,
+): LocalArchiveSearchOutput {
   if (!existsSync(archivePath)) {
     throw new Error(`NAS 只读归档路径不存在：${archivePath}`);
   }
@@ -557,15 +1029,22 @@ function searchLocalArchive(
         }
       }
     }
-    const normalized = parsedRows
-      .map(normalizeNasItem)
-      .filter((x): x is NasSearchItem => x !== null)
-      .sort((a, b) => (b.ts ?? 0) - (a.ts ?? 0));
+    let oldestMs: number | null = null;
+    let newestMs: number | null = null;
+    const normalized: NasSearchItem[] = [];
+    for (const row of parsedRows) {
+      const item = normalizeNasItem(row);
+      if (!item) continue;
+      const tsMs = itemTimestampMs(item.ts);
+      if (tsMs !== null) {
+        if (oldestMs === null || tsMs < oldestMs) oldestMs = tsMs;
+        if (newestMs === null || tsMs > newestMs) newestMs = tsMs;
+      }
+      normalized.push(item);
+    }
+    normalized.sort(compareItemsDesc);
     const matched = filterItems(normalized, query, sessionFilter, senderFilter, sinceMs, untilMs);
-    return {
-      items: matched.slice(0, limit),
-      truncated: matched.length > limit,
-    };
+    return paginateLocalSortedItems(matched, limit, parsedCursor, oldestMs, newestMs, 1);
   }
 
   const db = new DatabaseSync(targetPath, { readOnly: true });
@@ -576,7 +1055,6 @@ function searchLocalArchive(
       }>
     ).map((r) => r.name);
 
-    const matched: NasSearchItem[] = [];
     let resolvedSessionIds: Set<string> | undefined;
 
     if (tables.includes('messages')) {
@@ -587,6 +1065,7 @@ function searchLocalArchive(
       );
       const hasNamesTable = tables.includes('names');
       const hasSessionNameCol = colNames.has('session_name');
+      const hasIdCol = colNames.has('id');
 
       if (sessionFilter && !isDirectNasChatId(sessionFilter)) {
         const sessionRows: NasSessionEntry[] = [];
@@ -614,7 +1093,14 @@ function searchLocalArchive(
         if (sessionRows.length > 0) {
           const resolved = resolveNasSessions(sessionRows, sessionFilter);
           if (resolved.length === 0) {
-            return { items: [], truncated: false };
+            return {
+              items: [],
+              truncated: false,
+              hasMore: false,
+              ...(!parsedCursor ? { totalMatched: 0 } : {}),
+              remaining: 0,
+              scannedRange: buildScannedRange(null, null, 0, false),
+            };
           }
           resolvedSessionIds = new Set(resolved.map((s) => s.session));
         }
@@ -622,7 +1108,8 @@ function searchLocalArchive(
 
       const whereClauses: string[] = [];
       const sqlParams: Array<string | number> = [];
-      const alias = !hasSessionNameCol && hasNamesTable ? 'm.' : '';
+      const useNamesJoin = !(hasSessionNameCol && colNames.has('sender_id')) && hasNamesTable;
+      const alias = useNamesJoin ? 'm.' : '';
 
       if (query) {
         whereClauses.push(`instr(lower(${alias}text), lower(?)) > 0`);
@@ -652,72 +1139,189 @@ function searchLocalArchive(
       }
 
       const whereSql = whereClauses.length > 0 ? `WHERE ${whereClauses.join(' AND ')}` : '';
-      const fetchLimit = senderFilter ? Math.max(500, (limit + 1) * 10) : (limit + 1) * 3;
-      sqlParams.push(fetchLimit);
-
-      let rows: Array<Record<string, unknown>>;
+      const orderBySql = hasIdCol ? `${alias}ts DESC, ${alias}id DESC` : `${alias}ts DESC`;
+      let baseSelectSql: string;
       if (hasSessionNameCol && colNames.has('sender_id')) {
-        rows = db
-          .prepare(
-            `SELECT id, session, session_name, sender, sender_id, text, ts FROM messages ${whereSql} ORDER BY ts DESC LIMIT ?`,
-          )
-          .all(...sqlParams) as unknown as Array<Record<string, unknown>>;
+        baseSelectSql = `SELECT id, session, session_name, sender, sender_id, text, ts FROM messages ${whereSql} ORDER BY ${orderBySql} LIMIT ? OFFSET ?`;
       } else if (hasNamesTable) {
-        rows = db
-          .prepare(
-            `SELECT m.id, m.session, COALESCE(ns.name, '') AS session_name, COALESCE(nu.name, m.sender) AS sender_name, m.sender, m.text, m.ts FROM messages m LEFT JOIN names ns ON ns.username = m.session LEFT JOIN names nu ON nu.username = m.sender ${whereSql} ORDER BY m.ts DESC LIMIT ?`,
-          )
-          .all(...sqlParams) as unknown as Array<Record<string, unknown>>;
+        baseSelectSql = `SELECT m.id, m.session, COALESCE(ns.name, '') AS session_name, COALESCE(nu.name, m.sender) AS sender_name, m.sender, m.text, m.ts FROM messages m LEFT JOIN names ns ON ns.username = m.session LEFT JOIN names nu ON nu.username = m.sender ${whereSql} ORDER BY ${orderBySql} LIMIT ? OFFSET ?`;
       } else {
-        rows = db
-          .prepare(
-            `SELECT id, session, sender, text, ts FROM messages ${whereSql} ORDER BY ts DESC LIMIT ?`,
-          )
-          .all(...sqlParams) as unknown as Array<Record<string, unknown>>;
+        baseSelectSql = `SELECT id, session, sender, text, ts FROM messages ${whereSql} ORDER BY ${orderBySql} LIMIT ? OFFSET ?`;
       }
-      for (const row of rows) {
-        const item = normalizeNasItem(row);
-        if (item) matched.push(item);
-      }
-    } else if (tables.includes('events')) {
-      const fetchLimit = Math.max(500, (limit + 1) * 10);
-      const rows = (
-        query
-          ? db
-              .prepare(
-                "SELECT event_id AS id, payload FROM events WHERE kind='text' AND instr(lower(payload), lower(?)) > 0 ORDER BY seq DESC LIMIT ?",
-              )
-              .all(query, fetchLimit)
-          : db
-              .prepare("SELECT event_id AS id, payload FROM events WHERE kind='text' ORDER BY seq DESC LIMIT ?")
-              .all(fetchLimit)
-      ) as unknown as Array<{ id: number; payload: string }>;
-      for (const row of rows) {
-        try {
-          const parsed = JSON.parse(row.payload) as Record<string, unknown>;
-          const item = normalizeNasItem({ id: row.id, ...parsed });
-          if (item) matched.push(item);
-        } catch {
-          void 0;
+      const stmt = db.prepare(baseSelectSql);
+
+      const useCutoff = hasCursorCutoff(parsedCursor);
+      const offsetCursor = !useCutoff && parsedCursor?.o !== undefined ? parsedCursor.o : 0;
+      let passedCutoff = !useCutoff;
+      let oldestMs: number | null = null;
+      let newestMs: number | null = null;
+      let pagesFetched = 0;
+      let rawScanned = 0;
+      let hitLocalCap = false;
+      let totalMatchedCount = 0;
+      let remainingCount = 0;
+      let lastReturnedOffset = 0;
+      const pageItems: NasSearchItem[] = [];
+
+      while (true) {
+        const rows = stmt.all(...sqlParams, LOCAL_SQLITE_CHUNK_SIZE, rawScanned) as unknown as Array<
+          Record<string, unknown>
+        >;
+        pagesFetched += 1;
+        if (rows.length === 0) {
+          break;
+        }
+        rawScanned += rows.length;
+
+        const chunkNormalized: NasSearchItem[] = [];
+        for (const row of rows) {
+          const item = normalizeNasItem(row);
+          if (!item) continue;
+          const tsMs = itemTimestampMs(item.ts);
+          if (tsMs !== null) {
+            if (oldestMs === null || tsMs < oldestMs) oldestMs = tsMs;
+            if (newestMs === null || tsMs > newestMs) newestMs = tsMs;
+          }
+          chunkNormalized.push(item);
+        }
+
+        const chunkFiltered = filterItems(
+          chunkNormalized,
+          query,
+          sessionFilter,
+          senderFilter,
+          sinceMs,
+          untilMs,
+          resolvedSessionIds,
+        );
+
+        for (const item of chunkFiltered) {
+          const currentIdx = totalMatchedCount;
+          totalMatchedCount += 1;
+          if (!passedCutoff && parsedCursor) {
+            if (matchesCursorCutoff(item, parsedCursor)) {
+              passedCutoff = true;
+              continue;
+            }
+            if (isStrictlyAfterCutoff(item, parsedCursor)) {
+              passedCutoff = true;
+            } else {
+              continue;
+            }
+          } else if (currentIdx < offsetCursor) {
+            continue;
+          }
+
+          if (pageItems.length < limit) {
+            pageItems.push(item);
+            lastReturnedOffset = currentIdx + 1;
+          } else {
+            remainingCount += 1;
+          }
+        }
+
+        if (rows.length < LOCAL_SQLITE_CHUNK_SIZE) {
+          break;
+        }
+        if (rawScanned >= MAX_LOCAL_SQLITE_ROWS) {
+          hitLocalCap = true;
+          break;
         }
       }
-    } else {
-      throw new Error('NAS 只读 SQLite 缺少 messages 或 events 表');
+
+      const hasMore = remainingCount > 0 || hitLocalCap;
+      let nextCursor: string | undefined;
+      if (hasMore) {
+        if (pageItems.length > 0) {
+          const lastItem = pageItems[pageItems.length - 1]!;
+          nextCursor = encodeNasCursor({
+            v: 1,
+            ...buildCutoffFields(lastItem),
+            o: lastReturnedOffset,
+          });
+        } else if (hitLocalCap) {
+          nextCursor = encodeNasCursor({ v: 1, o: totalMatchedCount });
+        }
+      }
+
+      return {
+        items: pageItems,
+        truncated: hasMore,
+        hasMore,
+        ...(!hitLocalCap && !parsedCursor ? { totalMatched: totalMatchedCount } : {}),
+        ...(!hitLocalCap ? { remaining: remainingCount } : {}),
+        ...(hitLocalCap && remainingCount > 0 ? { remainingAtLeast: remainingCount } : {}),
+        ...(nextCursor ? { nextCursor } : {}),
+        scannedRange: buildScannedRange(oldestMs, newestMs, pagesFetched, hitLocalCap),
+      };
     }
 
-    const filtered = filterItems(
-      matched,
-      query,
-      sessionFilter,
-      senderFilter,
-      sinceMs,
-      untilMs,
-      resolvedSessionIds,
-    );
-    return {
-      items: filtered.slice(0, limit),
-      truncated: filtered.length > limit,
-    };
+    if (tables.includes('events')) {
+      const stmt = query
+        ? db.prepare(
+            "SELECT event_id AS id, payload FROM events WHERE kind='text' AND instr(lower(payload), lower(?)) > 0 ORDER BY seq DESC LIMIT ? OFFSET ?",
+          )
+        : db.prepare(
+            "SELECT event_id AS id, payload FROM events WHERE kind='text' ORDER BY seq DESC LIMIT ? OFFSET ?",
+          );
+      let oldestMs: number | null = null;
+      let newestMs: number | null = null;
+      let pagesFetched = 0;
+      let rawScanned = 0;
+      const allNormalized: NasSearchItem[] = [];
+
+      while (rawScanned < MAX_LOCAL_SQLITE_ROWS) {
+        const rows = (
+          query
+            ? stmt.all(query, LOCAL_SQLITE_CHUNK_SIZE, rawScanned)
+            : stmt.all(LOCAL_SQLITE_CHUNK_SIZE, rawScanned)
+        ) as unknown as Array<{ id: number; payload: string }>;
+        pagesFetched += 1;
+        if (rows.length === 0) {
+          break;
+        }
+        rawScanned += rows.length;
+        for (const row of rows) {
+          try {
+            const parsed = JSON.parse(row.payload) as Record<string, unknown>;
+            const item = normalizeNasItem({ id: row.id, ...parsed });
+            if (!item) continue;
+            const tsMs = itemTimestampMs(item.ts);
+            if (tsMs !== null) {
+              if (oldestMs === null || tsMs < oldestMs) oldestMs = tsMs;
+              if (newestMs === null || tsMs > newestMs) newestMs = tsMs;
+            }
+            allNormalized.push(item);
+          } catch {
+            void 0;
+          }
+        }
+        if (rows.length < LOCAL_SQLITE_CHUNK_SIZE) {
+          break;
+        }
+      }
+
+      allNormalized.sort(compareItemsDesc);
+      const filtered = filterItems(
+        allNormalized,
+        query,
+        sessionFilter,
+        senderFilter,
+        sinceMs,
+        untilMs,
+        resolvedSessionIds,
+      );
+      return paginateLocalSortedItems(
+        filtered,
+        limit,
+        parsedCursor,
+        oldestMs,
+        newestMs,
+        pagesFetched,
+      );
+    }
+
+    throw new Error('NAS 只读 SQLite 缺少 messages 或 events 表');
   } finally {
     db.close();
   }
@@ -846,6 +1450,15 @@ export async function searchNasArchive(
   if (query.length > 200) {
     throw new TypeError('wxarc_nas_search query must be at most 200 characters');
   }
+  let parsedCursor: NasCursorPayload | null = null;
+  if (input.cursor !== undefined) {
+    if (typeof input.cursor !== 'string') {
+      throw new TypeError('wxarc_nas_search cursor must be a string');
+    }
+    if (input.cursor.length > 0) {
+      parsedCursor = decodeNasCursor(input.cursor);
+    }
+  }
   const sessionFilter = typeof input.session === 'string' ? input.session.trim() : '';
   const senderFilter = typeof input.sender === 'string' ? input.sender.trim() : '';
   const sinceMs = parseTimeBoundMs(input.since, false);
@@ -856,6 +1469,24 @@ export async function searchNasArchive(
     );
   }
   const limit = clampLimit(input.limit);
+
+  if (sinceMs !== null && untilMs !== null && sinceMs > untilMs) {
+    return {
+      ok: true,
+      readOnly: true,
+      source: 'nas_wxarc_archive',
+      untrustedReferenceMaterial: true,
+      warning: UNTRUSTED_NAS_MATERIAL_WARNING,
+      query,
+      count: 0,
+      limit,
+      truncated: false,
+      hasMore: false,
+      totalMatched: 0,
+      remaining: 0,
+      items: [],
+    };
+  }
 
   const trimmedArchivePath = options.archivePath?.trim() || '';
   const passwordFile = trimmedArchivePath ? resolveNasPasswordFile(trimmedArchivePath) : null;
@@ -869,6 +1500,7 @@ export async function searchNasArchive(
       sinceMs,
       untilMs,
       limit,
+      parsedCursor,
     );
     return {
       ok: true,
@@ -880,6 +1512,14 @@ export async function searchNasArchive(
       count: local.items.length,
       limit,
       truncated: local.truncated,
+      hasMore: local.hasMore,
+      ...(local.totalMatched !== undefined ? { totalMatched: local.totalMatched } : {}),
+      ...(local.remaining !== undefined ? { remaining: local.remaining } : {}),
+      ...(local.remainingAtLeast !== undefined
+        ? { remainingAtLeast: local.remainingAtLeast }
+        : {}),
+      ...(local.nextCursor !== undefined ? { nextCursor: local.nextCursor } : {}),
+      ...(local.scannedRange !== undefined ? { scannedRange: local.scannedRange } : {}),
       items: local.items,
     };
   }
@@ -913,6 +1553,9 @@ export async function searchNasArchive(
           count: 0,
           limit,
           truncated: false,
+          hasMore: false,
+          ...(!parsedCursor ? { totalMatched: 0 } : {}),
+          remaining: 0,
           items: [],
         };
       }
@@ -933,17 +1576,87 @@ export async function searchNasArchive(
     ? new Set(resolvedTargets.map((entry) => entry.session))
     : undefined;
 
-  const collected: NasSearchItem[] = [];
+  const isMultiTarget = targetList.length > 1;
+  const needsWideFetch =
+    sinceMs !== null || untilMs !== null || Boolean(senderFilter) || Boolean(parsedCursor);
+  const pageLimit = needsWideFetch ? NAS_FETCH_PAGE_SIZE : Math.min(NAS_FETCH_PAGE_SIZE, limit);
+  const canLookahead = sinceMs !== null && untilMs !== null;
+  const deadlineMs = Date.now() + Math.max(timeoutMs * 2, 25_000);
+
   const seenKeys = new Set<string>();
-  let truncatedFromServer = false;
-  const pageLimit = Math.min(
-    NAS_PAGE_SIZE,
-    sinceMs !== null || untilMs !== null || senderFilter ? NAS_PAGE_SIZE : limit,
-  );
+  const targetStates: TargetScanState[] = [];
+  let totalPagesFetched = 0;
+  let oldestMs: number | null = null;
+  let newestMs: number | null = null;
 
   for (const target of targetList) {
-    let cursor: string | null = null;
-    for (let page = 0; page < MAX_NAS_PAGES; page += 1) {
+    if (isMultiTarget && parsedCursor?.m && !(target.session in parsedCursor.m)) {
+      targetStates.push({
+        session: target.session,
+        initialCursor: null,
+        lastServerNext: null,
+        pagesFetched: 0,
+        reachedEndOfWindow: false,
+        reachedEndOfStream: true,
+        hitCap: false,
+        tracked: [],
+      });
+      continue;
+    }
+
+    const initialCursor = isMultiTarget
+      ? (parsedCursor?.m?.[target.session] ?? null)
+      : (parsedCursor?.b ?? null);
+
+    const state: TargetScanState = {
+      session: target.session,
+      initialCursor,
+      lastServerNext: null,
+      pagesFetched: 0,
+      reachedEndOfWindow: false,
+      reachedEndOfStream: false,
+      hitCap: false,
+      tracked: [],
+    };
+    targetStates.push(state);
+
+    let beforeCursor: string | null = initialCursor;
+    const seenCursors = new Set<string>();
+    const useCutoff = hasCursorCutoff(parsedCursor);
+    let cutoffSatisfied = !useCutoff;
+    const cutoffTsMs = parsedCursor ? itemTimestampMs(parsedCursor.ct) : null;
+
+    let skipPages = 0;
+    let windowPages = 0;
+    let lookaheadPages = 0;
+    let inLookahead = false;
+    let targetPageIndex = 0;
+
+    while (true) {
+      if (totalPagesFetched >= MAX_NAS_TOTAL_PAGES || Date.now() >= deadlineMs) {
+        if (!inLookahead) {
+          state.hitCap = true;
+        }
+        break;
+      }
+      if (inLookahead) {
+        if (lookaheadPages >= MAX_NAS_COUNT_LOOKAHEAD_PAGES) {
+          break;
+        }
+      } else if (skipPages >= MAX_NAS_SKIP_PAGES || windowPages >= MAX_NAS_WINDOW_PAGES) {
+        state.hitCap = true;
+        break;
+      }
+
+      if (beforeCursor !== null) {
+        if (seenCursors.has(beforeCursor)) {
+          state.reachedEndOfStream = true;
+          break;
+        }
+        seenCursors.add(beforeCursor);
+      }
+
+      const pageStartCursor = beforeCursor;
       const params = new URLSearchParams();
       if (query) {
         params.set('q', query);
@@ -961,8 +1674,8 @@ export async function searchNasArchive(
       if (singleDate && preferMessagesApi) {
         params.set('date', singleDate);
       }
-      if (cursor) {
-        params.set('before', cursor);
+      if (pageStartCursor) {
+        params.set('before', pageStartCursor);
       }
 
       const rawPayload = await fetchNasPage(
@@ -974,6 +1687,8 @@ export async function searchNasArchive(
         signal,
         cookieHeader,
       );
+      totalPagesFetched += 1;
+      state.pagesFetched += 1;
 
       const pageItems = extractResponseArray(rawPayload)
         .map(normalizeNasItem)
@@ -984,19 +1699,61 @@ export async function searchNasArchive(
           ...(target.name && !item.sessionName ? { sessionName: target.name } : {}),
         }));
 
+      let pageMinTsMs: number | null = null;
       let sawOlderThanSince = false;
-      if (sinceMs !== null) {
-        for (const item of pageItems) {
-          const tsMs = itemTimestampMs(item.ts);
-          if (tsMs !== null && tsMs < sinceMs) {
+      for (const item of pageItems) {
+        const tsMs = itemTimestampMs(item.ts);
+        if (tsMs !== null) {
+          if (oldestMs === null || tsMs < oldestMs) oldestMs = tsMs;
+          if (newestMs === null || tsMs > newestMs) newestMs = tsMs;
+          if (pageMinTsMs === null || tsMs < pageMinTsMs) pageMinTsMs = tsMs;
+          if (sinceMs !== null && tsMs < sinceMs) {
             sawOlderThanSince = true;
-            break;
           }
         }
       }
 
+      const serverNext = extractNextCursor(rawPayload);
+      state.lastServerNext = serverNext;
+
+      const isPreWindowSkipPage =
+        untilMs !== null && pageMinTsMs !== null && pageMinTsMs > untilMs;
+      if (inLookahead) {
+        lookaheadPages += 1;
+      } else if (isPreWindowSkipPage) {
+        skipPages += 1;
+      } else {
+        windowPages += 1;
+      }
+
+      let effectivePageItems: NasSearchItem[];
+      if (useCutoff && parsedCursor) {
+        if (isMultiTarget) {
+          effectivePageItems = pageItems.filter((item) => isStrictlyAfterCutoff(item, parsedCursor));
+        } else if (!cutoffSatisfied) {
+          const exactIdx = findExactCutoffIndex(pageItems, parsedCursor);
+          if (exactIdx >= 0) {
+            effectivePageItems = pageItems.slice(exactIdx + 1);
+            cutoffSatisfied = true;
+          } else if (cutoffTsMs !== null && pageMinTsMs !== null && pageMinTsMs > cutoffTsMs) {
+            effectivePageItems = [];
+          } else {
+            effectivePageItems = pageItems.filter((item) =>
+              isStrictlyAfterCutoff(item, parsedCursor),
+            );
+            if (cutoffTsMs === null || (pageMinTsMs !== null && pageMinTsMs < cutoffTsMs)) {
+              cutoffSatisfied = true;
+            }
+          }
+        } else {
+          effectivePageItems = pageItems;
+        }
+      } else {
+        effectivePageItems = pageItems;
+      }
+
       const pageFiltered = filterItems(
-        pageItems,
+        effectivePageItems,
         query,
         target.session || sessionFilter,
         senderFilter,
@@ -1013,39 +1770,153 @@ export async function searchNasArchive(
           continue;
         }
         seenKeys.add(dedupeKey);
-        collected.push(item);
+        state.tracked.push({
+          item,
+          targetSession: target.session,
+          pageStartCursor,
+          pageNextCursor: serverNext,
+          pageIndex: targetPageIndex,
+        });
       }
 
-      const nextCursor = extractNextCursor(rawPayload);
-      if (pageItems.length > limit) {
-        truncatedFromServer = true;
-      }
-      if (collected.length >= limit) {
-        if (collected.length > limit || nextCursor) {
-          truncatedFromServer = true;
-        }
-        break;
-      }
+      targetPageIndex += 1;
+
       if (sinceMs !== null && sawOlderThanSince) {
+        state.reachedEndOfWindow = true;
         break;
       }
-      if (!nextCursor || nextCursor === cursor || pageItems.length === 0) {
+      if (
+        !serverNext ||
+        pageItems.length === 0 ||
+        serverNext === pageStartCursor ||
+        seenCursors.has(serverNext)
+      ) {
+        state.reachedEndOfStream = true;
         break;
       }
-      cursor = nextCursor;
-      if (page === MAX_NAS_PAGES - 1) {
-        truncatedFromServer = true;
+
+      if (state.tracked.length >= limit) {
+        if (!inLookahead) {
+          if (!canLookahead) {
+            break;
+          }
+          inLookahead = true;
+        }
+        if (
+          lookaheadPages >= MAX_NAS_COUNT_LOOKAHEAD_PAGES ||
+          totalPagesFetched >= MAX_NAS_TOTAL_PAGES ||
+          Date.now() >= deadlineMs
+        ) {
+          break;
+        }
+        beforeCursor = serverNext;
+        continue;
       }
-    }
-    if (collected.length >= limit) {
-      break;
+
+      if (
+        skipPages >= MAX_NAS_SKIP_PAGES ||
+        windowPages >= MAX_NAS_WINDOW_PAGES ||
+        totalPagesFetched >= MAX_NAS_TOTAL_PAGES ||
+        Date.now() >= deadlineMs
+      ) {
+        state.hitCap = true;
+        break;
+      }
+
+      beforeCursor = serverNext;
     }
   }
 
-  if (targetList.length > 1) {
-    collected.sort((a, b) => (b.ts ?? 0) - (a.ts ?? 0));
+  const allTracked: TrackedNasItem[] = [];
+  for (const state of targetStates) {
+    allTracked.push(...state.tracked);
   }
-  const items = collected.slice(0, limit);
+  if (isMultiTarget) {
+    allTracked.sort((a, b) => compareItemsDesc(a.item, b.item));
+  }
+
+  const returnedTracked = allTracked.slice(0, limit);
+  const items = returnedTracked.map((entry) => entry.item);
+
+  const allTargetsComplete = targetStates.every(
+    (s) => s.reachedEndOfWindow || s.reachedEndOfStream,
+  );
+  const anyHitCap = targetStates.some((s) => s.hitCap);
+  let hasMore =
+    allTracked.length > limit ||
+    anyHitCap ||
+    targetStates.some(
+      (s) =>
+        !s.reachedEndOfWindow &&
+        !s.reachedEndOfStream &&
+        (s.pagesFetched === 0 || Boolean(s.lastServerNext)),
+    );
+
+  let nextCursor: string | undefined;
+  if (hasMore) {
+    if (!isMultiTarget) {
+      const singleState = targetStates[0]!;
+      if (allTracked.length > limit) {
+        const lastReturned = allTracked[limit - 1]!;
+        const firstUnreturned = allTracked[limit]!;
+        if (firstUnreturned.pageIndex === lastReturned.pageIndex) {
+          nextCursor = encodeNasCursor({
+            v: 1,
+            b: lastReturned.pageStartCursor,
+            ...buildCutoffFields(lastReturned.item),
+          });
+        } else {
+          nextCursor = encodeNasCursor({
+            v: 1,
+            b: firstUnreturned.pageStartCursor,
+          });
+        }
+      } else if (singleState.pagesFetched === 0) {
+        nextCursor = encodeNasCursor({ v: 1, b: singleState.initialCursor });
+      } else if (singleState.lastServerNext) {
+        nextCursor = encodeNasCursor({ v: 1, b: singleState.lastServerNext });
+      } else {
+        hasMore = false;
+      }
+    } else {
+      const mMap: Record<string, string | null> = {};
+      const unreturnedByTarget = new Map<string, TrackedNasItem>();
+      for (let i = limit; i < allTracked.length; i += 1) {
+        const entry = allTracked[i]!;
+        if (!unreturnedByTarget.has(entry.targetSession)) {
+          unreturnedByTarget.set(entry.targetSession, entry);
+        }
+      }
+      for (const state of targetStates) {
+        const firstUnreturned = unreturnedByTarget.get(state.session);
+        if (firstUnreturned) {
+          mMap[state.session] = firstUnreturned.pageStartCursor;
+        } else if (!state.reachedEndOfWindow && !state.reachedEndOfStream) {
+          if (state.pagesFetched === 0) {
+            mMap[state.session] = state.initialCursor;
+          } else if (state.lastServerNext) {
+            mMap[state.session] = state.lastServerNext;
+          }
+        }
+      }
+      if (Object.keys(mMap).length > 0) {
+        const lastReturned = returnedTracked[returnedTracked.length - 1];
+        nextCursor = encodeNasCursor({
+          v: 1,
+          m: mMap,
+          ...(lastReturned ? buildCutoffFields(lastReturned.item) : {}),
+        });
+      } else {
+        hasMore = false;
+      }
+    }
+  }
+
+  const leftoverCount = Math.max(0, allTracked.length - items.length);
+  const totalMatched = allTargetsComplete && !parsedCursor ? allTracked.length : undefined;
+  const remaining = allTargetsComplete ? leftoverCount : undefined;
+  const remainingAtLeast =
+    !allTargetsComplete && leftoverCount > 0 ? leftoverCount : undefined;
 
   return {
     ok: true,
@@ -1056,7 +1927,13 @@ export async function searchNasArchive(
     query,
     count: items.length,
     limit,
-    truncated: collected.length > limit || truncatedFromServer,
+    truncated: hasMore,
+    hasMore,
+    ...(totalMatched !== undefined ? { totalMatched } : {}),
+    ...(remaining !== undefined ? { remaining } : {}),
+    ...(remainingAtLeast !== undefined ? { remainingAtLeast } : {}),
+    ...(nextCursor !== undefined ? { nextCursor } : {}),
+    scannedRange: buildScannedRange(oldestMs, newestMs, totalPagesFetched, anyHitCap),
     items,
   };
 }
