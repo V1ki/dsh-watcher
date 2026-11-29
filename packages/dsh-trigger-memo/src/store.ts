@@ -208,6 +208,19 @@ function safeParseRecord(raw: string): Record<string, unknown> {
   }
 }
 
+function isBareWechatChatId(value: string): boolean {
+  if (!value || value.includes(':') || /\s/.test(value)) return false;
+  return value.endsWith('@chatroom') || value.startsWith('wxid_');
+}
+
+function canonicalizeWechatRoomKey(raw: string): string {
+  const trimmed = raw.trim();
+  if (isBareWechatChatId(trimmed)) {
+    return `wechat:${trimmed}`;
+  }
+  return trimmed;
+}
+
 function normalizeStringList(items?: string[]): string[] {
   if (!Array.isArray(items)) return [];
   const seen = new Set<string>();
@@ -352,6 +365,15 @@ export class MemoStore {
     if (mainDb?.file && mainDb.file.trim() !== '') {
       this.db.exec('PRAGMA journal_mode = WAL;');
     }
+    const hasProactiveBudget = Boolean(
+      (
+        this.db
+          .prepare(
+            "SELECT 1 AS found FROM sqlite_master WHERE type = 'table' AND name = 'proactive_budget'",
+          )
+          .get() as { found: number } | undefined
+      )?.found,
+    );
     this.runInTransaction(() => {
       this.db.exec(
         `CREATE TABLE IF NOT EXISTS memo_idempotency (
@@ -363,6 +385,53 @@ export class MemoStore {
          CREATE INDEX IF NOT EXISTS idx_memo_idempotency_memo_id
            ON memo_idempotency (memo_id);`,
       );
+      if (hasProactiveBudget) {
+        this.db
+          .prepare(
+            `DELETE FROM proactive_budget
+             WHERE channel = 'room'
+               AND memo_id IN (
+                 SELECT id FROM memos
+                 WHERE (room_key LIKE '%@chatroom' OR room_key LIKE 'wxid_%')
+                   AND room_key NOT LIKE '%:%'
+                   AND kind = 'time_nudge'
+                   AND status = 'fired'
+                   AND target_chat_id IS NULL
+                   AND notify_wechat_chat_id IS NULL
+                   AND result_summary LIKE 'fired:%'
+                   AND result_summary NOT LIKE 'fired_wechat%'
+               )`,
+          )
+          .run();
+      }
+      this.db
+        .prepare(
+          `UPDATE memos
+           SET status = 'expired',
+               result_summary = 'missed_wechat_target_unfired'
+           WHERE (room_key LIKE '%@chatroom' OR room_key LIKE 'wxid_%')
+             AND room_key NOT LIKE '%:%'
+             AND kind = 'time_nudge'
+             AND status = 'fired'
+             AND target_chat_id IS NULL
+             AND notify_wechat_chat_id IS NULL
+             AND result_summary LIKE 'fired:%'
+             AND result_summary NOT LIKE 'fired_wechat%'`,
+        )
+        .run();
+      this.db
+        .prepare(
+          `UPDATE memos
+           SET target_chat_id = COALESCE(NULLIF(TRIM(target_chat_id), ''), room_key),
+               notify_wechat_chat_id = CASE
+                 WHEN kind = 'time_nudge' THEN COALESCE(NULLIF(TRIM(notify_wechat_chat_id), ''), room_key)
+                 ELSE notify_wechat_chat_id
+               END,
+               room_key = 'wechat:' || room_key
+           WHERE (room_key LIKE '%@chatroom' OR room_key LIKE 'wxid_%')
+             AND room_key NOT LIKE '%:%'`,
+        )
+        .run();
       this.db
         .prepare(
           `INSERT OR IGNORE INTO memo_idempotency (idempotency_key, room_key, memo_id, created_at)
@@ -376,13 +445,32 @@ export class MemoStore {
              AND TRIM(CAST(json_extract(metadata_json, '$.idempotencyKey') AS TEXT)) != ''`,
         )
         .run();
+      this.db
+        .prepare(
+          `UPDATE memo_idempotency
+           SET room_key = 'wechat:' || room_key
+           WHERE (room_key LIKE '%@chatroom' OR room_key LIKE 'wxid_%')
+             AND room_key NOT LIKE '%:%'`,
+        )
+        .run();
+      if (hasProactiveBudget) {
+        this.db
+          .prepare(
+            `UPDATE proactive_budget
+             SET room_key = 'wechat:' || room_key
+             WHERE (room_key LIKE '%@chatroom' OR room_key LIKE 'wxid_%')
+               AND room_key NOT LIKE '%:%'`,
+          )
+          .run();
+      }
     });
   }
 
   countActiveMemos(roomKey: string): number {
+    const normalizedRoomKey = canonicalizeWechatRoomKey(roomKey);
     const row = this.db
       .prepare("SELECT COUNT(*) AS cnt FROM memos WHERE room_key = ? AND status = 'active'")
-      .get(roomKey) as { cnt: number } | undefined;
+      .get(normalizedRoomKey) as { cnt: number } | undefined;
     return Number(row?.cnt ?? 0);
   }
 
@@ -400,7 +488,7 @@ export class MemoStore {
     if (!VALID_KINDS.has(input.kind)) {
       throw new TypeError(`Invalid memo kind: ${String(input.kind)}`);
     }
-    const roomKey = String(input.roomKey || '').trim();
+    const roomKey = canonicalizeWechatRoomKey(String(input.roomKey || ''));
     if (!roomKey) {
       throw new TypeError('Memo requires a non-empty roomKey');
     }
@@ -539,7 +627,7 @@ export class MemoStore {
 
     if (filter.roomKey) {
       clauses.push('room_key = ?');
-      params.push(filter.roomKey);
+      params.push(canonicalizeWechatRoomKey(filter.roomKey));
     }
     if (filter.kind) {
       clauses.push('kind = ?');
@@ -700,7 +788,9 @@ export class MemoStore {
 
     const allowCrossRoom = opts.allowCrossRoom === true;
     const requiredRoomKey =
-      typeof opts.roomKey === 'string' && opts.roomKey.trim() ? opts.roomKey.trim() : null;
+      typeof opts.roomKey === 'string' && opts.roomKey.trim()
+        ? canonicalizeWechatRoomKey(opts.roomKey)
+        : null;
     const requiredSessionId =
       typeof opts.targetSessionId === 'string' && opts.targetSessionId.trim()
         ? opts.targetSessionId.trim()

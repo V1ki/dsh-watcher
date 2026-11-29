@@ -1006,4 +1006,101 @@ describe('Room tools & Cordis apply() integration', () => {
       harness.close();
     }
   });
+
+  it('never marks WeChat time_nudge as fired when both session queue and direct send fail, and heals legacy bare roomKey memos on boot', async () => {
+    const harness = createMockHarness({ quiet: true, secondsSinceLastMessage: 5400 });
+    const baseTransport = harness.hub.getWechatTransport()!;
+    harness.hub.registerWechatTransport({
+      ...baseTransport,
+      async triggerMemoNudge() {
+        return { status: 'failed', detail: 'queue unavailable' };
+      },
+      async send() {
+        return { status: 'failed', detail: 'send failed' };
+      },
+    });
+
+    try {
+      let currentTime = new Date('2026-11-29T09:10:00.000Z');
+      const engine = new MemoEngine({
+        watcher: harness.watcher,
+        now: () => currentTime,
+      });
+
+      const memo = engine.createMemo({
+        kind: 'time_nudge',
+        roomKey: 'wechat:2585512030@chatroom',
+        targetChatId: '2585512030@chatroom',
+        notifyWechatChatId: '2585512030@chatroom',
+        title: '提醒万小猪做八段锦',
+        basis: '傍晚提醒做八段锦',
+        windowStart: '2026-11-29T09:00:00.000Z',
+        windowEnd: '2026-11-29T09:50:00.000Z',
+        randomFireAt: '2026-11-29T09:05:00.000Z',
+      });
+
+      const firstAttempt = await engine.tick();
+      assert.equal(firstAttempt.results.length, 1);
+      assert.equal(firstAttempt.results[0].action, 'deferred');
+      assert.equal(firstAttempt.results[0].reason, 'wechat_delivery_failed');
+      assert.equal(engine.store.getMemo(memo.id)?.status, 'active');
+      assert.equal(harness.ingested.length, 0);
+
+      currentTime = new Date('2026-11-29T09:49:30.000Z');
+      const finalAttempt = await engine.tick();
+      assert.equal(finalAttempt.results.length, 1);
+      assert.equal(finalAttempt.results[0].action, 'torn');
+      assert.equal(finalAttempt.results[0].reason, 'wechat_delivery_failed');
+      assert.equal(engine.store.getMemo(memo.id)?.status, 'torn');
+      assert.equal(harness.ingested.length, 0);
+
+      const rawSqlite = harness.hub.db.db;
+      rawSqlite
+        .prepare(
+          `INSERT INTO memos (
+             id, kind, room_key, target_session_id, target_chat_id, source, title, basis,
+             window_start, window_end, random_fire_at, status, notify_wechat_chat_id,
+             result_summary, created_at, updated_at
+           ) VALUES (?, 'time_nudge', '2585512030@chatroom', 'sess-grp', NULL, 'tool', '假触发记录', '测试修复',
+                     '2026-11-29T09:00:00.000Z', '2026-11-29T09:50:00.000Z', '2026-11-29T09:15:00.000Z',
+                     'fired', NULL, 'fired:2026-11-29T09:15:00.000Z', '2026-11-29T08:00:00.000Z', '2026-11-29T09:15:00.000Z')`,
+        )
+        .run('memo_legacy_false_fired');
+      rawSqlite
+        .prepare(
+          `INSERT INTO proactive_budget (room_key, channel, memo_id, sent_at, summary)
+           VALUES ('2585512030@chatroom', 'room', 'memo_legacy_false_fired', '2026-11-29T09:15:00.000Z', 'phantom')`,
+        )
+        .run();
+      rawSqlite
+        .prepare(
+          `INSERT INTO memos (
+             id, kind, room_key, target_session_id, target_chat_id, source, title, basis,
+             window_start, window_end, random_fire_at, status, notify_wechat_chat_id,
+             result_summary, created_at, updated_at
+           ) VALUES (?, 'time_nudge', '2585512030@chatroom', 'sess-grp', NULL, 'tool', '明日提醒', '测试待触发修复',
+                     '2026-11-30T09:00:00.000Z', '2026-11-30T09:50:00.000Z', '2026-11-30T09:15:00.000Z',
+                     'active', NULL, NULL, '2026-11-29T10:00:00.000Z', '2026-11-29T10:00:00.000Z')`,
+        )
+        .run('memo_legacy_tomorrow');
+
+      const healedStore = new MemoEngine({ watcher: harness.watcher, now: () => currentTime }).store;
+      const falseFired = healedStore.getMemo('memo_legacy_false_fired');
+      assert.equal(falseFired?.roomKey, 'wechat:2585512030@chatroom');
+      assert.equal(falseFired?.status, 'expired');
+      assert.equal(falseFired?.resultSummary, 'missed_wechat_target_unfired');
+      assert.equal(
+        healedStore.hasProactiveBudget('wechat:2585512030@chatroom', { now: currentTime }),
+        true,
+      );
+
+      const tomorrow = healedStore.getMemo('memo_legacy_tomorrow');
+      assert.equal(tomorrow?.roomKey, 'wechat:2585512030@chatroom');
+      assert.equal(tomorrow?.targetChatId, '2585512030@chatroom');
+      assert.equal(tomorrow?.notifyWechatChatId, '2585512030@chatroom');
+      assert.equal(tomorrow?.status, 'active');
+    } finally {
+      harness.close();
+    }
+  });
 });

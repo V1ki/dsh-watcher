@@ -615,6 +615,48 @@ describe('Memo Tool Authorization Hardening & Hub Principal Integration', () => 
       )) as { ok: true; roomKey: string; count: number };
       assert.equal(listed.roomKey, 'wechat:group-1@chatroom');
       assert.equal(listed.count, 1);
+
+      const listedBareArg = (await fixture.tools.list.execute(
+        { roomKey: 'group-1@chatroom' },
+        makeExec('sess-ext-group'),
+      )) as { ok: true; roomKey: string; count: number };
+      assert.equal(listedBareArg.roomKey, 'wechat:group-1@chatroom');
+      assert.equal(listedBareArg.count, 1);
+
+      fixture.hub.registerSessionPrincipal({
+        sessionId: 'sess-bare-group',
+        role: 'external_chat',
+        tier: 0,
+        trustLevel: 'untrusted',
+        boundRoomKey: '2585512030@chatroom',
+      });
+      const bareGroupCreated = (await fixture.tools.add.execute(
+        {
+          kind: 'time_nudge',
+          title: '提醒万小猪做八段锦',
+          basis: '傍晚提醒做八段锦',
+          windowStart: '2026-11-29T09:00:00.000Z',
+          windowEnd: '2026-11-29T09:50:00.000Z',
+        },
+        makeExec('sess-bare-group'),
+      )) as { ok: true; memo: MemoRecord };
+      assert.equal(bareGroupCreated.memo.roomKey, 'wechat:2585512030@chatroom');
+      assert.equal(bareGroupCreated.memo.targetChatId, '2585512030@chatroom');
+      assert.equal(bareGroupCreated.memo.notifyWechatChatId, '2585512030@chatroom');
+
+      const bareGroupListedPrefixed = (await fixture.tools.list.execute(
+        { roomKey: 'wechat:2585512030@chatroom' },
+        makeExec('sess-bare-group'),
+      )) as { ok: true; roomKey: string; count: number };
+      assert.equal(bareGroupListedPrefixed.roomKey, 'wechat:2585512030@chatroom');
+      assert.equal(bareGroupListedPrefixed.count, 1);
+
+      const bareGroupListedRaw = (await fixture.tools.list.execute(
+        { roomKey: '2585512030@chatroom' },
+        makeExec('sess-bare-group'),
+      )) as { ok: true; roomKey: string; count: number };
+      assert.equal(bareGroupListedRaw.roomKey, 'wechat:2585512030@chatroom');
+      assert.equal(bareGroupListedRaw.count, 1);
     } finally {
       fixture.close();
     }

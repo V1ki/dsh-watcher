@@ -11,7 +11,7 @@ Follow the repository-root [`AGENTS.md`](../../AGENTS.md) plus these package-lev
 
 - Cordis plugin (`id: trigger-memo`) implementing proactive memo triggers on Hub (`WatchSource` + trigger descriptor + read-only `VaultProvider('memo')`). Zero external runtime npm dependencies (`@local/dsh-hub`, Cordis, Schemastery, `dsh-scope` stay in `peerDependencies`).
 - **3 trigger modes**:
-  - `time_nudge`: one-shot randomized pick within a time window; WeChat nudges route preferentially back to the originating WeChat session via `triggerMemoNudge` (native `@` + Hub inbox audit trail without spawning a duplicate Router Worker); expired windows are discarded without backfill.
+  - `time_nudge`: one-shot randomized pick within a time window; WeChat nudges route preferentially back to the originating WeChat session via `triggerMemoNudge` (native `@` + Hub inbox audit trail without spawning a duplicate Router Worker), falling back to `transport.send` when needed, and deferring/tearing instead of marking `fired` if WeChat delivery fails; expired windows are discarded without backfill.
   - `news_followup`: periodic (`6–12h`, up to `3d`) keyword search comparing against known baseline facts and deduplicating via `memo_seen_urls`; speaks once on genuinely new facts if chat atmosphere permits.
   - `long_watch`: low-frequency (`3–7d`, open-ended, e.g. Issue #223) official-source-whitelist watch (official announcements/docs/releases only); notifies the original thread and optional verified owner WeChat DM upon confirmation.
 - **Proactive budget (`proactive_budget`)**: defaults to `proactiveBudgetMode: 'calendar_day'` (1/room/day; rolling mode defaults to `18h`). If budget is exhausted while the window is still open, defers to budget recovery time; otherwise expires cleanly.
@@ -21,7 +21,7 @@ Follow the repository-root [`AGENTS.md`](../../AGENTS.md) plus these package-lev
 - Authenticates via `hub.resolveSessionPrincipal(exec)`, hides `watcher_memo_*` from Workers and subagents at step assembly via `when` predicate (`!isSubagent && delegationDepth === 0 && role !== 'worker'`), and resolves target rooms uniquely via `hub.resolveTarget(...)` (`TargetDirectoryProvider`, keeping legacy `wxarcTargetDirectory` fallback). Missing or ambiguous targets are rejected (never silently falls back to DM). The legacy `currentRoomKey === null` bypass is permanently removed.
 - **Strict role/tier locks**:
   - Subagents (`delegationDepth > 0`, `origin === 'subagent'`, `isSubagent`) and `unknown`/unauthenticated callers are always denied.
-  - `external_chat` (group / non-owner DM) is hard-pinned to `boundRoomKey` (forcibly overrides `roomKey`/`targetChatId`; denies `allRooms: true` and cross-room reads/writes).
+  - `external_chat` (group / non-owner DM) is hard-pinned to `boundRoomKey` (canonicalizing bare `@chatroom`/`wxid_` keys to `wechat:<chatId>`, healing legacy bare SQLite rows on boot, forcibly overriding `roomKey`/`targetChatId`, and denying `allRooms: true` and cross-room reads/writes).
   - Trusted `worker` may operate only on its own `boundThreadKey`, with `notifyWechatChatId` restricted to empty or verified owner `controllerId` (group IDs rejected); `untrusted` Workers cannot add or cancel memos.
   - Only top-level `tier === 3` (`owner_session` / local `interactive`) may manage memos across rooms via `TargetDirectoryProvider` or pass `allRooms: true`.
 - `watcher_memo_cancel` validates `id + room_key` atomically inside a SQLite transaction, returning a uniform non-leaking error with zero mutations on mismatch.

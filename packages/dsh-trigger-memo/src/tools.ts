@@ -187,25 +187,46 @@ function asOptionalNumber(value: unknown): number | null {
   return null;
 }
 
+function isBareWechatChatId(value: string): boolean {
+  if (!value || value.includes(':') || /\s/.test(value)) return false;
+  return value.endsWith('@chatroom') || value.startsWith('wxid_');
+}
+
+function canonicalizeRoomKey(roomKey: string | null): string | null {
+  if (!roomKey) return null;
+  const trimmed = roomKey.trim();
+  if (!trimmed) return null;
+  if (isBareWechatChatId(trimmed)) {
+    return `wechat:${trimmed}`;
+  }
+  return trimmed;
+}
+
 function extractChatIdFromRoomKey(roomKey: string | null): string | null {
   if (!roomKey) return null;
-  if (roomKey.startsWith('wechat:')) {
-    const rest = roomKey.slice('wechat:'.length).trim();
+  const trimmed = roomKey.trim();
+  if (trimmed.startsWith('wechat:')) {
+    const rest = trimmed.slice('wechat:'.length).trim();
     return rest || null;
   }
-  if (roomKey.startsWith('wxarc:')) {
-    const rest = roomKey.slice('wxarc:'.length).trim();
+  if (trimmed.startsWith('wxarc:')) {
+    const rest = trimmed.slice('wxarc:'.length).trim();
     return rest || null;
+  }
+  if (isBareWechatChatId(trimmed)) {
+    return trimmed;
   }
   return null;
 }
 
 function isChatRoomKey(roomKey: string | null): boolean {
   if (!roomKey) return false;
+  const trimmed = roomKey.trim();
   return (
-    roomKey.startsWith('wechat:') ||
-    roomKey.startsWith('wxarc:') ||
-    roomKey.startsWith('dingtalk:')
+    trimmed.startsWith('wechat:') ||
+    trimmed.startsWith('wxarc:') ||
+    trimmed.startsWith('dingtalk:') ||
+    isBareWechatChatId(trimmed)
   );
 }
 
@@ -376,8 +397,8 @@ function resolveCallerAccess(
       const legacy = resolveLegacyAccess(ctx, sessionId, exec);
       if (legacy) return legacy;
     }
-    const boundRoomKey = asOptionalString(hubPrincipal.boundRoomKey);
-    const boundThreadKey = asOptionalString(hubPrincipal.boundThreadKey);
+    const boundRoomKey = canonicalizeRoomKey(asOptionalString(hubPrincipal.boundRoomKey));
+    const boundThreadKey = canonicalizeRoomKey(asOptionalString(hubPrincipal.boundThreadKey));
     const currentRoomKey = boundRoomKey ?? boundThreadKey;
     const boundChatId = extractChatIdFromRoomKey(currentRoomKey);
     const canCrossRoom = Boolean(
@@ -686,7 +707,7 @@ async function resolveAddTarget(
   rawKind: MemoKind,
   args: Record<string, unknown>,
 ): Promise<ResolvedAddTarget> {
-  const reqRoomKey = asOptionalString(args.roomKey);
+  const reqRoomKey = canonicalizeRoomKey(asOptionalString(args.roomKey));
   const reqTargetChatId = asOptionalString(args.targetChatId);
   const reqNotifyChatId = asOptionalString(args.notifyWechatChatId);
   const reqTargetSessionId = asOptionalString(args.targetSessionId);
@@ -1127,7 +1148,7 @@ export function registerMemoTools(
     }> => {
       const access = resolveCallerAccess(ctx, hub, exec);
       const allRooms = args.allRooms === true;
-      const reqRoomKey = asOptionalString(args.roomKey);
+      const reqRoomKey = canonicalizeRoomKey(asOptionalString(args.roomKey));
       const reqTargetChatId = asOptionalString(args.targetChatId);
       const reqTargetName = asOptionalString(args.targetName);
       const rawStatus = asOptionalString(args.status) as MemoStatus | null;
@@ -1292,7 +1313,7 @@ export function registerMemoTools(
         throw new TypeError('watcher_memo_cancel requires memoId');
       }
       const reason = asOptionalString(args.reason) ?? 'cancelled_by_tool';
-      const reqRoomKey = asOptionalString(args.roomKey);
+      const reqRoomKey = canonicalizeRoomKey(asOptionalString(args.roomKey));
 
       if (!access.canCrossRoom) {
         if (

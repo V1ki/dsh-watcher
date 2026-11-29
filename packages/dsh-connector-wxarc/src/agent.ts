@@ -978,7 +978,7 @@ export class AgentBridge {
       role: 'external_chat',
       tier: 0,
       trustLevel: 'untrusted',
-      boundRoomKey: chatId,
+      boundRoomKey: chatId ? `wechat:${chatId}` : null,
     });
     this.sessionPrincipalDisposers.set(row.session_id, dispose);
   }

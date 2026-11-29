@@ -545,7 +545,7 @@ test('AgentBridge: registers external dsh_conversations as tier 0, downgrades le
   assert.equal(principal?.role, 'external_chat');
   assert.equal(principal?.tier, 0);
   assert.equal(principal?.trustLevel, 'untrusted');
-  assert.equal(principal?.boundRoomKey, 'ext_group@chatroom');
+  assert.equal(principal?.boundRoomKey, 'wechat:ext_group@chatroom');
 });
 
 test('Single-owner controllerId convergence, legacy adminIds[0] fallback, approval deferral to Router, and non-blocking multimodal pass-through', async (t) => {

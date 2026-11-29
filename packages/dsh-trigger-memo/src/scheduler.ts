@@ -235,10 +235,32 @@ function evaluateWechatAtmosphere(
   return { allow: true, tear: false, reason: 'quiet_and_clear' };
 }
 
+function isBareWechatRoomKey(roomKey: string): boolean {
+  const trimmed = roomKey.trim();
+  if (!trimmed || trimmed.includes(':') || /\s/.test(trimmed)) return false;
+  return trimmed.endsWith('@chatroom') || trimmed.startsWith('wxid_');
+}
+
+function isWechatRoomKey(roomKey: string): boolean {
+  const trimmed = roomKey.trim();
+  return (
+    trimmed.startsWith('wechat:') ||
+    trimmed.startsWith('wxarc:') ||
+    isBareWechatRoomKey(trimmed)
+  );
+}
+
 function resolveWechatChatId(memo: MemoRecord): string | null {
-  if (memo.targetChatId) return memo.targetChatId;
-  if (memo.roomKey.startsWith('wechat:')) {
-    return memo.roomKey.slice('wechat:'.length).trim() || null;
+  if (memo.targetChatId?.trim()) return memo.targetChatId.trim();
+  const trimmed = memo.roomKey.trim();
+  if (trimmed.startsWith('wechat:')) {
+    return trimmed.slice('wechat:'.length).trim() || null;
+  }
+  if (trimmed.startsWith('wxarc:')) {
+    return trimmed.slice('wxarc:'.length).trim() || null;
+  }
+  if (isBareWechatRoomKey(trimmed)) {
+    return trimmed;
   }
   return null;
 }
@@ -550,8 +572,38 @@ export class MemoEngine {
     }
 
     const chatId = resolveWechatChatId(memo);
-    const directWechatId = memo.notifyWechatChatId?.trim() || null;
+    const directWechatId =
+      memo.notifyWechatChatId?.trim() || (isBareWechatRoomKey(memo.roomKey) ? chatId : null);
+    const wechatTargetId = directWechatId || chatId;
+    const requiresWechatTransport = Boolean(directWechatId) || isWechatRoomKey(memo.roomKey);
     const transport = this.watcher.getWechatTransport();
+
+    if (requiresWechatTransport && !wechatTargetId) {
+      const reason = 'missing_wechat_target';
+      this.store.updateMemoStatus(memo.id, 'torn', {
+        resultSummary: `torn:${reason}`,
+        lastCheckedAt: nowIso,
+        nextCheckAt: null,
+        now: current,
+      });
+      return {
+        memoId: memo.id,
+        kind: memo.kind,
+        action: 'torn',
+        status: 'torn',
+        reason,
+      };
+    }
+
+    if (requiresWechatTransport && !transport) {
+      return {
+        memoId: memo.id,
+        kind: memo.kind,
+        action: 'deferred',
+        status: 'active',
+        reason: 'wechat_transport_unavailable',
+      };
+    }
 
     if (directWechatId && transport) {
       try {
@@ -618,7 +670,6 @@ export class MemoEngine {
     let wechatPingSent = false;
     let wechatSessionQueued = false;
     let handledSessionId: string | null = memo.targetSessionId ?? null;
-    const wechatTargetId = directWechatId || chatId;
 
     if (wechatTargetId && transport && typeof transport.triggerMemoNudge === 'function') {
       try {
@@ -665,6 +716,43 @@ export class MemoEngine {
       } catch {
         wechatPingSent = false;
       }
+    }
+
+    if (directWechatId && !wechatSessionQueued && !wechatPingSent) {
+      const reason = 'wechat_delivery_failed';
+      const expiryIso = memo.expiresAt ?? memo.windowEnd;
+      const expiryMs = expiryIso ? Date.parse(expiryIso) : NaN;
+      const retryMs = nowMs + 60_000;
+      if (!Number.isFinite(expiryMs) || retryMs < expiryMs) {
+        const retryIso = new Date(retryMs).toISOString();
+        this.store.updateMemoSchedule(memo.id, {
+          lastCheckedAt: nowIso,
+          nextCheckAt: retryIso,
+          randomFireAt: retryIso,
+          resultSummary: `deferred:${reason}`,
+          now: current,
+        });
+        return {
+          memoId: memo.id,
+          kind: memo.kind,
+          action: 'deferred',
+          status: 'active',
+          reason,
+        };
+      }
+      this.store.updateMemoStatus(memo.id, 'torn', {
+        resultSummary: `torn:${reason}`,
+        lastCheckedAt: nowIso,
+        nextCheckAt: null,
+        now: current,
+      });
+      return {
+        memoId: memo.id,
+        kind: memo.kind,
+        action: 'torn',
+        status: 'torn',
+        reason,
+      };
     }
 
     const event = this.buildMemoEvent(memo, {
