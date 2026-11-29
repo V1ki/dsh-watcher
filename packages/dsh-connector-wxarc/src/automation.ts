@@ -2403,9 +2403,31 @@ export class Automation {
         for (const uid of requestedMentions) {
           if (resolvedMentions.length >= 3) break;
           if (!uid || seenMentionIds.has(uid) || uid === currentPolicy.ownId) continue;
-          const member = byId.get(uid);
+          let member = byId.get(uid);
+          if (!member) {
+            const cleanToken = uid.replace(/^@+/, '').trim();
+            if (cleanToken) {
+              const nameMatches = members.filter(
+                (m) =>
+                  m.id !== currentPolicy.ownId &&
+                  (m.uiName === cleanToken ||
+                    m.groupNickname === cleanToken ||
+                    m.nickname === cleanToken),
+              );
+              if (nameMatches.length > 1) {
+                detailPartsInit.push(`群成员「${cleanToken}」存在重名，已跳过原生 @`);
+                continue;
+              }
+              if (nameMatches.length === 1) {
+                member = nameMatches[0];
+              }
+            }
+          }
           if (!member) {
             detailPartsInit.push(`群成员 ${uid} 不在当前群列表中，已跳过原生 @`);
+            continue;
+          }
+          if (seenMentionIds.has(member.id) || member.id === currentPolicy.ownId) {
             continue;
           }
           if (!member.uiName || !member.uniqueUiName) {
@@ -2504,7 +2526,7 @@ export class Automation {
             ? freshEvent.groupMembers
             : job.event.groupMembers) || [];
         appendExtraMentions(members);
-        const { mentions: _mentions, ...decision } = job.decision!;
+        const { replyTo: _replyTo, mentions: _mentions, ...decision } = job.decision!;
         const baseDetail = detailPartsInit.filter(Boolean).join('；');
         job = {
           ...job,
@@ -2531,6 +2553,9 @@ export class Automation {
       if (resolvedMentions.length > 0) {
         await this.stickers?.release(signal);
       }
+    } else if (job.decision?.replyTo === 'none') {
+      const { replyTo: _replyTo, ...decision } = job.decision;
+      job = { ...job, decision };
     }
     let commit: any;
     if (job.decision!.action === 'image') {

@@ -38,7 +38,7 @@ Follow the repository-root [`AGENTS.md`](../../AGENTS.md) plus these package-lev
 
 ## Outbound Sink, Guardrails & Tools (`src/sink.ts`)
 
-- **Tools**: `gh_stage_reply` and `gh_stage_review` (Sink ID `github.draft`).
+- **Tools**: `gh_stage_reply` and `gh_stage_review` (Sink ID `github.draft`, DSH 0.2.2+ `parameters` + `output` contract, plus step-time `when` visibility admitting only top-level `owner_session`/`interactive` or GitHub-bound `worker` sessions).
 - **Principal & Taint enforcement**: both tools call `hub.resolveSessionPrincipal(exec)` — permitting only top-level `owner_session`/`interactive` (`delegationDepth === 0`) or top-level `worker` with `boundRepo === repo`, denying `external_chat`, subagents, cross-repo Workers, and missing context.
 - **Draft-first defaults**: `autoSendOwners: []` by default (all repos stage to Hub `pending_approval` unless matched by `autoSendOwners` or per-repo `autoSend: true`). Any tainted session is forced to `stageOnly: true` by `DoorGuard`, attaching `PUBLIC_TAINT_WARNING_TEXT` on public repos (stripped when approved to send).
 - **Anti-loop & self-PR review**: appends hidden `<!-- dsh-watch-self:<idempotencyKey> -->`, records `selfPublishedIds`, and skips `[bot]`/`botLogin`. Native GitHub App preserves `APPROVE`/`REQUEST_CHANGES` on owner PRs; user-token fallback downgrades self-PR reviews to `COMMENT`.

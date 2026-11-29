@@ -14,9 +14,17 @@ Follow the repository-root [`AGENTS.md`](../../AGENTS.md) plus these package-lev
 - **5 tables**: `router_meta`, `router_decisions`, `router_notifications`, `router_approvals`, `router_task_uses` (first boot read-only migrates legacy `wxarc` `wechat_approvals`, marking orphaned `pending` rows `cancelled`).
 - Subscribes ONLY to `hub.onUnclaimedEvent(...)`, `hub.onThreadLifecycle(...)`, `hub.registerAdminWechatHandler(...)`, and Worker `router_report_result`; already-subscribed threads bypass Router via Hub Fast Path.
 
+## `AgentPreset` Compositions & Legacy Session Migration (`cordis.patch.yml`, `src/worker-dispatcher.ts`, `src/owner-session.ts`, `src/service.ts`)
+
+- Declares 3 `@deepseek-ai/dsh-agent-preset` entries in `cordis.patch.yml`:
+  - `router-owner` (`preset-router-owner`): slim owner assistant composition (`persona` without desktop deliverable prompt, `time-context`, `tool-bash`, `tool-fs`, `tool-fs-search`, `tool-web`, `tool-todo`, `tool-subagent`, `compaction`; excludes `goal`, `schedule`, `workflow`, `present`, `ask-user`).
+  - `router-worker-readonly` (`preset-router-worker-readonly`): read-only investigation Worker (`read: true`, `readImage: true`, `listDir: true`, `write: false`, `edit: false`, plus `tool-bash`, `tool-fs-search`, `tool-web`, `compaction`).
+  - `router-worker-act` (`preset-router-worker-act`): workspace-write execution Worker (enables `write`/`edit` + `tool-str-replace-editor` + `tool-todo`).
+- **In-place legacy migration (`ensureSessionAgentPreset`)**: for both newly created and pre-existing idle sessions, reconciles live scope via `agentPresets.recompose(agent.ctx, presetId)`, appends `agent-preset/selected` to JSONL so cold reloads retain the preset, and shadows `ui:deliverable-file-references` (`shadowDesktopDeliverablePrompt`). Runs automatically on boot (`warmupWorkerPrincipalsAsync` for persisted `owner_session` and active Workers) and on `ensureSession` / `dispatchWorker` / `sendWorkerFollowup` (upgrading `router-worker-readonly` -> `router-worker-act` + `workspace-write` when the owner replies via `#编号`).
+
 ## `OwnerSessionBridge` (`src/owner-session.ts`)
 
-- Persists unique `router_meta['owner_session_id']` in isolated empty workspace `~/.dsh/workspaces/router-owner` with `workspace-write` preset; startup pre-warms `owner_session` (`tier: 3`) and all historical Worker principals.
+- Persists unique `router_meta['owner_session_id']` in isolated empty workspace `~/.dsh/workspaces/router-owner` with `router-owner` agent preset and `workspace-write` permission preset; startup pre-warms `owner_session` (`tier: 3`) and all historical Worker principals.
 - **One-time history seeding**: keyed by `router_meta['owner_session_history_seeded']`; on initial session creation/recovery silently injects up to **~25** recent chronological owner DM messages (filtering out `DSH 有一项操作需要你确认：` approval noise) and immediately clears `turnPrivateRead`.
 - Uses `unwrapResolvedAgent` for DSH agent compatibility, `AbortSignal` combining lifecycle abort + **30s** prompt timeout (`OWNER_PROMPT_TIMEOUT_MS = 30_000`), and **1500ms** burst-merge debounce (`DEFAULT_OWNER_DEBOUNCE_MS = 1500`).
 - Every pushed notification or batch summary silently calls `agent.inject()` with a 1-line receipt (`[已推送给主人] [#<shortId>] ...`); turn completion replies via idempotent `router-owner-reply:<turnId>` and clears `turnPrivateRead`.
@@ -47,9 +55,9 @@ Follow the repository-root [`AGENTS.md`](../../AGENTS.md) plus these package-lev
 
 ## Tools & `/local-router/*` Routes (`src/worker-dispatcher.ts`, `src/http-routes.ts`)
 
-- **Tools (all require `delegationDepth === 0`)**:
-  - `router_report_result`: bound top-level Worker report (`conclusion ≤ 200` chars, never appends `changes`, optional `imagePath` PNG/JPEG ≤ 8MB, `draftText`, `blindspot`, `mode`; unique suffix `report:<ts>:<rand>`).
-  - `router_tasks`, `router_send_to_task`: top-level `owner_session`/`interactive` inspection and cross-task dispatch.
+- **Tools (all require `delegationDepth === 0` and enforce step-time `when` predicates)**:
+  - `router_report_result`: `when` admits only top-level `role === 'worker'` sessions (`conclusion ≤ 200` chars, never appends `changes`, optional `imagePath` PNG/JPEG ≤ 8MB, `draftText`, `blindspot`, `mode`; unique suffix `report:<ts>:<rand>`).
+  - `router_tasks`, `router_send_to_task`: `when` admits only top-level `owner_session` / `interactive` sessions.
 - **Routes**: `GET /local-router`, `GET /local-router/status`, `GET /local-router/decisions`, `POST /local-router/decisions/:id/(restore|dispatch|answer)`, `GET /local-router/notifications`, `POST /local-router/notifications/:id/read`, `GET|PUT /local-router/policy`, `POST /local-router/preview`, `GET /local-router/stats`, `GET|DELETE /local-router/subscriptions`, `POST /local-router/simulate-event`.
 
 ## Standards & Commands

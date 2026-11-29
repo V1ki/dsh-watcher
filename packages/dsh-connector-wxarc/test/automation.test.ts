@@ -1294,3 +1294,127 @@ test('deliver falls back to direct reply when native @ fails to insert object af
   );
   assert.equal(uncleanedCalls, 1);
 });
+
+test('deliver supports replyTo:"none" delegated third-party @ mentions and unique display-name fallback', async (t) => {
+  const f = fixture(t);
+  f.auto.save(
+    policy({
+      rules: [
+        {
+          kind: 'text',
+          sourceId: 'wgroup@chatroom',
+          title: 'W集团',
+          search: 'W集团',
+          wechatId: 'wgroup@chatroom',
+        },
+      ],
+    }),
+    f.auto.settings().revision,
+  );
+  f.auto.resolveSource = (_home: string, ev: Record<string, any>) => ({
+    ...ev,
+    sourceKey: `k-owner-${ev.id}`,
+    senderId: 'wxid_owner',
+    account: '/data/wxid_me_abcd/db_storage',
+    mentions: {
+      status: 'verified',
+      sourceKey: `k-owner-${ev.id}`,
+      recipients: ['wxid_me'],
+      toSelf: true,
+    },
+  });
+  f.auto.identify = async (ev: Record<string, any>) => ({
+    ...ev,
+    sourceKey: `k-owner-${ev.id}`,
+    senderId: 'wxid_owner',
+    account: '/data/wxid_me_abcd/db_storage',
+    senderIdentity: {
+      id: 'wxid_owner',
+      nickname: 'viki',
+      groupNickname: '笑点太低可是会肚子疼的',
+      uiName: '笑点太低可是会肚子疼的',
+      uniqueUiName: true,
+    },
+    groupMembers: [
+      {
+        id: 'wxid_owner',
+        nickname: 'viki',
+        groupNickname: '笑点太低可是会肚子疼的',
+        uiName: '笑点太低可是会肚子疼的',
+        uniqueUiName: true,
+      },
+      {
+        id: 'wxid_5jq9o5c2xnq922',
+        nickname: '王东',
+        groupNickname: '',
+        uiName: '王东',
+        uniqueUiName: true,
+      },
+      {
+        id: 'wxid_dup_1',
+        nickname: '小李',
+        groupNickname: '',
+        uiName: '小李',
+        uniqueUiName: false,
+      },
+      {
+        id: 'wxid_dup_2',
+        nickname: '小李',
+        groupNickname: '',
+        uiName: '小李',
+        uniqueUiName: false,
+      },
+    ],
+    mentions: {
+      status: 'verified',
+      sourceKey: `k-owner-${ev.id}`,
+      recipients: ['wxid_me'],
+      toSelf: true,
+    },
+  });
+  f.append(1, {
+    session: 'wgroup@chatroom',
+    session_name: 'W集团',
+    sender: '笑点太低可是会肚子疼的',
+    text: '@knight @ 一下东姐，然后告诉她下周的天气。',
+  });
+  await f.auto.collect();
+  f.auto.state(1, 'draft', '', {
+    action: 'reply',
+    replyTo: 'none',
+    mentions: ['wxid_5jq9o5c2xnq922'],
+    text: '下周一到周五广州晴到多云，周六转小雨出门记得带伞。',
+  });
+  await f.auto.deliver(f.auto.job(1), AbortSignal.timeout(5000));
+  assert.equal(f.auto.job(1).status, 'sent');
+  assert.equal(f.deliveries.length, 1);
+  assert.equal(f.deliveries[0].quoteEvent, undefined);
+  assert.equal(f.deliveries[0].decision.replyTo, undefined);
+  assert.deepEqual(
+    f.deliveries[0].mentions.map((m: { id: string; name: string }) => ({ id: m.id, name: m.name })),
+    [{ id: 'wxid_5jq9o5c2xnq922', name: '王东' }],
+  );
+
+  f.append(2, {
+    session: 'wgroup@chatroom',
+    session_name: 'W集团',
+    sender: '笑点太低可是会肚子疼的',
+    text: '@knight 再提醒一下王东和小李',
+  });
+  await f.auto.collect();
+  f.auto.state(2, 'draft', '', {
+    action: 'reply',
+    replyTo: 'none',
+    mentions: ['王东', '小李'],
+    text: '明天降温记得添衣。',
+  });
+  await f.auto.deliver(f.auto.job(2), AbortSignal.timeout(5000));
+  assert.equal(f.auto.job(2).status, 'sent');
+  assert.match(f.auto.job(2).detail, /小李/);
+  assert.equal(f.deliveries.length, 2);
+  assert.equal(f.deliveries[1].quoteEvent, undefined);
+  assert.deepEqual(
+    f.deliveries[1].mentions.map((m: { id: string; name: string }) => ({ id: m.id, name: m.name })),
+    [{ id: 'wxid_5jq9o5c2xnq922', name: '王东' }],
+  );
+});

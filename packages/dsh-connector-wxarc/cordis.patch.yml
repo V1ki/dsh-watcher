@@ -1,3 +1,49 @@
 - insert:
+    - id: preset-wxarc-chat
+      name: "@deepseek-ai/dsh-agent-preset"
+      config:
+        id: wxarc-chat
+        name: 微信聊天助手
+        description: 面向微信群聊与外部私聊的纯中文轻量聊天预设
+        order: 23
+        plugins:
+          - id: persona
+            name: "@deepseek-ai/dsh-persona"
+            config:
+              prefix: "{{wxarc_chat_prompt}}"
+              complete: true
+              includeRuntimeContext: false
+          - id: time-context
+            name: "@deepseek-ai/dsh-time-context"
+          - id: tool-web
+            name: "@deepseek-ai/dsh-tool-web"
+            config:
+              fetch: true
+              searchTimeoutMs: 60000
+          - id: tool-fs
+            name: "@deepseek-ai/dsh-tool-fs"
+            config:
+              read: false
+              readImage: true
+              write: false
+              edit: false
+              applyPatch: false
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+              toolResultPruner: true
+            config:
+              - id: compaction-basic
+                name: "@deepseek-ai/dsh-compaction-basic"
+              - id: command-compact
+                name: "@deepseek-ai/dsh-command-compact"
+              - id: tool-result-pruner
+                name: "@deepseek-ai/dsh-compaction-tool-result-pruner"
+                config:
+                  thresholdChars: 8192
+                  headChars: 4096
+                  tailChars: 1024
     - id: connector-wxarc
       name: "@local/dsh-connector-wxarc"

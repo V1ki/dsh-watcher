@@ -56,9 +56,12 @@ Follow the repository-root [`AGENTS.md`](../../AGENTS.md) plus these package-lev
   - Built-in taint lock: whenever `isSessionTainted(sessionId)` is true, `invokeSink` forces `stageOnly: true, tainted: true` into `staged_drafts`. If `targetCircle === 'external'`, attaches `PUBLIC_TAINT_WARNING_TEXT` (`⚠️ 本会话查过内部/私人记录，发送公网前请核对不含敏感信息`) to preview/metadata (stripped upon human approval so only clean body is published).
   - Crash recovery (`recoverOrphanedSinks`): transitions orphaned `executing` receipts to `uncertain`; never auto-replays the same `idempotencyKey`.
 
-## Tools & Dual-Prefix HTTP Routes (`src/posterior.ts`, `src/http-routes.ts`)
+## Tools & Dual-Prefix HTTP Routes (`src/posterior.ts`, `src/vault.ts`, `src/http-routes.ts`)
 
-- **Tools**: `vault_search`, `vault_context`, `watch_list`, `watch_update`, `watch_cancel`, `watch_stage_draft`.
+- **Tools (DSH 0.2.2+ `parameters` + `output` contract + step-time `when` visibility)**:
+  - `vault_search`, `vault_context`: `when` admits only sessions whose `resolveSessionPrincipal(exec).tier > 0` (hidden from ordinary `tier === 0` external chats, dynamically exposed during verified owner `@` single-turn override).
+  - `watch_list`, `watch_update`, `watch_cancel`: `when` admits only top-level `owner_session` / `interactive` (`delegationDepth === 0`).
+  - `watch_stage_draft`: `when` admits only top-level `owner_session` / `interactive` / `worker` (`delegationDepth === 0`).
 - **Routes** (mounted under both `/local-hub/*` and legacy `/local-watcher/*`): `/status`, `/connectors`, `/subscriptions` (`GET|POST|DELETE`), `/inbox`, `/workstreams`, `/workstreams/:id/cancel`, `/drafts`, `/drafts/:id/(approve|discard)`, `/memos` (`GET|POST`), `/memos/:id/(cancel|check)`, `/personas/*` proxy, `/sources/:id/poll`.
 
 ## Standards & Commands

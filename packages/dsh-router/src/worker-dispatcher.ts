@@ -39,10 +39,28 @@ export interface SessionAgentModelLike {
   select?: (selection: { provider: string; model: string; reasoningEffort?: string }) => void;
 }
 
+export const ROUTER_OWNER_PRESET_ID = 'router-owner';
+export const ROUTER_WORKER_READONLY_PRESET_ID = 'router-worker-readonly';
+export const ROUTER_WORKER_ACT_PRESET_ID = 'router-worker-act';
+
+export interface AgentScopedContextLike {
+  systemPrompt?: {
+    section?: (section: {
+      name: string;
+      order: number;
+      interpolate?: boolean;
+      text: string;
+    }) => (() => void) | void;
+  };
+}
+
 export interface SessionAgentLike {
   id?: string;
+  status?: 'idle' | 'running' | string;
+  ctx?: AgentScopedContextLike;
   session?: {
     id?: string;
+    append?: (type: string, data: Record<string, unknown>) => unknown;
     header?: {
       cwd?: string;
       delegationDepth?: number;
@@ -55,6 +73,13 @@ export interface SessionAgentLike {
   model?: SessionAgentModelLike;
   followup?: (message: unknown) => void;
   inject?: (message: unknown) => void;
+}
+
+export interface AgentPresetsServiceLike {
+  resolve?: (id?: string) => Promise<{ id: string; broken?: string }>;
+  composedPreset?: (agentCtx: unknown) => string | undefined;
+  presetForSession?: (session: unknown) => string | null;
+  recompose?: (agentCtx: unknown, id: string) => Promise<{ id: string }>;
 }
 
 export function unwrapResolvedAgent<T extends SessionAgentLike = SessionAgentLike>(
@@ -98,8 +123,15 @@ export interface ToolDefinitionLike {
   execute: (args: Record<string, unknown>, exec?: ToolExecutionContext) => Promise<unknown>;
 }
 
+export interface ToolRegistrationOptionsLike {
+  when?: (context: { agent?: ToolExecutionContext['agent'] }) => boolean;
+}
+
 export interface ToolsRegistryLike {
-  register?: (def: ToolDefinitionLike) => (() => void) | void;
+  register?: (
+    def: ToolDefinitionLike,
+    options?: ToolRegistrationOptionsLike,
+  ) => (() => void) | void;
 }
 
 export interface WorkerDispatcherContext {
@@ -110,6 +142,7 @@ export interface WorkerDispatcherContext {
   workspaceRegistry?: WorkspaceRegistryLike;
   sessionController?: SessionControllerLike;
   tools?: ToolsRegistryLike;
+  agentPresets?: AgentPresetsServiceLike;
   permissionPresets?: {
     set?: (session: unknown, preset: string) => Promise<unknown> | unknown;
   };
@@ -188,6 +221,7 @@ function readOptionalService<T>(
     | 'workspaceRegistry'
     | 'sessionController'
     | 'tools'
+    | 'agentPresets'
     | 'permissionPresets'
     | 'sandboxPolicy'
     | 'approval'
@@ -198,6 +232,79 @@ function readOptionalService<T>(
     return ctx.get(key) as T | undefined;
   }
   return ctx[key] as T | undefined;
+}
+
+const shadowedAgentScopes = new WeakSet<object>();
+
+export function shadowDesktopDeliverablePrompt(agent: SessionAgentLike | null | undefined): void {
+  const agentCtx = agent?.ctx;
+  if (!agentCtx || typeof agentCtx !== 'object') return;
+  if (shadowedAgentScopes.has(agentCtx)) return;
+  if (typeof agentCtx.systemPrompt?.section !== 'function') return;
+  try {
+    agentCtx.systemPrompt.section({
+      name: 'ui:deliverable-file-references',
+      order: 9000,
+      interpolate: false,
+      text: '',
+    });
+    shadowedAgentScopes.add(agentCtx);
+  } catch {
+  }
+}
+
+export async function resolveAvailablePresetId(
+  ctx: WorkerDispatcherContext | undefined,
+  targetPresetId: string,
+): Promise<string | undefined> {
+  const presets = readOptionalService<AgentPresetsServiceLike>(ctx, 'agentPresets');
+  if (!presets || typeof presets.resolve !== 'function') return undefined;
+  try {
+    const resolved = await presets.resolve(targetPresetId);
+    if (!resolved || resolved.broken) return undefined;
+    return resolved.id || targetPresetId;
+  } catch {
+    return undefined;
+  }
+}
+
+export async function ensureSessionAgentPreset(
+  ctx: WorkerDispatcherContext | undefined,
+  agent: SessionAgentLike | null | undefined,
+  targetPresetId: string,
+): Promise<boolean> {
+  if (!agent) return false;
+  shadowDesktopDeliverablePrompt(agent);
+  if (agent.status === 'running') return false;
+  const presets = readOptionalService<AgentPresetsServiceLike>(ctx, 'agentPresets');
+  if (!presets || typeof presets.resolve !== 'function') return false;
+  let availableId: string | undefined;
+  try {
+    const info = await presets.resolve(targetPresetId);
+    if (!info || info.broken) return false;
+    availableId = info.id || targetPresetId;
+  } catch {
+    return false;
+  }
+  try {
+    const currentComposed =
+      agent.ctx && typeof presets.composedPreset === 'function'
+        ? presets.composedPreset(agent.ctx)
+        : undefined;
+    if (agent.ctx && currentComposed !== availableId && typeof presets.recompose === 'function') {
+      await presets.recompose(agent.ctx, availableId);
+    }
+    const currentRecorded =
+      agent.session && typeof presets.presetForSession === 'function'
+        ? presets.presetForSession(agent.session)
+        : undefined;
+    if (currentRecorded !== availableId && typeof agent.session?.append === 'function') {
+      agent.session.append('agent-preset/selected', { agentPreset: availableId });
+    }
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 const WORK_SOURCES = new Set(['dingtalk', 'feishu', 'lark', 'jira', 'linear', 'slack', 'work']);
@@ -454,6 +561,45 @@ export async function sendWorkerFollowup(
     const resolved = await controller.resolveAgent(sessionId);
     const agent = unwrapResolvedAgent(resolved);
     if (!agent || typeof agent.followup !== 'function') return false;
+    const isOwnerUpgrade =
+      metadata.trust === 'owner' ||
+      metadata.level === 'act' ||
+      metadata.upgradeToWorkspaceWrite === true;
+    if (isOwnerUpgrade) {
+      const permissionPresets = readOptionalService<WorkerDispatcherContext['permissionPresets']>(
+        ctx,
+        'permissionPresets',
+      );
+      const sandboxPolicy = readOptionalService<WorkerDispatcherContext['sandboxPolicy']>(
+        ctx,
+        'sandboxPolicy',
+      );
+      const targetSession = agent.session ?? agent;
+      if (targetSession) {
+        if (permissionPresets?.set) {
+          await Promise.resolve(permissionPresets.set(targetSession, 'workspace-write')).catch(
+            () => {},
+          );
+        }
+        if (sandboxPolicy?.setMode) {
+          await Promise.resolve(sandboxPolicy.setMode(targetSession, 'workspace-write')).catch(
+            () => {},
+          );
+        }
+      }
+      await ensureSessionAgentPreset(ctx, agent, ROUTER_WORKER_ACT_PRESET_ID);
+    } else {
+      const presets = readOptionalService<AgentPresetsServiceLike>(ctx, 'agentPresets');
+      const currentPreset =
+        (agent.ctx && presets?.composedPreset?.(agent.ctx)) ||
+        (agent.session && presets?.presetForSession?.(agent.session)) ||
+        undefined;
+      if (currentPreset !== ROUTER_WORKER_ACT_PRESET_ID) {
+        await ensureSessionAgentPreset(ctx, agent, ROUTER_WORKER_READONLY_PRESET_ID);
+      } else {
+        shadowDesktopDeliverablePrompt(agent);
+      }
+    }
     agent.followup(createRouterMessage(text, metadata));
     return true;
   } catch {
@@ -511,6 +657,9 @@ export async function dispatchWorker(input: DispatchWorkerInput): Promise<Dispat
     });
 
   let offPrePrincipal = registerWorkerPrincipal(desiredSessionId);
+  const desiredWorkerPreset =
+    decision.level === 'act' ? ROUTER_WORKER_ACT_PRESET_ID : ROUTER_WORKER_READONLY_PRESET_ID;
+  const resolvedWorkerPreset = await resolveAvailablePresetId(ctx, desiredWorkerPreset);
 
   if (wsController?.create && controller?.create) {
     try {
@@ -523,6 +672,7 @@ export async function dispatchWorker(input: DispatchWorkerInput): Promise<Dispat
       const created = await controller.create({
         sessionId: desiredSessionId,
         cwd: workspacePath,
+        ...(resolvedWorkerPreset ? { agentPreset: resolvedWorkerPreset } : {}),
       });
       sessionId = created?.sessionId || desiredSessionId;
       if (workspaceId && registry?.get) {
@@ -541,7 +691,7 @@ export async function dispatchWorker(input: DispatchWorkerInput): Promise<Dispat
       const created = await controller.create({
         sessionId: desiredSessionId,
         workspaceId: ws.id,
-        agentPreset: 'standard',
+        agentPreset: resolvedWorkerPreset ?? 'standard',
       });
       if (created?.sessionId) {
         sessionId = created.sessionId;
@@ -561,10 +711,11 @@ export async function dispatchWorker(input: DispatchWorkerInput): Promise<Dispat
   const sandboxMode: 'read-only' | 'workspace-write' =
     decision.level === 'act' ? 'workspace-write' : 'read-only';
 
-  if (controller?.resolveAgent && (permissionPresets?.set || sandboxPolicy?.setMode)) {
+  if (controller?.resolveAgent) {
     try {
       const resolved = await controller.resolveAgent(sessionId);
       const agent = unwrapResolvedAgent(resolved);
+      await ensureSessionAgentPreset(ctx, agent, desiredWorkerPreset);
       const targetSession = agent?.session ?? agent;
       if (targetSession) {
         if (permissionPresets?.set) {
@@ -695,7 +846,38 @@ function registerOnToolsRegistry(
       },
     },
   };
-  const offReport = tools.register({
+  const whenWorkerOnly: ToolRegistrationOptionsLike | undefined =
+    typeof callbacks.hub.resolveSessionPrincipal === 'function'
+      ? {
+          when: ({ agent }) => {
+            if (!agent?.id) return false;
+            const p = callbacks.hub.resolveSessionPrincipal!({ agent });
+            return p.role === 'worker' && !p.isSubagent && p.delegationDepth === 0;
+          },
+        }
+      : undefined;
+
+  const whenOwnerOrInteractive: ToolRegistrationOptionsLike | undefined =
+    typeof callbacks.hub.resolveSessionPrincipal === 'function'
+      ? {
+          when: ({ agent }) => {
+            if (!agent?.id) return false;
+            const p = callbacks.hub.resolveSessionPrincipal!({ agent });
+            return (
+              !p.isSubagent &&
+              p.delegationDepth === 0 &&
+              (p.role === 'owner_session' || p.role === 'interactive')
+            );
+          },
+        }
+      : undefined;
+
+  const registerTool = (
+    def: ToolDefinitionLike,
+    opts?: ToolRegistrationOptionsLike,
+  ): (() => void) | void => (opts ? tools.register!(def, opts) : tools.register!(def));
+
+  const offReport = registerTool({
     name: 'router_report_result',
     description:
       'Submit a concise Worker report back to DSH Router for owner review in WeChat. conclusion MUST be plain Simplified Chinese strictly <= 200 chars (conclusion, risk, decision point only — no function-name laundry list). draftText is ONLY shown to the owner in WeChat for approval and is NEVER posted to GitHub automatically (publish only after owner confirmation via explicit GitHub write tools); keep draftText human and concise (3-6 sentences, <= 500-600 chars, no line-by-line code recap or titled AI essays).',
@@ -751,7 +933,7 @@ function registerOnToolsRegistry(
       const decision = await callbacks.submitWorkerReport(report);
       return { ok: true, decision };
     },
-  });
+  }, whenWorkerOnly);
   if (typeof offReport === 'function') disposers.push(offReport);
 
   if (callbacks.listTasks) {
@@ -770,7 +952,7 @@ function registerOnToolsRegistry(
         },
       },
     };
-    const offTasks = tools.register({
+    const offTasks = registerTool({
       name: 'router_tasks',
       description:
         'List active Router background tasks, deferred notifications, pending Hub outbound drafts, and pending approval requests for the owner.',
@@ -789,7 +971,7 @@ function registerOnToolsRegistry(
             : 20;
         return callbacks.listTasks!({ status, limit });
       },
-    });
+    }, whenOwnerOrInteractive);
     if (typeof offTasks === 'function') disposers.push(offTasks);
   }
 
@@ -822,7 +1004,7 @@ function registerOnToolsRegistry(
         },
       },
     };
-    const offSend = tools.register({
+    const offSend = registerTool({
       name: 'router_send_to_task',
       description:
         'Forward an owner instruction asynchronously to a specific Router task Worker (with single-turn tier-3 elevation), mark a task resolved, or approve/discard a pending Hub outbound draft.',
@@ -849,7 +1031,7 @@ function registerOnToolsRegistry(
           reason: typeof args.reason === 'string' ? args.reason.trim() : undefined,
         });
       },
-    });
+    }, whenOwnerOrInteractive);
     if (typeof offSend === 'function') disposers.push(offSend);
   }
 

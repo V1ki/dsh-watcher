@@ -15,7 +15,9 @@ import { resolveOwnerId } from './admin.js';
 import {
   AgentBridge,
   OWNER_GROUP_CROSS_READ_TOOLS,
+  WXARC_CHAT_PRESET_ID,
   isOwnerGroupAtMentionTurn,
+  isSafePublicWebSearchAfterCrossRead,
   type AgentBridgeHubLike,
   type MemoCallerPrincipal,
 } from './agent.js';
@@ -616,6 +618,25 @@ export function assertOwnerToolAuthorized(
     return fallbackSessionId;
   }
   return assertNasSearchAuthorized(bridge.nasPrincipalForSession(fallbackSessionId, exec as any));
+}
+
+export function isOwnerToolVisible(
+  toolName: string,
+  agent: ToolExecutionContext['agent'] | undefined,
+  hub: HubService | null | undefined,
+  bridge: AgentBridge,
+): boolean {
+  if (!agent?.id) return false;
+  if (typeof hub?.resolveSessionPrincipal === 'function') {
+    const p = hub.resolveSessionPrincipal({ agent });
+    if (p.role === 'worker') return false;
+  }
+  try {
+    assertOwnerToolAuthorized(toolName, { agent }, hub, bridge);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export function resolvePersonas(ctx: Record<string, any>, store: Store): any {
@@ -1357,53 +1378,63 @@ export function apply(
   };
   ctx.inject(['tools'], (child: Record<string, any>) => {
     child.effect(() =>
-      child.tools.register({
-        name: 'wxarc_sticker_search',
-        description:
-          '在当前微信聊天的原生表情面板搜索表情包，返回实际候选图片供选择；不发送。只有需要用表情回应当前聊天时调用，关键词简短自然。',
-        parameters: {
-          type: 'object',
-          properties: { query: { type: 'string', minLength: 1, maxLength: 30 } },
-          required: ['query'],
-          additionalProperties: false,
-        },
-        output: {
-          schema: { type: 'object', additionalProperties: true },
-          render: (_args: unknown, value: Record<string, any>) => {
-            const { image, ...details } = value;
-            return [
-              { type: 'text', text: JSON.stringify(details) },
-              ...(image?.attachmentId ? [{ type: 'image', attachment: image }] : []),
-            ];
+      child.tools.register(
+        {
+          name: 'wxarc_sticker_search',
+          description:
+            '在当前微信聊天的原生表情面板搜索表情包，返回实际候选图片供选择；不发送。只有需要用表情回应当前聊天时调用，关键词简短自然。',
+          parameters: {
+            type: 'object',
+            properties: { query: { type: 'string', minLength: 1, maxLength: 30 } },
+            required: ['query'],
+            additionalProperties: false,
           },
+          output: {
+            schema: { type: 'object', additionalProperties: true },
+            render: (_args: unknown, value: Record<string, any>) => {
+              const { image, ...details } = value;
+              return [
+                { type: 'text', text: JSON.stringify(details) },
+                ...(image?.attachmentId ? [{ type: 'image', attachment: image }] : []),
+              ];
+            },
+          },
+          execute: async (args: Record<string, any>, exec: Record<string, any>) => {
+            const value = await stickers.search(args as any, exec as any);
+            try {
+              const ref = await ctx.attachments.saveImage({
+                data: Buffer.from(value.image.data, 'base64'),
+                mediaType: value.image.mediaType,
+                name: '微信表情候选.jpg',
+              });
+              exec.signal.throwIfAborted();
+              return {
+                ...value,
+                image: {
+                  attachmentId: ref.attachmentId,
+                  mediaType: ref.mediaType,
+                  bytes: ref.bytes,
+                  width: ref.width,
+                  height: ref.height,
+                  ...(ref.name ? { name: ref.name } : {}),
+                },
+              };
+            } catch (e) {
+              await stickers.release(AbortSignal.timeout(3000));
+              throw e;
+            }
+          },
+          timeoutMs: 60000,
         },
-        execute: async (args: Record<string, any>, exec: Record<string, any>) => {
-          const value = await stickers.search(args as any, exec as any);
-          try {
-            const ref = await ctx.attachments.saveImage({
-              data: Buffer.from(value.image.data, 'base64'),
-              mediaType: value.image.mediaType,
-              name: '微信表情候选.jpg',
-            });
-            exec.signal.throwIfAborted();
-            return {
-              ...value,
-              image: {
-                attachmentId: ref.attachmentId,
-                mediaType: ref.mediaType,
-                bytes: ref.bytes,
-                width: ref.width,
-                height: ref.height,
-                ...(ref.name ? { name: ref.name } : {}),
-              },
-            };
-          } catch (e) {
-            await stickers.release(AbortSignal.timeout(3000));
-            throw e;
-          }
+        {
+          when: ({ agent }: { agent?: { id?: string; session?: { header?: Record<string, any> } } }) =>
+            Boolean(
+              agent?.id &&
+                bridge.delegationDepthOf(agent as any) === 0 &&
+                bridge.conversation(agent.id),
+            ),
         },
-        timeoutMs: 60000,
-      }),
+      ),
     );
     const register = (
       toolName: string,
@@ -1412,19 +1443,25 @@ export function apply(
       execute: (args: Record<string, any>, exec?: Record<string, any>) => unknown,
     ): void =>
       child.effect(() =>
-        child.tools.register({
-          name: toolName,
-          description,
-          parameters,
-          output: {
-            schema: { type: 'object', additionalProperties: true },
-            render: (_args: unknown, value: unknown) => [
-              { type: 'text', text: JSON.stringify(value) },
-            ],
+        child.tools.register(
+          {
+            name: toolName,
+            description,
+            parameters,
+            output: {
+              schema: { type: 'object', additionalProperties: true },
+              render: (_args: unknown, value: unknown) => [
+                { type: 'text', text: JSON.stringify(value) },
+              ],
+            },
+            execute: async (args: Record<string, any>, exec?: Record<string, any>) =>
+              execute(args, exec),
           },
-          execute: async (args: Record<string, any>, exec?: Record<string, any>) =>
-            execute(args, exec),
-        }),
+          {
+            when: ({ agent }: { agent?: ToolExecutionContext['agent'] }) =>
+              isOwnerToolVisible(toolName, agent, attachedHub, bridge),
+          },
+        ),
       );
     register(
       'wxarc_status',
@@ -1676,6 +1713,7 @@ export {
   VAULT_WXARC_DEFAULT_LIMIT,
   VAULT_WXARC_MAX_LIMIT,
   VAULT_WXARC_SNIPPET_MAX,
+  WXARC_CHAT_PRESET_ID,
   WXARC_PROACTIVE_SEND_TOOL,
   WXARC_SEND_SINK_ID,
   WxarcBridge,
@@ -1698,6 +1736,7 @@ export {
   getNasArchiveContext,
   isDirectNasChatId,
   isOwnerGroupAtMentionTurn,
+  isSafePublicWebSearchAfterCrossRead,
   isVideoEvent,
   isVoiceEvent,
   listNasSessions,

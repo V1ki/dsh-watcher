@@ -82,12 +82,21 @@ export type ToolExecutionContext = HubToolExecutionContext;
 export interface ToolDefinition {
   name: string;
   description: string;
+  parameters?: Record<string, unknown>;
   inputSchema: Record<string, unknown>;
+  output?: {
+    schema: Record<string, unknown>;
+    render: (args: unknown, value: unknown) => Array<{ type: string; text: string }>;
+  };
   execute: (args: Record<string, unknown>, exec?: ToolExecutionContext) => Promise<SinkInvokeResult>;
 }
 
+export interface ToolRegistrationOptions {
+  when?: (context: { agent?: ToolExecutionContext['agent'] }) => boolean;
+}
+
 export interface ToolsRegistryLike {
-  register?: (def: ToolDefinition) => (() => void) | void;
+  register?: (def: ToolDefinition, options?: ToolRegistrationOptions) => (() => void) | void;
 }
 
 export type StageToolsHubLike = Pick<HubService, 'invokeSink'> &
@@ -575,23 +584,47 @@ export function registerGitHubStageTools(
     return result;
   };
 
-  const stageReply = tools.register({
+  const jsonOutput = {
+    schema: { type: 'object', additionalProperties: true },
+    render: (_args: unknown, value: unknown): Array<{ type: string; text: string }> => [
+      { type: 'text', text: JSON.stringify(value) },
+    ],
+  };
+
+  const whenGithubOutboundAllowed: ToolRegistrationOptions | undefined =
+    typeof hub.resolveSessionPrincipal === 'function'
+      ? {
+          when: ({ agent }) => {
+            if (!agent?.id) return false;
+            const p = hub.resolveSessionPrincipal!({ agent });
+            if (p.isSubagent || p.delegationDepth !== 0) return false;
+            if (p.role === 'owner_session' || p.role === 'interactive') return true;
+            return p.role === 'worker' && (p.boundSource === 'github' || Boolean(p.boundRepo));
+          },
+        }
+      : undefined;
+
+  const replySchema: Record<string, unknown> = {
+    type: 'object',
+    required: ['repo', 'number', 'body'],
+    properties: {
+      repo: { type: 'string', description: 'Repository in owner/name format' },
+      number: { type: 'integer', description: 'Issue or Pull Request number' },
+      body: { type: 'string', description: 'Markdown comment body' },
+      stageOnly: {
+        type: 'boolean',
+        description: 'Optional override to force staging as draft even on autoSend repos',
+      },
+    },
+  };
+
+  const stageReplyDef: ToolDefinition = {
     name: 'gh_stage_reply',
     description:
       'Post immediately on autoSend repos (configured via autoSendOwners or per-repo autoSend) or stage a GitHub Issue/PR reply draft for 1-click user approval on other repos.',
-    inputSchema: {
-      type: 'object',
-      required: ['repo', 'number', 'body'],
-      properties: {
-        repo: { type: 'string', description: 'Repository in owner/name format' },
-        number: { type: 'integer', description: 'Issue or Pull Request number' },
-        body: { type: 'string', description: 'Markdown comment body' },
-        stageOnly: {
-          type: 'boolean',
-          description: 'Optional override to force staging as draft even on autoSend repos',
-        },
-      },
-    },
+    parameters: replySchema,
+    inputSchema: replySchema,
+    output: jsonOutput,
     execute: async (args, exec) => {
       const repo = String(args.repo || '');
       const number = Number(args.number || 0);
@@ -608,34 +641,42 @@ export function registerGitHubStageTools(
         exec,
       });
     },
-  });
+  };
+  const stageReply = whenGithubOutboundAllowed
+    ? tools.register(stageReplyDef, whenGithubOutboundAllowed)
+    : tools.register(stageReplyDef);
 
-  const stageReview = tools.register({
+  const reviewSchema: Record<string, unknown> = {
+    type: 'object',
+    required: ['repo', 'number', 'body'],
+    properties: {
+      repo: { type: 'string', description: 'Repository in owner/name format' },
+      number: { type: 'integer', description: 'Pull Request number' },
+      body: { type: 'string', description: 'Overall review summary markdown' },
+      event: { type: 'string', enum: ['COMMENT', 'APPROVE', 'REQUEST_CHANGES'] },
+      prAuthor: {
+        type: 'string',
+        description: 'Optional PR author login for self-PR downgrade detection',
+      },
+      comments: {
+        type: 'array',
+        items: { type: 'object', additionalProperties: true },
+        description: 'Optional inline diff review comments ({ path, line, body })',
+      },
+      stageOnly: {
+        type: 'boolean',
+        description: 'Optional override to force staging as draft even on autoSend repos',
+      },
+    },
+  };
+
+  const stageReviewDef: ToolDefinition = {
     name: 'gh_stage_review',
     description:
       'Post immediately on autoSend repos (configured via autoSendOwners or per-repo autoSend) or stage a GitHub PR review draft for 1-click user approval. Self-PR APPROVE/REQUEST_CHANGES auto-downgrades to COMMENT under user tokens.',
-    inputSchema: {
-      type: 'object',
-      required: ['repo', 'number', 'body'],
-      properties: {
-        repo: { type: 'string', description: 'Repository in owner/name format' },
-        number: { type: 'integer', description: 'Pull Request number' },
-        body: { type: 'string', description: 'Overall review summary markdown' },
-        event: { type: 'string', enum: ['COMMENT', 'APPROVE', 'REQUEST_CHANGES'] },
-        prAuthor: {
-          type: 'string',
-          description: 'Optional PR author login for self-PR downgrade detection',
-        },
-        comments: {
-          type: 'array',
-          description: 'Optional inline diff review comments ({ path, line, body })',
-        },
-        stageOnly: {
-          type: 'boolean',
-          description: 'Optional override to force staging as draft even on autoSend repos',
-        },
-      },
-    },
+    parameters: reviewSchema,
+    inputSchema: reviewSchema,
+    output: jsonOutput,
     execute: async (args, exec) => {
       const repo = String(args.repo || '');
       const number = Number(args.number || 0);
@@ -653,7 +694,10 @@ export function registerGitHubStageTools(
         exec,
       });
     },
-  });
+  };
+  const stageReview = whenGithubOutboundAllowed
+    ? tools.register(stageReviewDef, whenGithubOutboundAllowed)
+    : tools.register(stageReviewDef);
 
   return [stageReply, stageReview].filter((d): d is () => void => typeof d === 'function');
 }

@@ -628,7 +628,7 @@ test('long Chinese nickname uses wider/taller OCR band, retries animating picker
   assert.ok(region.width >= 300 && region.width <= 420);
   assert.equal(region.height, 70);
   assert.ok(pauses.includes(200));
-  assert.deepEqual(await commit(AbortSignal.timeout(5000)), { confirmed: true });
+  assert.equal((await commit(AbortSignal.timeout(5000))).confirmed, true);
 });
 
 test('mention failure runs streamlined direct cleanup of typed query and quote with minimal CUA calls', async () => {
@@ -1146,7 +1146,7 @@ test('selectMention pauses after click, retries transient post-click getAppState
   assert.equal(events[clickIdx + 3], 'pause:150');
   assert.equal(events[clickIdx + 4], 'getAppState');
   assert.equal(events[clickIdx + 5], 'pause:180');
-  assert.deepEqual(await commit(AbortSignal.timeout(5000)), { confirmed: true });
+  assert.equal((await commit(AbortSignal.timeout(5000))).confirmed, true);
 });
 
 test('selectMention post-click failure cleans up inserted \\uFFFC pill and quote so next job is not cascade-blocked, but never wipes user edits', async () => {
@@ -1404,10 +1404,11 @@ test('selectMention third read-only OCR attempt catches slow or taller @ popup w
   );
   const commit = await cua.prepare(job, AbortSignal.timeout(5000));
   assert.equal(mentionScans, 4);
-  assert.equal(regions[3].height, 160);
+  assert.equal(regions[3].height, 220);
   assert.ok(regions[3].width >= 260);
+  assert.ok(pauses.includes(80));
   assert.ok(pauses.includes(250));
-  assert.deepEqual(await commit(AbortSignal.timeout(5000)), { confirmed: true });
+  assert.equal((await commit(AbortSignal.timeout(5000))).confirmed, true);
 });
 
 test('prepareMention cleans up owned draft and quote on Shift+2/typeText failure, wrongPerson clipboard mismatch, and quote-only validation failure', async () => {
@@ -1679,4 +1680,121 @@ test('mention with whitespace types first non-whitespace token to keep WeChat pi
   );
   assert.equal(input, '');
   assert.equal(quote, false);
+});
+
+test('replyTo:"none" suppresses requester quote and auto-mention while SwiftCua paces consecutive multi-mentions', async () => {
+  const parsed = parseDecision(
+    '{"action":"reply","replyTo":"none","mentions":["wxid_5jq9o5c2xnq922"],"text":"下周一到周五晴到多云，周六有小雨记得带伞。","reason":"按要求直接@东姐告知天气"}',
+    'text',
+  );
+  assert.equal(parsed.replyTo, 'none');
+  assert.deepEqual(parsed.mentions, ['wxid_5jq9o5c2xnq922']);
+  assert.equal(replyTarget(incoming(1, true), parsed, 'bot'), null);
+
+  let input = '';
+  let sent = false;
+  let count = 0;
+  let copied = '';
+  let body = '';
+  const pauses: number[] = [];
+  const job = {
+    event: incoming(1, true),
+    rule: { title: '群' },
+    decision: { action: 'reply' as const, text: '下周广州晴暖' },
+    mentions: [
+      { id: 'u1', name: 'viki', nickname: 'viki', groupNickname: '', uniqueUiName: true },
+      { id: 'u2', name: '王东', nickname: '王东', groupNickname: '', uniqueUiName: true },
+    ],
+  };
+  const runner = async (_path: string, args: string[]) => {
+    const m = args.at(-2) ?? '';
+    const p = JSON.parse(args.at(-1) ?? '{}') as Record<string, unknown>;
+    if (m === 'getAppState') {
+      return {
+        stdout: JSON.stringify({
+          state: {
+            info: {
+              frontmostApp: 'com.tencent.xinWeChat',
+              permissions: { accessibility: true },
+              window: { id: 1, bounds: { x: 0, y: 0, width: 800, height: 800 } },
+            },
+            accessibility: {
+              nodes: [
+                { identifier: 'current_chat_name_label', value: '群' },
+                {
+                  identifier: 'chat_input_field',
+                  index: 33,
+                  value: input,
+                  states: ['focused'],
+                  frame: { x: 300, y: 600, width: 400, height: 60 },
+                },
+                { identifier: 'chat_message_list', frame: { x: 300, y: 100, width: 400, height: 450 } },
+                { role: 'AXButton', title: '发送', frame: { x: 700, y: 730, width: 60, height: 20 } },
+                ...(sent
+                  ? [{ identifier: 'chat_bubble_item_view', title: '@viki @王东 下周广州晴暖' }]
+                  : []),
+              ],
+            },
+          },
+        }),
+      };
+    }
+    if (m === 'findText') {
+      const targetName = p.text === '王东' ? '王东' : 'viki';
+      return {
+        stdout: JSON.stringify({
+          matches: [
+            {
+              windowId: 1,
+              confidence: 0.99,
+              text: targetName,
+              rect: { x: 305, y: targetName === '王东' ? 565 : 545, width: 50, height: 20 },
+            },
+          ],
+        }),
+      };
+    }
+    if (m === 'pressKey' && p.key === 'Shift+2') input += '@';
+    if (m === 'pressKey' && p.key === 'Cmd+c') count++;
+    if (m === 'typeText') {
+      const typed = String(p.text ?? '');
+      input += typed;
+      if (typed === '下周广州晴暖') body = typed;
+    }
+    if (m === 'click' && p.y === 555) {
+      input = '\uFFFC';
+      copied = '\u2005@viki\u2005';
+    }
+    if (m === 'click' && p.y === 575) {
+      input = '\uFFFC\uFFFC';
+      copied = '\u2005@viki\u2005@王东\u2005';
+    }
+    if (m === 'click' && p.y === 740) {
+      sent = true;
+      input = '';
+    }
+    return { stdout: '{}' };
+  };
+  const clipboard: ClipboardFn = async (r) =>
+    r.action === 'snapshot'
+      ? { count, items: [] }
+      : r.action === 'read'
+        ? { count, text: copied + body }
+        : { restored: true };
+  const cua = new SwiftCua(
+    '/fake',
+    runner,
+    async (ms) => {
+      pauses.push(ms);
+    },
+    clipboard,
+  );
+  const commit = await cua.prepare(job, AbortSignal.timeout(5000));
+  assert.ok(pauses.includes(120), 'second mention must wait 120ms after first mention insertion');
+  assert.equal(
+    pauses.filter((ms) => ms === 80).length >= 2,
+    true,
+    'each Shift+2 trigger must pause 80ms before typing query',
+  );
+  assert.equal((await commit(AbortSignal.timeout(5000))).confirmed, true);
 });

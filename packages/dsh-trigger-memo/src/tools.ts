@@ -95,8 +95,15 @@ export interface MemoToolDefinition {
   execute: (args: Record<string, unknown>, exec?: ToolExecutionContext) => Promise<unknown>;
 }
 
+export interface MemoToolRegistrationOptions {
+  when?: (context: { agent?: ToolExecutionContext['agent'] }) => boolean;
+}
+
 export interface ToolsRegistryLike {
-  register?: (def: MemoToolDefinition) => (() => void) | void;
+  register?: (
+    def: MemoToolDefinition,
+    options?: MemoToolRegistrationOptions,
+  ) => (() => void) | void;
 }
 
 export interface MemoToolsContext {
@@ -1006,7 +1013,22 @@ export function registerMemoTools(
     render: (_args: unknown, value: unknown) => [{ type: 'text', text: JSON.stringify(value) }],
   };
 
-  const addTool = tools.register({
+  const whenMemoAllowed: MemoToolRegistrationOptions | undefined =
+    typeof hub?.resolveSessionPrincipal === 'function'
+      ? {
+          when: ({ agent }) => {
+            if (!agent?.id) return false;
+            const p = hub.resolveSessionPrincipal!({ agent });
+            if (p.isSubagent || p.delegationDepth !== 0) return false;
+            return p.role !== 'worker';
+          },
+        }
+      : undefined;
+
+  const registerMemo = (def: MemoToolDefinition): (() => void) | void =>
+    whenMemoAllowed ? tools.register!(def, whenMemoAllowed) : tools.register!(def);
+
+  const addTool = registerMemo({
     name: 'watcher_memo_add',
     description:
       'Create a proactive reminder/memo (time_nudge, news_followup, or long_watch) in Hub Memo Book. For WeChat reminders, set kind="time_nudge" with windowStart/windowEnd and notifyWechatChatId so it delivers directly to WeChat when due.',
@@ -1087,7 +1109,7 @@ export function registerMemoTools(
     },
   };
 
-  const listTool = tools.register({
+  const listTool = registerMemo({
     name: 'watcher_memo_list',
     description: 'List proactive memos filtered by room, status, or kind.',
     inputSchema: listSchema,
@@ -1254,7 +1276,7 @@ export function registerMemoTools(
     },
   };
 
-  const cancelTool = tools.register({
+  const cancelTool = registerMemo({
     name: 'watcher_memo_cancel',
     description: 'Cancel (tear up) an active proactive memo by ID so it will not fire.',
     inputSchema: cancelSchema,

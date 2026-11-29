@@ -17,14 +17,21 @@ import {
   apply as applyRouter,
   checkLocalOwnerRequest,
   createRouterHttpHandler,
+  dispatchWorker,
+  ensureSessionAgentPreset,
   mountRouterHttpRoutes,
   openRouterDb,
+  registerRouterTools,
   sendWorkerFollowup,
   triageEvent,
   unwrapResolvedAgent,
   DEFAULT_ATTENTION_POLICY,
   OWNER_SESSION_META_KEY,
+  ROUTER_OWNER_PRESET_ID,
+  ROUTER_WORKER_ACT_PRESET_ID,
+  ROUTER_WORKER_READONLY_PRESET_ID,
   type CordisRouterContext,
+  type RouterDecisionRecord,
   type RouterPluginConfig,
   type ToolDefinitionLike,
   type TriageLlmLike,
@@ -2525,6 +2532,250 @@ describe('@local/dsh-router backend', () => {
       assert.equal(cleanFetch.kind, 'allow');
     } finally {
       cleanup();
+      fs.rmSync(tmpHome, { recursive: true, force: true });
+    }
+  });
+
+  it('assigns router-owner / router-worker-* presets, migrates legacy sessions via recompose, upgrades readonly workers on #ref, and gates tool visibility with when predicates', async () => {
+    const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'router-presets-'));
+    const composedByScope = new WeakMap<object, string>();
+    const recordedBySession = new WeakMap<object, string>();
+    const shadowedSections: Array<{ sessionId: string; name: string; text: string }> = [];
+    const recomposeCalls: Array<{ sessionId: string; presetId: string }> = [];
+    const appendedEvents: Array<{ sessionId: string; type: string; data: Record<string, unknown> }> = [];
+    const createdCalls: Array<{ sessionId?: string; agentPreset?: string }> = [];
+    const agentsById = new Map<string, any>();
+
+    const makeAgent = (id: string, initialPreset?: string) => {
+      const existing = agentsById.get(id);
+      if (existing) return existing;
+      const agentCtx = {
+        systemPrompt: {
+          section: (sec: { name: string; text: string }) => {
+            shadowedSections.push({ sessionId: id, name: sec.name, text: sec.text });
+            return () => {};
+          },
+        },
+      };
+      const sessionObj = {
+        id,
+        header: { delegationDepth: 0, origin: 'user' },
+        append: (type: string, data: Record<string, unknown>) => {
+          appendedEvents.push({ sessionId: id, type, data });
+          if (type === 'agent-preset/selected' && typeof data.agentPreset === 'string') {
+            recordedBySession.set(sessionObj, data.agentPreset);
+          }
+        },
+      };
+      if (initialPreset) {
+        composedByScope.set(agentCtx, initialPreset);
+        recordedBySession.set(sessionObj, initialPreset);
+      }
+      const agent = {
+        id,
+        status: 'idle',
+        ctx: agentCtx,
+        session: sessionObj,
+        followup: () => {},
+        inject: () => {},
+      };
+      agentsById.set(id, agent);
+      return agent;
+    };
+
+    const registeredTools = new Map<
+      string,
+      { def: ToolDefinitionLike; when?: (ctx: { agent?: { id?: string } }) => boolean }
+    >();
+    const permissionCalls: Array<{ sessionId: string; preset: string }> = [];
+
+    const hub = applyHub({ effect: () => {} } as any, { inMemory: true, tickIntervalMs: 0 });
+    const db = openRouterDb({ inMemory: true });
+    db.setMeta(OWNER_SESSION_META_KEY, 'legacy_owner_sess');
+    makeAgent('legacy_owner_sess');
+
+    const mockCtx: CordisRouterContext = {
+      hub,
+      workspaceController: {
+        create: async () => ({ created: false, workspace: { workspaceId: 'ws_1' } }),
+        rename: async () => {},
+      },
+      workspaceRegistry: {
+        get: () => ({ attachSession: async () => {} }),
+      },
+      sessionController: {
+        create: async (input) => {
+          const sid = input.sessionId ?? `sess_${createdCalls.length + 1}`;
+          createdCalls.push({ sessionId: sid, agentPreset: input.agentPreset });
+          makeAgent(sid, input.agentPreset);
+          return { sessionId: sid };
+        },
+        resolveAgent: async (sid) => {
+          const found = agentsById.get(sid);
+          return found ? { agent: found } : { error: { code: 'session/not-found' } };
+        },
+        rename: async () => {},
+      },
+      agentPresets: {
+        resolve: async (id?: string) => ({ id: id || 'default' }),
+        composedPreset: (agentCtx) => composedByScope.get(agentCtx as object),
+        presetForSession: (session) => recordedBySession.get(session as object) ?? null,
+        recompose: async (agentCtx, presetId) => {
+          const matched = [...agentsById.values()].find((a) => a.ctx === agentCtx);
+          recomposeCalls.push({ sessionId: matched?.id ?? 'unknown', presetId });
+          composedByScope.set(agentCtx as object, presetId);
+          return { id: presetId };
+        },
+      },
+      permissionPresets: {
+        set: async (session: any, preset: string) => {
+          permissionCalls.push({ sessionId: session?.id ?? 'unknown', preset });
+        },
+      },
+      tools: {
+        register: (def, options) => {
+          registeredTools.set(def.name, { def, when: options?.when });
+          return () => registeredTools.delete(def.name);
+        },
+      },
+    };
+
+    try {
+      const router = applyRouter(mockCtx, { inMemory: true, tickIntervalMs: 0, homeDir: tmpHome });
+      router.db.setMeta(OWNER_SESSION_META_KEY, 'legacy_owner_sess');
+      const resolvedOwner = await router.ownerSession.ensureSession();
+      assert.equal(resolvedOwner, 'legacy_owner_sess');
+      assert.ok(
+        recomposeCalls.some(
+          (c) => c.sessionId === 'legacy_owner_sess' && c.presetId === ROUTER_OWNER_PRESET_ID,
+        ),
+      );
+      assert.ok(
+        appendedEvents.some(
+          (e) =>
+            e.sessionId === 'legacy_owner_sess' &&
+            e.type === 'agent-preset/selected' &&
+            e.data.agentPreset === ROUTER_OWNER_PRESET_ID,
+        ),
+      );
+
+      const informEvent = makeEvent({ id: 'evt-ro-1', threadKey: 'org/repo#301' });
+      const informDecision: RouterDecisionRecord = {
+        id: 'dec-ro-1',
+        inboxId: 'inb-ro-1',
+        eventId: informEvent.id,
+        source: 'github',
+        threadKey: 'org/repo#301',
+        actor: 'alice',
+        trustLevel: 'triage',
+        targetCircle: 'external',
+        level: 'inform',
+        reason: 'review pr',
+        summary: 'PR #301 needs review',
+        question: null,
+        options: [],
+        recommendedIndex: null,
+        answeredOption: null,
+        triageRestored: false,
+        destination: 'web',
+        workerSessionId: null,
+        subscriptionId: null,
+        rawUrl: 'https://github.com/org/repo/pull/301',
+        status: 'notified',
+        createdAt: '2026-11-29T01:00:00.000Z',
+        updatedAt: '2026-11-29T01:00:00.000Z',
+      };
+      router.db.upsertDecision(informDecision);
+
+      const dispatchedRo = await dispatchWorker({
+        hub,
+        ctx: mockCtx,
+        event: informEvent,
+        decision: informDecision,
+        homeDir: tmpHome,
+      });
+      assert.equal(dispatchedRo.sandboxMode, 'read-only');
+      assert.ok(
+        createdCalls.some(
+          (c) =>
+            c.sessionId === dispatchedRo.sessionId &&
+            c.agentPreset === ROUTER_WORKER_READONLY_PRESET_ID,
+        ),
+      );
+      assert.ok(
+        shadowedSections.some(
+          (s) =>
+            s.sessionId === dispatchedRo.sessionId &&
+            s.name === 'ui:deliverable-file-references' &&
+            s.text === '',
+        ),
+      );
+
+      const upgraded = await sendWorkerFollowup(
+        mockCtx,
+        dispatchedRo.sessionId,
+        '[主人通过微信回复此任务 #301]\n请帮我改一下测试再提交草稿',
+        { trust: 'owner' },
+      );
+      assert.equal(upgraded, true);
+      assert.ok(
+        recomposeCalls.some(
+          (c) => c.sessionId === dispatchedRo.sessionId && c.presetId === ROUTER_WORKER_ACT_PRESET_ID,
+        ),
+      );
+      assert.ok(
+        permissionCalls.some(
+          (c) => c.sessionId === dispatchedRo.sessionId && c.preset === 'workspace-write',
+        ),
+      );
+
+      const legacyWorker = makeAgent('legacy_worker_sess');
+      const migratedLegacyWorker = await ensureSessionAgentPreset(
+        mockCtx,
+        legacyWorker,
+        ROUTER_WORKER_READONLY_PRESET_ID,
+      );
+      assert.equal(migratedLegacyWorker, true);
+      assert.ok(
+        recomposeCalls.some(
+          (c) =>
+            c.sessionId === 'legacy_worker_sess' && c.presetId === ROUTER_WORKER_READONLY_PRESET_ID,
+        ),
+      );
+
+      hub.registerSessionPrincipal?.({
+        sessionId: 'ext_chat_sess',
+        role: 'external_chat',
+        tier: 0,
+        trustLevel: 'untrusted',
+      });
+      registerRouterTools(mockCtx, {
+        hub,
+        submitWorkerReport: async () => informDecision,
+        listTasks: async () => ({ tasks: [] }),
+        sendToTask: async () => ({ ok: true }),
+      });
+
+      const reportWhen = registeredTools.get('router_report_result')?.when;
+      const tasksWhen = registeredTools.get('router_tasks')?.when;
+      const sendWhen = registeredTools.get('router_send_to_task')?.when;
+      assert.ok(reportWhen && tasksWhen && sendWhen);
+
+      assert.equal(reportWhen({ agent: { id: dispatchedRo.sessionId } }), true);
+      assert.equal(reportWhen({ agent: { id: 'legacy_owner_sess' } }), false);
+      assert.equal(reportWhen({ agent: { id: 'ext_chat_sess' } }), false);
+
+      assert.equal(tasksWhen({ agent: { id: 'legacy_owner_sess' } }), true);
+      assert.equal(tasksWhen({ agent: { id: dispatchedRo.sessionId } }), false);
+      assert.equal(tasksWhen({ agent: { id: 'ext_chat_sess' } }), false);
+
+      assert.equal(sendWhen({ agent: { id: 'legacy_owner_sess' } }), true);
+      assert.equal(sendWhen({ agent: { id: dispatchedRo.sessionId } }), false);
+      assert.equal(sendWhen({ agent: { id: 'ext_chat_sess' } }), false);
+
+      router.dispose();
+    } finally {
+      db.close();
       fs.rmSync(tmpHome, { recursive: true, force: true });
     }
   });

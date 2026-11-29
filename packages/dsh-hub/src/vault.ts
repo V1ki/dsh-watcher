@@ -549,10 +549,17 @@ export interface VaultToolDefinition {
   execute: (args: Record<string, unknown>, exec?: ToolExecutionContext) => Promise<unknown>;
 }
 
+export interface VaultToolRegistrationOptions {
+  when?: (context: { agent?: ToolExecutionContext['agent'] }) => boolean;
+}
+
 export interface VaultToolsContext {
   get?: (name: string) => unknown;
   tools?: {
-    register?: (def: VaultToolDefinition) => (() => void) | void;
+    register?: (
+      def: VaultToolDefinition,
+      options?: VaultToolRegistrationOptions,
+    ) => (() => void) | void;
   };
 }
 
@@ -681,7 +688,11 @@ export function createVaultToolDefinitions(vault: VaultService): VaultToolDefini
   ];
 }
 
-export function mountVaultTools(ctx: VaultToolsContext | undefined, vault: VaultService): () => void {
+export function mountVaultTools(
+  ctx: VaultToolsContext | undefined,
+  vault: VaultService,
+  resolveTier?: (exec?: ToolExecutionContext) => number,
+): () => void {
   if (!ctx) return () => {};
   const toolsSvc =
     typeof ctx.get === 'function'
@@ -689,10 +700,19 @@ export function mountVaultTools(ctx: VaultToolsContext | undefined, vault: Vault
       : ctx.tools;
   if (typeof toolsSvc?.register !== 'function') return () => {};
 
+  const regOptions: VaultToolRegistrationOptions | undefined = resolveTier
+    ? {
+        when: ({ agent }) => {
+          if (!agent?.id) return false;
+          return resolveTier({ agent }) > 0;
+        },
+      }
+    : undefined;
+
   const disposers: Array<() => void> = [];
   for (const def of createVaultToolDefinitions(vault)) {
     try {
-      const off = toolsSvc.register(def);
+      const off = regOptions ? toolsSvc.register(def, regOptions) : toolsSvc.register(def);
       if (typeof off === 'function') disposers.push(off);
     } catch {
       void 0;

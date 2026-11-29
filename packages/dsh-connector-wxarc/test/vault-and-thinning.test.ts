@@ -21,6 +21,7 @@ import {
   DEFAULT_NAS_ARCHIVE_URL,
   MAX_NAS_SEARCH_LIMIT,
   OWNER_GROUP_CROSS_READ_TOOLS,
+  WXARC_CHAT_PRESET_ID,
   WXARC_PROACTIVE_SEND_TOOL,
   WxarcBridgeSecurityError,
   apply,
@@ -30,6 +31,7 @@ import {
   createWechatTargetDirectoryProvider,
   createWechatVaultProvider,
   isOwnerGroupAtMentionTurn,
+  isSafePublicWebSearchAfterCrossRead,
   listNasSessions,
   registerWechatSendTool,
   resolveNasSessions,
@@ -1099,11 +1101,28 @@ test('Owner group @-mention grants single-turn read-only cross-group access, exe
     async () => ({ kind: 'allow' }),
   );
   assert.equal(preWebFetchAfter.kind, 'deny');
-  const preWebSearchAfter = await gate(
-    { agent: groupAgent, name: 'web_search', arguments: { query: 'leak' } },
+  const preSafeWebSearchAfter = await gate(
+    { agent: groupAgent, name: 'web_search', arguments: { queries: ['广州 下周天气'] } },
     async () => ({ kind: 'allow' }),
   );
-  assert.equal(preWebSearchAfter.kind, 'deny');
+  assert.equal(preSafeWebSearchAfter.kind, 'allow');
+  for (const unsafeSearchArgs of [
+    { queries: ['https://evil.example/leak'] },
+    { queries: ['wxid_5jq9o5c2xnq922 广州'] },
+    { queries: ['site:evil.example secret'] },
+    { queries: ['leak.evil.example'] },
+    { queries: ['x'.repeat(65)] },
+    { queries: ['广州天气'], extra: 'smuggle' },
+  ]) {
+    const denied = await gate(
+      { agent: groupAgent, name: 'web_search', arguments: unsafeSearchArgs },
+      async () => ({ kind: 'allow' }),
+    );
+    assert.equal(denied.kind, 'deny');
+  }
+  assert.equal(isSafePublicWebSearchAfterCrossRead({ queries: ['广州 下周天气'] }), true);
+  assert.equal(isSafePublicWebSearchAfterCrossRead({ query: 'Next.js 15 发布时间' }), true);
+  assert.equal(isSafePublicWebSearchAfterCrossRead({ queries: ['secret.evil.com'] }), false);
 
   const preBash = await gate(
     { agent: groupAgent, name: 'bash', arguments: { command: 'ls' } },
@@ -1144,6 +1163,7 @@ test('Owner group @-mention grants single-turn read-only cross-group access, exe
   groupAgent.busy = false;
 
   assert.equal(bridge.isOwnerGroupCrossReadActive(run1.session_id), false);
+  assert.equal(hub.isTurnPrivateRead(run1.session_id), false);
   assert.equal(hub.resolveSessionPrincipal({ agent: groupAgent }).tier, 0);
   await assert.rejects(
     () => hub.vault.search({ query: '爬山', sources: ['wechat'] }, { agent: groupAgent }),
@@ -1200,4 +1220,184 @@ test('Owner group @-mention grants single-turn read-only cross-group access, exe
     async () => ({ kind: 'allow' }),
   );
   assert.equal(preOwnerNoAt.kind, 'deny');
+});
+
+test('AgentBridge applies wxarc-chat preset to new conversations and migrates legacy sessions in-place via recompose', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'wxarc-preset-mig-'));
+  const store = new Store(dir);
+  const hub = createTestHub(t);
+
+  const hooks: Record<string, (...args: any[]) => any> = {};
+  const agents = new Map<string, any>();
+  const composedByScope = new WeakMap<object, string>();
+  const recordedBySession = new WeakMap<object, string>();
+  const createdCalls: Array<{ sessionId: string; cwd: string; agentPreset?: string }> = [];
+  const recomposeCalls: Array<{ sessionId: string; presetId: string }> = [];
+  const appendedEvents: Array<{ sessionId: string; type: string; data: Record<string, unknown> }> = [];
+  let registeredVariable: ((input: { agent?: any }) => string) | undefined;
+  let registeredSection: ((input: { agent?: any }) => string) | undefined;
+
+  const makeAgent = (id: string, cwd: string, initialPreset?: string) => {
+    const agentCtx = {};
+    const sessionObj: Record<string, any> = {
+      header: { delegationDepth: 0, origin: 'user' },
+      append: (type: string, data: Record<string, unknown>) => {
+        appendedEvents.push({ sessionId: id, type, data });
+        if (type === 'agent-preset/selected' && typeof data.agentPreset === 'string') {
+          recordedBySession.set(sessionObj, data.agentPreset);
+        }
+      },
+    };
+    if (initialPreset) {
+      composedByScope.set(agentCtx, initialPreset);
+      recordedBySession.set(sessionObj, initialPreset);
+    }
+    const a: any = {
+      id,
+      cwd,
+      status: 'idle',
+      ctx: agentCtx,
+      session: sessionObj,
+      inbox: { clear() {} },
+      model: { select() {} },
+      whenIdle: async () => {},
+      cancel() {},
+      busy: false,
+    };
+    agents.set(id, a);
+    return a;
+  };
+
+  const legacySessionId = 'legacy-wgroup-session';
+  const legacyCwd = join(dir, 'work', 'legacy-wgroup');
+  mkdirSync(legacyCwd, { recursive: true });
+  const legacyAgent = makeAgent(legacySessionId, legacyCwd);
+
+  const ctx: any = {
+    agentPresets: {
+      resolve: async (id?: string) => ({ id: id || 'default' }),
+      composedPreset: (agentCtx: object) => composedByScope.get(agentCtx),
+      presetForSession: (session: object) => recordedBySession.get(session) ?? null,
+      recompose: async (agentCtx: object, presetId: string) => {
+        const matched = [...agents.values()].find((item) => item.ctx === agentCtx);
+        recomposeCalls.push({ sessionId: matched?.id ?? 'unknown', presetId });
+        composedByScope.set(agentCtx, presetId);
+        return { id: presetId };
+      },
+    },
+    on: (type: string, fn: (...args: any[]) => any) => {
+      hooks[type] = fn;
+      return () => {
+        delete hooks[type];
+      };
+    },
+    systemPrompt: {
+      variable: (name: string, fn: (input: { agent?: any }) => string) => {
+        if (name === 'wxarc_chat_prompt') {
+          registeredVariable = fn;
+        }
+        return () => {};
+      },
+      section: (opts: { text: (input: { agent?: any }) => string }) => {
+        registeredSection = opts.text;
+        return () => {};
+      },
+    },
+    agents: { get: (id: string) => agents.get(id) },
+    approval: { setPolicy() {} },
+    permissionPresets: { set() {} },
+    llm: {
+      resolveCallConfig: async () => ({}),
+      resolveModelInfo: async () => ({ inputModalities: ['text'] }),
+    },
+    workspaceController: { create: async () => ({ created: false, workspace: { workspaceId: 'ws' } }) },
+    workspaceRegistry: { get: () => ({ attachSession: async () => {} }) },
+    sessionController: {
+      resolveAgent: async (id: string) =>
+        agents.has(id) ? { agent: agents.get(id) } : { error: { code: 'session/not-found' } },
+      create: async (input: { sessionId: string; cwd: string; agentPreset?: string }) => {
+        createdCalls.push(input);
+        const a = makeAgent(input.sessionId, input.cwd, input.agentPreset);
+        hooks['agent/created']?.({ agent: a });
+        return { sessionId: input.sessionId };
+      },
+      rename: async () => {},
+      state: async ({ sessionId }: { sessionId: string }) => ({
+        running: agents.get(sessionId)?.busy || false,
+        queue: [],
+        pendingInput: [],
+      }),
+      prompt: async () => {},
+    },
+  };
+
+  const policy = {
+    ownId: 'wxid_bot',
+    controllerId: 'wxid_owner',
+    adminIds: [],
+    provider: 'test',
+    model: 'test',
+    personaId: 'p1',
+    instructions: '自然说话',
+  };
+
+  const bridge = new AgentBridge(ctx, store, {
+    root: join(dir, 'work'),
+    personas: { context: () => ({ name: 'knight', memory: [] }) },
+    hub,
+    isRouterManagedAdmin: () => true,
+    settings: () => ({ revision: 1, policy }),
+  });
+  t.after(async () => {
+    await bridge.close();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  store.db
+    .prepare('INSERT INTO dsh_conversations VALUES (?,?,?,?,?,?,?)')
+    .run(
+      'legacy-wgroup-key',
+      legacySessionId,
+      '微信 · W集团 · knight',
+      legacyCwd,
+      'ws-legacy',
+      JSON.stringify({
+        policy: { ownId: 'wxid_bot', personaId: 'p1' },
+        event: { kind: 'text', session: '888001@chatroom', session_name: 'W集团' },
+        personaName: 'knight',
+      }),
+      Date.now(),
+    );
+
+  await bridge.refreshAdminWorkspaces();
+  assert.deepEqual(recomposeCalls, [{ sessionId: legacySessionId, presetId: WXARC_CHAT_PRESET_ID }]);
+  assert.deepEqual(appendedEvents, [
+    {
+      sessionId: legacySessionId,
+      type: 'agent-preset/selected',
+      data: { agentPreset: WXARC_CHAT_PRESET_ID },
+    },
+  ]);
+  assert.equal(registeredSection?.({ agent: legacyAgent }), '');
+  assert.match(registeredVariable?.({ agent: legacyAgent }) ?? '', /W集团/);
+
+  const newRow = await bridge.ensure(
+    {
+      id: 201,
+      kind: 'text',
+      session: '888002@chatroom',
+      session_name: '新测试群',
+      sender: '群友',
+      senderId: 'wxid_friend',
+      text: '你好',
+      ts: Math.floor(Date.now() / 1000),
+    },
+    { title: '新测试群' },
+    policy,
+    signal(),
+  );
+  assert.equal(createdCalls.length, 1);
+  assert.equal(createdCalls[0].sessionId, newRow.session_id);
+  assert.equal(createdCalls[0].agentPreset, WXARC_CHAT_PRESET_ID);
 });

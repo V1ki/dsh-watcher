@@ -60,15 +60,27 @@ export interface ToolExecutionContext {
 export interface WechatToolDefinition {
   name: string;
   description: string;
+  parameters?: Record<string, unknown>;
   inputSchema: Record<string, unknown>;
+  output?: {
+    schema: Record<string, unknown>;
+    render: (args: unknown, value: unknown) => Array<{ type: string; text: string }>;
+  };
   execute: (
     args: Record<string, unknown>,
     exec?: ToolExecutionContext,
   ) => Promise<SinkInvokeResult>;
 }
 
+export interface WechatToolRegistrationOptions {
+  when?: (context: { agent?: ToolExecutionContext['agent'] }) => boolean;
+}
+
 export interface ToolsRegistryLike {
-  register?: (def: WechatToolDefinition) => (() => void) | void;
+  register?: (
+    def: WechatToolDefinition,
+    options?: WechatToolRegistrationOptions,
+  ) => (() => void) | void;
 }
 
 export type WechatToolHubLike = Pick<HubService, 'invokeSink'> &
@@ -426,47 +438,85 @@ export function registerWechatSendTool(
       : ctx.tools;
   if (!tools?.register) return [];
 
-  const dispose = tools.register({
-    name: WXARC_PROACTIVE_SEND_TOOL,
-    description:
-      'Send a proactive WeChat message (1-6 segments, auto-splitting long text up to 6000 chars) or stage a draft via wxarc.send with ownId safety verification and crash-safe uncertain reporting.',
-    inputSchema: {
-      type: 'object',
-      required: ['text'],
-      properties: {
-        chatId: {
-          type: 'string',
-          description: 'Target WeChat chat/session ID (defaults to configured defaultNotifyTarget)',
-        },
-        text: {
-          oneOf: [
-            { type: 'string' },
-            {
-              type: 'array',
-              items: { type: 'string' },
-              minItems: 1,
-              maxItems: MAX_PROACTIVE_SEGMENTS,
-            },
-          ],
-          description: `Single message string or array of 1 to ${MAX_PROACTIVE_SEGMENTS} message segments`,
-        },
-        reason: {
-          type: 'string',
-          description: 'Short audit reason explaining why this proactive message is being sent',
-        },
-        stageOnly: {
-          type: 'boolean',
-          description: 'Force staging as a draft for user approval instead of sending immediately',
-        },
-        idempotencyKey: {
-          type: 'string',
-          description: 'Optional deterministic idempotency key to prevent duplicate sends',
-        },
+  const sendInputSchema: Record<string, unknown> = {
+    type: 'object',
+    required: ['text'],
+    properties: {
+      chatId: {
+        type: 'string',
+        description: 'Target WeChat chat/session ID (defaults to configured defaultNotifyTarget)',
+      },
+      text: {
+        oneOf: [
+          { type: 'string' },
+          {
+            type: 'array',
+            items: { type: 'string' },
+            minItems: 1,
+            maxItems: MAX_PROACTIVE_SEGMENTS,
+          },
+        ],
+        description: `Single message string or array of 1 to ${MAX_PROACTIVE_SEGMENTS} message segments`,
+      },
+      reason: {
+        type: 'string',
+        description: 'Short audit reason explaining why this proactive message is being sent',
+      },
+      stageOnly: {
+        type: 'boolean',
+        description: 'Force staging as a draft for user approval instead of sending immediately',
+      },
+      idempotencyKey: {
+        type: 'string',
+        description: 'Optional deterministic idempotency key to prevent duplicate sends',
       },
     },
-    execute: async (args, exec) => {
+  };
+
+  const resolveHub = (): WechatToolHubLike | undefined => {
+    if (Object.prototype.hasOwnProperty.call(ctx, 'hub') && ctx.hub) {
+      return ctx.hub as WechatToolHubLike;
+    }
+    if (Object.prototype.hasOwnProperty.call(ctx, 'watcher') && ctx.watcher) {
+      return ctx.watcher as WechatToolHubLike;
+    }
+    if (typeof ctx.get === 'function') {
+      return (ctx.get('hub') ?? ctx.get('watcher')) as WechatToolHubLike | undefined;
+    }
+    return (ctx.hub ?? ctx.watcher) as WechatToolHubLike | undefined;
+  };
+
+  const whenProactiveSendAllowed: WechatToolRegistrationOptions = {
+    when: ({ agent }) => {
+      if (!agent?.id) return false;
+      const service = resolveHub();
+      if (!service || typeof service.resolveSessionPrincipal !== 'function') return true;
+      const p = service.resolveSessionPrincipal({ agent });
+      return (
+        p.tier === 3 &&
+        !p.isSubagent &&
+        p.delegationDepth === 0 &&
+        (p.role === 'owner_session' || p.role === 'interactive')
+      );
+    },
+  };
+
+  const dispose = tools.register(
+    {
+      name: WXARC_PROACTIVE_SEND_TOOL,
+      description:
+        'Send a proactive WeChat message (1-6 segments, auto-splitting long text up to 6000 chars) or stage a draft via wxarc.send with ownId safety verification and crash-safe uncertain reporting.',
+      parameters: sendInputSchema,
+      inputSchema: sendInputSchema,
+      output: {
+        schema: { type: 'object', additionalProperties: true },
+        render: (_args: unknown, value: unknown) => [
+          { type: 'text', text: JSON.stringify(value) },
+        ],
+      },
+      execute: async (args, exec) => {
       const { sessionId } = assertRootSessionCaller(exec);
-      const service = (ctx.hub ?? ctx.watcher) as WechatToolHubLike | undefined;
+      const service = resolveHub();
       if (!service) {
         return { status: 'failed', detail: 'Hub service unavailable for wxarc.send' };
       }
@@ -546,9 +596,11 @@ export function registerWechatSendTool(
         ...(targetCircle ? { targetCircle } : {}),
         stageOnly,
       };
-      return service.invokeSink(sinkId, invokeInput);
+        return service.invokeSink(sinkId, invokeInput);
+      },
     },
-  });
+    whenProactiveSendAllowed,
+  );
 
   return typeof dispose === 'function' ? [dispose] : [];
 }

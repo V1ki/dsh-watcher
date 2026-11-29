@@ -51,20 +51,52 @@ export function apply(ctx: CordisPluginContext, config: HubPluginConfig = {}): H
     maxAutoSessionsPerHour: config.maxAutoSessionsPerHour,
   });
 
-  const posterior = createPosteriorLayer(ctx, service);
+  const posterior = createPosteriorLayer(
+    typeof ctx.inject === 'function'
+      ? {
+          get: () => undefined,
+        }
+      : ctx,
+    service,
+  );
+  let posteriorToolsLayer: ReturnType<typeof createPosteriorLayer> | null = null;
   posterior.mount();
 
   let disposeVaultTools: () => void = () => {};
   let disposePersonaVault: () => void = () => {};
   let unmountHttp: () => void = () => {};
   if (typeof ctx.inject === 'function') {
+    ctx.inject(['commands'], (cmdCtx) => {
+      const scopedCommands = createPosteriorLayer(
+        {
+          commands:
+            typeof cmdCtx.get === 'function'
+              ? (cmdCtx.get('commands') as PosteriorContext['commands'])
+              : cmdCtx.commands,
+          get: () => undefined,
+        },
+        service,
+      );
+      const disposeCommands = scopedCommands.mount();
+      cmdCtx.effect?.(() => disposeCommands);
+    });
     ctx.inject(['webServer'], (webCtx) => {
       const disposeRoute = mountHttpRoutes(webCtx, service);
       webCtx.effect?.(() => disposeRoute);
     });
     ctx.inject(['tools'], (toolsCtx) => {
-      const disposeTools = mountVaultTools(toolsCtx, service.vault);
-      toolsCtx.effect?.(() => disposeTools);
+      const disposeTools = mountVaultTools(
+        toolsCtx,
+        service.vault,
+        (exec) => service.resolveSessionPrincipal(exec).tier,
+      );
+      const scopedPosterior = createPosteriorLayer({ tools: toolsCtx.tools, get: toolsCtx.get?.bind(toolsCtx) }, service);
+      const disposePosteriorTools = scopedPosterior.mount();
+      posteriorToolsLayer = scopedPosterior;
+      toolsCtx.effect?.(() => () => {
+        disposePosteriorTools();
+        disposeTools();
+      });
     });
     ctx.inject(['personaWardrobe'], (personaCtx) => {
       const wardrobe =
@@ -80,7 +112,11 @@ export function apply(ctx: CordisPluginContext, config: HubPluginConfig = {}): H
     });
   } else {
     unmountHttp = mountHttpRoutes(ctx, service);
-    disposeVaultTools = mountVaultTools(ctx, service.vault);
+    disposeVaultTools = mountVaultTools(
+      ctx,
+      service.vault,
+      (exec) => service.resolveSessionPrincipal(exec).tier,
+    );
     if (service.getWardrobe()?.searchVaultKnowledge) {
       disposePersonaVault = service.vault.registerProvider(
         createPersonaVaultProvider(() => service.getWardrobe()),
@@ -107,6 +143,7 @@ export function apply(ctx: CordisPluginContext, config: HubPluginConfig = {}): H
     disposePersonaVault();
     disposeVaultTools();
     unmountHttp();
+    posteriorToolsLayer?.dispose();
     posterior.dispose();
     sessionBridge.dispose();
     db.close();

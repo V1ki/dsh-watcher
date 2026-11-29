@@ -7,6 +7,9 @@ import type { RouterDecisionRecord } from './contracts.js';
 import type { RouterDb } from './db.js';
 import type { TriageLoggerLike } from './triage.js';
 import {
+  ROUTER_OWNER_PRESET_ID,
+  ensureSessionAgentPreset,
+  resolveAvailablePresetId,
   unwrapResolvedAgent,
   type SessionAgentLike,
   type SessionControllerLike,
@@ -30,17 +33,6 @@ export interface AgentDefaultModelLike {
 
 export interface OwnerSessionAgentLike extends SessionAgentLike {
   inject?: (message: unknown) => void;
-  session?: {
-    id?: string;
-    header?: {
-      cwd?: string;
-      delegationDepth?: number;
-      origin?: string;
-      parentSession?: string;
-      parentSessionId?: string;
-      rootSessionId?: string;
-    };
-  };
 }
 
 export interface OwnerSessionContextLike extends WorkerDispatcherContext {
@@ -385,6 +377,7 @@ export class OwnerSessionBridge {
       }
       const existingAgent = await this.resolveAgent(existingId);
       if (existingAgent) {
+        await ensureSessionAgentPreset(this.ctx, existingAgent, ROUTER_OWNER_PRESET_ID);
         this.ensureDefaultModel(existingAgent);
         await this.ensureWorkspaceWritePreset(existingAgent);
         await this.seedRecentOwnerHistory(existingId, existingAgent);
@@ -399,6 +392,7 @@ export class OwnerSessionBridge {
     const desiredId = existingId || randomUUID();
     this.db.setMeta(OWNER_SESSION_META_KEY, desiredId);
     this.registerPrincipal(desiredId);
+    const resolvedOwnerPreset = await resolveAvailablePresetId(this.ctx, ROUTER_OWNER_PRESET_ID);
 
     try {
       fs.mkdirSync(this.workspacePath, { recursive: true, mode: 0o700 });
@@ -412,7 +406,11 @@ export class OwnerSessionBridge {
       if (wsRes?.created && workspaceId && wsController.rename) {
         await wsController.rename({ workspaceId, title: '主人个人会话' }).catch(() => {});
       }
-      const created = await controller.create({ sessionId: desiredId, cwd: this.workspacePath });
+      const created = await controller.create({
+        sessionId: desiredId,
+        cwd: this.workspacePath,
+        ...(resolvedOwnerPreset ? { agentPreset: resolvedOwnerPreset } : {}),
+      });
       finalSessionId = created?.sessionId || desiredId;
       if (workspaceId && registry?.get) {
         await registry.get(workspaceId)?.attachSession?.(finalSessionId);
@@ -427,11 +425,15 @@ export class OwnerSessionBridge {
       const created = await controller.create({
         sessionId: desiredId,
         workspaceId: ws.id,
-        agentPreset: 'standard',
+        agentPreset: resolvedOwnerPreset ?? 'standard',
       });
       finalSessionId = created?.sessionId || desiredId;
     } else {
-      const created = await controller.create({ sessionId: desiredId, cwd: this.workspacePath });
+      const created = await controller.create({
+        sessionId: desiredId,
+        cwd: this.workspacePath,
+        ...(resolvedOwnerPreset ? { agentPreset: resolvedOwnerPreset } : {}),
+      });
       finalSessionId = created?.sessionId || desiredId;
     }
 
@@ -441,6 +443,7 @@ export class OwnerSessionBridge {
     this.registerPrincipal(finalSessionId);
     if (controller.resolveAgent) {
       const createdAgent = await this.resolveAgent(finalSessionId);
+      await ensureSessionAgentPreset(this.ctx, createdAgent, ROUTER_OWNER_PRESET_ID);
       this.ensureDefaultModel(createdAgent);
       await this.ensureWorkspaceWritePreset(createdAgent);
       await this.seedRecentOwnerHistory(finalSessionId, createdAgent);

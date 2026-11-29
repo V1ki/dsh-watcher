@@ -1560,7 +1560,7 @@ export class SwiftCua {
             throw Error('@ 菜单或输入已改变');
           }
         }
-        const scanHeight = attempt === 0 ? 70 : attempt === 1 ? 120 : 160;
+        const scanHeight = attempt === 0 ? 70 : attempt === 1 ? 130 : 220;
         const scanWidth = attempt === 0 ? initialWidth : attempt === 1 ? retryWidth : wideRetryWidth;
         const y = Math.max(w.bounds.y, f.y - scanHeight);
         const height = Math.max(0, f.y - y);
@@ -1743,8 +1743,12 @@ export class SwiftCua {
           throw Error('@ 前输入框已改变');
         }
         this.verifyQuoteState(state, job);
+        if (i > 0) {
+          await this.pause(120, signal);
+        }
         startedTyping = true;
         await this.call('pressKey', { key: 'Shift+2' }, signal, true);
+        await this.pause(80, signal);
         await this.call('typeText', { text: query }, signal, true);
         await this.pause(250, signal);
         state = await this.state(signal);

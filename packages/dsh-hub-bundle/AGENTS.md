@@ -16,6 +16,7 @@ Follow the repository-root [`AGENTS.md`](../../AGENTS.md) plus these package-lev
   4. `connector-github` (`@local/dsh-connector-github`) — GitHub `WatchSource` + `ActionSink` + `VaultProvider('github')`.
   5. `trigger-memo` (`@local/dsh-trigger-memo`) — 3-mode memo `WatchSource` + `VaultProvider('memo')`.
   6. `connector-wxarc` (`@local/dsh-connector-wxarc`, listed in `optionalDependencies`) — macOS-only WeChat `WatchSource` + `ActionSink` + `VaultProvider('wechat'/'nas')` + `TargetDirectoryProvider`; non-`darwin` hosts automatically skip it via `dsh.bundle.platforms: ["darwin"]`.
+- Also declares the 4 role-scoped `@deepseek-ai/dsh-agent-preset` entries (`router-owner`, `router-worker-readonly`, `router-worker-act`, and `darwin`-only `wxarc-chat`) in `cordis.patch.yml` so bundle-based installations register identical presets to individual `.tgz` installations.
 - Runtime packages are packed into 6 `.tgz` archives via `pnpm pack` (or repo-root `pnpm run deploy:macmini` using `.env.deploy`, zero hardcoded hosts).
 
 ## Cross-Package E2E Test Suite (`test/`)

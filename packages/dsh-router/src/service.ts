@@ -46,12 +46,19 @@ import {
 } from './task-permissions.js';
 import { triageEvent, type TriageLlmLike, type TriageLoggerLike } from './triage.js';
 import {
+  ROUTER_OWNER_PRESET_ID,
+  ROUTER_WORKER_ACT_PRESET_ID,
+  ROUTER_WORKER_READONLY_PRESET_ID,
   dispatchWorker,
+  ensureSessionAgentPreset,
   registerRouterTools,
   resolveWorkerPrincipalSpec,
   sendWorkerFollowup,
+  unwrapResolvedAgent,
+  type AgentPresetsServiceLike,
   type RouterSendToTaskToolInput,
   type RouterTasksToolInput,
+  type SessionControllerLike,
 } from './worker-dispatcher.js';
 
 const POLICY_META_KEY = 'attention_policy';
@@ -426,6 +433,46 @@ export class RouterRuntime {
           boundRepo: spec.repoName,
           targetCircle: spec.targetCircle,
         });
+      } catch {
+      }
+    }
+
+    const presets = (
+      typeof this.ctx?.get === 'function' ? this.ctx.get('agentPresets') : this.ctx?.agentPresets
+    ) as AgentPresetsServiceLike | undefined;
+    const controller = (
+      typeof this.ctx?.get === 'function'
+        ? this.ctx.get('sessionController')
+        : this.ctx?.sessionController
+    ) as SessionControllerLike | undefined;
+    if (!presets?.resolve || !controller?.resolveAgent) return;
+
+    await new Promise((r) => setTimeout(r, 0));
+    if (this.disposed) return;
+
+    const savedOwnerId = this.ownerSession.getSessionId();
+    if (savedOwnerId) {
+      try {
+        const ownerAgent = unwrapResolvedAgent(await controller.resolveAgent(savedOwnerId));
+        if (ownerAgent) {
+          await ensureSessionAgentPreset(this.ctx, ownerAgent, ROUTER_OWNER_PRESET_ID);
+        }
+      } catch {
+      }
+    }
+
+    const activeSubs = this.hub.listSubscriptions({ status: 'active' });
+    for (const sub of activeSubs) {
+      if (this.disposed) return;
+      if (sub.owner !== 'router' || !sub.sessionId) continue;
+      const decision = rows.find((d) => d.workerSessionId === sub.sessionId);
+      const targetPreset =
+        decision?.level === 'act' ? ROUTER_WORKER_ACT_PRESET_ID : ROUTER_WORKER_READONLY_PRESET_ID;
+      try {
+        const workerAgent = unwrapResolvedAgent(await controller.resolveAgent(sub.sessionId));
+        if (workerAgent) {
+          await ensureSessionAgentPreset(this.ctx, workerAgent, targetPreset);
+        }
       } catch {
       }
     }

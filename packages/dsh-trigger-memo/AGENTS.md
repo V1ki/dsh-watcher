@@ -18,7 +18,7 @@ Follow the repository-root [`AGENTS.md`](../../AGENTS.md) plus these package-lev
 
 ## Authorization & Cross-Room Owner Management (`src/tools.ts`)
 
-- Authenticates via `hub.resolveSessionPrincipal(exec)` and resolves target rooms uniquely via `hub.resolveTarget(...)` (`TargetDirectoryProvider`, keeping legacy `wxarcTargetDirectory` fallback). Missing or ambiguous targets are rejected (never silently falls back to DM). The legacy `currentRoomKey === null` bypass is permanently removed.
+- Authenticates via `hub.resolveSessionPrincipal(exec)`, hides `watcher_memo_*` from Workers and subagents at step assembly via `when` predicate (`!isSubagent && delegationDepth === 0 && role !== 'worker'`), and resolves target rooms uniquely via `hub.resolveTarget(...)` (`TargetDirectoryProvider`, keeping legacy `wxarcTargetDirectory` fallback). Missing or ambiguous targets are rejected (never silently falls back to DM). The legacy `currentRoomKey === null` bypass is permanently removed.
 - **Strict role/tier locks**:
   - Subagents (`delegationDepth > 0`, `origin === 'subagent'`, `isSubagent`) and `unknown`/unauthenticated callers are always denied.
   - `external_chat` (group / non-owner DM) is hard-pinned to `boundRoomKey` (forcibly overrides `roomKey`/`targetChatId`; denies `allRooms: true` and cross-room reads/writes).

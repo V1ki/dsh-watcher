@@ -21,8 +21,17 @@ export interface PosteriorToolDefinition {
   name: string;
   description: string;
   isConcurrencySafe?: () => boolean;
+  parameters?: Record<string, unknown>;
   inputSchema: Record<string, unknown>;
+  output?: {
+    schema: Record<string, unknown>;
+    render: (args: unknown, value: unknown) => Array<{ type: string; text: string }>;
+  };
   execute: (args: Record<string, unknown>, exec?: ToolExecutionContext) => Promise<unknown>;
+}
+
+export interface PosteriorToolRegistrationOptions {
+  when?: (context: { agent?: ToolExecutionContext['agent'] }) => boolean;
 }
 
 export interface PosteriorCommandDefinition {
@@ -33,7 +42,12 @@ export interface PosteriorCommandDefinition {
 
 export interface PosteriorContext {
   get?: (name: string) => unknown;
-  tools?: { register?: (def: PosteriorToolDefinition) => (() => void) | void };
+  tools?: {
+    register?: (
+      def: PosteriorToolDefinition,
+      options?: PosteriorToolRegistrationOptions,
+    ) => (() => void) | void;
+  };
   commands?: { register?: (def: PosteriorCommandDefinition) => (() => void) | void };
 }
 
@@ -46,6 +60,7 @@ export interface WorkstreamUpdatePatch {
 
 export interface PosteriorWatcherHandle extends Pick<HubService, 'listWorkstreams' | 'listDrafts' | 'getStatus' | 'invokeSink'> {
   db?: HubService['db'];
+  resolveSessionPrincipal?: HubService['resolveSessionPrincipal'];
   updateWorkstream?: (id: string, patch: WorkstreamUpdatePatch) => WorkstreamRecord | null;
   cancelWorkstream?: (id: string, reason?: string) => boolean;
 }
@@ -348,108 +363,171 @@ export class PosteriorLayer {
         ? (this.ctx.get('tools') as PosteriorContext['tools'] | undefined)
         : this.ctx.tools;
     if (typeof toolsSvc?.register === 'function') {
-      const tools: PosteriorToolDefinition[] = [
-        {
-          name: 'watch_list',
-          description: 'List active dsh-hub workstreams and current service status (read-only).',
-          isConcurrencySafe: () => true,
-          inputSchema: {
-            type: 'object',
-            properties: {
-              scope: { type: 'string', enum: ['this_session', 'all'], default: 'this_session' },
-              activeOnly: { type: 'boolean', default: true },
-            },
-          },
-          execute: async (args, exec) => {
-            const { sessionId } = assertRootSessionCaller(exec);
-            const workstreams = this.watcher.listWorkstreams({
-              sessionId: args.scope === 'all' ? undefined : sessionId,
-              status: args.activeOnly === false ? undefined : 'active',
-            });
-            return { workstreams, status: this.watcher.getStatus() };
-          },
-        },
-        {
-          name: 'watch_update',
-          description: 'Update an existing watch binding mode, wakeup budget, TTL, or paused state.',
-          inputSchema: {
-            type: 'object',
-            required: ['id'],
-            properties: {
-              id: { type: 'string' },
-              mode: { type: 'string', enum: ['once', 'repeat'] },
-              maxWakeups: { type: 'integer', minimum: 1, maximum: 20 },
-              ttlHours: { type: 'integer', minimum: 1, maximum: 720 },
-              paused: { type: 'boolean' },
-            },
-          },
-          execute: async (args, exec) => {
-            assertRootSessionCaller(exec);
-            const id = String(args.id);
-            const ok = applyWorkstreamUpdate(this.watcher, id, {
-              mode: args.mode === 'once' || args.mode === 'repeat' ? args.mode : undefined,
-              maxWakeups: typeof args.maxWakeups === 'number' ? args.maxWakeups : undefined,
-              ttlHours: typeof args.ttlHours === 'number' ? args.ttlHours : undefined,
-              paused: typeof args.paused === 'boolean' ? args.paused : undefined,
-            });
-            return { ok, id };
-          },
-        },
-        {
-          name: 'watch_cancel',
-          description: 'Immediately cancel and end a watch binding by id.',
-          inputSchema: {
-            type: 'object',
-            required: ['id'],
-            properties: { id: { type: 'string' } },
-          },
-          execute: async (args, exec) => {
-            assertRootSessionCaller(exec);
-            const id = String(args.id);
-            const ok = applyWorkstreamCancel(this.watcher, id, 'cancelled_by_agent');
-            return { ok, id };
-          },
-        },
-        {
-          name: 'watch_stage_draft',
-          description: 'Stage an outbound reply, review, or notification into the Draft-and-Approve queue.',
-          inputSchema: {
-            type: 'object',
-            required: ['sinkId', 'action', 'target', 'payload', 'previewText'],
-            properties: {
-              sinkId: { type: 'string' },
-              action: { type: 'string' },
-              target: { type: 'object' },
-              payload: { type: 'object' },
-              previewText: { type: 'string' },
-              idempotencyKey: { type: 'string' },
-              workstreamId: { type: 'string' },
-            },
-          },
-          execute: async (args, exec): Promise<SinkInvokeResult> => {
-            const { sessionId } = assertRootSessionCaller(exec);
-            const input: SinkInvokeInput = {
-              action: String(args.action),
-              target: (args.target as Record<string, unknown>) ?? {},
-              payload: {
-                ...((args.payload as Record<string, unknown>) ?? {}),
-                previewText: String(args.previewText ?? ''),
-                workstreamId: typeof args.workstreamId === 'string' ? args.workstreamId : undefined,
+      const jsonOutput = {
+        schema: { type: 'object', additionalProperties: true },
+        render: (_args: unknown, value: unknown): Array<{ type: string; text: string }> => [
+          { type: 'text', text: JSON.stringify(value) },
+        ],
+      };
+      const whenOwnerOrInteractive: PosteriorToolRegistrationOptions | undefined =
+        typeof this.watcher.resolveSessionPrincipal === 'function'
+          ? {
+              when: ({ agent }) => {
+                if (!agent?.id) return false;
+                const p = this.watcher.resolveSessionPrincipal!({ agent });
+                return (
+                  !p.isSubagent &&
+                  p.delegationDepth === 0 &&
+                  (p.role === 'owner_session' || p.role === 'interactive')
+                );
               },
-              idempotencyKey: typeof args.idempotencyKey === 'string'
-                ? args.idempotencyKey
-                : `draft:${sessionId}:${Date.now()}`,
-              sessionId,
-              stageOnly: true,
-            };
-            return this.watcher.invokeSink(String(args.sinkId), input);
+            }
+          : undefined;
+      const whenDraftStageAllowed: PosteriorToolRegistrationOptions | undefined =
+        typeof this.watcher.resolveSessionPrincipal === 'function'
+          ? {
+              when: ({ agent }) => {
+                if (!agent?.id) return false;
+                const p = this.watcher.resolveSessionPrincipal!({ agent });
+                return (
+                  !p.isSubagent &&
+                  p.delegationDepth === 0 &&
+                  (p.role === 'owner_session' || p.role === 'interactive' || p.role === 'worker')
+                );
+              },
+            }
+          : undefined;
+      const listSchema: Record<string, unknown> = {
+        type: 'object',
+        properties: {
+          scope: { type: 'string', enum: ['this_session', 'all'], default: 'this_session' },
+          activeOnly: { type: 'boolean', default: true },
+        },
+      };
+      const updateSchema: Record<string, unknown> = {
+        type: 'object',
+        required: ['id'],
+        properties: {
+          id: { type: 'string' },
+          mode: { type: 'string', enum: ['once', 'repeat'] },
+          maxWakeups: { type: 'integer', minimum: 1, maximum: 20 },
+          ttlHours: { type: 'integer', minimum: 1, maximum: 720 },
+          paused: { type: 'boolean' },
+        },
+      };
+      const cancelSchema: Record<string, unknown> = {
+        type: 'object',
+        required: ['id'],
+        properties: { id: { type: 'string' } },
+      };
+      const stageDraftSchema: Record<string, unknown> = {
+        type: 'object',
+        required: ['sinkId', 'action', 'target', 'payload', 'previewText'],
+        properties: {
+          sinkId: { type: 'string' },
+          action: { type: 'string' },
+          target: { type: 'object', additionalProperties: true },
+          payload: { type: 'object', additionalProperties: true },
+          previewText: { type: 'string' },
+          idempotencyKey: { type: 'string' },
+          workstreamId: { type: 'string' },
+        },
+      };
+      const tools: Array<{
+        def: PosteriorToolDefinition;
+        opts?: PosteriorToolRegistrationOptions;
+      }> = [
+        {
+          opts: whenOwnerOrInteractive,
+          def: {
+            name: 'watch_list',
+            description: 'List active dsh-hub workstreams and current service status (read-only).',
+            isConcurrencySafe: () => true,
+            parameters: listSchema,
+            inputSchema: listSchema,
+            output: jsonOutput,
+            execute: async (args, exec) => {
+              const { sessionId } = assertRootSessionCaller(exec);
+              const workstreams = this.watcher.listWorkstreams({
+                sessionId: args.scope === 'all' ? undefined : sessionId,
+                status: args.activeOnly === false ? undefined : 'active',
+              });
+              return { workstreams, status: this.watcher.getStatus() };
+            },
+          },
+        },
+        {
+          opts: whenOwnerOrInteractive,
+          def: {
+            name: 'watch_update',
+            description: 'Update an existing watch binding mode, wakeup budget, TTL, or paused state.',
+            parameters: updateSchema,
+            inputSchema: updateSchema,
+            output: jsonOutput,
+            execute: async (args, exec) => {
+              assertRootSessionCaller(exec);
+              const id = String(args.id);
+              const ok = applyWorkstreamUpdate(this.watcher, id, {
+                mode: args.mode === 'once' || args.mode === 'repeat' ? args.mode : undefined,
+                maxWakeups: typeof args.maxWakeups === 'number' ? args.maxWakeups : undefined,
+                ttlHours: typeof args.ttlHours === 'number' ? args.ttlHours : undefined,
+                paused: typeof args.paused === 'boolean' ? args.paused : undefined,
+              });
+              return { ok, id };
+            },
+          },
+        },
+        {
+          opts: whenOwnerOrInteractive,
+          def: {
+            name: 'watch_cancel',
+            description: 'Immediately cancel and end a watch binding by id.',
+            parameters: cancelSchema,
+            inputSchema: cancelSchema,
+            output: jsonOutput,
+            execute: async (args, exec) => {
+              assertRootSessionCaller(exec);
+              const id = String(args.id);
+              const ok = applyWorkstreamCancel(this.watcher, id, 'cancelled_by_agent');
+              return { ok, id };
+            },
+          },
+        },
+        {
+          opts: whenDraftStageAllowed,
+          def: {
+            name: 'watch_stage_draft',
+            description: 'Stage an outbound reply, review, or notification into the Draft-and-Approve queue.',
+            parameters: stageDraftSchema,
+            inputSchema: stageDraftSchema,
+            output: jsonOutput,
+            execute: async (args, exec): Promise<SinkInvokeResult> => {
+              const { sessionId } = assertRootSessionCaller(exec);
+              const input: SinkInvokeInput = {
+                action: String(args.action),
+                target: (args.target as Record<string, unknown>) ?? {},
+                payload: {
+                  ...((args.payload as Record<string, unknown>) ?? {}),
+                  previewText: String(args.previewText ?? ''),
+                  workstreamId: typeof args.workstreamId === 'string' ? args.workstreamId : undefined,
+                },
+                idempotencyKey: typeof args.idempotencyKey === 'string'
+                  ? args.idempotencyKey
+                  : `draft:${sessionId}:${Date.now()}`,
+                sessionId,
+                stageOnly: true,
+              };
+              return this.watcher.invokeSink(String(args.sinkId), input);
+            },
           },
         },
       ];
 
-      for (const def of tools) {
+      for (const item of tools) {
         try {
-          const off = toolsSvc.register(def);
+          const off = item.opts
+            ? toolsSvc.register(item.def, item.opts)
+            : toolsSvc.register(item.def);
           if (typeof off === 'function') this.disposers.push(off);
         } catch {
           void 0;
