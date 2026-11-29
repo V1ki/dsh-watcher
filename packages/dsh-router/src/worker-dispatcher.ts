@@ -51,6 +51,12 @@ export interface AgentScopedContextLike {
       interpolate?: boolean;
       text: string;
     }) => (() => void) | void;
+    context?: (context: {
+      name: string;
+      order: number;
+      interpolate?: boolean;
+      text: string;
+    }) => (() => void) | void;
   };
 }
 
@@ -234,22 +240,69 @@ function readOptionalService<T>(
   return ctx[key] as T | undefined;
 }
 
-const shadowedAgentScopes = new WeakSet<object>();
+const shadowedAgentScopes = new WeakMap<object, Set<string>>();
 
-export function shadowDesktopDeliverablePrompt(agent: SessionAgentLike | null | undefined): void {
+export function shadowDesktopDeliverablePrompt(
+  agent: SessionAgentLike | null | undefined,
+  options?: { isWechatOwner?: boolean },
+): void {
   const agentCtx = agent?.ctx;
   if (!agentCtx || typeof agentCtx !== 'object') return;
-  if (shadowedAgentScopes.has(agentCtx)) return;
-  if (typeof agentCtx.systemPrompt?.section !== 'function') return;
-  try {
-    agentCtx.systemPrompt.section({
-      name: 'ui:deliverable-file-references',
-      order: 9000,
-      interpolate: false,
-      text: '',
-    });
-    shadowedAgentScopes.add(agentCtx);
-  } catch {
+  const sysPrompt = agentCtx.systemPrompt;
+  if (!sysPrompt || typeof sysPrompt.section !== 'function') return;
+
+  let installed = shadowedAgentScopes.get(agentCtx);
+  if (!installed) {
+    installed = new Set<string>();
+    shadowedAgentScopes.set(agentCtx, installed);
+  }
+
+  const sectionsToShadow: Array<{ name: string; order: number }> = [
+    { name: 'ui:deliverable-file-references', order: 9000 },
+    { name: 'harness:source', order: 10000 },
+    { name: 'app:web-surface', order: 10100 },
+    ...(options?.isWechatOwner
+      ? [
+          { name: 'harness:identity', order: -1000 },
+          { name: 'file-reference', order: 900 },
+        ]
+      : []),
+  ];
+
+  for (const item of sectionsToShadow) {
+    const key = `sec:${item.name}`;
+    if (installed.has(key)) continue;
+    try {
+      sysPrompt.section({
+        name: item.name,
+        order: item.order,
+        interpolate: false,
+        text: '',
+      });
+      installed.add(key);
+    } catch {
+    }
+  }
+
+  if (typeof sysPrompt.context === 'function') {
+    const contextsToShadow: Array<{ name: string; order: number }> = [
+      { name: 'harness:source', order: 200 },
+      { name: 'app:web-surface', order: 210 },
+    ];
+    for (const item of contextsToShadow) {
+      const key = `ctx:${item.name}`;
+      if (installed.has(key)) continue;
+      try {
+        sysPrompt.context({
+          name: item.name,
+          order: item.order,
+          interpolate: false,
+          text: '',
+        });
+        installed.add(key);
+      } catch {
+      }
+    }
   }
 }
 
@@ -274,7 +327,9 @@ export async function ensureSessionAgentPreset(
   targetPresetId: string,
 ): Promise<boolean> {
   if (!agent) return false;
-  shadowDesktopDeliverablePrompt(agent);
+  shadowDesktopDeliverablePrompt(agent, {
+    isWechatOwner: targetPresetId === ROUTER_OWNER_PRESET_ID,
+  });
   if (agent.status === 'running') return false;
   const presets = readOptionalService<AgentPresetsServiceLike>(ctx, 'agentPresets');
   if (!presets || typeof presets.resolve !== 'function') return false;

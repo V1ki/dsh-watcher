@@ -1380,7 +1380,16 @@ test('AgentBridge applies wxarc-chat preset to new conversations and migrates le
     },
   ]);
   assert.equal(registeredSection?.({ agent: legacyAgent }), '');
-  assert.match(registeredVariable?.({ agent: legacyAgent }) ?? '', /W集团/);
+  const renderedGroupPrompt = registeredVariable?.({ agent: legacyAgent }) ?? '';
+  assert.match(renderedGroupPrompt, /W集团/);
+  assert.doesNotMatch(renderedGroupPrompt, /朋友圈/);
+  assert.doesNotMatch(renderedGroupPrompt, /分享文章正文/);
+  assert.match(renderedGroupPrompt, /补充行为规则：自然说话/);
+
+  policy.instructions =
+    '按照当前人物和关系自然接话。先看对方是在分享、吐槽、玩笑还是认真求助；情绪交流先有反应，不默认给建议。';
+  const deduplicatedPrompt = registeredVariable?.({ agent: legacyAgent }) ?? '';
+  assert.doesNotMatch(deduplicatedPrompt, /补充行为规则/);
 
   const newRow = await bridge.ensure(
     {

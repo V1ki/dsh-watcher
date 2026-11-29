@@ -2541,6 +2541,7 @@ describe('@local/dsh-router backend', () => {
     const composedByScope = new WeakMap<object, string>();
     const recordedBySession = new WeakMap<object, string>();
     const shadowedSections: Array<{ sessionId: string; name: string; text: string }> = [];
+    const shadowedContexts: Array<{ sessionId: string; name: string; text: string }> = [];
     const recomposeCalls: Array<{ sessionId: string; presetId: string }> = [];
     const appendedEvents: Array<{ sessionId: string; type: string; data: Record<string, unknown> }> = [];
     const createdCalls: Array<{ sessionId?: string; agentPreset?: string }> = [];
@@ -2553,6 +2554,10 @@ describe('@local/dsh-router backend', () => {
         systemPrompt: {
           section: (sec: { name: string; text: string }) => {
             shadowedSections.push({ sessionId: id, name: sec.name, text: sec.text });
+            return () => {};
+          },
+          context: (ctxItem: { name: string; text: string }) => {
+            shadowedContexts.push({ sessionId: id, name: ctxItem.name, text: ctxItem.text });
             return () => {};
           },
         },
@@ -2659,6 +2664,27 @@ describe('@local/dsh-router backend', () => {
         ),
       );
 
+      for (const secName of [
+        'ui:deliverable-file-references',
+        'harness:source',
+        'app:web-surface',
+        'harness:identity',
+        'file-reference',
+      ]) {
+        assert.ok(
+          shadowedSections.some(
+            (s) => s.sessionId === 'legacy_owner_sess' && s.name === secName && s.text === '',
+          ),
+        );
+      }
+      for (const ctxName of ['harness:source', 'app:web-surface']) {
+        assert.ok(
+          shadowedContexts.some(
+            (c) => c.sessionId === 'legacy_owner_sess' && c.name === ctxName && c.text === '',
+          ),
+        );
+      }
+
       const informEvent = makeEvent({ id: 'evt-ro-1', threadKey: 'org/repo#301' });
       const informDecision: RouterDecisionRecord = {
         id: 'dec-ro-1',
@@ -2702,13 +2728,22 @@ describe('@local/dsh-router backend', () => {
             c.agentPreset === ROUTER_WORKER_READONLY_PRESET_ID,
         ),
       );
-      assert.ok(
+      for (const secName of [
+        'ui:deliverable-file-references',
+        'harness:source',
+        'app:web-surface',
+      ]) {
+        assert.ok(
+          shadowedSections.some(
+            (s) => s.sessionId === dispatchedRo.sessionId && s.name === secName && s.text === '',
+          ),
+        );
+      }
+      assert.equal(
         shadowedSections.some(
-          (s) =>
-            s.sessionId === dispatchedRo.sessionId &&
-            s.name === 'ui:deliverable-file-references' &&
-            s.text === '',
+          (s) => s.sessionId === dispatchedRo.sessionId && s.name === 'file-reference',
         ),
+        false,
       );
 
       const upgraded = await sendWorkerFollowup(
