@@ -491,10 +491,17 @@ export function registerGitHubStageTools(
     config?: GitHubSinkConfig;
     sinkId?: string;
     getWardrobe?: () => PersonaWardrobe | null;
+    hub?: StageToolsHubLike;
   } = {},
 ): Array<() => void> {
-  const { config = {}, sinkId = 'github.draft', getWardrobe } = opts;
-  const hub = ctx.hub ?? ctx.watcher;
+  const { config = {}, sinkId = 'github.draft', getWardrobe, hub: explicitHub } = opts;
+  const hub =
+    explicitHub ??
+    ctx.hub ??
+    ctx.watcher ??
+    (typeof ctx.get === 'function'
+      ? ((ctx.get('hub') ?? ctx.get('watcher')) as StageToolsHubLike | undefined)
+      : undefined);
   const tools =
     typeof ctx.get === 'function'
       ? (ctx.get('tools') as ToolsRegistryLike | undefined)

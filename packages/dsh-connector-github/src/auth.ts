@@ -641,6 +641,261 @@ function deleteYamlRecord(existingText: string, recordKey: string): string {
   return `${nextLines.join('\n').replace(/\n*$/, '')}\n`;
 }
 
+function countTrailingBackslashes(text: string): number {
+  let count = 0;
+  for (let i = text.length - 1; i >= 0 && text[i] === '\\'; i -= 1) {
+    count += 1;
+  }
+  return count;
+}
+
+function findClosingDoubleQuote(text: string, fromIndex = 0): number {
+  for (let i = fromIndex; i < text.length; i += 1) {
+    if (text[i] === '\\') {
+      i += 1;
+      continue;
+    }
+    if (text[i] === '"') {
+      const rest = text.slice(i + 1).trim();
+      if (rest === '' || rest.startsWith('#')) {
+        return i;
+      }
+    }
+  }
+  return -1;
+}
+
+function findClosingSingleQuote(text: string, fromIndex = 0): number {
+  for (let i = fromIndex; i < text.length; i += 1) {
+    if (text[i] === "'") {
+      if (text[i + 1] === "'") {
+        i += 1;
+        continue;
+      }
+      const rest = text.slice(i + 1).trim();
+      if (rest === '' || rest.startsWith('#')) {
+        return i;
+      }
+    }
+  }
+  return -1;
+}
+
+function decodeDoubleQuotedYamlEscapes(raw: string): string {
+  let out = '';
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i];
+    if (ch !== '\\' || i + 1 >= raw.length) {
+      out += ch;
+      continue;
+    }
+    const next = raw[i + 1];
+    i += 1;
+    switch (next) {
+      case 'n':
+        out += '\n';
+        break;
+      case 'r':
+        out += '\r';
+        break;
+      case 't':
+        out += '\t';
+        break;
+      case 'b':
+        out += '\b';
+        break;
+      case 'f':
+        out += '\f';
+        break;
+      case '0':
+        out += '\0';
+        break;
+      case '"':
+        out += '"';
+        break;
+      case '\\':
+        out += '\\';
+        break;
+      case '/':
+        out += '/';
+        break;
+      case ' ':
+        out += ' ';
+        break;
+      case 'x': {
+        const hex = raw.slice(i + 1, i + 3);
+        if (/^[0-9a-fA-F]{2}$/.test(hex)) {
+          out += String.fromCharCode(parseInt(hex, 16));
+          i += 2;
+        } else {
+          out += `\\${next}`;
+        }
+        break;
+      }
+      case 'u': {
+        const hex = raw.slice(i + 1, i + 5);
+        if (/^[0-9a-fA-F]{4}$/.test(hex)) {
+          out += String.fromCharCode(parseInt(hex, 16));
+          i += 4;
+        } else {
+          out += `\\${next}`;
+        }
+        break;
+      }
+      case 'U': {
+        const hex = raw.slice(i + 1, i + 9);
+        if (/^[0-9a-fA-F]{8}$/.test(hex)) {
+          out += String.fromCodePoint(parseInt(hex, 16));
+          i += 8;
+        } else {
+          out += `\\${next}`;
+        }
+        break;
+      }
+      default:
+        out += next;
+        break;
+    }
+  }
+  return out;
+}
+
+function foldFlowQuotedLines(chunkLines: string[], allowBackslashContinuation: boolean): string {
+  let out = '';
+  let i = 0;
+  while (i < chunkLines.length) {
+    const line = chunkLines[i];
+    if (i === chunkLines.length - 1) {
+      out += line;
+      break;
+    }
+    if (allowBackslashContinuation && countTrailingBackslashes(line) % 2 === 1) {
+      out += line.slice(0, -1);
+      i += 1;
+      continue;
+    }
+    out += line;
+    let emptyCount = 0;
+    while (i + 1 + emptyCount < chunkLines.length && chunkLines[i + 1 + emptyCount] === '') {
+      emptyCount += 1;
+    }
+    if (emptyCount > 0) {
+      out += '\n'.repeat(emptyCount);
+      i += 1 + emptyCount;
+    } else {
+      out += ' ';
+      i += 1;
+    }
+  }
+  return out;
+}
+
+function readYamlFieldValue(
+  lines: string[],
+  startIdx: number,
+  sectionEnd: number,
+  fieldIndent: number,
+  rawVal: string,
+): { value: string; nextIdx: number } {
+  const trimmed = rawVal.trim();
+  const blockMatch = /^([|>])([+-]?\d*|\d*[+-]?)\s*(?:#.*)?$/.exec(trimmed);
+  if (blockMatch) {
+    const style = blockMatch[1];
+    const indicator = blockMatch[2] || '';
+    const chomp = indicator.includes('-') ? '-' : indicator.includes('+') ? '+' : '';
+    const digitMatch = /(\d+)/.exec(indicator);
+    let blockIndent = digitMatch ? fieldIndent + Number(digitMatch[1]) : -1;
+    const rawBlockLines: string[] = [];
+    let lastIdx = startIdx;
+    for (let j = startIdx + 1; j < sectionEnd; j += 1) {
+      const line = lines[j];
+      if (line.trim() === '') {
+        rawBlockLines.push('');
+        lastIdx = j;
+        continue;
+      }
+      const lineIndent = /^(\s*)/.exec(line)?.[1].length ?? 0;
+      if (lineIndent <= fieldIndent) break;
+      if (blockIndent === -1) blockIndent = lineIndent;
+      rawBlockLines.push(line.slice(Math.min(blockIndent, lineIndent)));
+      lastIdx = j;
+    }
+    let trailingEmpty = 0;
+    while (rawBlockLines.length > 0 && rawBlockLines[rawBlockLines.length - 1] === '') {
+      rawBlockLines.pop();
+      trailingEmpty += 1;
+    }
+    let body = '';
+    if (style === '|') {
+      body = rawBlockLines.join('\n');
+    } else {
+      body = foldFlowQuotedLines(rawBlockLines, false);
+    }
+    if (chomp === '+') {
+      body += '\n'.repeat(trailingEmpty + (rawBlockLines.length > 0 ? 1 : 0));
+    } else if (chomp === '' && body.length > 0) {
+      body += '\n';
+    }
+    return { value: body, nextIdx: lastIdx };
+  }
+
+  if (trimmed.startsWith('"')) {
+    const closeSameLine = findClosingDoubleQuote(trimmed, 1);
+    if (closeSameLine !== -1) {
+      return { value: unquoteYamlScalar(trimmed.slice(0, closeSameLine + 1)), nextIdx: startIdx };
+    }
+    const chunkLines: string[] = [trimmed.slice(1)];
+    let lastIdx = startIdx;
+    for (let j = startIdx + 1; j < sectionEnd; j += 1) {
+      const line = lines[j];
+      if (line.trim() === '') {
+        chunkLines.push('');
+        lastIdx = j;
+        continue;
+      }
+      const stripped = line.replace(/^\s+/, '');
+      const closeIdx = findClosingDoubleQuote(stripped, 0);
+      lastIdx = j;
+      if (closeIdx !== -1) {
+        chunkLines.push(stripped.slice(0, closeIdx));
+        break;
+      }
+      chunkLines.push(stripped);
+    }
+    const folded = foldFlowQuotedLines(chunkLines, true);
+    return { value: decodeDoubleQuotedYamlEscapes(folded), nextIdx: lastIdx };
+  }
+
+  if (trimmed.startsWith("'")) {
+    const closeSameLine = findClosingSingleQuote(trimmed, 1);
+    if (closeSameLine !== -1) {
+      return { value: unquoteYamlScalar(trimmed.slice(0, closeSameLine + 1)), nextIdx: startIdx };
+    }
+    const chunkLines: string[] = [trimmed.slice(1)];
+    let lastIdx = startIdx;
+    for (let j = startIdx + 1; j < sectionEnd; j += 1) {
+      const line = lines[j];
+      if (line.trim() === '') {
+        chunkLines.push('');
+        lastIdx = j;
+        continue;
+      }
+      const stripped = line.replace(/^\s+/, '');
+      const closeIdx = findClosingSingleQuote(stripped, 0);
+      lastIdx = j;
+      if (closeIdx !== -1) {
+        chunkLines.push(stripped.slice(0, closeIdx));
+        break;
+      }
+      chunkLines.push(stripped);
+    }
+    const folded = foldFlowQuotedLines(chunkLines, false).replace(/''/g, "'");
+    return { value: folded, nextIdx: lastIdx };
+  }
+
+  return { value: unquoteYamlScalar(trimmed), nextIdx: startIdx };
+}
+
 function readYamlAppRecord(content: string, recordKey: string): GitHubAppCredentialRecord | null {
   const trimmed = content.trim();
   if (!trimmed) return null;
@@ -694,22 +949,25 @@ function readYamlAppRecord(content: string, recordKey: string): GitHubAppCredent
     if (lines[i].trim() === '') continue;
     const indent = /^(\s*)/.exec(lines[i])?.[1].length ?? 0;
     if (indent <= matchIndent) break;
-    const kv = /^\s+(appId|slug|privateKeyPem|installationId|defaultRepo)\s*:\s*(.+?)\s*$/.exec(lines[i]);
+    const kv = /^(\s+)(appId|slug|privateKeyPem|installationId|defaultRepo)\s*:\s*(.*)$/.exec(lines[i]);
     if (!kv) continue;
-    const field = kv[1];
-    const val = kv[2];
+    const fieldIndent = kv[1].length;
+    const field = kv[2];
+    const parsedField = readYamlFieldValue(lines, i, sectionEnd, fieldIndent, kv[3]);
+    i = parsedField.nextIdx;
+    const val = parsedField.value;
     if (field === 'appId') {
-      const parsed = Number(unquoteYamlScalar(val));
+      const parsed = Number(val);
       if (Number.isInteger(parsed) && parsed > 0) appId = parsed;
     } else if (field === 'privateKeyPem') {
-      privateKeyPem = unquoteYamlScalar(val).replace(/\r\n/g, '\n').trim();
+      privateKeyPem = val.replace(/\r\n/g, '\n').trim();
     } else if (field === 'slug') {
-      slug = unquoteYamlScalar(val) || null;
+      slug = val || null;
     } else if (field === 'installationId') {
-      const parsed = Number(unquoteYamlScalar(val));
+      const parsed = Number(val);
       if (Number.isInteger(parsed) && parsed > 0) installationId = parsed;
     } else if (field === 'defaultRepo') {
-      defaultRepo = unquoteYamlScalar(val) || null;
+      defaultRepo = val || null;
     }
   }
 

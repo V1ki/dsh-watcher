@@ -3143,4 +3143,34 @@ describe('@local/dsh-router backend', () => {
       cleanup();
     }
   });
+
+  it('allows gh_stage_reply and gh_stage_review in owner_session pre-execute guard without approval prompt', async () => {
+    const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'router-gh-stage-guard-'));
+    const { router, env, cleanup } = createHarness({
+      homeDir: tmpHome,
+      preserveSessionId: true,
+      controllerId: 'wxid_admin_demo',
+    });
+    try {
+      const ownerSid = (await router.ownerSession.ensureSession())!;
+      assert.ok(ownerSid);
+
+      for (const toolName of ['gh_stage_reply', 'gh_stage_review'] as const) {
+        const res = await env.runMiddleware(
+          'tools/pre-execute',
+          {
+            agent: { id: ownerSid },
+            callId: `call-${toolName}`,
+            name: toolName,
+            arguments: { repo: 'org/repo', number: 224, body: 'ok' },
+          },
+          async () => ({ kind: 'ask', reason: 'default ask' }),
+        );
+        assert.equal(res.kind, 'allow', `${toolName} should be allowed for owner_session`);
+      }
+    } finally {
+      cleanup();
+      fs.rmSync(tmpHome, { recursive: true, force: true });
+    }
+  });
 });

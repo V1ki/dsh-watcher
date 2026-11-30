@@ -52,6 +52,7 @@ export interface GitHubResolverContext {
 
 export interface GitHubGraphResolverOptions {
   ctx?: GitHubResolverContext | null;
+  hub?: GitHubResolverContext['hub'] | null;
   config?: GitHubResolverConfig;
   credentials?: GitHubAuthAccessor | null;
   db?: DbHandle;
@@ -119,6 +120,7 @@ function resolveSqlite(db: DbHandle): DatabaseSync | null {
 
 export class GitHubGraphResolver {
   readonly ctx: GitHubResolverContext | null;
+  readonly hub: GitHubResolverContext['hub'] | null;
   config: GitHubResolverConfig;
   readonly credentials: GitHubAuthAccessor | null;
   readonly sqlite: DatabaseSync | null;
@@ -130,9 +132,17 @@ export class GitHubGraphResolver {
 
   constructor(opts: GitHubGraphResolverOptions = {}) {
     this.ctx = opts.ctx ?? null;
+    this.hub = opts.hub ?? null;
     this.config = opts.config ?? {};
     this.credentials = opts.credentials ?? null;
-    this.sqlite = resolveSqlite(opts.db ?? opts.ctx?.hub?.db ?? opts.ctx?.watcher?.db);
+    const bus =
+      this.hub ??
+      opts.ctx?.hub ??
+      opts.ctx?.watcher ??
+      (typeof opts.ctx?.get === 'function'
+        ? ((opts.ctx.get('hub') ?? opts.ctx.get('watcher')) as GitHubResolverContext['hub'] | undefined)
+        : undefined);
+    this.sqlite = resolveSqlite(opts.db ?? bus?.db);
     this.execFileImpl = opts.execFileImpl ?? (execFileAsync as unknown as ExecFileLike);
   }
 
@@ -471,7 +481,13 @@ export class GitHubGraphResolver {
   }
 
   private _listStoredWorkstreams(): WorkstreamRecord[] {
-    const bus = this.ctx?.hub ?? this.ctx?.watcher;
+    const bus =
+      this.hub ??
+      this.ctx?.hub ??
+      this.ctx?.watcher ??
+      (typeof this.ctx?.get === 'function'
+        ? ((this.ctx.get('hub') ?? this.ctx.get('watcher')) as GitHubResolverContext['hub'] | undefined)
+        : undefined);
     if (typeof bus?.listWorkstreams === 'function') {
       return bus.listWorkstreams() || [];
     }

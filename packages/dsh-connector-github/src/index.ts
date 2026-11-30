@@ -113,6 +113,8 @@ export interface BundledSkillDefinition {
   name: string;
   rank: number;
   description: string;
+  source: string;
+  content: string;
   prompt: string;
 }
 
@@ -629,46 +631,58 @@ export function registerDefaultRules(
   return rules.map((rule) => hub.registerRule(rule));
 }
 
-export const GITHUB_BUNDLED_SKILLS: BundledSkillDefinition[] = [
-  {
-    name: 'gh-issue-triage',
+function buildBundledSkill(
+  name: string,
+  description: string,
+  lines: string[],
+): BundledSkillDefinition {
+  const body = lines.join('\n');
+  return {
+    name,
     rank: BUNDLED_SKILL_RANK,
-    description: '对 GitHub Issue 变更进行只读分诊，输出结构化四态结论与单一步骤建议。',
-    prompt: [
+    description,
+    source: 'connector-github',
+    content: body,
+    prompt: body,
+  };
+}
+
+export const GITHUB_BUNDLED_SKILLS: BundledSkillDefinition[] = [
+  buildBundledSkill(
+    'gh-issue-triage',
+    '对 GitHub Issue 变更进行只读分诊，输出结构化四态结论与单一步骤建议。',
+    [
       '你是只读 GitHub Issue 分诊助手。',
       '必须输出结构化结论（4 选 1）：ACTION_REQUIRED | CONFLICT_OR_STALE | OBSOLETE_OR_DUPLICATE | INFO_ONLY。',
       '正文不超过 5 行，并以“下一步：<一个两分钟内可完成的动作>”结尾。',
       '如需回复，请调用 gh_stage_reply（已配置 autoSend 的仓库自动直发并附加自触发标记；其他仓库自动进入草稿箱等待人工确认）。',
-    ].join('\n'),
-  },
-  {
-    name: 'gh-pr-review',
-    rank: BUNDLED_SKILL_RANK,
-    description: '对 GitHub PR 进行只读代码审查并通过 gh_stage_review 输出评审意见。',
-    prompt: [
+    ],
+  ),
+  buildBundledSkill(
+    'gh-pr-review',
+    '对 GitHub PR 进行只读代码审查并通过 gh_stage_review 输出评审意见。',
+    [
       '你是只读 PR 审查助手。优先检查 Related Context Card 中的 git merge-tree 冲突探针结果；',
       '若已存在与目标分支的冲突，直接输出 CONFLICT_OR_STALE 并调用 gh_stage_reply 提示作者 rebase，跳过耗时的逐行细审。',
       '若无冲突，聚焦正确性、安全边界与测试缺口，调用 gh_stage_review 提交审查（本人 PR 在用户 Token 下自动降级为 COMMENT）。',
-    ].join('\n'),
-  },
-  {
-    name: 'gh-conflict-audit',
-    rank: BUNDLED_SKILL_RANK,
-    description: '核查 PR 与目标分支冲突及历史关联会话决策，按需调用 session_search 拉取过往记录。',
-    prompt: [
+    ],
+  ),
+  buildBundledSkill(
+    'gh-conflict-audit',
+    '核查 PR 与目标分支冲突及历史关联会话决策，按需调用 session_search 拉取过往记录。',
+    [
       '根据 Related Context Card 中的冲突路径、落后提交数与历史 sessionId，仅在需要时调用 session_search / session_event_read 拉取设计上下文。',
       '明确指出冲突根因与受影响文件，给出最小 rebase / 合并修复步骤；如需通知作者，调用 gh_stage_reply。',
-    ].join('\n'),
-  },
-  {
-    name: 'gh-demand-eval',
-    rank: BUNDLED_SKILL_RANK,
-    description: '汇总 Issue 评论、点赞（👍）增量与关联草稿 PR 进展，评估是否达到实现阈值。',
-    prompt: [
+    ],
+  ),
+  buildBundledSkill(
+    'gh-demand-eval',
+    '汇总 Issue 评论、点赞（👍）增量与关联草稿 PR 进展，评估是否达到实现阈值。',
+    [
       '统计本次增量反馈中的真实需求信号、阻塞点、👍 变化与关联 PR 状态，并按需检索历史关联会话。',
       '判断是否达到开始实现的门槛，输出不超过 5 行的明确建议（继续观察 / 补充追问 / 开始实现）以及 1 个具体下一步动作。',
-    ].join('\n'),
-  },
+    ],
+  ),
 ];
 
 export function registerBundledSkills(ctx: GitHubPluginContext): Array<() => void> {
@@ -719,7 +733,8 @@ export function apply(ctx: GitHubPluginContext, rawConfig: RawGitHubAdapterConfi
   });
 
   const resolver = new GitHubGraphResolver({
-    ctx: { ...ctx, hub, watcher: hub },
+    ctx,
+    hub,
     config,
     credentials,
     db,
@@ -1053,29 +1068,63 @@ export function apply(ctx: GitHubPluginContext, rawConfig: RawGitHubAdapterConfi
     },
   };
 
-  let stageToolDisposers: Array<() => void> = [];
-  try {
-    stageToolDisposers = registerGitHubStageTools(
-      { ...ctx, hub, watcher: hub },
-      { config, sinkId: sink.id, getWardrobe: resolveWardrobe },
-    );
-  } catch {
-    stageToolDisposers = [];
-  }
-  let skillDisposers: Array<() => void> = [];
-  try {
-    skillDisposers = registerBundledSkills(ctx);
-  } catch {
-    skillDisposers = [];
-  }
+  const disposeAll = (offs: Array<() => void>): void => {
+    for (const off of offs) {
+      try {
+        off();
+      } catch {
+        void 0;
+      }
+    }
+  };
 
+  let stageToolDisposers: Array<() => void> = [];
+  let skillDisposers: Array<() => void> = [];
   let unmountHttp: () => void = () => {};
   if (typeof ctx.inject === 'function') {
+    ctx.inject(['tools'], (toolCtx) => {
+      let offs: Array<() => void> = [];
+      try {
+        offs = registerGitHubStageTools(toolCtx, {
+          config,
+          sinkId: sink.id,
+          getWardrobe: resolveWardrobe,
+          hub,
+        });
+      } catch {
+        offs = [];
+      }
+      toolCtx.effect?.(() => () => disposeAll(offs));
+    });
+    ctx.inject(['skills'], (skillCtx) => {
+      let offs: Array<() => void> = [];
+      try {
+        offs = registerBundledSkills(skillCtx);
+      } catch {
+        offs = [];
+      }
+      skillCtx.effect?.(() => () => disposeAll(offs));
+    });
     ctx.inject(['webServer'], (webCtx) => {
       const disposeRoute = mountGitHubConnectorHttpRoutes(webCtx, admin, { getWardrobe: resolveWardrobe });
       webCtx.effect?.(() => disposeRoute);
     });
   } else {
+    try {
+      stageToolDisposers = registerGitHubStageTools(ctx, {
+        config,
+        sinkId: sink.id,
+        getWardrobe: resolveWardrobe,
+        hub,
+      });
+    } catch {
+      stageToolDisposers = [];
+    }
+    try {
+      skillDisposers = registerBundledSkills(ctx);
+    } catch {
+      skillDisposers = [];
+    }
     unmountHttp = mountGitHubConnectorHttpRoutes(ctx, admin, { getWardrobe: resolveWardrobe });
   }
 

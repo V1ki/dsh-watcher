@@ -777,3 +777,102 @@ test('buildFastPathPrompt instructs router workers to report real progress and s
   assert.match(prompt, /直接静默结束，不要调用 `router_report_result`/);
   assert.doesNotMatch(prompt, /完成后务必调用/);
 });
+
+test('SessionBridge allows dsh-router:* messages and non-workstream owner/interactive sessions without suppressed_takeover while preserving workstream human takeover', async () => {
+  const db = openHubDb({ inMemory: true });
+  try {
+    const guard = createDoorGuard();
+    const handlers = new Map<string, Array<(...args: unknown[]) => void>>();
+    const ctx: SessionBridgeContext = {
+      on: (event, listener) => {
+        const list = handlers.get(event) ?? [];
+        list.push(listener);
+        handlers.set(event, list);
+        return () => {};
+      },
+    };
+    const emit = (event: string, payload: unknown): void => {
+      for (const fn of handlers.get(event) ?? []) fn(payload);
+    };
+
+    const bridge = createSessionBridge(ctx, db, null);
+    bridge.mount();
+    const service = createHubService(undefined, { db, guard, sessionBridge: bridge });
+
+    let sinkCalls = 0;
+    service.registerSink({
+      id: 'github.draft',
+      label: 'GitHub Draft',
+      kind: 'idempotent',
+      requiresApproval: false,
+      invoke: async () => {
+        sinkCalls += 1;
+        return { status: 'executed', receiptId: `r-${sinkCalls}` };
+      },
+    });
+
+    emit('agent/inbox/inserted', {
+      agent: { id: 'sess-router-worker' },
+      message: { id: 'msg-w1', role: 'user', source: { kind: 'dsh-router:worker' } },
+    });
+    assert.equal(bridge.isTakenOver('sess-router-worker'), false);
+    const workerRes = await service.invokeSink('github.draft', {
+      action: 'issue_comment',
+      target: { repo: 'org/repo', number: 224 },
+      payload: { body: 'ok' },
+      idempotencyKey: 'k-worker-1',
+      sessionId: 'sess-router-worker',
+    });
+    assert.equal(workerRes.status, 'executed');
+
+    emit('agent/inbox/inserted', {
+      agent: { id: 'sess-router-owner' },
+      message: { id: 'msg-o1', role: 'user', source: { kind: 'user' } },
+    });
+    emit('agent/inbox/inserted', {
+      agent: { id: 'sess-router-owner' },
+      message: { id: 'msg-o2', role: 'user', source: { kind: 'dsh-router:push-receipt' } },
+    });
+    assert.equal(bridge.isTakenOver('sess-router-owner'), false);
+    const ownerRes = await service.invokeSink('github.draft', {
+      action: 'issue_comment',
+      target: { repo: 'org/repo', number: 224 },
+      payload: { body: 'from owner' },
+      idempotencyKey: 'k-owner-1',
+      sessionId: 'sess-router-owner',
+    });
+    assert.equal(ownerRes.status, 'executed');
+
+    const now = new Date().toISOString();
+    db.db
+      .prepare(
+        `INSERT INTO workstreams (
+           id, source, workstream_key, primary_entity_key, entity_keys_json,
+           workspace_path, session_id, status, mode, trust_mode,
+           delivery_count, max_wakeups, ttl_expires_at, config_revision, created_at, updated_at
+         ) VALUES (?, 'github', 'ws:gh:1', 'github:org/repo#1', '["github:org/repo#1"]',
+           '/tmp/repo', 'sess-workstream', 'active', 'repeat', 'triage',
+           1, 3, ?, 1, ?, ?)`,
+      )
+      .run('ws-takeover-1', new Date(Date.now() + 3600_000).toISOString(), now, now);
+
+    emit('agent/inbox/inserted', {
+      agent: { id: 'sess-workstream' },
+      message: { id: 'msg-human-1', role: 'user', source: { kind: 'user' } },
+    });
+    assert.equal(bridge.isTakenOver('sess-workstream'), true);
+    const blockedRes = await service.invokeSink('github.draft', {
+      action: 'issue_comment',
+      target: { repo: 'org/repo', number: 1 },
+      payload: { body: 'should suppress' },
+      idempotencyKey: 'k-ws-1',
+      sessionId: 'sess-workstream',
+    });
+    assert.equal(blockedRes.status, 'skipped');
+    assert.equal(blockedRes.detail, 'suppressed_takeover');
+
+    bridge.dispose();
+  } finally {
+    db.close();
+  }
+});

@@ -406,3 +406,237 @@ test('github-app sink & admin: PR APPROVE on example-owner self PR is NOT downgr
     db.close();
   }
 });
+
+test('cordis prototype ctx: apply injects tools/skills and preserves ctx.get on resolver without shallow-spread loss', async () => {
+  const db = openWatcherDb({ inMemory: true });
+  try {
+    const registeredTools: Array<{ name: string }> = [];
+    const disposedTools: string[] = [];
+    const registeredSkills: Array<{
+      name: string;
+      description: string;
+      source?: unknown;
+      content?: unknown;
+      prompt?: unknown;
+    }> = [];
+    const disposedSkills: string[] = [];
+    const injectedDeps: string[][] = [];
+    const effectCleanups: Array<() => void> = [];
+
+    const mockHub = {
+      db,
+      configRevision: 1,
+      registerSource: () => () => {},
+      registerResolver: () => () => {},
+      registerSink: () => () => {},
+      registerRule: () => () => {},
+      registerConnector: () => () => {},
+      registerGitHubAdmin: () => () => {},
+      registerVaultProvider: () => () => {},
+      ingest: async () => ({ accepted: true, routedVia: 'inbox' }),
+      invokeSink: async () => ({ status: 'executed' }),
+      listWorkstreams: () => [],
+      listInbox: () => [],
+      getWardrobe: () => null,
+    } as unknown as WatcherService;
+
+    const services = new Map<string, unknown>([
+      ['hub', mockHub],
+      [
+        'tools',
+        {
+          register: (def: { name: string }) => {
+            registeredTools.push(def);
+            return () => {
+              disposedTools.push(def.name);
+            };
+          },
+        },
+      ],
+      [
+        'skills',
+        {
+          register: (def: {
+            name: string;
+            description: string;
+            source?: unknown;
+            content?: unknown;
+            prompt?: unknown;
+          }) => {
+            registeredSkills.push(def);
+            return () => {
+              disposedSkills.push(def.name);
+            };
+          },
+        },
+      ],
+      [
+        'sessions',
+        {
+          list: async () => [{ id: 'forge-sess-99' }],
+        },
+      ],
+      [
+        'sessionProjectionCache',
+        {
+          cachedSnapshot: () => ({
+            forgeChangeRequests: [{ url: 'https://github.com/example-owner/example-repo/pull/99' }],
+          }),
+        },
+      ],
+    ]);
+
+    class CordisLikeContext {
+      readonly fiber = { id: 'connector-github' };
+      get(serviceName: string): unknown {
+        return services.get(serviceName);
+      }
+      inject(deps: readonly string[], callback: (subCtx: CordisLikeContext) => void): void {
+        injectedDeps.push([...deps]);
+        callback(this);
+      }
+      effect(cb: () => (() => void) | void): void {
+        const cleanup = cb();
+        if (typeof cleanup === 'function') effectCleanups.push(cleanup);
+      }
+      on(): void {}
+    }
+
+    const cordisCtx = new CordisLikeContext();
+    assert.equal(({ ...(cordisCtx as unknown as Record<string, unknown>) }).get, undefined);
+
+    const instance = apply(cordisCtx as unknown as Parameters<typeof apply>[0], {
+      repoMap: { 'example-owner/example-repo': { localPath: '/tmp/repo' } },
+    });
+
+    assert.equal(
+      injectedDeps.some((deps) => deps.includes('tools')),
+      true,
+    );
+    assert.equal(
+      injectedDeps.some((deps) => deps.includes('skills')),
+      true,
+    );
+    assert.deepEqual(
+      registeredTools.map((t) => t.name).sort(),
+      ['gh_stage_reply', 'gh_stage_review'],
+    );
+    assert.equal(registeredSkills.length, 4);
+    for (const sk of registeredSkills) {
+      assert.equal(typeof sk.source, 'string');
+      assert.ok(String(sk.source).length > 0);
+      assert.equal(typeof sk.content, 'string');
+      assert.ok(String(sk.content).length > 0);
+      assert.equal(sk.content, sk.prompt);
+    }
+
+    const foundSession = await instance.resolver.findForgeSessionForPr(
+      'example-owner/example-repo',
+      'github:example-owner/example-repo#99',
+    );
+    assert.equal(foundSession, 'forge-sess-99');
+
+    for (const cleanup of effectCleanups) cleanup();
+    assert.deepEqual(disposedTools.sort(), ['gh_stage_reply', 'gh_stage_review']);
+    assert.equal(disposedSkills.length, 4);
+  } finally {
+    db.close();
+  }
+});
+
+test('github-app auth: parses multi-line double-quoted and literal block privateKeyPem written by yaml serializer', async () => {
+  const { privateKeyPem } = generateTestRsaKeyPair();
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-watcher-gh-yaml-pem-'));
+  try {
+    const pemLines = privateKeyPem.trim().split('\n');
+    const doubleQuotedMultiline = [
+      'version: 1',
+      'records:',
+      '  watcher-github/github-app:',
+      '    kind: grant',
+      '    payload:',
+      '      appId: 5607372',
+      `      privateKeyPem: "${pemLines[0]}`,
+      ...pemLines.slice(1, -1).flatMap((line) => ['', `        ${line}`]),
+      '',
+      `        ${pemLines[pemLines.length - 1]}"`,
+      '      slug: "zero-router"',
+      '      installationId: 178460148',
+      '      defaultRepo: "example-owner/example-repo"',
+      '',
+    ].join('\n');
+
+    const blockScalarYaml = [
+      'version: 1',
+      'records:',
+      '  connector-github/github-app:',
+      '    kind: grant',
+      '    payload:',
+      '      appId: 5607372',
+      '      privateKeyPem: |-',
+      ...pemLines.map((line) => `        ${line}`),
+      '      slug: "zero-router"',
+      '      installationId: 178460148',
+      '      defaultRepo: "example-owner/example-repo"',
+      '',
+    ].join('\n');
+
+    const wrappedLine = pemLines[1] ?? '';
+    const splitAt = Math.floor(wrappedLine.length / 2);
+    const backslashWrappedYaml = [
+      'version: 1',
+      'records:',
+      '  watcher-github/github-app:',
+      '    kind: grant',
+      '    payload:',
+      '      appId: 5607372',
+      `      privateKeyPem: "${pemLines[0]}`,
+      '',
+      `        ${wrappedLine.slice(0, splitAt)}\\`,
+      `        ${wrappedLine.slice(splitAt)}`,
+      ...pemLines.slice(2, -1).flatMap((line) => ['', `        ${line}`]),
+      '',
+      `        ${pemLines[pemLines.length - 1]}"`,
+      '      slug: "zero-router"',
+      '      installationId: 178460148',
+      '',
+    ].join('\n');
+
+    const mockFetch = async (url: string) => {
+      if (url === 'https://api.github.com/app') {
+        return makeResponse(200, { id: 5607372, slug: 'zero-router' });
+      }
+      if (url === 'https://api.github.com/repos/example-owner/example-repo/installation') {
+        return makeResponse(200, { id: 178460148, permissions: { issues: 'write', contents: 'write' } });
+      }
+      if (url === 'https://api.github.com/app/installations/178460148/access_tokens') {
+        return makeResponse(201, {
+          token: 'ghs_multiline_ok',
+          expires_at: new Date(Date.now() + 3600_000).toISOString(),
+        });
+      }
+      return makeResponse(404, {});
+    };
+
+    for (const [label, content] of [
+      ['double-quoted-multiline', doubleQuotedMultiline],
+      ['literal-block', blockScalarYaml],
+      ['backslash-wrapped', backslashWrappedYaml],
+    ] as const) {
+      const credsPath = path.join(tmpDir, `${label}.yaml`);
+      fs.writeFileSync(credsPath, content, { mode: 0o600 });
+      const auth = createGitHubAuth({
+        authConfig: { credentialsFilePath: credsPath, fallbackGhCli: false },
+        fetchImpl: mockFetch,
+      });
+      const verified = await auth.verifyApp!({ repo: 'example-owner/example-repo' });
+      assert.equal(verified.ok, true, `${label}: ${verified.error ?? ''}`);
+      assert.equal(verified.botLogin, 'zero-router[bot]');
+      const minted = await auth.readSlot('act', { repo: 'example-owner/example-repo' });
+      assert.equal(minted?.source, 'github-app');
+      assert.equal(minted?.token, 'ghs_multiline_ok');
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

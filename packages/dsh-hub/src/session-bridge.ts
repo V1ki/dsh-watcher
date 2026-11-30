@@ -10,6 +10,7 @@ import type {
 
 export const WATCHER_MESSAGE_SOURCE_PREFIX = 'dsh-watcher';
 export const HUB_MESSAGE_SOURCE_PREFIX = 'dsh-hub';
+export const ROUTER_MESSAGE_SOURCE_PREFIX = 'dsh-router';
 
 export interface DshAgentState {
   running?: boolean;
@@ -286,19 +287,21 @@ export class SessionBridge {
           ? item.id
           : (typeof payload.rpcId === 'string' ? payload.rpcId : '');
         const source = item?.source as { kind?: string } | undefined;
-        const isWatcherSource =
+        const isAutomatedSource =
           typeof source?.kind === 'string' &&
-          (source.kind.startsWith(WATCHER_MESSAGE_SOURCE_PREFIX) || source.kind.startsWith(HUB_MESSAGE_SOURCE_PREFIX));
+          (source.kind.startsWith(WATCHER_MESSAGE_SOURCE_PREFIX) ||
+            source.kind.startsWith(HUB_MESSAGE_SOURCE_PREFIX) ||
+            source.kind.startsWith(ROUTER_MESSAGE_SOURCE_PREFIX));
         const delivery = this.activeDeliveries.get(sessionId);
 
         if (delivery) {
-          if (incomingId && incomingId !== delivery.messageId && !isWatcherSource) {
+          if (incomingId && incomingId !== delivery.messageId && !isAutomatedSource) {
             delivery.takenOver = true;
             this.takenOverSessions.add(sessionId);
             this.markReceiptTakeover(delivery.receiptId);
             this.onTakeover({ sessionId, receiptId: delivery.receiptId, messageId: delivery.messageId, workstreamId: delivery.workstreamId, incomingId });
           }
-        } else if (!isWatcherSource) {
+        } else if (!isAutomatedSource && this.listActiveWorkstreams(sessionId).length > 0) {
           this.takenOverSessions.add(sessionId);
         }
       });
