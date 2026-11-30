@@ -12,14 +12,16 @@ export const WEB_ACTIVE_TTL_MS = 2 * 60 * 1000;
 export const DEFAULT_ATTENTION_POLICY: AttentionPolicy = {
   enabled: true,
   timezone: 'Asia/Shanghai',
-  workdays: [1, 2, 3, 4, 5],
   workStartHour: 9,
   workEndHour: 19,
   presenceMode: 'auto',
   lastWebActiveAt: null,
   workHoursDest: 'web',
   offHoursDest: 'wechat',
-  weekendDest: 'defer',
+  quietHoursEnabled: true,
+  quietStart: '23:00',
+  quietEnd: '06:30',
+  quietDest: 'defer',
   awayFallbackDest: 'wechat',
   wechatTarget: 'filehelper',
   triageFilterEnabled: true,
@@ -30,16 +32,6 @@ const VALID_PRESENCE_MODES = new Set<PresenceMode>(['auto', 'present', 'away']);
 const VALID_NOTIFY_CHANNELS = new Set<NotifyChannel>(['web', 'wechat', 'defer', 'none']);
 const VALID_ACTION_LEVELS = new Set<RouterActionLevel>(['ignore', 'inform', 'prepare', 'act']);
 
-const WEEKDAY_MAP: Record<string, number> = {
-  Sun: 0,
-  Mon: 1,
-  Tue: 2,
-  Wed: 3,
-  Thu: 4,
-  Fri: 5,
-  Sat: 6,
-};
-
 export interface ResolveAttentionInput {
   now?: Date;
   urgent?: boolean;
@@ -47,7 +39,6 @@ export interface ResolveAttentionInput {
 }
 
 interface LocalDateParts {
-  weekday: number;
   hour: number;
   minute: number;
 }
@@ -67,16 +58,29 @@ function clampInt(value: unknown, min: number, max: number, fallback: number): n
   return Math.max(min, Math.min(max, Math.floor(num)));
 }
 
-function normalizeWorkdays(raw: unknown): number[] {
-  if (!Array.isArray(raw)) return [...DEFAULT_ATTENTION_POLICY.workdays];
-  const unique = new Set<number>();
-  for (const item of raw) {
-    const n = Number(item);
-    if (Number.isInteger(n) && n >= 0 && n <= 6) {
-      unique.add(n);
-    }
+function parseClockMinutes(raw: unknown): number | null {
+  if (typeof raw !== 'string') return null;
+  const match = /^(\d{1,2}):(\d{2})$/.exec(raw.trim());
+  if (!match) return null;
+  const hour = Number(match[1]);
+  const minute = Number(match[2]);
+  if (!Number.isInteger(hour) || !Number.isInteger(minute) || hour < 0 || hour > 23 || minute < 0 || minute > 59) {
+    return null;
   }
-  return [...unique].sort((a, b) => a - b);
+  return hour * 60 + minute;
+}
+
+function formatClockMinutes(totalMinutes: number): string {
+  const normalized = ((totalMinutes % 1440) + 1440) % 1440;
+  const hour = Math.floor(normalized / 60);
+  const minute = normalized % 60;
+  return `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`;
+}
+
+function normalizeClockTime(raw: unknown, fallback: string): string {
+  const parsed = parseClockMinutes(raw);
+  if (parsed === null) return fallback;
+  return formatClockMinutes(parsed);
 }
 
 function normalizeChannel(raw: unknown, fallback: NotifyChannel): NotifyChannel {
@@ -112,14 +116,19 @@ export function normalizeAttentionPolicy(raw?: Partial<AttentionPolicy> | null):
   return {
     enabled: typeof input.enabled === 'boolean' ? input.enabled : DEFAULT_ATTENTION_POLICY.enabled,
     timezone,
-    workdays: normalizeWorkdays(input.workdays),
     workStartHour: clampInt(input.workStartHour, 0, 23, DEFAULT_ATTENTION_POLICY.workStartHour),
     workEndHour: clampInt(input.workEndHour, 1, 24, DEFAULT_ATTENTION_POLICY.workEndHour),
     presenceMode,
     lastWebActiveAt,
     workHoursDest: normalizeChannel(input.workHoursDest, DEFAULT_ATTENTION_POLICY.workHoursDest),
     offHoursDest: normalizeChannel(input.offHoursDest, DEFAULT_ATTENTION_POLICY.offHoursDest),
-    weekendDest: normalizeChannel(input.weekendDest, DEFAULT_ATTENTION_POLICY.weekendDest),
+    quietHoursEnabled:
+      typeof input.quietHoursEnabled === 'boolean'
+        ? input.quietHoursEnabled
+        : DEFAULT_ATTENTION_POLICY.quietHoursEnabled,
+    quietStart: normalizeClockTime(input.quietStart, DEFAULT_ATTENTION_POLICY.quietStart),
+    quietEnd: normalizeClockTime(input.quietEnd, DEFAULT_ATTENTION_POLICY.quietEnd),
+    quietDest: normalizeChannel(input.quietDest, DEFAULT_ATTENTION_POLICY.quietDest),
     awayFallbackDest: normalizeChannel(input.awayFallbackDest, DEFAULT_ATTENTION_POLICY.awayFallbackDest),
     wechatTarget,
     triageFilterEnabled:
@@ -138,34 +147,48 @@ export function isWebActive(lastWebActiveAt: string | null | undefined, now: Dat
   return delta <= WEB_ACTIVE_TTL_MS && delta >= -60_000;
 }
 
+function readLocalParts(formatter: Intl.DateTimeFormat, date: Date): LocalDateParts {
+  const parts = formatter.formatToParts(date);
+  let hour = 0;
+  let minute = 0;
+  for (const part of parts) {
+    if (part.type === 'hour') hour = Number(part.value) % 24;
+    if (part.type === 'minute') minute = Number(part.value) % 60;
+  }
+  return { hour, minute };
+}
+
 export function getLocalDateParts(date: Date, timezone: string): LocalDateParts {
   const formatter = new Intl.DateTimeFormat('en-US', {
     timeZone: timezone,
-    weekday: 'short',
     hour: '2-digit',
     minute: '2-digit',
     hourCycle: 'h23',
   });
-  const parts = formatter.formatToParts(date);
-  let weekdayStr = 'Mon';
-  let hour = 0;
-  let minute = 0;
-  for (const part of parts) {
-    if (part.type === 'weekday') weekdayStr = part.value;
-    if (part.type === 'hour') hour = Number(part.value) % 24;
-    if (part.type === 'minute') minute = Number(part.value) % 60;
-  }
-  return {
-    weekday: WEEKDAY_MAP[weekdayStr] ?? 1,
-    hour,
-    minute,
-  };
+  return readLocalParts(formatter, date);
 }
 
 export function resolveScheduleSlot(policy: AttentionPolicy, now: Date = new Date()): ScheduleSlot {
   const parts = getLocalDateParts(now, policy.timezone);
-  if (!policy.workdays.includes(parts.weekday)) {
-    return 'weekend';
+  if (policy.quietHoursEnabled) {
+    const startMins =
+      parseClockMinutes(policy.quietStart) ??
+      parseClockMinutes(DEFAULT_ATTENTION_POLICY.quietStart) ??
+      23 * 60;
+    const endMins =
+      parseClockMinutes(policy.quietEnd) ??
+      parseClockMinutes(DEFAULT_ATTENTION_POLICY.quietEnd) ??
+      6 * 60 + 30;
+    if (startMins !== endMins) {
+      const nowMins = parts.hour * 60 + parts.minute;
+      const inQuiet =
+        startMins > endMins
+          ? nowMins >= startMins || nowMins < endMins
+          : nowMins >= startMins && nowMins < endMins;
+      if (inQuiet) {
+        return 'quiet';
+      }
+    }
   }
   if (policy.workStartHour < policy.workEndHour) {
     return parts.hour >= policy.workStartHour && parts.hour < policy.workEndHour ? 'work' : 'off_hours';
@@ -176,22 +199,61 @@ export function resolveScheduleSlot(policy: AttentionPolicy, now: Date = new Dat
   return 'work';
 }
 
-export function computeNextWorkStartIso(now: Date, policy: AttentionPolicy): string {
-  const workdays = policy.workdays.length > 0 ? policy.workdays : [1, 2, 3, 4, 5];
-  const baseMs = Math.ceil(now.getTime() / 60_000) * 60_000;
-  const startParts = getLocalDateParts(new Date(baseMs), policy.timezone);
-  const alignedStartMs = baseMs + (startParts.minute === 0 ? 60_000 : (60 - startParts.minute) * 60_000);
-  const roundedHourMs = Math.floor(alignedStartMs / 3_600_000) * 3_600_000 + (alignedStartMs % 3_600_000 === 0 ? 0 : 3_600_000);
+function computeNextLocalClockIso(
+  now: Date,
+  timezone: string,
+  targetHour: number,
+  targetMinute: number,
+): string {
+  const formatter = new Intl.DateTimeFormat('en-US', {
+    timeZone: timezone,
+    hour: '2-digit',
+    minute: '2-digit',
+    hourCycle: 'h23',
+  });
+  const nowMs = now.getTime();
+  const firstMinMs = Math.floor(nowMs / 60_000) * 60_000 + 60_000;
+  const targetMins = targetHour * 60 + targetMinute;
+  const firstParts = readLocalParts(formatter, new Date(firstMinMs));
+  const firstMins = firstParts.hour * 60 + firstParts.minute;
+  const deltaMins = (targetMins - firstMins + 1440) % 1440;
+  let guessMs = firstMinMs + deltaMins * 60_000;
 
-  for (let step = 0; step <= 24 * 14; step += 1) {
-    const candidate = new Date(roundedHourMs + step * 3_600_000);
-    if (candidate.getTime() <= now.getTime()) continue;
-    const parts = getLocalDateParts(candidate, policy.timezone);
-    if (workdays.includes(parts.weekday) && parts.hour === policy.workStartHour) {
-      return candidate.toISOString();
+  for (let i = 0; i < 3; i += 1) {
+    const actual = readLocalParts(formatter, new Date(guessMs));
+    if (guessMs > nowMs && actual.hour === targetHour && actual.minute === targetMinute) {
+      return new Date(guessMs).toISOString();
+    }
+    let diff = targetMins - (actual.hour * 60 + actual.minute);
+    if (diff > 720) diff -= 1440;
+    if (diff < -720) diff += 1440;
+    if (diff === 0) break;
+    guessMs += diff * 60_000;
+  }
+
+  const scanStartMs = Math.max(firstMinMs, guessMs - 120 * 60_000);
+  for (let step = 0; step <= 240; step += 1) {
+    const candidateMs = scanStartMs + step * 60_000;
+    if (candidateMs <= nowMs) continue;
+    const parts = readLocalParts(formatter, new Date(candidateMs));
+    if (parts.hour === targetHour && parts.minute === targetMinute) {
+      return new Date(candidateMs).toISOString();
     }
   }
-  return new Date(now.getTime() + 12 * 3_600_000).toISOString();
+
+  return new Date(firstMinMs + deltaMins * 60_000).toISOString();
+}
+
+export function computeNextWorkStartIso(now: Date, policy: AttentionPolicy): string {
+  return computeNextLocalClockIso(now, policy.timezone, policy.workStartHour, 0);
+}
+
+export function computeNextQuietEndIso(now: Date, policy: AttentionPolicy): string {
+  const endMins =
+    parseClockMinutes(policy.quietEnd) ??
+    parseClockMinutes(DEFAULT_ATTENTION_POLICY.quietEnd) ??
+    6 * 60 + 30;
+  return computeNextLocalClockIso(now, policy.timezone, Math.floor(endMins / 60), endMins % 60);
 }
 
 export function resolveAttentionDestination(
@@ -205,7 +267,7 @@ export function resolveAttentionDestination(
   const present = policy.presenceMode === 'present' || (policy.presenceMode === 'auto' && webActive);
 
   let destination: NotifyChannel =
-    slot === 'work' ? policy.workHoursDest : slot === 'off_hours' ? policy.offHoursDest : policy.weekendDest;
+    slot === 'work' ? policy.workHoursDest : slot === 'off_hours' ? policy.offHoursDest : policy.quietDest;
   let reason = `${slot}_${present ? 'present' : 'away'}_policy_${destination}`;
 
   if (destination === 'web' && !present) {
@@ -218,7 +280,12 @@ export function resolveAttentionDestination(
     reason = `urgent_override_${slot}_${destination}`;
   }
 
-  const dueAt = destination === 'defer' ? computeNextWorkStartIso(now, policy) : null;
+  const dueAt =
+    destination === 'defer'
+      ? slot === 'quiet'
+        ? computeNextQuietEndIso(now, policy)
+        : computeNextWorkStartIso(now, policy)
+      : null;
 
   return {
     destination,

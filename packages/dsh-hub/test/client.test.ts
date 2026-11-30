@@ -174,7 +174,7 @@ test('Hub inbox folds same-entity events into one thread card with timeline, sea
     if (url === '/local-hub/memos') return respond({ memos: [] });
     if (url === '/local-hub/drafts') return respond({ drafts: [] });
     if (url === '/local-hub/connectors') return respond({ connectors: [] });
-    if (url === '/local-hub/subscriptions') return respond({ subscriptions: [] });
+    if (url.startsWith('/local-hub/subscriptions')) return respond({ subscriptions: [] });
     return respond({ ok: true });
   };
   const sandboxWindow = {
@@ -224,6 +224,7 @@ test('Hub inbox folds same-entity events into one thread card with timeline, sea
   for (const run of effects) run();
   await new Promise((r) => setTimeout(r, 20));
   assert.ok(fetchCalls.includes('/local-hub/inbox?limit=200'));
+  assert.ok(fetchCalls.includes('/local-hub/subscriptions?status=active'));
 
   let tree = render();
   const threadCards = () => hubFind(tree, (v) => v.type === 'article' && String(v.props?.className ?? '').includes('dw-thread'));
@@ -311,7 +312,7 @@ test('Hub inbox shows Issue root on top, comments folded by occurredAt ascending
     if (url === '/local-hub/memos') return respond({ memos: [] });
     if (url === '/local-hub/drafts') return respond({ drafts: [] });
     if (url === '/local-hub/connectors') return respond({ connectors: [] });
-    if (url === '/local-hub/subscriptions') return respond({ subscriptions: [] });
+    if (url.startsWith('/local-hub/subscriptions')) return respond({ subscriptions: [] });
     return respond({ ok: true });
   };
   const sandboxWindow = { __ModuleLoader__: { load(spec: ModuleRegistration): void { registrations.push(spec); } }, addEventListener: () => {}, removeEventListener: () => {} };
@@ -428,7 +429,7 @@ test('Hub MemoTab shows active memos first, folds history, and localizes statuse
     if (url === '/local-hub/memos') return respond({ memos: memoRows });
     if (url === '/local-hub/drafts') return respond({ drafts: [] });
     if (url === '/local-hub/connectors') return respond({ connectors: [] });
-    if (url === '/local-hub/subscriptions') return respond({ subscriptions: [] });
+    if (url.startsWith('/local-hub/subscriptions')) return respond({ subscriptions: [] });
     return respond({ ok: true });
   };
   const sandboxWindow = {

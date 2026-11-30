@@ -822,6 +822,11 @@ test('onThreadLifecycle fires for terminal events and lifecycleOnly suppresses F
     assert.equal(lifecycleEvents[0]?.state, 'merged');
     assert.equal(lifecycleEvents[0]?.lifecycleOnly, true);
     assert.equal(lifecycleEvents[0]?.subscription?.sessionId, 'sess-pr-worker');
+    assert.equal(service.resolveSubscription('github', 'github:org/repo#99'), null);
+    assert.equal(
+      service.listSubscriptions({ source: 'github' }).some((sub) => sub.threadKey === 'github:org/repo#99'),
+      false,
+    );
 
     const pureUnclaimedClose = await service.ingest(
       makeEvent({
@@ -838,11 +843,18 @@ test('onThreadLifecycle fires for terminal events and lifecycleOnly suppresses F
     assert.equal(lifecycleEvents[1]?.state, 'closed');
     assert.equal(lifecycleEvents[1]?.subscription, null);
 
+    service.registerSubscription({
+      source: 'github',
+      threadKey: 'github:org/repo#101',
+      sessionId: 'sess-pr-worker',
+      owner: 'router',
+    });
+
     const normalClose = await service.ingest(
       makeEvent({
         id: 'evt-normal-closed-3',
         type: 'github.pr.closed',
-        threadKey: 'github:org/repo#99',
+        threadKey: 'github:org/repo#101',
         payload: { state: 'closed', body: 'Closing with note' },
       }),
     );
@@ -853,8 +865,89 @@ test('onThreadLifecycle fires for terminal events and lifecycleOnly suppresses F
     assert.equal(lifecycleEvents.length, 3);
     assert.equal(lifecycleEvents[2]?.state, 'closed');
     assert.equal(lifecycleEvents[2]?.lifecycleOnly, false);
+    assert.equal(lifecycleEvents[2]?.subscription?.threadKey, 'github:org/repo#101');
+    assert.equal(service.resolveSubscription('github', 'github:org/repo#101'), null);
+    assert.equal(service.listSubscriptions({ source: 'github' }).length, 0);
 
     offLifecycle();
+  } finally {
+    db.close();
+  }
+});
+
+test('Hub getThreadTerminalState delegates to source and registerSource reconciles terminal subscriptions safely', async () => {
+  const db = openHubDb({ inMemory: true });
+  try {
+    const guard = createDoorGuard();
+    const service = createHubService(undefined, { db, guard });
+
+    service.registerSubscription({
+      source: 'github',
+      threadKey: 'github:org/repo#245',
+      sessionId: 'sess-pr-245',
+      owner: 'router',
+    });
+    service.registerSubscription({
+      source: 'github',
+      threadKey: 'github:org/repo#244',
+      sessionId: 'sess-issue-244',
+      owner: 'router',
+    });
+    service.registerSubscription({
+      source: 'github',
+      threadKey: 'github:org/repo#247',
+      sessionId: 'sess-pr-247',
+      owner: 'router',
+    });
+    service.registerSubscription({
+      source: 'wechat',
+      threadKey: 'wechat:room-1',
+      sessionId: 'sess-wx-1',
+      owner: 'router',
+    });
+
+    const received: ThreadLifecycleEvent[] = [];
+    service.onThreadLifecycle(() => {
+      throw new Error('sync handler boom');
+    });
+    service.onThreadLifecycle(async (ev) => {
+      received.push(ev);
+    });
+
+    const offSource = service.registerSource({
+      id: 'github',
+      label: 'GitHub',
+      getThreadTerminalState(threadKey: string) {
+        if (threadKey === 'github:org/repo#245') return 'merged';
+        if (threadKey === 'github:org/repo#244') return 'closed';
+        if (threadKey === 'github:org/repo#throw') throw new Error('lookup failed');
+        return null;
+      },
+    });
+    await new Promise((r) => setImmediate(r));
+
+    assert.equal(service.getThreadTerminalState('github', 'github:org/repo#245'), 'merged');
+    assert.equal(service.getThreadTerminalState('github', 'github:org/repo#244'), 'closed');
+    assert.equal(service.getThreadTerminalState('github', 'github:org/repo#247'), null);
+    assert.equal(service.getThreadTerminalState('github', 'github:org/repo#throw'), null);
+    assert.equal(service.getThreadTerminalState('unknown', 'github:org/repo#245'), null);
+
+    assert.equal(service.resolveSubscription('github', 'github:org/repo#245'), null);
+    assert.equal(service.resolveSubscription('github', 'github:org/repo#244'), null);
+    assert.equal(service.resolveSubscription('github', 'github:org/repo#247')?.sessionId, 'sess-pr-247');
+    assert.equal(service.resolveSubscription('wechat', 'wechat:room-1')?.sessionId, 'sess-wx-1');
+
+    assert.equal(received.length, 2);
+    const byKey = new Map(received.map((ev) => [ev.threadKey, ev]));
+    assert.equal(byKey.get('github:org/repo#245')?.state, 'merged');
+    assert.equal(byKey.get('github:org/repo#245')?.lifecycleOnly, true);
+    assert.equal(byKey.get('github:org/repo#245')?.subscription?.sessionId, 'sess-pr-245');
+    assert.equal(byKey.get('github:org/repo#244')?.state, 'closed');
+    assert.equal(byKey.get('github:org/repo#244')?.lifecycleOnly, true);
+    assert.equal(byKey.get('github:org/repo#244')?.subscription?.sessionId, 'sess-issue-244');
+
+    offSource();
+    assert.equal(service.getThreadTerminalState('github', 'github:org/repo#245'), null);
   } finally {
     db.close();
   }

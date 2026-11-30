@@ -724,8 +724,83 @@ export class HubRuntime implements HubService {
     }
   }
 
+  getThreadTerminalState(source: string, threadKey: string): ThreadLifecycleState | null {
+    const watchSource = this.sources.get(source);
+    if (!watchSource || typeof watchSource.getThreadTerminalState !== 'function') {
+      return null;
+    }
+    try {
+      const state = watchSource.getThreadTerminalState(threadKey);
+      if (state === 'closed' || state === 'merged' || state === 'ended') {
+        return state;
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
+  private reconcileTerminalSubscriptions(source: WatchSource): void {
+    if (typeof source.getThreadTerminalState !== 'function') return;
+    let activeSubs: ThreadSubscription[];
+    try {
+      activeSubs = this.listSubscriptions({ source: source.id, status: 'active' });
+    } catch {
+      return;
+    }
+    for (const sub of activeSubs) {
+      let terminalState: ThreadLifecycleState | null = null;
+      try {
+        const state = source.getThreadTerminalState(sub.threadKey);
+        if (state === 'closed' || state === 'merged' || state === 'ended') {
+          terminalState = state;
+        }
+      } catch {
+        continue;
+      }
+      if (!terminalState) continue;
+      const occurredAt = nowIso();
+      const eventId = `reconcile:${sub.source}:${sub.threadKey}:${terminalState}`;
+      const syntheticEvent: NormalizedEvent = {
+        id: eventId,
+        source: sub.source,
+        type: `${sub.source}.thread.${terminalState}`,
+        dedupeKey: eventId,
+        threadKey: sub.threadKey,
+        entityKey: sub.threadKey,
+        actor: { id: 'system', displayName: 'system', isBot: true },
+        trustLevel: 'system',
+        occurredAt,
+        summary: `Thread reconciled as ${terminalState}: ${sub.threadKey}`,
+        payload: {
+          state: terminalState === 'merged' ? 'closed' : terminalState,
+          merged: terminalState === 'merged',
+          lifecycleOnly: true,
+          reconciled: true,
+        },
+      };
+      const lifecycle: ThreadLifecycleEvent = {
+        source: sub.source,
+        threadKey: sub.threadKey,
+        entityKey: sub.threadKey,
+        state: terminalState,
+        lifecycleOnly: true,
+        inboxId: eventId,
+        event: syntheticEvent,
+        subscription: sub,
+        occurredAt,
+      };
+      const dispatchPromise = this.dispatchThreadLifecycle(lifecycle);
+      this.removeSubscription(sub.source, sub.threadKey);
+      void dispatchPromise.catch(() => {});
+    }
+  }
+
   registerSource(source: WatchSource): () => void {
     this.sources.set(source.id, source);
+    if (typeof source.getThreadTerminalState === 'function') {
+      this.reconcileTerminalSubscriptions(source);
+    }
     return this.bindCleanup(() => {
       if (this.sources.get(source.id) === source) this.sources.delete(source.id);
       void source.dispose?.();
@@ -876,6 +951,7 @@ export class HubRuntime implements HubService {
         subscription,
         occurredAt: event.occurredAt,
       });
+      this.removeSubscription(event.source, event.threadKey);
     };
 
     if (event.payload?.handledByWechatSession === true) {

@@ -35,7 +35,7 @@ interface RouterWindow {
 type ActionLevel = 'ignore' | 'inform' | 'prepare' | 'act';
 type Presence = 'auto' | 'present' | 'away';
 type Channel = 'web' | 'wechat' | 'defer' | 'none';
-type SlotKind = 'work' | 'off_hours' | 'weekend';
+type SlotKind = 'work' | 'off_hours' | 'quiet';
 type TabId = 'decisions' | 'notifications' | 'policy' | 'stats';
 type DecisionStatus = 'filtered' | 'notified' | 'deferred' | 'dispatched' | 'resolved' | 'restored';
 type NotifStatus = 'delivered' | 'deferred' | 'failed' | 'read';
@@ -46,14 +46,16 @@ type Tone = 'neutral' | 'muted' | 'green' | 'amber' | 'blue' | 'violet' | 'red';
 interface PolicyView {
   enabled: boolean;
   timezone: string;
-  workdays: number[];
   workStartHour: number;
   workEndHour: number;
   presenceMode: Presence;
   lastWebActiveAt: string | null;
   workHoursDest: Channel;
   offHoursDest: Channel;
-  weekendDest: Channel;
+  quietHoursEnabled: boolean;
+  quietStart: string;
+  quietEnd: string;
+  quietDest: Channel;
   awayFallbackDest: Channel;
   wechatTarget: string;
   triageFilterEnabled: boolean;
@@ -231,7 +233,8 @@ void (() => {
       };
       const PRESENCE_LABELS: Record<Presence, string> = { auto: '自动', present: '在电脑前', away: '已离开' };
       const DEST_LABELS: Record<Channel, string> = { web: '网页提醒', wechat: '微信转发', defer: '延后汇总', none: '静默' };
-      const SLOT_LABELS: Record<SlotKind, string> = { work: '工作时段', off_hours: '下班时段', weekend: '周末' };
+      const SLOT_LABELS: Record<SlotKind, string> = { work: '工作时段', off_hours: '下班时段', quiet: '夜间免打扰' };
+      const REASON_SLOT_LABELS: Record<string, string> = { ...SLOT_LABELS, weekend: '周末' };
       const SOURCE_LABELS: Record<string, SourceInfo> = {
         github: { key: 'github', label: 'GitHub' },
         wechat: { key: 'wechat', label: '微信' },
@@ -241,7 +244,6 @@ void (() => {
         memo: { key: 'memo', label: '备忘' },
         tool: { key: 'other', label: '工具' },
       };
-      const WEEKDAYS: Array<[number, string]> = [[1, '一'], [2, '二'], [3, '三'], [4, '四'], [5, '五'], [6, '六'], [0, '日']];
       const REC_MARK = '[(（\\[【]\\s*(?:recommended|推荐)\\s*[)）\\]】]';
       const REC_HEAD = new RegExp(`^\\s*${REC_MARK}\\s*`, 'i');
       const REC_TAIL = new RegExp(`\\s*${REC_MARK}\\s*[。.]?\\s*$`, 'i');
@@ -477,12 +479,12 @@ void (() => {
         if (low === 'llm_fail_open' || low.startsWith('llm_fail_open:')) return `智能分诊暂不可用（${llmErrorText(s.slice(14))}），已按规则兜底`;
         if (!s.includes('_') || !/^[a-z][a-z0-9]*(?:[_.:-][a-z0-9]+)+$/i.test(s)) return null;
         if (REASON_FIXED[low]) return REASON_FIXED[low];
-        let m = /^(work|off_hours|weekend)_(present|away)_policy_(web|wechat|defer|none)$/.exec(low);
-        if (m) return `${SLOT_LABELS[m[1] as SlotKind]} · ${m[2] === 'present' ? '你在电脑前' : '你不在电脑前'}，按作息策略${DEST_VERBS[m[3]]}`;
-        m = /^(work|off_hours|weekend)_away_fallback_(web|wechat|defer|none)$/.exec(low);
-        if (m) return `${SLOT_LABELS[m[1] as SlotKind]} · 你不在电脑前，网页提醒改走离开时回退：${DEST_LABELS[m[2] as Channel]}`;
-        m = /^urgent_override_(work|off_hours|weekend)_(web|wechat|defer|none)$/.exec(low);
-        if (m) return `紧急事件：跳过${SLOT_LABELS[m[1] as SlotKind]}的延后/静默，直接${DEST_VERBS[m[2]]}`;
+        let m = /^(work|off_hours|quiet|weekend)_(present|away)_policy_(web|wechat|defer|none)$/.exec(low);
+        if (m) return `${REASON_SLOT_LABELS[m[1]] ?? m[1]} · ${m[2] === 'present' ? '你在电脑前' : '你不在电脑前'}，按作息策略${DEST_VERBS[m[3]]}`;
+        m = /^(work|off_hours|quiet|weekend)_away_fallback_(web|wechat|defer|none)$/.exec(low);
+        if (m) return `${REASON_SLOT_LABELS[m[1]] ?? m[1]} · 你不在电脑前，网页提醒改走离开时回退：${DEST_LABELS[m[2] as Channel]}`;
+        m = /^urgent_override_(work|off_hours|quiet|weekend)_(web|wechat|defer|none)$/.exec(low);
+        if (m) return `紧急事件：跳过${REASON_SLOT_LABELS[m[1]] ?? m[1]}的延后/静默，直接${DEST_VERBS[m[2]]}`;
         m = /^capped_by_policy_(ignore|inform|prepare|act)$/.exec(low);
         if (m) return `受「默认最高级别」限制，最多做到「${levelWord(m[1])}」`;
         m = /^untrusted_capped_(ignore|inform|prepare|act)$/.exec(low);
@@ -865,9 +867,6 @@ void (() => {
         '.dr-root select{min-width:150px}',
         '.dr-input.wide{flex:1 1 240px;max-width:340px}',
         '.dr-input.num{width:64px;text-align:center}',
-        '.dr-days{display:inline-flex;gap:4px;flex-wrap:wrap}',
-        '.dr-day{appearance:none;font:inherit;font-size:12.5px;width:32px;height:30px;border:1px solid var(--line);border-radius:8px;background:#fff;color:var(--ink2);cursor:pointer}',
-        '.dr-day.on{background:var(--brand);border-color:var(--brand);color:#fff;font-weight:600}',
         '.dr-result{margin-top:14px;padding:12px 14px;border-radius:10px;background:#f7f9f8;border:1px solid var(--line2)}',
         '.dr-result-why{margin-top:8px;font-size:13px;color:var(--ink2)}',
         '.dr-savebar{position:sticky;bottom:0;z-index:2;display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 14px;margin:4px 0 16px;border:1px solid var(--line);border-radius:12px;background:rgba(255,255,255,.95);box-shadow:0 -4px 16px rgba(16,24,20,.05)}',
@@ -1044,7 +1043,7 @@ void (() => {
               api<{ decisions: DecisionView[] }>('/local-router/decisions'),
               api<{ notifications: NotificationView[] }>('/local-router/notifications'),
               api<StatsView>(`/local-router/stats?days=${statDays}`),
-              api<{ subscriptions: SubView[] }>('/local-router/subscriptions'),
+              api<{ subscriptions: SubView[] }>('/local-router/subscriptions?status=active'),
               api<{ targets?: WechatTarget[] }>('/wxarc/automation').catch(() => ({ targets: [] })),
             ]);
             setStatus(st);
@@ -1630,17 +1629,19 @@ void (() => {
           );
         };
 
-        const policyKey = (p: PolicyView | null): string => (p ? JSON.stringify({ ...p, lastWebActiveAt: null, workdays: [...(p.workdays || [])].sort() }) : '');
+        const policyKey = (p: PolicyView | null): string => (p ? JSON.stringify({ ...p, lastWebActiveAt: null }) : '');
         const dirty = Boolean(policy && status && policyKey(policy) !== policyKey(status.policy));
 
         const renderPolicyTab = (): ReactNodeLike => {
           if (!policy) return h('div', { className: 'dr-empty' }, '正在读取注意力与作息偏好…');
           const upd = (patch: Partial<PolicyView>): void => setPolicy({ ...policy, ...patch });
-          const workdays = policy.workdays || [];
-          const toggleDay = (day: number): void => upd({ workdays: workdays.includes(day) ? workdays.filter((x) => x !== day) : [...workdays, day].sort((a, b) => a - b) });
           const hourInput = (value: number, onChange: (v: number) => void, label: string): ReactNodeLike => h('input', {
             className: 'dr-input num', type: 'number', min: 0, max: 23, value, 'aria-label': label,
             onChange: (e: ChangeEv) => onChange(Number(e.target.value)),
+          });
+          const timeInput = (value: string, onChange: (v: string) => void, label: string): ReactNodeLike => h('input', {
+            className: 'dr-input', type: 'time', value, 'aria-label': label,
+            onChange: (e: ChangeEv) => onChange(e.target.value),
           });
           return h(Fragment, null,
             h('div', { className: 'dr-card' },
@@ -1655,15 +1656,14 @@ void (() => {
               ),
             ),
             h('div', { className: 'dr-card' },
-              h('div', { className: 'dr-card-h' }, h('div', null, h('h3', null, '作息时段与去向'), h('div', { className: 'dr-card-sub' }, `时区 ${policy.timezone || '本地'} · 不同时段的提醒发到哪里`))),
+              h('div', { className: 'dr-card-h' }, h('div', null, h('h3', null, '作息时段与去向'), h('div', { className: 'dr-card-sub' }, `时区 ${policy.timezone || '本地'} · 每天按工作/下班与夜间免打扰分流提醒`))),
               h('div', { className: 'dr-form' },
-                formRow('wd', '工作日', h('div', { className: 'dr-days' }, ...WEEKDAYS.map(([day, label]) => h('button', {
-                  key: `d${day}`, type: 'button', className: `dr-day ${workdays.includes(day) ? 'on' : ''}`, 'aria-pressed': workdays.includes(day), onClick: () => toggleDay(day),
-                }, label)))),
                 formRow('wh', '工作时间', hourInput(policy.workStartHour, (v) => upd({ workStartHour: v }), '开始小时'), '点 至', hourInput(policy.workEndHour, (v) => upd({ workEndHour: v }), '结束小时'), '点'),
                 formRow('d1', '工作时段去向', channelSelect(policy.workHoursDest, (v) => upd({ workHoursDest: v }))),
                 formRow('d2', '下班时段去向', channelSelect(policy.offHoursDest, (v) => upd({ offHoursDest: v }))),
-                formRow('d3', '周末去向', channelSelect(policy.weekendDest, (v) => upd({ weekendDest: v }))),
+                formRow('qe', '夜间免打扰', toggle(policy.quietHoursEnabled, (v) => upd({ quietHoursEnabled: v }), policy.quietHoursEnabled ? '已开启' : '已关闭')),
+                formRow('qt', '免打扰时段', timeInput(policy.quietStart, (v) => upd({ quietStart: v }), '免打扰开始时间'), '至', timeInput(policy.quietEnd, (v) => upd({ quietEnd: v }), '免打扰结束时间')),
+                formRow('qd', '免打扰去向', channelSelect(policy.quietDest, (v) => upd({ quietDest: v })), h('span', { className: 'dr-field-hint' }, '紧急事件仍会立即送达')),
                 formRow('d4', '离开时回退', channelSelect(policy.awayFallbackDest, (v) => upd({ awayFallbackDest: v })), h('span', { className: 'dr-field-hint' }, '不在电脑前时改用这个去向')),
               ),
             ),

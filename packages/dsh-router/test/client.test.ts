@@ -70,14 +70,16 @@ test('compiled lib/client.js executes as classic script, registers @local/dsh-ro
   const mockPolicy = {
     enabled: true,
     timezone: 'Asia/Shanghai',
-    workdays: [1, 2, 3, 4, 5],
     workStartHour: 9,
     workEndHour: 19,
     presenceMode: 'auto',
     lastWebActiveAt: '2026-11-21T10:00:00Z',
     workHoursDest: 'web',
     offHoursDest: 'defer',
-    weekendDest: 'defer',
+    quietHoursEnabled: true,
+    quietStart: '23:00',
+    quietEnd: '06:30',
+    quietDest: 'defer',
     awayFallbackDest: 'wechat',
     wechatTarget: 'owner',
     triageFilterEnabled: true,
@@ -240,7 +242,7 @@ test('compiled lib/client.js executes as classic script, registers @local/dsh-ro
         recommendedPickedCount: 2,
       });
     }
-    if (url === '/local-router/subscriptions' && method === 'GET') {
+    if (url === '/local-router/subscriptions?status=active' && method === 'GET') {
       return respond({
         subscriptions: [
           {
@@ -512,6 +514,11 @@ test('compiled lib/client.js executes as classic script, registers @local/dsh-ro
 
   (tabBtn('注意力与作息').props!.onClick as () => void)();
   tree = render();
+  const policyJson = JSON.stringify(tree);
+  assert.ok(policyJson.includes('夜间免打扰'));
+  assert.ok(policyJson.includes('23:00'));
+  assert.ok(policyJson.includes('06:30'));
+  assert.equal(policyJson.includes('周末去向'), false);
   const wxSelect = findNodes(tree, (v) => v.type === 'select' && v.props?.['aria-label'] === '微信转发会话')[0];
   assert.ok(wxSelect);
   const wxSelectText = textOf(wxSelect);
@@ -566,14 +573,14 @@ function fullAbs(iso: string): string {
 async function mountRouter(decisions: unknown[], notifications: unknown[] = []): Promise<{ render: () => VNode }> {
   const code = fs.readFileSync(resolveClientBundlePath(), 'utf8');
   const registrations: ModuleRegistration[] = [];
-  const policy = { enabled: true, timezone: 'Asia/Shanghai', workdays: [1, 2, 3, 4, 5], workStartHour: 9, workEndHour: 19, presenceMode: 'auto', lastWebActiveAt: null, workHoursDest: 'web', offHoursDest: 'defer', weekendDest: 'defer', awayFallbackDest: 'wechat', wechatTarget: '', triageFilterEnabled: true, defaultMaxLevel: 'prepare' };
+  const policy = { enabled: true, timezone: 'Asia/Shanghai', workStartHour: 9, workEndHour: 19, presenceMode: 'auto', lastWebActiveAt: null, workHoursDest: 'web', offHoursDest: 'defer', quietHoursEnabled: true, quietStart: '23:00', quietEnd: '06:30', quietDest: 'defer', awayFallbackDest: 'wechat', wechatTarget: '', triageFilterEnabled: true, defaultMaxLevel: 'prepare' };
   const mockFetch = async (url: string) => {
     const respond = (payload: unknown) => ({ ok: true, status: 200, json: async () => payload });
     if (url === '/local-router/status') return respond({ ok: true, enabled: true, presenceMode: 'auto', webActive: true, currentSlot: 'work', currentDestination: 'web', unreadNotifications: 0, pendingDecisions: 0, activeSubscriptions: 0, policy });
     if (url === '/local-router/decisions') return respond({ decisions });
     if (url === '/local-router/notifications') return respond({ notifications });
     if (url.startsWith('/local-router/stats')) return respond({ days: 7, totalEvents: 0, notifiedCount: 0, filteredCount: 0, restoredCount: 0, restoreRate: 0, dispatchedWorkers: 0, activeSubscriptions: 0, answeredDecisions: 0, recommendedPickedCount: 0 });
-    if (url === '/local-router/subscriptions') return respond({ subscriptions: [] });
+    if (url.startsWith('/local-router/subscriptions')) return respond({ subscriptions: [] });
     return respond({ ok: true });
   };
   new vm.Script(code, { filename: 'lib/client.js' }).runInContext(vm.createContext({

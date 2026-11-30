@@ -33,7 +33,6 @@ import type { ListDecisionsFilter, ListNotificationsFilter, RouterDb } from './d
 import { OwnerSessionBridge, type OwnerSessionContextLike } from './owner-session.js';
 import {
   DEFAULT_ATTENTION_POLICY,
-  computeNextWorkStartIso,
   isWebActive,
   normalizeAttentionPolicy,
   resolveAttentionDestination,
@@ -64,6 +63,9 @@ import {
 const POLICY_META_KEY = 'attention_policy';
 const OWNER_TURN_OVERRIDE_TTL_MS = 15 * 60_000;
 const BATCH_SUMMARY_THRESHOLD = 3;
+const WECHAT_INITIAL_RETRY_MS = 2 * 60_000;
+const WECHAT_TICK_RETRY_BACKOFF_MS = 5 * 60_000;
+const EXPIRED_TIME_NUDGE_MS = 2 * 60 * 60_000;
 
 const LIST_COMMANDS = new Set(['列表', '还有啥', '在忙啥', '任务', 'list']);
 
@@ -298,7 +300,15 @@ export class RouterRuntime {
     if (raw) {
       try {
         const parsed = JSON.parse(raw) as Partial<AttentionPolicy>;
-        return normalizeAttentionPolicy({ ...DEFAULT_ATTENTION_POLICY, ...parsed, ...(override ?? {}) });
+        const migrated = normalizeAttentionPolicy({ ...DEFAULT_ATTENTION_POLICY, ...parsed });
+        if (!override) {
+          const serialized = JSON.stringify(migrated);
+          if (serialized !== raw) {
+            this.db.setMeta(POLICY_META_KEY, serialized);
+          }
+          return migrated;
+        }
+        return normalizeAttentionPolicy({ ...migrated, ...override });
       } catch {
       }
     }
@@ -1005,7 +1015,29 @@ export class RouterRuntime {
           const nowIso = this.nowFn().toISOString();
           const wechatTarget = await this.resolveWechatTarget();
           let current = target;
-          if (target.status === 'deferred' || target.status === 'resolved' || target.status === 'filtered') {
+          if (!prefixRef.rest) {
+            if (target.status === 'deferred') {
+              current = this.db.upsertDecision({
+                ...target,
+                destination: 'wechat',
+                status: 'notified',
+                updatedAt: nowIso,
+              });
+            }
+            if (target.status !== 'resolved' && target.status !== 'filtered') {
+              this.markDecisionDeferredNotifications(current.id, 'delivered', nowIso, 'wechat', wechatTarget);
+            }
+            return {
+              handled: true,
+              replyText: this.formatNotificationText(current),
+              ...(current.imagePath?.trim() ? { imagePath: current.imagePath.trim() } : {}),
+            };
+          }
+          const canReopen =
+            target.status === 'deferred' ||
+            target.status === 'filtered' ||
+            (target.status === 'resolved' && Boolean(target.workerSessionId));
+          if (canReopen) {
             current = this.db.upsertDecision({
               ...target,
               destination: 'wechat',
@@ -1013,13 +1045,8 @@ export class RouterRuntime {
               updatedAt: nowIso,
             });
           }
-          this.markDecisionDeferredNotifications(current.id, 'delivered', nowIso, 'wechat', wechatTarget);
-          if (!prefixRef.rest) {
-            return {
-              handled: true,
-              replyText: this.formatNotificationText(current),
-              ...(current.imagePath?.trim() ? { imagePath: current.imagePath.trim() } : {}),
-            };
+          if (target.status !== 'resolved' || Boolean(target.workerSessionId)) {
+            this.markDecisionDeferredNotifications(current.id, 'delivered', nowIso, 'wechat', wechatTarget);
           }
           return this.forwardAdminReplyToWorker(current, prefixRef.rest, msg);
         }
@@ -1032,7 +1059,11 @@ export class RouterRuntime {
           const nowIso = this.nowFn().toISOString();
           const wechatTarget = await this.resolveWechatTarget();
           let current = target;
-          if (target.status === 'deferred' || target.status === 'resolved' || target.status === 'filtered') {
+          const canReopen =
+            target.status === 'deferred' ||
+            target.status === 'filtered' ||
+            (target.status === 'resolved' && Boolean(target.workerSessionId));
+          if (canReopen) {
             current = this.db.upsertDecision({
               ...target,
               destination: 'wechat',
@@ -1040,7 +1071,9 @@ export class RouterRuntime {
               updatedAt: nowIso,
             });
           }
-          this.markDecisionDeferredNotifications(current.id, 'delivered', nowIso, 'wechat', wechatTarget);
+          if (target.status !== 'resolved' || Boolean(target.workerSessionId)) {
+            this.markDecisionDeferredNotifications(current.id, 'delivered', nowIso, 'wechat', wechatTarget);
+          }
           return this.forwardAdminReplyToWorker(current, rawText, msg);
         }
       }
@@ -1233,6 +1266,9 @@ export class RouterRuntime {
     }
 
     if (attention.destination === 'web') {
+      if (!options.suppressWechat) {
+        this.markDecisionDeferredNotifications(decision.id, 'read', nowIso);
+      }
       const notif = this.db.upsertNotification({
         id: randomUUID(),
         decisionId: decision.id,
@@ -1281,7 +1317,7 @@ export class RouterRuntime {
         await this.ownerSession.injectPushReceipt(decision);
         return { attention, notification: notif, deferred: false };
       }
-      const fallbackDue = computeNextWorkStartIso(now, this.policy);
+      const fallbackDue = new Date(now.getTime() + WECHAT_INITIAL_RETRY_MS).toISOString();
       const notif = this.upsertDeferredNotification({
         decision,
         channel: 'wechat',
@@ -1416,10 +1452,7 @@ export class RouterRuntime {
   }
 
   getPolicy(): AttentionPolicy {
-    return {
-      ...this.policy,
-      workdays: [...this.policy.workdays],
-    };
+    return { ...this.policy };
   }
 
   updatePolicy(patch: Partial<AttentionPolicy>): AttentionPolicy {
@@ -1551,12 +1584,14 @@ export class RouterRuntime {
       throw new Error(`invalid_option_index:${optionIndex}`);
     }
     const chosen = existing.options[optionIndex];
+    const nowIso = this.nowFn().toISOString();
     const updated = this.db.upsertDecision({
       ...existing,
       answeredOption: chosen,
       status: 'resolved',
-      updatedAt: this.nowFn().toISOString(),
+      updatedAt: nowIso,
     });
+    this.markDecisionDeferredNotifications(updated.id, 'read', nowIso);
 
     if (updated.workerSessionId) {
       this.hub.setSessionTurnOverride?.(updated.workerSessionId, 3, OWNER_TURN_OVERRIDE_TTL_MS);
@@ -1652,7 +1687,60 @@ export class RouterRuntime {
     });
   }
 
+  private checkThreadTerminalState(source: string, threadKey: string): string | null {
+    if (typeof this.hub.getThreadTerminalState !== 'function') {
+      return null;
+    }
+    try {
+      return this.hub.getThreadTerminalState(source, threadKey) ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  private resolveTerminalThread(
+    source: string,
+    threadKey: string,
+    nowIso: string,
+  ): { resolvedDecisions: number; clearedNotifications: number } {
+    const res = this.db.resolveDecisionsByThread(source, threadKey, nowIso);
+    for (const workerSid of res.workerSessionIds) {
+      this.hub.clearSessionTurnOverride?.(workerSid);
+    }
+    this.hub.removeSubscription?.(source, threadKey);
+    return {
+      resolvedDecisions: res.resolvedDecisions,
+      clearedNotifications: res.clearedNotifications,
+    };
+  }
+
+  reconcileTerminalDecisions(): { resolvedDecisions: number; clearedNotifications: number } {
+    const nowIso = this.nowFn().toISOString();
+    const active = this.listActiveDecisions(200);
+    const checkedThreads = new Set<string>();
+    let resolvedDecisions = 0;
+    let clearedNotifications = 0;
+    for (const decision of active) {
+      const key = `${decision.source}\0${decision.threadKey}`;
+      if (checkedThreads.has(key)) continue;
+      checkedThreads.add(key);
+      if (!this.checkThreadTerminalState(decision.source, decision.threadKey)) continue;
+      const res = this.resolveTerminalThread(decision.source, decision.threadKey, nowIso);
+      resolvedDecisions += res.resolvedDecisions;
+      clearedNotifications += res.clearedNotifications;
+    }
+    return { resolvedDecisions, clearedNotifications };
+  }
+
+  private isExpiredTimeNudge(decision: RouterDecisionRecord, nowMs: number): boolean {
+    if (decision.eventType !== 'memo.time_nudge.due') return false;
+    const anchorIso = decision.eventOccurredAt ?? decision.createdAt;
+    const anchorMs = Date.parse(anchorIso);
+    return Number.isFinite(anchorMs) && nowMs - anchorMs >= EXPIRED_TIME_NUDGE_MS;
+  }
+
   async tickDeferred(): Promise<{ processed: number; delivered: number }> {
+    this.reconcileTerminalDecisions();
     const now = this.nowFn();
     const nowMs = now.getTime();
     const nowIso = now.toISOString();
@@ -1672,14 +1760,6 @@ export class RouterRuntime {
     >();
 
     for (const notif of deferredList) {
-      const dueReached = notif.dueAt === null || Date.parse(notif.dueAt) <= nowMs;
-      const webPresentDelivery = attention.destination === 'web';
-      const activeChannelDelivery =
-        dueReached && (attention.destination === 'web' || attention.destination === 'wechat');
-      if (!webPresentDelivery && !activeChannelDelivery) {
-        continue;
-      }
-
       const decision = this.db.getDecision(notif.decisionId);
       if (!decision || decision.status === 'resolved' || decision.status === 'filtered') {
         this.db.upsertNotification({
@@ -1688,6 +1768,30 @@ export class RouterRuntime {
           dueAt: null,
           updatedAt: nowIso,
         });
+        continue;
+      }
+
+      if (this.checkThreadTerminalState(decision.source, decision.threadKey)) {
+        this.resolveTerminalThread(decision.source, decision.threadKey, nowIso);
+        continue;
+      }
+
+      if (this.isExpiredTimeNudge(decision, nowMs)) {
+        this.db.upsertDecision({
+          ...decision,
+          status: 'resolved',
+          updatedAt: nowIso,
+        });
+        this.markDecisionDeferredNotifications(decision.id, 'read', nowIso);
+        continue;
+      }
+
+      const dueReached = notif.dueAt === null || Date.parse(notif.dueAt) <= nowMs;
+      const dueForWechat = notif.channel === 'defer' || dueReached;
+      const canDeliver =
+        attention.destination === 'web' ||
+        (attention.destination === 'wechat' && dueForWechat);
+      if (!canDeliver) {
         continue;
       }
 
@@ -1737,6 +1841,7 @@ export class RouterRuntime {
     const wechatGroups = [...wechatGroupMap.values()];
     if (wechatGroups.length > 0) {
       const target = await this.resolveWechatTarget();
+      const retryDueIso = new Date(nowMs + WECHAT_TICK_RETRY_BACKOFF_MS).toISOString();
 
       if (wechatGroups.length >= BATCH_SUMMARY_THRESHOLD) {
         const batchDecisions = wechatGroups.map((g) => g.decision);
@@ -1782,6 +1887,7 @@ export class RouterRuntime {
               target,
               reason: failReason,
               status: 'deferred',
+              dueAt: retryDueIso,
               updatedAt: nowIso,
             });
           }
@@ -1831,6 +1937,7 @@ export class RouterRuntime {
                 target,
                 reason: failReason,
                 status: 'deferred',
+                dueAt: retryDueIso,
                 updatedAt: nowIso,
               });
             }

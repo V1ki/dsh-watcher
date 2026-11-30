@@ -878,7 +878,7 @@ void (() => {
             api<{ memos: MemoView[] }>('/local-hub/memos'),
             api<{ drafts: DraftView[] }>('/local-hub/drafts'),
             api<{ connectors: ConnectorView[] }>('/local-hub/connectors'),
-            api<{ subscriptions: SubscriptionView[] }>('/local-hub/subscriptions'),
+            api<{ subscriptions: SubscriptionView[] }>('/local-hub/subscriptions?status=active'),
           ]);
           setStatus(st);
           setInbox(ib.items || []);

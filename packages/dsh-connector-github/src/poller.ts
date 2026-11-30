@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
-import type { NormalizedEvent, TrustLevel, WatchSource } from '@local/dsh-hub/contracts';
+import type { NormalizedEvent, ThreadLifecycleState, TrustLevel, WatchSource } from '@local/dsh-hub/contracts';
 import {
   isMissingNotificationsScope,
   MISSING_NOTIFICATIONS_SCOPE_HINT,
@@ -1075,11 +1075,25 @@ export class GitHubPoller {
     this._saveSelfPublishedIds();
   }
 
+  getThreadTerminalState(threadKey: string): ThreadLifecycleState | null {
+    const trimmed = typeof threadKey === 'string' ? threadKey.trim() : '';
+    if (!trimmed) return null;
+    const match = /^(?:github:)?([^/#\s]+\/[^/#\s]+)#([1-9]\d*)$/.exec(trimmed);
+    if (!match) return null;
+    const repo = match[1];
+    const num = match[2];
+    const snapshot = this._loadRepoIssueSnapshots(repo).items[String(num)];
+    if (!snapshot) return null;
+    if (snapshot.state.trim().toLowerCase() !== 'closed') return null;
+    return snapshot.merged === true ? 'merged' : 'closed';
+  }
+
   asWatchSource(): Omit<WatchSource, 'health'> & { health: () => GitHubPollerHealth } {
     return {
       id: SOURCE_ID,
       label: 'GitHub',
       pollNow: (watchId, signal) => this.pollOnce({ watchId, signal }),
+      getThreadTerminalState: (threadKey) => this.getThreadTerminalState(threadKey),
       health: () => ({
         ok: this.consecutiveErrors < 3,
         consecutiveErrors: this.consecutiveErrors,

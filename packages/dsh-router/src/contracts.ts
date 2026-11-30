@@ -6,7 +6,7 @@ export type PresenceMode = 'auto' | 'present' | 'away';
 
 export type NotifyChannel = 'web' | 'wechat' | 'defer' | 'none';
 
-export type ScheduleSlot = 'work' | 'off_hours' | 'weekend';
+export type ScheduleSlot = 'work' | 'off_hours' | 'quiet';
 
 export type RouterDecisionStatus =
   | 'filtered'
@@ -19,14 +19,16 @@ export type RouterDecisionStatus =
 export interface AttentionPolicy {
   enabled: boolean;
   timezone: string;
-  workdays: number[];
   workStartHour: number;
   workEndHour: number;
   presenceMode: PresenceMode;
   lastWebActiveAt: string | null;
   workHoursDest: NotifyChannel;
   offHoursDest: NotifyChannel;
-  weekendDest: NotifyChannel;
+  quietHoursEnabled: boolean;
+  quietStart: string;
+  quietEnd: string;
+  quietDest: NotifyChannel;
   awayFallbackDest: NotifyChannel;
   wechatTarget: string;
   triageFilterEnabled: boolean;

@@ -346,6 +346,7 @@ export interface WatchSource {
   readonly label: string;
   pollNow?: (watchId?: string, signal?: AbortSignal) => Promise<{ polled: number; events: number }>;
   health?: () => { ok: boolean; consecutiveErrors: number; lastError?: string; nextPollAt?: string };
+  getThreadTerminalState?(threadKey: string): ThreadLifecycleState | null;
   dispose?: () => Promise<void> | void;
 }
 
@@ -1029,6 +1030,7 @@ export interface HubService {
 
   onUnclaimedEvent(handler: UnclaimedEventHandler): () => void;
   onThreadLifecycle?(handler: ThreadLifecycleHandler): () => void;
+  getThreadTerminalState?(source: string, threadKey: string): ThreadLifecycleState | null;
 
   registerVaultProvider?(provider: VaultProvider): () => void;
 

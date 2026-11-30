@@ -767,10 +767,10 @@ export class MemoEngine {
         windowEnd: memo.windowEnd,
         wechatPingSent,
         wechatSessionQueued,
-        ...(wechatSessionQueued
+        ...(wechatSessionQueued || wechatPingSent
           ? {
               handledByWechatSession: true,
-              handledSessionId,
+              ...(handledSessionId ? { handledSessionId } : {}),
             }
           : {}),
       },

@@ -769,3 +769,123 @@ test('sink & stage tools: principal role/boundRepo enforcement, sticky taint for
     db.close();
   }
 });
+
+test('GitHubPoller.asWatchSource().getThreadTerminalState reads snapshots and reconciles closed subscriptions on Hub boot', async () => {
+  const db = openHubDb({ inMemory: true });
+  try {
+    const guard = createDoorGuard();
+    const hub = createHubService(undefined, { db, guard });
+    const repo = 'V1ki/dsh-plugin-subscriptions';
+
+    db.db
+      .prepare(
+        `INSERT INTO source_cursors (source_id, cursor_key, cursor_value, config_rev, updated_at)
+         VALUES (?, ?, ?, 1, ?)`,
+      )
+      .run(
+        'github',
+        `state:repo_issues:${repo}`,
+        JSON.stringify({
+          items: {
+            '245': {
+              updatedAt: '2026-11-27T11:13:00.000Z',
+              title: 'Merged PR #245',
+              state: 'closed',
+              draft: false,
+              labels: [],
+              bodyHash: 'h245',
+              commentsCount: 2,
+              isPr: true,
+              merged: true,
+            },
+            '244': {
+              updatedAt: '2026-11-27T10:00:00.000Z',
+              title: 'Closed Issue #244',
+              state: 'CLOSED',
+              draft: false,
+              labels: [],
+              bodyHash: 'h244',
+              commentsCount: 1,
+            },
+            '247': {
+              updatedAt: '2026-11-29T08:00:00.000Z',
+              title: 'Open PR #247',
+              state: 'open',
+              draft: false,
+              labels: [],
+              bodyHash: 'h247',
+              commentsCount: 0,
+              isPr: true,
+            },
+          },
+        }),
+        '2026-11-30T00:00:00.000Z',
+      );
+
+    hub.registerSubscription({
+      source: 'github',
+      threadKey: `github:${repo}#245`,
+      sessionId: 'sess-pr-245',
+      owner: 'router',
+    });
+    hub.registerSubscription({
+      source: 'github',
+      threadKey: `github:${repo}#244`,
+      sessionId: 'sess-issue-244',
+      owner: 'router',
+    });
+    hub.registerSubscription({
+      source: 'github',
+      threadKey: `github:${repo}#247`,
+      sessionId: 'sess-pr-247',
+      owner: 'router',
+    });
+
+    const lifecycleEvents: ThreadLifecycleEvent[] = [];
+    hub.onThreadLifecycle((ev) => {
+      lifecycleEvents.push(ev);
+    });
+
+    const poller = new GitHubPoller({
+      config: normalizeConfig({
+        ownerLogins: ['V1ki'],
+        botLogin: 'acme-bot[bot]',
+        enableNotifications: false,
+        repoMap: { [repo]: { localPath: '/tmp/dsh-plugin-subscriptions' } },
+      }),
+      credentials: {
+        readSlot: async () => null,
+        clearCache: () => {},
+      },
+      onEvent: async () => {},
+      db,
+    });
+
+    const watchSource = poller.asWatchSource();
+    assert.equal(watchSource.getThreadTerminalState?.(`github:${repo}#245`), 'merged');
+    assert.equal(watchSource.getThreadTerminalState?.(`${repo}#244`), 'closed');
+    assert.equal(watchSource.getThreadTerminalState?.(`github:${repo}#247`), null);
+    assert.equal(watchSource.getThreadTerminalState?.(`github:${repo}#999`), null);
+    assert.equal(watchSource.getThreadTerminalState?.('wechat:123@chatroom'), null);
+
+    const offSource = hub.registerSource(watchSource);
+    await new Promise((r) => setImmediate(r));
+
+    assert.equal(hub.getThreadTerminalState?.('github', `github:${repo}#245`), 'merged');
+    assert.equal(hub.getThreadTerminalState?.('github', `${repo}#244`), 'closed');
+    assert.equal(hub.getThreadTerminalState?.('github', `github:${repo}#247`), null);
+
+    assert.equal(hub.resolveSubscription('github', `github:${repo}#245`), null);
+    assert.equal(hub.resolveSubscription('github', `github:${repo}#244`), null);
+    assert.equal(hub.resolveSubscription('github', `github:${repo}#247`)?.sessionId, 'sess-pr-247');
+
+    assert.equal(lifecycleEvents.length, 2);
+    const statesByKey = new Map(lifecycleEvents.map((ev) => [ev.threadKey, ev.state]));
+    assert.equal(statesByKey.get(`github:${repo}#245`), 'merged');
+    assert.equal(statesByKey.get(`github:${repo}#244`), 'closed');
+
+    offSource();
+  } finally {
+    db.close();
+  }
+});

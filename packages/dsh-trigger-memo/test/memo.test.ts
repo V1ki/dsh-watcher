@@ -1103,4 +1103,62 @@ describe('Room tools & Cordis apply() integration', () => {
       harness.close();
     }
   });
+
+  it('sets handledByWechatSession on direct WeChat ping delivery and omits null handledSessionId', async () => {
+    const harness = createMockHarness({ quiet: true, secondsSinceLastMessage: 5400 });
+    try {
+      let currentTime = new Date('2026-11-30T09:00:00.000Z');
+      const engine = new MemoEngine({
+        watcher: harness.watcher,
+        now: () => currentTime,
+      });
+
+      engine.createMemo({
+        kind: 'time_nudge',
+        roomKey: 'wechat:2585512030@chatroom',
+        targetChatId: '2585512030@chatroom',
+        notifyWechatChatId: '2585512030@chatroom',
+        title: '提醒做八段锦',
+        basis: '傍晚群里提醒做八段锦',
+        windowStart: '2026-11-30T09:00:00.000Z',
+        windowEnd: '2026-11-30T09:50:00.000Z',
+        randomFireAt: '2026-11-30T09:10:00.000Z',
+      });
+
+      engine.createMemo({
+        kind: 'time_nudge',
+        roomKey: 'wechat:wxid_direct_with_session',
+        targetSessionId: 'sess-direct-1',
+        targetChatId: 'wxid_direct_with_session',
+        notifyWechatChatId: 'wxid_direct_with_session',
+        title: '带会话的直发提醒',
+        basis: '核对账单',
+        windowStart: '2026-11-30T09:00:00.000Z',
+        windowEnd: '2026-11-30T09:50:00.000Z',
+        randomFireAt: '2026-11-30T09:10:00.000Z',
+      });
+
+      currentTime = new Date('2026-11-30T09:15:00.000Z');
+      const tickRes = await engine.tick();
+      assert.equal(tickRes.results.length, 2);
+      assert.equal(harness.wechatSent.length, 2);
+      assert.equal(harness.ingested.length, 2);
+
+      const noSessionEvt = harness.ingested.find((e) => e.threadKey === 'wechat:2585512030@chatroom');
+      assert.ok(noSessionEvt);
+      assert.equal(noSessionEvt.payload.wechatSessionQueued, false);
+      assert.equal(noSessionEvt.payload.wechatPingSent, true);
+      assert.equal(noSessionEvt.payload.handledByWechatSession, true);
+      assert.equal('handledSessionId' in noSessionEvt.payload, false);
+
+      const withSessionEvt = harness.ingested.find((e) => e.threadKey === 'wechat:wxid_direct_with_session');
+      assert.ok(withSessionEvt);
+      assert.equal(withSessionEvt.payload.wechatSessionQueued, false);
+      assert.equal(withSessionEvt.payload.wechatPingSent, true);
+      assert.equal(withSessionEvt.payload.handledByWechatSession, true);
+      assert.equal(withSessionEvt.payload.handledSessionId, 'sess-direct-1');
+    } finally {
+      harness.close();
+    }
+  });
 });

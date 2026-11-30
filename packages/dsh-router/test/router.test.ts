@@ -16,10 +16,13 @@ import {
 import {
   apply as applyRouter,
   checkLocalOwnerRequest,
+  computeNextQuietEndIso,
   createRouterHttpHandler,
+  createRouterRuntime,
   dispatchWorker,
   ensureSessionAgentPreset,
   mountRouterHttpRoutes,
+  normalizeAttentionPolicy,
   openRouterDb,
   registerRouterTools,
   sendWorkerFollowup,
@@ -526,7 +529,7 @@ describe('@local/dsh-router backend', () => {
   });
 
   it('evaluates AttentionPolicy previewRoute and delivers deferred notifications when presence flips', async () => {
-    let currentNow = new Date('2026-06-13T06:00:00.000Z');
+    let currentNow = new Date('2026-06-13T15:30:00.000Z');
     const sentWechat: WechatSendInput[] = [];
     const { hub, router, cleanup } = createHarness({
       now: () => currentNow,
@@ -555,40 +558,48 @@ describe('@local/dsh-router backend', () => {
       assert.equal(workAway.present, false);
       assert.equal(workAway.destination, 'wechat');
 
-      const weekendDeferred = router.previewRoute({
+      const saturdayWork = router.previewRoute({
         isoTime: '2026-06-13T06:00:00.000Z',
         presenceMode: 'away',
         urgent: false,
       });
-      assert.equal(weekendDeferred.slot, 'weekend');
-      assert.equal(weekendDeferred.destination, 'defer');
-      assert.ok(weekendDeferred.dueAt);
+      assert.equal(saturdayWork.slot, 'work');
+      assert.equal(saturdayWork.destination, 'wechat');
 
-      const weekendUrgent = router.previewRoute({
-        isoTime: '2026-06-13T06:00:00.000Z',
+      const quietDeferred = router.previewRoute({
+        isoTime: '2026-06-13T15:30:00.000Z',
+        presenceMode: 'away',
+        urgent: false,
+      });
+      assert.equal(quietDeferred.slot, 'quiet');
+      assert.equal(quietDeferred.destination, 'defer');
+      assert.equal(quietDeferred.dueAt, '2026-06-13T22:30:00.000Z');
+
+      const quietUrgent = router.previewRoute({
+        isoTime: '2026-06-13T15:30:00.000Z',
         presenceMode: 'away',
         urgent: true,
       });
-      assert.equal(weekendUrgent.slot, 'weekend');
-      assert.equal(weekendUrgent.destination, 'wechat');
+      assert.equal(quietUrgent.slot, 'quiet');
+      assert.equal(quietUrgent.destination, 'wechat');
 
       await hub.ingest(
         makeEvent({
-          id: 'evt-weekend-1',
+          id: 'evt-quiet-1',
           source: 'memo',
           type: 'memo.time_nudge',
-          threadKey: 'memo:weekly',
-          summary: 'Non-urgent weekend memo',
+          threadKey: 'memo:nightly',
+          summary: 'Non-urgent quiet-hours memo',
         }),
       );
       const deferredNotifs = router.listNotifications({ status: 'deferred' });
       assert.equal(deferredNotifs.length, 1);
       assert.equal(router.listDecisions()[0].status, 'deferred');
 
-      const stillWeekendTick = await router.tickDeferred();
-      assert.equal(stillWeekendTick.delivered, 0);
+      const stillQuietTick = await router.tickDeferred();
+      assert.equal(stillQuietTick.delivered, 0);
 
-      currentNow = new Date('2026-06-15T02:00:00.000Z');
+      currentNow = new Date('2026-06-14T01:00:00.000Z');
       router.updatePolicy({ presenceMode: 'present' });
       const deliveredTick = await router.tickDeferred();
       assert.equal(deliveredTick.delivered, 1);
@@ -743,11 +754,12 @@ describe('@local/dsh-router backend', () => {
       assert.equal(policyPut.json.workEndHour, 20);
 
       const previewRes = await httpRequest(port, 'POST', '/local-router/preview', {
-        isoTime: '2026-06-13T06:00:00.000Z',
+        isoTime: '2026-06-13T15:30:00.000Z',
         presenceMode: 'away',
         urgent: false,
       });
       assert.equal(previewRes.status, 200);
+      assert.equal(previewRes.json.slot, 'quiet');
       assert.equal(previewRes.json.destination, 'defer');
 
       const sim1 = await httpRequest(port, 'POST', '/local-router/simulate-event', {
@@ -1396,7 +1408,7 @@ describe('@local/dsh-router backend', () => {
   });
 
   it('deduplicates deferred rows in-place on repeated reports and retries cleanly when WeChat delivery recovers', async () => {
-    let currentNow = new Date('2026-06-13T06:00:00.000Z');
+    let currentNow = new Date('2026-06-13T15:10:00.000Z');
     let failWechat = false;
     const sentWechat: WechatSendInput[] = [];
     const { hub, router, cleanup } = createHarness({
@@ -1417,7 +1429,7 @@ describe('@local/dsh-router backend', () => {
           id: 'evt-defer-241',
           threadKey: 'org/repo#241',
           type: 'github.pr_review_requested',
-          summary: 'Weekend PR #241',
+          summary: 'Quiet-hours PR #241',
         }),
       );
       await hub.ingest(
@@ -1425,7 +1437,7 @@ describe('@local/dsh-router backend', () => {
           id: 'evt-defer-248',
           threadKey: 'org/repo#248',
           type: 'github.pr_review_requested',
-          summary: 'Weekend PR #248',
+          summary: 'Quiet-hours PR #248',
         }),
       );
 
@@ -1441,13 +1453,13 @@ describe('@local/dsh-router backend', () => {
       const firstId = first241[0].id;
       const firstCreatedAt = first241[0].createdAt;
 
-      currentNow = new Date('2026-06-13T06:02:00.000Z');
+      currentNow = new Date('2026-06-13T15:12:00.000Z');
       await router.submitWorkerReport({
         decisionId: dec248.id,
-        conclusion: '#248 周末汇报',
+        conclusion: '#248 夜间汇报',
       });
 
-      currentNow = new Date('2026-06-13T06:04:00.000Z');
+      currentNow = new Date('2026-06-13T15:14:00.000Z');
       await router.submitWorkerReport({
         decisionId: dec241.id,
         conclusion: '#241 最新覆写汇报',
@@ -1459,22 +1471,25 @@ describe('@local/dsh-router backend', () => {
       assert.equal(deduped241[0].createdAt, firstCreatedAt);
       assert.equal(deduped241[0].summary, '#241 最新覆写汇报');
 
-      currentNow = new Date('2026-06-15T02:00:00.000Z');
+      currentNow = new Date('2026-06-13T22:30:00.000Z');
       failWechat = true;
       const failedTick = await router.tickDeferred();
       assert.equal(failedTick.delivered, 0);
-      assert.match(
-        router.listNotifications({ decisionId: dec241.id, status: 'deferred' })[0].reason,
-        /wechat_delivery_failed/,
-      );
+      const failed241 = router.listNotifications({ decisionId: dec241.id, status: 'deferred' })[0];
+      assert.match(failed241.reason, /wechat_delivery_failed/);
+      assert.equal(failed241.dueAt, '2026-06-13T22:35:00.000Z');
 
       failWechat = false;
-      currentNow = new Date('2026-06-15T02:01:00.000Z');
+      currentNow = new Date('2026-06-13T22:31:00.000Z');
+      const backoffTick = await router.tickDeferred();
+      assert.equal(backoffTick.delivered, 0);
+
+      currentNow = new Date('2026-06-13T22:35:00.000Z');
       const recoveredTick = await router.tickDeferred();
       assert.equal(recoveredTick.delivered, 2);
       assert.equal(sentWechat.length, 2);
       assert.match(String(sentWechat[0].text), /^\[#241\] #241 最新覆写汇报/);
-      assert.match(String(sentWechat[1].text), /^\[#248\] #248 周末汇报/);
+      assert.match(String(sentWechat[1].text), /^\[#248\] #248 夜间汇报/);
       assert.equal(router.listNotifications({ status: 'deferred' }).length, 0);
     } finally {
       cleanup();
@@ -1533,7 +1548,7 @@ describe('@local/dsh-router backend', () => {
   });
 
   it('merges >=3 due deferred notifications into 1 lockless summary card and auto-resolves on hub.onThreadLifecycle', async () => {
-    let currentNow = new Date('2026-06-13T06:00:00.000Z');
+    let currentNow = new Date('2026-06-13T15:10:00.000Z');
     const sentWechat: WechatSendInput[] = [];
     const { hub, router, env, cleanup } = createHarness({
       now: () => currentNow,
@@ -1551,7 +1566,7 @@ describe('@local/dsh-router backend', () => {
             id: `evt-batch-${num}`,
             threadKey: `github:org/repo#${num}`,
             type: 'github.pr_review_requested',
-            summary: `Weekend PR #${num}`,
+            summary: `Quiet PR #${num}`,
           }),
         );
       }
@@ -1585,7 +1600,7 @@ describe('@local/dsh-router backend', () => {
       assert.equal(router.listNotifications({ decisionId: dec304.id, status: 'deferred' }).length, 0);
       assert.equal(hub.resolveSessionPrincipal({ agent: { id: dec304.workerSessionId! } }).tier, 1);
 
-      currentNow = new Date('2026-06-15T02:00:00.000Z');
+      currentNow = new Date('2026-06-13T22:30:00.000Z');
       const tickRes = await router.tickDeferred();
       assert.equal(tickRes.delivered, 3);
       assert.equal(sentWechat.length, 1);
@@ -2812,6 +2827,320 @@ describe('@local/dsh-router backend', () => {
     } finally {
       db.close();
       fs.rmSync(tmpHome, { recursive: true, force: true });
+    }
+  });
+
+  it('supports night quiet hours (23:00-06:30), same-day quiet windows, DST-safe quiet end, and policy migration without weekend restriction', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-migrate-'));
+    try {
+      const legacyDb = openRouterDb({ stateDir: tmpDir });
+      legacyDb.setMeta(
+        'attention_policy',
+        JSON.stringify({
+          enabled: true,
+          timezone: 'Asia/Shanghai',
+          workdays: [1, 2, 3, 4, 5],
+          workStartHour: 9,
+          workEndHour: 19,
+          presenceMode: 'away',
+          workHoursDest: 'web',
+          offHoursDest: 'wechat',
+          weekendDest: 'defer',
+          awayFallbackDest: 'wechat',
+          wechatTarget: 'wxid_owner_migrated',
+        }),
+      );
+      legacyDb.setMeta('focused_decision_id', 'legacy-dec-1');
+      legacyDb.setMeta('focused_decision_at', '2026-11-27T00:00:00.000Z');
+      legacyDb.close();
+
+      const reopenedDb = openRouterDb({ stateDir: tmpDir });
+      assert.equal(reopenedDb.getMeta('focused_decision_id'), undefined);
+      assert.equal(reopenedDb.getMeta('focused_decision_at'), undefined);
+
+      const hub = applyHub({}, { inMemory: true });
+      let currentNow = new Date('2026-11-29T06:00:00.000Z');
+      const sentWechat: WechatSendInput[] = [];
+      hub.registerWechatTransport({
+        send: async (input) => {
+          sentWechat.push(input);
+          return { status: 'sent' };
+        },
+        recentMessages: async () => [],
+        getAtmosphere: async (params) => ({
+          chatId: params.chatId,
+          healthy: true,
+          paused: false,
+          messageCount: 0,
+          lastMessageAt: null,
+          secondsSinceLastMessage: 3600,
+          ownSpokeSince: false,
+          quiet: true,
+          recentMessages: [],
+        }),
+        status: async () => ({ ok: true, mode: 'cordis', healthy: true }),
+      });
+
+      const router = createRouterRuntime({
+        hub,
+        db: reopenedDb,
+        now: () => currentNow,
+        llm: null,
+      });
+      try {
+        const persistedRaw = reopenedDb.getMeta('attention_policy');
+        assert.ok(persistedRaw);
+        const persisted = JSON.parse(persistedRaw) as Record<string, unknown>;
+        assert.equal('workdays' in persisted, false);
+        assert.equal('weekendDest' in persisted, false);
+        assert.equal(persisted.quietHoursEnabled, true);
+        assert.equal(persisted.quietStart, '23:00');
+        assert.equal(persisted.quietEnd, '06:30');
+        assert.equal(persisted.quietDest, 'defer');
+        assert.equal(persisted.wechatTarget, 'wxid_owner_migrated');
+
+        const sundayAfternoon = router.previewRoute({
+          isoTime: '2026-11-29T06:00:00.000Z',
+          presenceMode: 'away',
+        });
+        assert.equal(sundayAfternoon.slot, 'work');
+        assert.equal(sundayAfternoon.destination, 'wechat');
+
+        const sundayEvening = router.previewRoute({
+          isoTime: '2026-11-29T12:00:00.000Z',
+          presenceMode: 'away',
+        });
+        assert.equal(sundayEvening.slot, 'off_hours');
+        assert.equal(sundayEvening.destination, 'wechat');
+
+        const quietStart = router.previewRoute({
+          isoTime: '2026-11-29T15:00:00.000Z',
+          presenceMode: 'away',
+        });
+        assert.equal(quietStart.slot, 'quiet');
+        assert.equal(quietStart.destination, 'defer');
+        assert.equal(quietStart.dueAt, '2026-11-29T22:30:00.000Z');
+
+        const quietLastMinute = router.previewRoute({
+          isoTime: '2026-11-29T22:29:00.000Z',
+          presenceMode: 'away',
+        });
+        assert.equal(quietLastMinute.slot, 'quiet');
+        assert.equal(quietLastMinute.dueAt, '2026-11-29T22:30:00.000Z');
+
+        const quietEnded = router.previewRoute({
+          isoTime: '2026-11-29T22:30:00.000Z',
+          presenceMode: 'away',
+        });
+        assert.equal(quietEnded.slot, 'off_hours');
+        assert.equal(quietEnded.destination, 'wechat');
+
+        const sameDayQuiet = router.previewRoute({
+          isoTime: '2026-11-29T05:00:00.000Z',
+          presenceMode: 'away',
+          policyOverride: { quietStart: '12:30', quietEnd: '14:00', quietDest: 'defer' },
+        });
+        assert.equal(sameDayQuiet.slot, 'quiet');
+        assert.equal(sameDayQuiet.dueAt, '2026-11-29T06:00:00.000Z');
+
+        const invalidNormalized = normalizeAttentionPolicy({
+          quietStart: '99:99',
+          quietEnd: 'invalid',
+        });
+        assert.equal(invalidNormalized.quietStart, '23:00');
+        assert.equal(invalidNormalized.quietEnd, '06:30');
+
+        const dstPolicy = normalizeAttentionPolicy({
+          timezone: 'America/New_York',
+          quietStart: '23:00',
+          quietEnd: '06:30',
+        });
+        assert.equal(
+          computeNextQuietEndIso(new Date('2026-11-01T03:30:00.000Z'), dstPolicy),
+          '2026-11-01T11:30:00.000Z',
+        );
+        assert.equal(
+          computeNextQuietEndIso(new Date('2026-03-08T04:30:00.000Z'), dstPolicy),
+          '2026-03-08T10:30:00.000Z',
+        );
+
+        currentNow = new Date('2026-11-29T15:10:00.000Z');
+        await hub.ingest(
+          makeEvent({
+            id: 'evt-quiet-flush',
+            threadKey: 'github:org/repo#510',
+            type: 'github.pr_review_requested',
+            summary: 'Night PR #510',
+          }),
+        );
+        const dec510 = router.listDecisions().find((d) => d.threadKey === 'github:org/repo#510')!;
+        await router.submitWorkerReport({
+          decisionId: dec510.id,
+          conclusion: 'PR #510 夜间排查完成',
+        });
+        const deferred510 = router.listNotifications({ decisionId: dec510.id, status: 'deferred' })[0];
+        assert.equal(deferred510.dueAt, '2026-11-29T22:30:00.000Z');
+
+        currentNow = new Date('2026-11-29T16:00:00.000Z');
+        assert.equal((await router.tickDeferred()).delivered, 0);
+
+        router.updatePolicy({ quietHoursEnabled: false });
+        const flushedEarly = await router.tickDeferred();
+        assert.equal(flushedEarly.delivered, 1);
+        assert.equal(sentWechat.length, 1);
+      } finally {
+        router.dispose();
+        reopenedDb.close();
+        hub.db.close();
+      }
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('guards tickDeferred against closed threads and expired time_nudges, clears superseded deferred rows, applies 2m/5m WeChat backoff, and protects resolved status on #id lookup', async () => {
+    let currentNow = new Date('2026-11-29T15:10:00.000Z');
+    let failWechat = false;
+    const sentWechat: WechatSendInput[] = [];
+    const { hub, router, cleanup } = createHarness({
+      now: () => currentNow,
+      initialPolicy: { presenceMode: 'away' },
+      controllerId: 'wxid_admin_demo',
+      wechatSend: async (input) => {
+        if (failWechat) {
+          return { status: 'failed', detail: 'transient_error' };
+        }
+        sentWechat.push(input);
+        return { status: 'sent' };
+      },
+    });
+    try {
+      const terminalThreads = new Set<string>(['github:org/repo#245']);
+      (
+        hub as HubService & {
+          getThreadTerminalState?: (source: string, threadKey: string) => 'closed' | 'merged' | 'ended' | null;
+        }
+      ).getThreadTerminalState = (source, threadKey) =>
+        source === 'github' && terminalThreads.has(threadKey) ? 'merged' : null;
+
+      await hub.ingest(
+        makeEvent({
+          id: 'evt-closed-245',
+          threadKey: 'github:org/repo#245',
+          type: 'github.pr_review_requested',
+          summary: 'PR #245 already merged offline',
+        }),
+      );
+      const dec245 = router.listDecisions().find((d) => d.threadKey === 'github:org/repo#245')!;
+      await router.submitWorkerReport({
+        decisionId: dec245.id,
+        conclusion: 'PR #245 历史汇报',
+      });
+      assert.ok(hub.resolveSubscription('github', 'github:org/repo#245'));
+
+      await hub.ingest(
+        makeEvent({
+          id: 'evt-stale-memo',
+          source: 'memo',
+          type: 'memo.time_nudge.due',
+          threadKey: 'wechat:2585512030@chatroom',
+          occurredAt: '2026-11-29T09:21:00.000Z',
+          summary: '[待惦记] 周日傍晚提醒',
+        }),
+      );
+      const decMemo = router.listDecisions().find((d) => d.eventId === 'evt-stale-memo')!;
+
+      currentNow = new Date('2026-11-29T22:30:00.000Z');
+      const tickRes = await router.tickDeferred();
+      assert.equal(tickRes.delivered, 0);
+      assert.equal(sentWechat.length, 0);
+      assert.equal(router.db.getDecision(dec245.id)?.status, 'resolved');
+      assert.equal(hub.resolveSubscription('github', 'github:org/repo#245'), null);
+      assert.equal(router.db.getDecision(decMemo.id)?.status, 'resolved');
+      assert.equal(router.listNotifications({ status: 'deferred' }).length, 0);
+
+      currentNow = new Date('2026-11-30T02:00:00.000Z');
+      await hub.ingest(
+        makeEvent({
+          id: 'evt-web-clear-601',
+          threadKey: 'github:org/repo#601',
+          type: 'github.pr_review_requested',
+          summary: 'PR #601 web supersede',
+        }),
+      );
+      const dec601 = router.listDecisions().find((d) => d.threadKey === 'github:org/repo#601')!;
+      failWechat = true;
+      await router.submitWorkerReport({
+        decisionId: dec601.id,
+        conclusion: 'PR #601 首次推送失败',
+        options: ['合并', '暂缓'],
+      });
+      const failedInitial = router.listNotifications({ decisionId: dec601.id, status: 'deferred' })[0];
+      assert.ok(failedInitial);
+      assert.equal(failedInitial.dueAt, '2026-11-30T02:02:00.000Z');
+
+      failWechat = false;
+      router.updatePolicy({ presenceMode: 'present' });
+      await router.submitWorkerReport({
+        decisionId: dec601.id,
+        conclusion: 'PR #601 网页端送达覆盖旧延后',
+        options: ['合并', '暂缓'],
+      });
+      assert.equal(router.listNotifications({ decisionId: dec601.id, status: 'deferred' }).length, 0);
+
+      router.db.upsertNotification({
+        id: 'notif-extra-deferred-601',
+        decisionId: dec601.id,
+        channel: 'defer',
+        target: 'web',
+        title: 'Extra deferred',
+        summary: 'Extra deferred',
+        reason: 'test',
+        rawUrl: null,
+        status: 'deferred',
+        dueAt: '2026-11-30T03:00:00.000Z',
+        createdAt: currentNow.toISOString(),
+        updatedAt: currentNow.toISOString(),
+      });
+      await router.answerDecision(dec601.id, 0);
+      assert.equal(router.listNotifications({ decisionId: dec601.id, status: 'deferred' }).length, 0);
+
+      const viewResolved = await hub.dispatchAdminWechatMessage!({
+        senderId: 'wxid_admin_demo',
+        session: 'wxid_admin_demo',
+        text: '#245',
+      });
+      assert.equal(viewResolved.handled, true);
+      assert.equal(router.db.getDecision(dec245.id)?.status, 'resolved');
+
+      router.db.upsertDecision({
+        ...decMemo,
+        id: 'dec-resolved-no-worker',
+        threadKey: 'github:org/repo#777',
+        status: 'resolved',
+        workerSessionId: null,
+      });
+      const replyNoWorker = await hub.dispatchAdminWechatMessage!({
+        senderId: 'wxid_admin_demo',
+        session: 'wxid_admin_demo',
+        text: '#777 再看看',
+      });
+      assert.equal(replyNoWorker.handled, true);
+      assert.equal(router.db.getDecision('dec-resolved-no-worker')?.status, 'resolved');
+
+      terminalThreads.add('github:org/repo#800');
+      router.db.upsertDecision({
+        ...dec601,
+        id: 'dec-reconcile-800',
+        threadKey: 'github:org/repo#800',
+        status: 'notified',
+      });
+      assert.equal(router.listNotifications({ status: 'deferred' }).length, 0);
+      const reconcileTick = await router.tickDeferred();
+      assert.equal(reconcileTick.delivered, 0);
+      assert.equal(router.db.getDecision('dec-reconcile-800')?.status, 'resolved');
+    } finally {
+      cleanup();
     }
   });
 });

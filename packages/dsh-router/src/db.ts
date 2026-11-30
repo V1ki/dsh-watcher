@@ -241,6 +241,7 @@ export class RouterDb {
       this.db.exec('PRAGMA foreign_keys = ON;');
       this.db.exec(SCHEMA_SQL);
       this.ensureDecisionColumns();
+      this.cleanupLegacyMeta();
       this.cancelStalePendingApprovals();
       if (options.legacyWxarcDbPath) {
         this.migrateLegacyApprovals(options.legacyWxarcDbPath);
@@ -258,6 +259,7 @@ export class RouterDb {
     this.db.exec('PRAGMA foreign_keys = ON;');
     this.db.exec(SCHEMA_SQL);
     this.ensureDecisionColumns();
+    this.cleanupLegacyMeta();
     this.cancelStalePendingApprovals();
     const legacyPath =
       options.legacyWxarcDbPath ??
@@ -293,6 +295,12 @@ export class RouterDb {
     if (!existing.has('target_circle')) {
       this.db.exec('ALTER TABLE router_decisions ADD COLUMN target_circle TEXT');
     }
+  }
+
+  private cleanupLegacyMeta(): void {
+    this.db
+      .prepare("DELETE FROM router_meta WHERE key IN ('focused_decision_id', 'focused_decision_at')")
+      .run();
   }
 
   private cancelStalePendingApprovals(): void {

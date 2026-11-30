@@ -178,7 +178,7 @@ function createVaultHarness() {
         presenceMode: 'away',
         workHoursDest: 'wechat',
         offHoursDest: 'wechat',
-        weekendDest: 'wechat',
+        quietHoursEnabled: false,
         awayFallbackDest: 'wechat',
         wechatTarget: 'wxid_owner_demo',
       },
@@ -493,6 +493,7 @@ describe('dsh-hub-bundle Vault, Taint, Lifecycle & Focus-Free E2E', () => {
     assert.equal(h.delivered.get(workerSid)?.length, 0);
     const updated = h.router.listDecisions({ limit: 10 }).find((d) => d.id === 'dec_pr_77');
     assert.equal(updated?.status, 'resolved');
+    assert.equal(h.hub.resolveSubscription('github', threadKey), null);
     assert.equal(h.router.listNotifications({ status: 'deferred', limit: 10 }).length, 0);
   });
 
@@ -542,8 +543,15 @@ describe('dsh-hub-bundle Vault, Taint, Lifecycle & Focus-Free E2E', () => {
     assert.equal(h.delivered.get(worker88)![1].includes('可以合并'), true);
     assert.equal(h.delivered.get(ownerSid)?.length, 1);
 
+    h.hub.registerSource({
+      id: 'github',
+      label: 'GitHub Test Source',
+      getThreadTerminalState: (key) =>
+        key === 'github:demo-org/demo-repo#104' ? 'merged' : null,
+    });
+
     const pastIso = new Date(Date.now() - 60_000).toISOString();
-    for (const num of [101, 102, 103]) {
+    for (const num of [101, 102, 103, 104]) {
       const id = `dec_batch_${num}`;
       h.router.db.upsertDecision(
         makeDecision({
@@ -577,6 +585,8 @@ describe('dsh-hub-bundle Vault, Taint, Lifecycle & Focus-Free E2E', () => {
     assert.ok(h.sentWechat[0].text.includes('Batch item #101'));
     assert.ok(h.sentWechat[0].text.includes('Batch item #102'));
     assert.ok(h.sentWechat[0].text.includes('Batch item #103'));
+    assert.equal(h.sentWechat[0].text.includes('Batch item #104'), false);
+    assert.equal(h.router.db.getDecision('dec_batch_104')?.status, 'resolved');
     assert.equal(h.router.listNotifications({ status: 'deferred', limit: 10 }).length, 0);
   });
 });
