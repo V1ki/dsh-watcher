@@ -2175,6 +2175,7 @@ describe('@local/dsh-router backend', () => {
         'wxarc_messages',
         'wxarc_targets',
         'wxarc_nas_search',
+        'wxarc_read_media',
         'vault_search',
         'watch_list',
       ]) {
@@ -2185,6 +2186,18 @@ describe('@local/dsh-router backend', () => {
         );
         assert.equal(res.kind, 'allow', `expected direct allow for ${safeTool}`);
       }
+
+      const ownerReadMediaDownload = await env.runMiddleware(
+        'tools/pre-execute',
+        {
+          agent: { id: ownerSid },
+          callId: 'o-safe-wxarc-read-media-hd',
+          name: 'wxarc_read_media',
+          arguments: { source: 'nas', nasMessageIds: [12345], downloadOriginal: true },
+        },
+        askNext,
+      );
+      assert.equal(ownerReadMediaDownload.kind, 'allow');
 
       for (const readCmd of [
         'ls -la && rg foo',
@@ -2535,6 +2548,13 @@ describe('@local/dsh-router backend', () => {
       const promptText = router.ownerSession.buildSystemPrompt(ownerSid);
       assert.match(promptText, /持久化个人会话/);
       assert.match(promptText, /vault_search/);
+      assert.match(promptText, /wxarc_read_media/);
+      assert.match(promptText, /nasMessageIds/);
+      assert.match(promptText, /downloadOriginal: false/);
+      assert.match(promptText, /downloadOriginal: true/);
+      assert.match(promptText, /originalAvailable/);
+      assert.match(promptText, /worker_offline/);
+      assert.match(promptText, /~\/\.dsh\/wxarc-listener\/images\//);
 
       await router.ownerSession.ensureSession();
       assert.equal(env.injected.length, 1);
