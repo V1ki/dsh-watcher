@@ -12,6 +12,8 @@ import {
   MAX_PROACTIVE_SEGMENT_CHARS,
   MAX_PROACTIVE_TOTAL_CHARS,
   PROACTIVE_AUTO_SPLIT_TARGET_CHARS,
+  PROACTIVE_OWNER_RECOVERY_COOLDOWN_MS,
+  PROACTIVE_OWNER_RECOVERY_MAX_AGE_MS,
   normalizeProactiveParts,
 } from '../src/automation.js';
 import { createWxarcBridge } from '../src/bridge.js';
@@ -1042,4 +1044,153 @@ test('sendProactive delivers 2000-3000 char auto-split strings, multi-segment ar
   assert.ok(
     f.warnLogs.some((line) => line.includes('管理员微信自动回复未送达') && line.includes('6000')),
   );
+});
+
+test('recoverOwnerProactiveDeliveries flushes recent pre-send failed owner replies in order with cooldown and safety bounds', async (t) => {
+  const f = createAutomationFixture(t);
+  const ownerId = 'wxid_owner_viki';
+  f.auto.save(
+    {
+      ...f.auto.settings().policy,
+      controllerId: ownerId,
+    },
+    f.auto.settings().revision,
+  );
+
+  const baseNow = 1_700_050_000_000;
+  f.setClock(baseNow);
+
+  const insertRow = (params: {
+    id: string;
+    key: string;
+    session: string;
+    parts: string[];
+    status: string;
+    detail: string;
+    reason: string;
+    clickedAt: number | null;
+    createdAt: number;
+    updatedAt: number;
+  }): void => {
+    f.store.db
+      .prepare(
+        `INSERT INTO proactive_deliveries (
+           id, idempotency_key, session, parts_json, mode, status, detail, reason,
+           clicked_at, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, 'send', ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        params.id,
+        params.key,
+        params.session,
+        JSON.stringify(params.parts),
+        params.status,
+        params.detail,
+        params.reason,
+        params.clickedAt,
+        params.createdAt,
+        params.updatedAt,
+      );
+  };
+
+  insertRow({
+    id: 'wxp_owner_1',
+    key: 'router-owner-reply:1',
+    session: ownerId,
+    parts: ['第一条午饭点评'],
+    status: 'failed',
+    detail: 'Pre-send prepare failed: 找不到微信聊天入口（当前活动窗口为「朴朴超市」，请切回微信主窗口）',
+    reason: 'owner_session_reply',
+    clickedAt: null,
+    createdAt: baseNow - 5 * 60 * 60_000,
+    updatedAt: baseNow - 5 * 60 * 60_000,
+  });
+  insertRow({
+    id: 'wxp_owner_2',
+    key: 'router-owner-reply:2',
+    session: ownerId,
+    parts: ['第二条晚饭追问'],
+    status: 'failed',
+    detail: 'Pre-send prepare failed: 找不到微信聊天入口（微信主窗口无障碍树为空 elements=0，请检查 SwiftCUA 无障碍唤醒或微信状态）',
+    reason: 'owner_session_reply',
+    clickedAt: null,
+    createdAt: baseNow - 60 * 60_000,
+    updatedAt: baseNow - 60 * 60_000,
+  });
+  insertRow({
+    id: 'wxp_stale',
+    key: 'router-owner-reply:stale',
+    session: ownerId,
+    parts: ['超过十二小时的历史消息'],
+    status: 'failed',
+    detail: 'Pre-send prepare failed: 微信会话列表被遮挡，没有可核对的点击位置；未点击或发送',
+    reason: 'owner_session_reply',
+    clickedAt: null,
+    createdAt: baseNow - PROACTIVE_OWNER_RECOVERY_MAX_AGE_MS - 1_000,
+    updatedAt: baseNow - PROACTIVE_OWNER_RECOVERY_MAX_AGE_MS - 1_000,
+  });
+  insertRow({
+    id: 'wxp_clicked',
+    key: 'router-owner-reply:clicked',
+    session: ownerId,
+    parts: ['点过发送绝不重放'],
+    status: 'failed',
+    detail: 'Pre-send prepare failed: 找不到微信聊天入口',
+    reason: 'owner_session_reply',
+    clickedAt: baseNow - 60_000,
+    createdAt: baseNow - 60_000,
+    updatedAt: baseNow - 60_000,
+  });
+  insertRow({
+    id: 'wxp_other_session',
+    key: 'proactive:group',
+    session: 'room1@chatroom',
+    parts: ['群消息不自动补发'],
+    status: 'failed',
+    detail: 'Pre-send prepare failed: 找不到微信聊天入口',
+    reason: 'owner_session_reply',
+    clickedAt: null,
+    createdAt: baseNow - 60_000,
+    updatedAt: baseNow - 60_000,
+  });
+
+  let axBroken = true;
+  let prepareAttempts = 0;
+  f.cua.prepare = async (job: Record<string, any>) => {
+    prepareAttempts += 1;
+    if (axBroken) {
+      throw new Error('找不到微信聊天入口（微信主窗口无障碍树为空 elements=0，请检查 SwiftCUA 无障碍唤醒或微信状态）');
+    }
+    return async () => {
+      f.committed.push(job.decision.text);
+      return { confirmed: true };
+    };
+  };
+
+  const whileBroken = await f.auto.recoverOwnerProactiveDeliveries();
+  assert.equal(whileBroken, 0);
+  assert.equal(prepareAttempts, 1);
+
+  f.setClock(baseNow + 5_000);
+  const duringCooldown = await f.auto.recoverOwnerProactiveDeliveries();
+  assert.equal(duringCooldown, 0);
+  assert.equal(prepareAttempts, 1);
+
+  axBroken = false;
+  f.setClock(baseNow + PROACTIVE_OWNER_RECOVERY_COOLDOWN_MS + 1_000);
+  const recovered = await f.auto.recoverOwnerProactiveDeliveries();
+  assert.equal(recovered, 2);
+  assert.deepEqual(f.committed, ['第一条午饭点评', '第二条晚饭追问']);
+
+  const statusById = (id: string): string =>
+    (
+      f.store.db
+        .prepare('SELECT status FROM proactive_deliveries WHERE id = ?')
+        .get(id) as { status: string }
+    ).status;
+  assert.equal(statusById('wxp_owner_1'), 'sent');
+  assert.equal(statusById('wxp_owner_2'), 'sent');
+  assert.equal(statusById('wxp_stale'), 'failed');
+  assert.equal(statusById('wxp_clicked'), 'failed');
+  assert.equal(statusById('wxp_other_session'), 'failed');
 });

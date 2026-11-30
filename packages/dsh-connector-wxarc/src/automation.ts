@@ -104,6 +104,7 @@ export interface ProactiveSendInput {
   mode?: 'send' | 'draft';
   reason?: string;
   expectedOwnId?: string;
+  skipPrepareRetry?: boolean;
 }
 
 export interface ProactiveSendResult {
@@ -220,6 +221,14 @@ export const MAX_PROACTIVE_TOTAL_CHARS = 6000;
 const DEFAULT_RECENT_LIMIT = 20;
 const MAX_RECENT_LIMIT = 200;
 const DEFAULT_PROACTIVE_RETRY_DELAYS_MS: readonly number[] = [2000, 5000];
+export const PROACTIVE_OWNER_RECOVERY_MAX_AGE_MS = 12 * 60 * 60_000;
+export const PROACTIVE_OWNER_RECOVERY_COOLDOWN_MS = 30_000;
+const PRE_SEND_PREPARE_FAILED_PREFIX = 'Pre-send prepare failed: ';
+const OWNER_RECOVERY_REASONS = new Set([
+  'owner_session_reply',
+  'admin_wechat_handler',
+  'admin_wechat_handler_text_fallback',
+]);
 const BLANK_LINE_RE = /\r?\n[ \t]*\r?\n/g;
 const SENTENCE_END_RE = /[。！？.!?;；]/;
 
@@ -229,6 +238,30 @@ function isRetryableProactivePrepareError(msg: string): boolean {
     /OBSTRUCTED|微信会话列表被遮挡/.test(msg) ||
     retryableDetail(msg)
   );
+}
+
+function parseStoredProactivePayload(
+  partsJson: string,
+): { text: string[]; imagePath?: string } | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(partsJson);
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(parsed) || parsed.some((item) => typeof item !== 'string')) {
+    return null;
+  }
+  const parts = parsed as string[];
+  if (parts.length === 0) {
+    return null;
+  }
+  const last = parts[parts.length - 1];
+  const imageMatch = last.match(/^\[image:(\/.+)\]$/);
+  if (imageMatch) {
+    return { text: parts.slice(0, -1), imagePath: imageMatch[1] };
+  }
+  return { text: parts };
 }
 
 function policyDefaults(input: Record<string, any>): AutomationPolicy {
@@ -691,6 +724,7 @@ export class Automation {
   private activeProactiveId: string | null;
   private readonly inFlightProactive: Map<string, Promise<ProactiveSendResult>>;
   private readonly pendingAdminTasks: Set<Promise<void>>;
+  private nextOwnerRecoveryAt = 0;
 
   constructor({
     store,
@@ -3134,6 +3168,7 @@ export class Automation {
     const idempotencyKey = String(input?.idempotencyKey || '').trim();
     const mode: 'send' | 'draft' = input?.mode === 'draft' ? 'draft' : 'send';
     const reason = typeof input?.reason === 'string' ? input.reason.slice(0, 300) : '';
+    const skipPrepareRetry = input?.skipPrepareRetry === true;
     const warnOutcome = (
       status: 'failed' | 'uncertain' | 'skipped',
       detail: string,
@@ -3336,7 +3371,7 @@ export class Automation {
         const totalSteps = normalized.parts.length + (imageData ? 1 : 0);
         let sentSteps = 0;
         const prepareWithRetry = async <T>(prepareFn: () => Promise<T>): Promise<T> => {
-          const delays = this.proactiveRetryDelaysMs.slice(0, 2);
+          const delays = skipPrepareRetry ? [] : this.proactiveRetryDelaysMs.slice(0, 2);
           for (let attempt = 0; ; attempt++) {
             try {
               if (this.stickers?.lease) {
@@ -3505,11 +3540,91 @@ export class Automation {
     return taskPromise;
   }
 
+  async recoverOwnerProactiveDeliveries(): Promise<number> {
+    if (
+      this.stopped ||
+      this.active ||
+      this.activeProactiveId ||
+      this.proactiveQueueDepth > 0 ||
+      this.stickers?.lease
+    ) {
+      return 0;
+    }
+    const { policy } = this.settings();
+    if (!policy.enabled || policy.mode !== 'send' || !this.listener.status().healthy) {
+      return 0;
+    }
+    const ownerId = resolveOwnerId(policy);
+    if (!ownerId) {
+      return 0;
+    }
+    const nowMs = this.now();
+    if (this.nextOwnerRecoveryAt > nowMs) {
+      return 0;
+    }
+    const rows = this.store.db
+      .prepare(
+        `SELECT id, idempotency_key, session, parts_json, mode, status, detail, reason, clicked_at, created_at, updated_at
+         FROM proactive_deliveries
+         WHERE session = ?
+           AND mode = 'send'
+           AND status = 'failed'
+           AND clicked_at IS NULL
+           AND created_at >= ?
+           AND updated_at <= ?
+         ORDER BY created_at ASC
+         LIMIT 10`,
+      )
+      .all(
+        ownerId,
+        nowMs - PROACTIVE_OWNER_RECOVERY_MAX_AGE_MS,
+        nowMs - PROACTIVE_OWNER_RECOVERY_COOLDOWN_MS,
+      ) as unknown as ProactiveDeliveryRow[];
+    let recovered = 0;
+    for (const row of rows) {
+      if (this.stopped || this.controller.signal.aborted) {
+        break;
+      }
+      if (!OWNER_RECOVERY_REASONS.has(row.reason)) {
+        continue;
+      }
+      if (!row.detail.startsWith(PRE_SEND_PREPARE_FAILED_PREFIX)) {
+        continue;
+      }
+      const cause = row.detail.slice(PRE_SEND_PREPARE_FAILED_PREFIX.length).trim();
+      if (!isRetryableProactivePrepareError(cause)) {
+        continue;
+      }
+      const payload = parseStoredProactivePayload(row.parts_json);
+      if (!payload) {
+        continue;
+      }
+      const result = await this.sendProactive({
+        session: row.session,
+        text: payload.text,
+        imagePath: payload.imagePath,
+        idempotencyKey: row.idempotency_key,
+        mode: 'send',
+        reason: row.reason,
+        skipPrepareRetry: true,
+      });
+      if (result.status === 'sent') {
+        recovered += 1;
+        this.nextOwnerRecoveryAt = 0;
+        continue;
+      }
+      this.nextOwnerRecoveryAt = this.now() + PROACTIVE_OWNER_RECOVERY_COOLDOWN_MS;
+      break;
+    }
+    return recovered;
+  }
+
   async run(): Promise<void> {
     while (!this.stopped) {
       try {
         await this.collect();
         await this.process();
+        await this.recoverOwnerProactiveDeliveries();
       } catch {
         this.lastError = '自动处理暂不可用，请检查配置和 wxarc 数据来源';
       }

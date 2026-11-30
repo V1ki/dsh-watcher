@@ -183,7 +183,12 @@ describe('dsh-watcher-bundle cross-package E2E flows', () => {
     let searchResults: WebSearchResultItem[] = [];
     const { engine } = applyMemo(
       { watcher, tools: ctx.tools, web: { search: async () => ({ results: searchResults }) }, on: ctx.on },
-      { tickIntervalMs: 60_000, defaultNotifyWechatChatId: 'filehelper', activeChatQuietSeconds: 300 },
+      {
+        tickIntervalMs: 60_000,
+        proactiveBudgetMode: 'rolling',
+        defaultNotifyWechatChatId: 'filehelper',
+        activeChatQuietSeconds: 300,
+      },
     );
     applyWxarc(
       { watcher, tools: ctx.tools, on: ctx.on },
