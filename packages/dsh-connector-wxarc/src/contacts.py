@@ -94,7 +94,13 @@ def main():
                 group_name = room_names.get(uid, '') if source.endswith('@chatroom') else ''
                 nickname = (row.get('nick_name') or '').strip()
                 return (row.get('remark') or group_name or nickname or uid).strip()
+            def public_mention_name(uid):
+                row = lookup.get(uid, {})
+                group_name = room_names.get(uid, '') if source.endswith('@chatroom') else ''
+                nickname = (row.get('nick_name') or '').strip()
+                return (group_name or nickname).strip()
             identity['uiName'] = ui_name(sender_id)
+            identity['publicMentionName'] = public_mention_name(sender_id)
             members = con.execute('SELECT n.username FROM chatroom_member m JOIN name2id n ON n.rowid=m.member_id JOIN chat_room c ON c.id=m.room_id WHERE c.username=? ORDER BY m.rowid', (source,)).fetchall()
             ui_counts = {}
             member_ids = []
@@ -120,11 +126,59 @@ def main():
                         nickname=(row.get('nick_name') or '').strip(),
                         groupNickname=room_names.get(uid, ''),
                         uiName=name,
+                        publicMentionName=public_mention_name(uid),
                         uniqueUiName=bool(name) and ui_counts.get(name, 0) == 1,
                     ))
                     if len(group_members) >= 200:
                         break
                 identity['groupMembers'] = group_members
+        elif request.get('mode') == 'members':
+            source = request.get('sourceId')
+            if not isinstance(source, str) or not source.endswith('@chatroom') or len(source) > 200:
+                raise ValueError('invalid chatroom')
+            room_names = {}
+            rooms = con.execute('SELECT ext_buffer FROM chat_room WHERE username=?', (source,)).fetchall()
+            if len(rooms) == 1:
+                room_names = room_nicknames(rooms[0]['ext_buffer'])
+            def ui_name(uid):
+                row = lookup.get(uid, {})
+                group_name = room_names.get(uid, '')
+                nickname = (row.get('nick_name') or '').strip()
+                return (row.get('remark') or group_name or nickname or uid).strip()
+            def public_mention_name(uid):
+                row = lookup.get(uid, {})
+                group_name = room_names.get(uid, '')
+                nickname = (row.get('nick_name') or '').strip()
+                return (group_name or nickname).strip()
+            members = con.execute('SELECT n.username FROM chatroom_member m JOIN name2id n ON n.rowid=m.member_id JOIN chat_room c ON c.id=m.room_id WHERE c.username=? ORDER BY m.rowid', (source,)).fetchall()
+            ui_counts = {}
+            member_ids = []
+            seen_members = set()
+            for m in members:
+                uid = m['username']
+                if uid in seen_members:
+                    continue
+                seen_members.add(uid)
+                member_ids.append(uid)
+                name = ui_name(uid)
+                ui_counts[name] = ui_counts.get(name, 0) + 1
+            group_members = []
+            for uid in member_ids:
+                if uid == own:
+                    continue
+                row = lookup.get(uid, {})
+                name = ui_name(uid)
+                group_members.append(dict(
+                    id=uid,
+                    nickname=(row.get('nick_name') or '').strip(),
+                    groupNickname=room_names.get(uid, ''),
+                    uiName=name,
+                    publicMentionName=public_mention_name(uid),
+                    uniqueUiName=bool(name) and ui_counts.get(name, 0) == 1,
+                ))
+                if len(group_members) >= 500:
+                    break
+            members_payload = dict(sourceId=source, groupMembers=group_members)
         else:
             source = request['sourceId']
             rows = [r for r in contacts if r['username'] == source]
@@ -173,6 +227,10 @@ def main():
                 raise ValueError('会话重名且没有可核对的微信号')
     finally:
         con.close()
+
+    if request.get('mode') == 'members':
+        print(json.dumps(members_payload, ensure_ascii=False))
+        return
 
     if request.get('mode') == 'sender':
         if request.get('event'):

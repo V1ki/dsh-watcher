@@ -1,6 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
+import { existsSync, readFileSync } from 'node:fs';
 import { join, resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { WxarcEvent } from './core.js';
@@ -11,6 +12,8 @@ export interface SourceMessage extends WxarcEvent {
   sourceKey: string;
   generation?: string;
   account?: string;
+  serverId?: string;
+  recalled?: boolean;
 }
 
 export interface ContactOptions {
@@ -58,6 +61,134 @@ interface SearchMsgRow {
 
 interface MetaRow {
   value: string;
+}
+
+interface QuoteNodeRow {
+  server_id?: string | null;
+}
+
+interface LiveShardRow {
+  local_type?: number;
+  server_id?: string | null;
+}
+
+const UINT64_MAX = 18446744073709551615n;
+const POSITIVE_UINT64_RE = /^[1-9]\d{0,19}$/;
+const SIGNED_INT64_RE = /^-?\d{1,20}$/;
+const SHARD_REL_RE = /^message\/message_\d+\.db$/;
+const MSG_TABLE_RE = /^Msg_[a-f0-9]{32}$/;
+const HEX_KEY_RE = /^(?:[0-9a-fA-F]{2})+$/;
+
+export function normalizeServerId(value: unknown): string | undefined {
+  if (typeof value === 'bigint') {
+    if (value === 0n) return undefined;
+    const normalized = BigInt.asUintN(64, value);
+    return normalized > 0n ? normalized.toString() : undefined;
+  }
+  if (typeof value === 'number') {
+    if (!Number.isSafeInteger(value) || value === 0) return undefined;
+    const normalized = BigInt.asUintN(64, BigInt(value));
+    return normalized > 0n ? normalized.toString() : undefined;
+  }
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  if (!trimmed) return undefined;
+  if (POSITIVE_UINT64_RE.test(trimmed)) {
+    const parsed = BigInt(trimmed);
+    return parsed > 0n && parsed <= UINT64_MAX ? trimmed : undefined;
+  }
+  if (SIGNED_INT64_RE.test(trimmed)) {
+    const parsed = BigInt(trimmed);
+    if (parsed === 0n) return undefined;
+    const normalized = BigInt.asUintN(64, parsed);
+    return normalized > 0n && normalized <= UINT64_MAX ? normalized.toString() : undefined;
+  }
+  return undefined;
+}
+
+function readQuoteNodeServerId(home: string, msgId: number, session: string): string | undefined {
+  const quoteDbPath = join(home, 'quotes.db');
+  if (!existsSync(quoteDbPath)) return undefined;
+  let quotes: DatabaseSync | undefined;
+  try {
+    quotes = openReadOnly(quoteDbPath);
+    const row = quotes
+      .prepare('SELECT CAST(server_id AS TEXT) AS server_id FROM nodes WHERE msg_id=? AND session=?')
+      .get(msgId, session) as unknown as QuoteNodeRow | undefined;
+    return normalizeServerId(row?.server_id);
+  } catch {
+    return undefined;
+  } finally {
+    quotes?.close();
+  }
+}
+
+function resolveLiveShardPath(
+  home: string,
+  account: string | undefined,
+  shard: string,
+): string | undefined {
+  if (!SHARD_REL_RE.test(shard) || !account) return undefined;
+  const keysPath = join(home, 'keys.json');
+  if (existsSync(keysPath)) {
+    try {
+      const keys = JSON.parse(readFileSync(keysPath, 'utf8')) as Record<
+        string,
+        { enc_key?: unknown }
+      >;
+      const encKey = keys?.[shard]?.enc_key;
+      if (typeof encKey === 'string' && HEX_KEY_RE.test(encKey)) {
+        const keyIdentity = createHash('sha256').update(Buffer.from(encKey, 'hex')).digest('hex');
+        const accountDir = dirname(resolve(account));
+        const payload = `[${JSON.stringify(accountDir)}, ${JSON.stringify(shard)}, ${JSON.stringify(keyIdentity)}]`;
+        const namespace = createHash('sha256').update(payload).digest('hex');
+        const plainPath = join(home, 'dbcache', `${namespace}.plain.db`);
+        if (existsSync(plainPath)) return plainPath;
+      }
+    } catch {
+      void 0;
+    }
+  }
+  const directPath = join(account, shard);
+  if (existsSync(directPath)) return directPath;
+  return undefined;
+}
+
+function readLiveShardMessage(
+  home: string,
+  account: string | undefined,
+  shard: string,
+  tableName: string,
+  localId: number,
+): { serverId?: string; recalled?: boolean } {
+  if (
+    !SHARD_REL_RE.test(shard) ||
+    !MSG_TABLE_RE.test(tableName) ||
+    !Number.isSafeInteger(localId) ||
+    localId <= 0
+  ) {
+    return {};
+  }
+  const shardPath = resolveLiveShardPath(home, account, shard);
+  if (!shardPath) return {};
+  let shardDb: DatabaseSync | undefined;
+  try {
+    shardDb = openReadOnly(shardPath);
+    const row = shardDb
+      .prepare(`SELECT local_type, CAST(server_id AS TEXT) AS server_id FROM "${tableName}" WHERE local_id=?`)
+      .get(localId) as unknown as LiveShardRow | undefined;
+    if (!row) return {};
+    const serverId = normalizeServerId(row.server_id);
+    const recalled = row.local_type === 10000;
+    return {
+      ...(serverId ? { serverId } : {}),
+      ...(recalled ? { recalled: true } : {}),
+    };
+  } catch {
+    return {};
+  } finally {
+    shardDb?.close();
+  }
 }
 
 export function openReadOnly(path: string): DatabaseSync {
@@ -139,6 +270,16 @@ export function sourceMessage(home: string, event: WxarcEvent): SourceMessage {
     ) {
       throw new Error('无法可靠识别消息发送者');
     }
+    const liveShard = readLiveShardMessage(
+      home,
+      identity.account,
+      origin.shard,
+      origin.table_name,
+      origin.local_id,
+    );
+    const serverId =
+      readQuoteNodeServerId(home, origin.search_msg_id, row.session) ?? liveShard.serverId;
+    const recalled = row.local_type === 10000 || liveShard.recalled === true;
     return {
       ...event,
       senderId: row.sender,
@@ -146,6 +287,8 @@ export function sourceMessage(home: string, event: WxarcEvent): SourceMessage {
       sourceKey: origin.source_key,
       generation,
       account: identity.account,
+      ...(serverId ? { serverId } : {}),
+      ...(recalled ? { recalled: true } : {}),
     };
   } finally {
     index.close();

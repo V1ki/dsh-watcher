@@ -13,7 +13,7 @@ import { decide } from './ai.js';
 import type { WechatApprovals } from './approvals.js';
 import type { AgentBridge } from './agent.js';
 import { ChatBatches, messagesOf } from './batch.js';
-import { isQuote, messageBody } from './core.js';
+import { isQuote, messageBody, type GroupMemberIdentity } from './core.js';
 import {
   loadLocalImage,
   outgoingImage,
@@ -23,6 +23,8 @@ import {
 } from './outgoing-image.js';
 import { replyTarget } from './reply-target.js';
 import { archiveHistory, matchHistory, OBSTRUCTED, retryableDetail } from './resend.js';
+import { isNotifyAllMention, isValidServerId } from './native-compose.js';
+import { resolvePublicMentionName } from './sender.js';
 import { sourceMessage, validateAccount } from './source.js';
 
 export interface PolicyRule {
@@ -101,6 +103,7 @@ export interface ProactiveSendInput {
   session: string;
   text: string | string[];
   imagePath?: string;
+  mentions?: string[];
   mode?: 'send' | 'draft';
   reason?: string;
   expectedOwnId?: string;
@@ -186,6 +189,11 @@ export interface AutomationOptions {
   wxarcHome: string;
   resolveSource?: (home: string, event: any) => any;
   resolveTarget?: (event: any, root: string | undefined, signal?: AbortSignal) => Promise<any>;
+  resolveGroupMembers?: (
+    session: string,
+    root: string | undefined,
+    signal?: AbortSignal,
+  ) => Promise<GroupMemberIdentity[]>;
   personas?: any;
   enrich?: (event: any, rule: any, signal?: AbortSignal) => Promise<any>;
   identify?: (event: any, signal?: AbortSignal) => Promise<any>;
@@ -218,6 +226,54 @@ export const MAX_PROACTIVE_SEGMENTS = 6;
 export const MAX_PROACTIVE_SEGMENT_CHARS = 1500;
 export const PROACTIVE_AUTO_SPLIT_TARGET_CHARS = 1200;
 export const MAX_PROACTIVE_TOTAL_CHARS = 6000;
+export const MAX_PROACTIVE_MENTIONS = 3;
+
+export function normalizeProactiveMentions(
+  raw: unknown,
+  chatId: string,
+): { ok: true; mentions: string[] } | { ok: false; error: string } {
+  if (raw === undefined || raw === null) {
+    return { ok: true, mentions: [] };
+  }
+  if (!Array.isArray(raw)) {
+    return { ok: false, error: 'mentions must be an array of strings' };
+  }
+  if (raw.length === 0) {
+    return { ok: true, mentions: [] };
+  }
+  if (!chatId.endsWith('@chatroom')) {
+    return {
+      ok: false,
+      error: 'mentions is only supported for WeChat group chats (@chatroom), not 1:1 DMs',
+    };
+  }
+  if (raw.length > MAX_PROACTIVE_MENTIONS) {
+    return {
+      ok: false,
+      error: `mentions cannot exceed ${MAX_PROACTIVE_MENTIONS} members`,
+    };
+  }
+  const seen = new Set<string>();
+  const normalized: string[] = [];
+  for (const entry of raw) {
+    if (typeof entry !== 'string') {
+      return { ok: false, error: 'Each mention must be a non-empty string' };
+    }
+    const trimmed = entry.trim();
+    const stripped = trimmed.replace(/^@+/, '').trim();
+    if (!trimmed || !stripped || trimmed.length > 200) {
+      return { ok: false, error: 'Mention target must be a non-empty string' };
+    }
+    if (isNotifyAllMention(trimmed)) {
+      return { ok: false, error: 'Mentioning notify@all (@everyone) is not allowed' };
+    }
+    if (!seen.has(trimmed)) {
+      seen.add(trimmed);
+      normalized.push(trimmed);
+    }
+  }
+  return { ok: true, mentions: normalized };
+}
 const DEFAULT_RECENT_LIMIT = 20;
 const MAX_RECENT_LIMIT = 200;
 const DEFAULT_PROACTIVE_RETRY_DELAYS_MS: readonly number[] = [2000, 5000];
@@ -698,6 +754,11 @@ export class Automation {
   wxarcHome: string;
   resolveSource: (home: string, event: any) => any;
   resolveTarget?: (event: any, root: string | undefined, signal?: AbortSignal) => Promise<any>;
+  resolveGroupMembers?: (
+    session: string,
+    root: string | undefined,
+    signal?: AbortSignal,
+  ) => Promise<GroupMemberIdentity[]>;
   personas: any;
   enrich: (event: any, rule: any, signal?: AbortSignal) => Promise<any>;
   identify: (event: any, signal?: AbortSignal) => Promise<any>;
@@ -734,6 +795,7 @@ export class Automation {
     wxarcHome,
     resolveSource = sourceMessage,
     resolveTarget,
+    resolveGroupMembers,
     personas,
     enrich = async (event: any) => event,
     identify = async (event: any) => event,
@@ -749,6 +811,7 @@ export class Automation {
     this.wxarcHome = wxarcHome;
     this.resolveSource = resolveSource;
     this.resolveTarget = resolveTarget;
+    this.resolveGroupMembers = resolveGroupMembers;
     this.personas = personas;
     this.enrich = enrich;
     this.identify = identify;
@@ -2356,9 +2419,11 @@ export class Automation {
       imageBytes?: any;
       retrying?: false | { part: number; rows: Array<Record<string, any>> };
       quoteEvent?: Record<string, any>;
+      quoteUnique?: boolean;
       mention?: {
         id: string;
         name: string;
+        publicMentionName?: string;
         nickname?: string;
         groupNickname?: string;
         uniqueUiName?: boolean;
@@ -2366,6 +2431,7 @@ export class Automation {
       mentions?: Array<{
         id: string;
         name: string;
+        publicMentionName?: string;
         nickname?: string;
         groupNickname?: string;
         uniqueUiName?: boolean;
@@ -2416,10 +2482,12 @@ export class Automation {
       type ResolvedMention = {
         id: string;
         name: string;
+        publicMentionName?: string;
         nickname?: string;
         groupNickname?: string;
         uniqueUiName: boolean;
       };
+      const nativeComposeActive = Boolean(this.cua?.hasNativeCompose?.());
       const resolvedMentions: ResolvedMention[] = [];
       const seenMentionIds = new Set<string>();
       const detailPartsInit: string[] = [];
@@ -2430,6 +2498,7 @@ export class Automation {
           nickname?: string;
           groupNickname?: string;
           uiName: string;
+          publicMentionName?: string;
           uniqueUiName: boolean;
         }>,
       ): void => {
@@ -2437,6 +2506,10 @@ export class Automation {
         for (const uid of requestedMentions) {
           if (resolvedMentions.length >= 3) break;
           if (!uid || seenMentionIds.has(uid) || uid === currentPolicy.ownId) continue;
+          if (isNotifyAllMention(uid)) {
+            detailPartsInit.push('未授权 @全体成员，已跳过原生 @');
+            continue;
+          }
           let member = byId.get(uid);
           if (!member) {
             const cleanToken = uid.replace(/^@+/, '').trim();
@@ -2445,6 +2518,7 @@ export class Automation {
                 (m) =>
                   m.id !== currentPolicy.ownId &&
                   (m.uiName === cleanToken ||
+                    m.publicMentionName === cleanToken ||
                     m.groupNickname === cleanToken ||
                     m.nickname === cleanToken),
               );
@@ -2461,7 +2535,28 @@ export class Automation {
             detailPartsInit.push(`群成员 ${uid} 不在当前群列表中，已跳过原生 @`);
             continue;
           }
+          if (isNotifyAllMention(member.id)) {
+            detailPartsInit.push('未授权 @全体成员，已跳过原生 @');
+            continue;
+          }
           if (seenMentionIds.has(member.id) || member.id === currentPolicy.ownId) {
+            continue;
+          }
+          const publicMentionName = resolvePublicMentionName(member);
+          if (nativeComposeActive) {
+            if (!publicMentionName) {
+              detailPartsInit.push(`群成员「${member.uiName || member.id}」缺少公开昵称，已跳过原生 @`);
+              continue;
+            }
+            seenMentionIds.add(member.id);
+            resolvedMentions.push({
+              id: member.id,
+              name: member.uiName || publicMentionName,
+              publicMentionName,
+              nickname: member.nickname,
+              groupNickname: member.groupNickname,
+              uniqueUiName: Boolean(member.uniqueUiName),
+            });
             continue;
           }
           if (!member.uiName || !member.uniqueUiName) {
@@ -2472,6 +2567,7 @@ export class Automation {
           resolvedMentions.push({
             id: member.id,
             name: member.uiName,
+            ...(publicMentionName ? { publicMentionName } : {}),
             nickname: member.nickname,
             groupNickname: member.groupNickname,
             uniqueUiName: true,
@@ -2490,25 +2586,60 @@ export class Automation {
         }
         const fresh = await this.identify(target.event, signal);
         freshEvent = fresh;
+        const rawServerId = verified.serverId ?? fresh.mentions?.serverId ?? target.event.serverId;
+        const serverId = isValidServerId(rawServerId) ? rawServerId.trim() : undefined;
+        const recalled = Boolean(
+          verified.recalled ||
+            fresh.mentions?.recalled ||
+            verified.local_type === 10000 ||
+            fresh.local_type === 10000,
+        );
+        const quoteEventWithMeta = {
+          ...fresh,
+          ...(serverId ? { serverId } : {}),
+          ...(recalled ? { recalled: true } : {}),
+        };
         let useQuote = target.quote;
-        if (useQuote && fresh.mentions?.quoteUnique === false) {
+        if (useQuote && recalled) {
+          useQuote = false;
+          detailPartsInit.unshift('原消息已撤回，已取消引用并直接回复');
+        }
+        const canNativeQuote = Boolean(nativeComposeActive && serverId);
+        if (useQuote && fresh.mentions?.quoteUnique === false && !canNativeQuote) {
           useQuote = false;
           detailPartsInit.unshift('原文在本会话重复，已取消引用并直接回复');
         }
-        const canMentionSender = Boolean(
-          target.mention && fresh.senderIdentity?.uiName && fresh.senderIdentity.uniqueUiName,
-        );
-        if (target.mention && canMentionSender) {
-          seenMentionIds.add(fresh.senderId);
-          resolvedMentions.push({
-            id: fresh.senderId,
-            name: fresh.senderIdentity.uiName,
-            nickname: fresh.senderIdentity.nickname,
-            groupNickname: fresh.senderIdentity.groupNickname,
-            uniqueUiName: true,
-          });
-        } else if (target.mention && !canMentionSender) {
-          detailPartsInit.push('群内存在重名显示名，已取消原生 @ 并改为引用/直接回复');
+        const senderPublicName = resolvePublicMentionName(fresh.senderIdentity);
+        if (target.mention) {
+          if (isNotifyAllMention(fresh.senderId)) {
+            detailPartsInit.push('未授权 @全体成员，已跳过原生 @');
+          } else if (nativeComposeActive) {
+            if (senderPublicName) {
+              seenMentionIds.add(fresh.senderId);
+              resolvedMentions.push({
+                id: fresh.senderId,
+                name: fresh.senderIdentity?.uiName || senderPublicName,
+                publicMentionName: senderPublicName,
+                nickname: fresh.senderIdentity?.nickname,
+                groupNickname: fresh.senderIdentity?.groupNickname,
+                uniqueUiName: Boolean(fresh.senderIdentity?.uniqueUiName),
+              });
+            } else {
+              detailPartsInit.push('群成员缺少公开昵称，已跳过原生 @');
+            }
+          } else if (fresh.senderIdentity?.uiName && fresh.senderIdentity.uniqueUiName) {
+            seenMentionIds.add(fresh.senderId);
+            resolvedMentions.push({
+              id: fresh.senderId,
+              name: fresh.senderIdentity.uiName,
+              ...(senderPublicName ? { publicMentionName: senderPublicName } : {}),
+              nickname: fresh.senderIdentity.nickname,
+              groupNickname: fresh.senderIdentity.groupNickname,
+              uniqueUiName: true,
+            });
+          } else {
+            detailPartsInit.push('群内存在重名显示名，已取消原生 @ 并改为引用/直接回复');
+          }
         }
         if (!target.quote) {
           detailPartsInit.unshift('本轮有多条原生 @ 消息，按规则不引用原消息');
@@ -2524,7 +2655,10 @@ export class Automation {
         const baseDetail = detailPartsInit.filter(Boolean).join('；');
         job = {
           ...job,
-          quoteEvent: fresh,
+          quoteEvent: quoteEventWithMeta,
+          ...(fresh.mentions?.quoteUnique !== undefined
+            ? { quoteUnique: fresh.mentions.quoteUnique }
+            : {}),
           mention: resolvedMentions[0] ?? null,
           mentions: resolvedMentions,
           decision: { ...decision, action: 'reply', ...(useQuote ? { replyTo: 'current' } : {}) },
@@ -3185,6 +3319,11 @@ export class Automation {
     if (!idempotencyKey) {
       return warnOutcome('failed', 'Missing idempotencyKey');
     }
+    const mentionsCheck = normalizeProactiveMentions(input.mentions, session);
+    if (!mentionsCheck.ok) {
+      return warnOutcome('failed', mentionsCheck.error);
+    }
+    const requestedMentions = mentionsCheck.mentions;
     if (input.imagePath !== undefined && typeof input.imagePath !== 'string') {
       return warnOutcome('failed', 'Invalid imagePath');
     }
@@ -3200,6 +3339,9 @@ export class Automation {
     const normalized = normalizeProactiveParts(input.text, Boolean(imageData));
     if (!normalized.ok) {
       return warnOutcome('failed', normalized.error);
+    }
+    if (requestedMentions.length > 0 && normalized.parts.length === 0) {
+      return warnOutcome('failed', 'mentions requires at least one text segment');
     }
     const currentOwnId = (this.settings().policy.ownId || '').trim();
     const expectedOwnId =
@@ -3368,6 +3510,97 @@ export class Automation {
           this.updateProactiveStatus(deliveryId, 'failed', detail);
           return warnOutcome('failed', detail, deliveryId);
         }
+        const resolvedProactiveMentions: Array<{
+          id: string;
+          name: string;
+          publicMentionName: string;
+          nickname?: string;
+          groupNickname?: string;
+          uniqueUiName: boolean;
+        }> = [];
+        if (requestedMentions.length > 0) {
+          if (!this.resolveGroupMembers) {
+            const detail = 'Group member lookup unavailable for proactive mentions';
+            this.updateProactiveStatus(deliveryId, 'failed', detail);
+            return warnOutcome('failed', detail, deliveryId);
+          }
+          let groupMembers: GroupMemberIdentity[];
+          try {
+            groupMembers = await this.resolveGroupMembers(
+              session,
+              this.listener.wechatRoot as string | undefined,
+              combinedSignal,
+            );
+          } catch (err) {
+            const detail = `Group member lookup failed: ${err instanceof Error ? err.message : String(err)}`;
+            this.updateProactiveStatus(deliveryId, 'failed', detail);
+            return warnOutcome('failed', detail, deliveryId);
+          }
+          const byId = new Map(groupMembers.map((m) => [m.id, m]));
+          const seenMemberIds = new Set<string>();
+          const nativeComposeActive = Boolean(this.cua?.hasNativeCompose?.());
+          for (const token of requestedMentions) {
+            if (resolvedProactiveMentions.length >= MAX_PROACTIVE_MENTIONS) break;
+            if (currentOwnId && token === currentOwnId) {
+              const detail = `Cannot mention bot own account "${currentOwnId}"`;
+              this.updateProactiveStatus(deliveryId, 'failed', detail);
+              return warnOutcome('failed', detail, deliveryId);
+            }
+            let member = byId.get(token);
+            if (!member) {
+              const cleanToken = token.replace(/^@+/, '').trim();
+              const matches = groupMembers.filter(
+                (m) =>
+                  m.id !== currentOwnId &&
+                  (m.groupNickname === cleanToken ||
+                    m.nickname === cleanToken ||
+                    resolvePublicMentionName(m) === cleanToken),
+              );
+              if (matches.length > 1) {
+                const detail = `Ambiguous mention target "${token}" in ${session}`;
+                this.updateProactiveStatus(deliveryId, 'failed', detail);
+                return warnOutcome('failed', detail, deliveryId);
+              }
+              member = matches[0];
+            }
+            if (!member) {
+              const detail = `Mention target "${token}" is not a member of ${session}`;
+              this.updateProactiveStatus(deliveryId, 'failed', detail);
+              return warnOutcome('failed', detail, deliveryId);
+            }
+            if (isNotifyAllMention(member.id)) {
+              const detail = 'Mentioning notify@all (@everyone) is not allowed';
+              this.updateProactiveStatus(deliveryId, 'failed', detail);
+              return warnOutcome('failed', detail, deliveryId);
+            }
+            if (currentOwnId && member.id === currentOwnId) {
+              const detail = `Cannot mention bot own account "${currentOwnId}"`;
+              this.updateProactiveStatus(deliveryId, 'failed', detail);
+              return warnOutcome('failed', detail, deliveryId);
+            }
+            if (seenMemberIds.has(member.id)) continue;
+            const publicMentionName = resolvePublicMentionName(member);
+            if (!publicMentionName) {
+              const detail = `Mention target "${member.id}" has no public groupNickname or nickname`;
+              this.updateProactiveStatus(deliveryId, 'failed', detail);
+              return warnOutcome('failed', detail, deliveryId);
+            }
+            if (!nativeComposeActive && (!member.uiName || !member.uniqueUiName)) {
+              const detail = `Mention target "${member.id}" has non-unique display name and native compose is unavailable`;
+              this.updateProactiveStatus(deliveryId, 'failed', detail);
+              return warnOutcome('failed', detail, deliveryId);
+            }
+            seenMemberIds.add(member.id);
+            resolvedProactiveMentions.push({
+              id: member.id,
+              name: member.uiName || publicMentionName,
+              publicMentionName,
+              nickname: member.nickname,
+              groupNickname: member.groupNickname,
+              uniqueUiName: Boolean(member.uniqueUiName),
+            });
+          }
+        }
         const totalSteps = normalized.parts.length + (imageData ? 1 : 0);
         let sentSteps = 0;
         const prepareWithRetry = async <T>(prepareFn: () => Promise<T>): Promise<T> => {
@@ -3401,6 +3634,10 @@ export class Automation {
         };
         for (let i = 0; i < normalized.parts.length; i++) {
           const partText = normalized.parts[i];
+          const segmentMentions =
+            i === 0 && resolvedProactiveMentions.length > 0
+              ? resolvedProactiveMentions
+              : undefined;
           let commit: any;
           try {
             commit = await prepareWithRetry(() =>
@@ -3415,6 +3652,9 @@ export class Automation {
                   },
                   rule,
                   decision: { action: 'reply', text: partText },
+                  ...(segmentMentions
+                    ? { mention: segmentMentions[0], mentions: segmentMentions }
+                    : {}),
                 },
                 combinedSignal,
               ),

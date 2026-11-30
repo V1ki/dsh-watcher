@@ -25,6 +25,9 @@ export interface QuoteData {
 export interface MentionInfo {
   status: string;
   sourceKey?: string;
+  quoteUnique?: boolean;
+  recalled?: boolean;
+  serverId?: string;
   recipients?: string[];
   toSelf?: boolean;
 }
@@ -34,6 +37,7 @@ export interface GroupMemberIdentity {
   nickname?: string;
   groupNickname?: string;
   uiName: string;
+  publicMentionName?: string;
   uniqueUiName: boolean;
 }
 
@@ -42,6 +46,7 @@ export interface SenderIdentity {
   nickname?: string;
   groupNickname?: string;
   uiName?: string;
+  publicMentionName?: string;
   uniqueUiName?: boolean;
   mentions?: MentionInfo;
   botNames?: string[];
@@ -132,6 +137,8 @@ export interface WxarcEvent {
   sourceKey?: string;
   generation?: string;
   account?: string;
+  serverId?: string;
+  recalled?: boolean;
   senderIdentity?: SenderIdentity;
   groupMembers?: GroupMemberIdentity[];
   mentions?: MentionInfo;

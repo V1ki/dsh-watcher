@@ -624,6 +624,10 @@ export class DualModeWechatTransport implements WechatTransport {
       typeof input.imagePath === 'string' && input.imagePath.trim()
         ? input.imagePath.trim()
         : undefined;
+    const mentions =
+      Array.isArray(input.mentions) && input.mentions.length > 0
+        ? input.mentions.filter((m): m is string => typeof m === 'string' && m.trim().length > 0)
+        : undefined;
     const payload = {
       chatId: input.chatId,
       text: input.text,
@@ -632,6 +636,7 @@ export class DualModeWechatTransport implements WechatTransport {
       reason: input.reason,
       expectedOwnId,
       ...(imagePath ? { imagePath } : {}),
+      ...(mentions?.length ? { mentions } : {}),
     };
 
     if (activeMode === 'cordis') {

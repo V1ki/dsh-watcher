@@ -11,7 +11,12 @@ import type {
   WechatSendResult,
   WechatTransport,
 } from '@local/dsh-hub/contracts';
-import { MAX_PROACTIVE_SEGMENTS, normalizeProactiveParts } from './automation.js';
+import {
+  MAX_PROACTIVE_MENTIONS,
+  MAX_PROACTIVE_SEGMENTS,
+  normalizeProactiveMentions,
+  normalizeProactiveParts,
+} from './automation.js';
 
 export const WXARC_SEND_SINK_ID = 'wxarc.send';
 export const WXARC_PROACTIVE_SEND_TOOL = 'wxarc_proactive_send';
@@ -135,6 +140,14 @@ function getDraftStatusInDb(sqlite: DatabaseSync | null, idempotencyKey: string)
   }
 }
 
+function formatWechatPreviewText(chatId: string, body: string, mentions: string[]): string {
+  const mentionTag =
+    mentions.length > 0
+      ? ` ${mentions.map((m) => `@${m.replace(/^@+/, '')}`).join(' ')}`
+      : '';
+  return `[WeChat -> ${chatId}${mentionTag}] ${body.slice(0, 120)}`;
+}
+
 function persistWechatDraft(
   sqlite: DatabaseSync | null,
   params: {
@@ -142,15 +155,16 @@ function persistWechatDraft(
     input: ExtendedWechatSinkInput;
     chatId: string;
     segments: string[];
+    mentions: string[];
   },
 ): { draftId: string; previewText: string } {
-  const { sinkId, input, chatId, segments } = params;
+  const { sinkId, input, chatId, segments, mentions } = params;
   const draftId = `drf_${randomUUID()}`;
   const idempotencyKey =
     input.idempotencyKey || `wxarc-draft:${chatId}:${draftId}`;
   const previewText =
     input.previewText ||
-    `[WeChat -> ${chatId}] ${segments.join(' / ').slice(0, 140)}`;
+    formatWechatPreviewText(chatId, segments.join(' / '), mentions);
 
   if (!sqlite) {
     return { draftId: idempotencyKey, previewText };
@@ -171,7 +185,11 @@ function persistWechatDraft(
       input.workstreamId ?? null,
       input.sessionId ?? null,
       JSON.stringify(input.target ?? { chatId }),
-      JSON.stringify({ ...input.payload, text: segments }),
+      JSON.stringify({
+        ...input.payload,
+        text: segments,
+        ...(mentions.length > 0 ? { mentions } : {}),
+      }),
       previewText,
       idempotencyKey,
       now,
@@ -285,6 +303,12 @@ export function createWechatSendSink(options: CreateWechatSendSinkOptions): Acti
         return { status: 'failed', detail: normalized.error };
       }
 
+      const mentionsCheck = normalizeProactiveMentions(input.payload?.mentions, chatId);
+      if (!mentionsCheck.ok) {
+        return { status: 'failed', detail: mentionsCheck.error };
+      }
+      const mentions = mentionsCheck.mentions;
+
       const idempotencyKey = String(input.idempotencyKey || '').trim();
       if (!idempotencyKey) {
         return { status: 'failed', detail: 'Missing idempotencyKey for wxarc.send' };
@@ -321,6 +345,7 @@ export function createWechatSendSink(options: CreateWechatSendSinkOptions): Acti
           input,
           chatId,
           segments: normalized.segments,
+          mentions,
         });
         return {
           status: 'staged',
@@ -373,6 +398,7 @@ export function createWechatSendSink(options: CreateWechatSendSinkOptions): Acti
               mode?: 'send' | 'draft';
               reason?: string;
               expectedOwnId?: string;
+              mentions?: string[];
             },
             sig?: AbortSignal,
           ) => Promise<WechatSendResult>;
@@ -386,6 +412,7 @@ export function createWechatSendSink(options: CreateWechatSendSinkOptions): Acti
               mode: 'send',
               reason,
               expectedOwnId: expectedOwnId || undefined,
+              ...(mentions.length > 0 ? { mentions } : {}),
             },
             signal,
           );
@@ -461,6 +488,13 @@ export function registerWechatSendTool(
       reason: {
         type: 'string',
         description: 'Short audit reason explaining why this proactive message is being sent',
+      },
+      mentions: {
+        type: 'array',
+        items: { type: 'string' },
+        maxItems: MAX_PROACTIVE_MENTIONS,
+        description:
+          'Optional group-only (@chatroom) @mention targets (up to 3 member wxids or unique group nicknames/nicknames; rejected on 1:1 DMs and notify@all)',
       },
       stageOnly: {
         type: 'boolean',
@@ -543,6 +577,11 @@ export function registerWechatSendTool(
       const chatId = String(args.chatId || config.defaultNotifyTarget || '').trim();
       const text = args.text as string | string[];
       const reason = typeof args.reason === 'string' ? args.reason : undefined;
+      const mentionsCheck = normalizeProactiveMentions(args.mentions, chatId);
+      if (!mentionsCheck.ok) {
+        return { status: 'failed', detail: mentionsCheck.error };
+      }
+      const mentions = mentionsCheck.mentions;
       let stageOnly: boolean | undefined = args.stageOnly === true ? true : undefined;
 
       const isTainted = Boolean(
@@ -557,6 +596,11 @@ export function registerWechatSendTool(
         Boolean(boundRoomKey && boundRoomKey !== chatId && boundRoomKey !== `wechat:${chatId}`);
       const targetCircle =
         config.resolveTargetCircle?.(chatId) ?? (isGroupTarget ? 'external' : undefined);
+      const payload = {
+        text,
+        reason,
+        ...(mentions.length > 0 ? { mentions } : {}),
+      };
 
       if (service.guard?.beforeSendOut) {
         const gate = await service.guard.beforeSendOut({
@@ -566,7 +610,7 @@ export function registerWechatSendTool(
           sessionId: effectiveSessionId,
           targetCircle: targetCircle ?? null,
           target: { chatId },
-          payload: { text, reason },
+          payload,
         });
         if (!gate.allow) {
           return { status: 'skipped', detail: gate.reason ?? 'blocked_by_guard' };
@@ -589,8 +633,8 @@ export function registerWechatSendTool(
       const invokeInput: ExtendedWechatSinkInput = {
         action: 'send',
         target: { chatId },
-        payload: { text, reason },
-        previewText: `[WeChat -> ${chatId}] ${previewBody.slice(0, 120)}`,
+        payload,
+        previewText: formatWechatPreviewText(chatId, previewBody, mentions),
         idempotencyKey,
         sessionId: effectiveSessionId,
         ...(targetCircle ? { targetCircle } : {}),

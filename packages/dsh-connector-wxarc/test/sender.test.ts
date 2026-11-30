@@ -187,6 +187,7 @@ con.commit(); con.close()
     groupNickname: '群昵称甲',
     botNames: ['助手昵称', '群内助手'],
     uiName: '群昵称甲',
+    publicMentionName: '群昵称甲',
     uniqueUiName: true,
   });
 
@@ -204,6 +205,7 @@ con.commit(); con.close()
       nickname: '个人甲',
       groupNickname: '群昵称甲',
       uiName: '群昵称甲',
+      publicMentionName: '群昵称甲',
       uniqueUiName: true,
     },
     {
@@ -211,6 +213,7 @@ con.commit(); con.close()
       nickname: '个人乙',
       groupNickname: '群昵称乙',
       uiName: '备注乙',
+      publicMentionName: '群昵称乙',
       uniqueUiName: true,
     },
     {
@@ -218,6 +221,7 @@ con.commit(); con.close()
       nickname: '个人丙',
       groupNickname: '',
       uiName: '个人丙',
+      publicMentionName: '个人丙',
       uniqueUiName: true,
     },
     {
@@ -225,6 +229,7 @@ con.commit(); con.close()
       nickname: '同名显示',
       groupNickname: '',
       uiName: '同名显示',
+      publicMentionName: '同名显示',
       uniqueUiName: false,
     },
     {
@@ -232,6 +237,7 @@ con.commit(); con.close()
       nickname: '同名显示',
       groupNickname: '',
       uiName: '同名显示',
+      publicMentionName: '同名显示',
       uniqueUiName: false,
     },
   ]);

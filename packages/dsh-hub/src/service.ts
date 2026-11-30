@@ -99,9 +99,17 @@ function parseJson<T>(raw: unknown, fallback: T): T {
 }
 
 function previewOf(action: string, payload: Record<string, unknown>): string {
+  const mentionsPrefix =
+    Array.isArray(payload.mentions) && payload.mentions.length > 0
+      ? `${payload.mentions.map((m) => `@${String(m).replace(/^@+/, '')}`).join(' ')} `
+      : '';
   const candidate = payload.text ?? payload.body ?? payload.summary ?? payload.message;
-  if (typeof candidate === 'string' && candidate.trim()) return candidate.slice(0, 400);
-  if (Array.isArray(candidate)) return candidate.map(String).join('\n').slice(0, 400);
+  if (typeof candidate === 'string' && candidate.trim()) {
+    return `${mentionsPrefix}${candidate}`.slice(0, 400);
+  }
+  if (Array.isArray(candidate)) {
+    return `${mentionsPrefix}${candidate.map(String).join('\n')}`.slice(0, 400);
+  }
   return `${action}: ${JSON.stringify(payload).slice(0, 320)}`;
 }
 
@@ -1386,7 +1394,10 @@ export class HubRuntime implements HubService {
       Boolean(input.stageOnly) ||
       forceStageByTaint;
     const initialStatus: StagedDraft['status'] = shouldStage ? 'pending_approval' : 'executing';
-    const rawPreview = previewOf(input.action, input.payload);
+    const rawPreview =
+      typeof input.previewText === 'string' && input.previewText.trim()
+        ? input.previewText.trim().slice(0, 400)
+        : previewOf(input.action, input.payload);
     const previewText =
       shouldStage && gate.publicTaintWarning && gate.warningText
         ? `${gate.warningText}\n\n${rawPreview}`

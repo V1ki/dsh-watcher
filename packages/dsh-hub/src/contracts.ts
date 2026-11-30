@@ -433,6 +433,7 @@ export interface SinkInvokeInput {
   idempotencyKey: string;
   sessionId?: string;
   targetCircle?: VaultVisibility;
+  previewText?: string;
   stageOnly?: boolean;
   approved?: boolean;
 }
@@ -715,6 +716,7 @@ export interface WechatSendInput {
   mode?: 'send' | 'draft';
   reason?: string;
   imagePath?: string;
+  mentions?: string[];
 }
 
 export interface WechatSendResult {

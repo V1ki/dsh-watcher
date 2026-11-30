@@ -6,6 +6,13 @@ import type { DesktopLayout, Rect } from './session-position.js';
 import { clipboard } from './clipboard.js';
 import type { ClipboardFn } from './clipboard.js';
 import { messageBody, isQuote } from './core.js';
+import {
+  isNotifyAllMention,
+  isValidServerId,
+  shouldFallbackToOcr,
+  type NativeComposeFn,
+} from './native-compose.js';
+import { resolvePublicMentionName } from './sender.js';
 
 export interface CuaNode {
   identifier?: string;
@@ -71,6 +78,7 @@ export interface CuaRule {
 export interface CuaSenderIdentity {
   id?: string;
   uiName?: string;
+  publicMentionName?: string;
   uniqueUiName?: boolean;
   groupNickname?: string;
   nickname?: string;
@@ -78,10 +86,13 @@ export interface CuaSenderIdentity {
 
 export interface CuaEvent {
   kind?: string;
+  session?: string;
   local_type?: number;
   text?: string;
   sender?: string;
   senderId?: string;
+  serverId?: string;
+  recalled?: boolean;
   senderIdentity?: CuaSenderIdentity;
   image?: {
     status?: unknown;
@@ -99,6 +110,7 @@ export interface CuaDecision {
 export interface CuaMention {
   id: string;
   name: string;
+  publicMentionName?: string;
   nickname?: string;
   groupNickname?: string;
   uniqueUiName?: boolean;
@@ -107,6 +119,7 @@ export interface CuaMention {
 export interface CuaJob {
   event: CuaEvent;
   quoteEvent?: CuaEvent;
+  quoteUnique?: boolean;
   rule: CuaRule;
   decision: CuaDecision;
   mention?: CuaMention | null;
@@ -196,6 +209,47 @@ const escapeRegExp = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/
 
 const isInsertedMentionValue = (value: string, axPrefixSoFar: string): boolean =>
   value.startsWith(axPrefixSoFar) && /^\uFFFC[ \u2005]*$/.test(value.slice(axPrefixSoFar.length));
+
+const NATIVE_QUOTABLE_BASE_TYPES = new Set([1, 3, 34, 43, 47, 49]);
+
+const isNativeQuotableEvent = (event: CuaEvent): boolean => {
+  if (event.recalled || event.local_type === 10000) return false;
+  if (typeof event.local_type !== 'number' || !Number.isFinite(event.local_type)) return false;
+  const baseType = event.local_type % 4294967296;
+  return NATIVE_QUOTABLE_BASE_TYPES.has(baseType);
+};
+
+const matchesInsertedMentionsAxValue = (value: string, count: number): boolean => {
+  if (count <= 0) return false;
+  let rest = value;
+  for (let i = 0; i < count; i++) {
+    const match = /^\uFFFC[ \u2005]*/.exec(rest);
+    if (!match) return false;
+    rest = rest.slice(match[0].length);
+  }
+  return rest.length === 0;
+};
+
+const matchesNativeMentionCopiedText = (copiedText: string, expectedNames: string[]): boolean => {
+  let rest = copiedText;
+  for (const name of expectedNames) {
+    const candidates = [`\u2005@${name}\u2005`, `@${name}\u2005`, `@${name} `];
+    const matched = candidates.find((candidate) => rest.startsWith(candidate));
+    if (!matched) return false;
+    rest = rest.slice(matched.length);
+  }
+  return rest.length === 0;
+};
+
+const appendDeliveryDetail = (job: CuaJob, note: string): CuaJob => ({
+  ...job,
+  deliveryDetail: [job.deliveryDetail, note].filter(Boolean).join('；'),
+});
+
+const dropReplyTo = (job: CuaJob, note: string): CuaJob => {
+  const { replyTo: _removed, ...decision } = job.decision;
+  return appendDeliveryDetail({ ...job, decision }, note);
+};
 
 const matchesOwnedBody = (actual: string, axPrefix: string, body: string): boolean => {
   if (!actual.startsWith(axPrefix)) return false;
@@ -427,17 +481,24 @@ export class SwiftCua {
   runner: CuaRunner;
   pause: CuaPause;
   pasteboard: ClipboardFn;
+  nativeCompose?: NativeComposeFn;
 
   constructor(
     path: string,
     runner: CuaRunner = exec,
     pause: CuaPause = delay,
     pasteboard: ClipboardFn = clipboard,
+    nativeCompose?: NativeComposeFn,
   ) {
     this.path = path;
     this.runner = runner;
     this.pause = pause;
     this.pasteboard = pasteboard;
+    this.nativeCompose = nativeCompose;
+  }
+
+  hasNativeCompose(): boolean {
+    return typeof this.nativeCompose === 'function';
   }
 
   async call(
@@ -1280,16 +1341,22 @@ export class SwiftCua {
     const { nodes, input } = this.chat(state, job.rule.title);
     const remove = one(nodes, (n) => n.title === '删除引用消息', '没有唯一的微信引用框');
     const event = quoteEvent(job);
+    const typedEvent = event as { kind: string; local_type: number; text: string };
     const author =
       event.senderIdentity && event.senderIdentity.id === event.senderId
         ? event.senderIdentity.uiName || event.sender
         : event.sender;
-    const expected = `引用 ${author} 的消息 : ${messageBody(event as { kind: string; local_type: number; text: string })}`;
+    const isTextOrQuote =
+      event.local_type === undefined || event.local_type === 1 || isQuote(typedEvent);
+    const prefix = `引用 ${author} 的消息 : `;
+    const expected = `${prefix}${messageBody(typedEvent)}`;
     return one(
       nodes,
       (n) =>
         n.role === 'AXGroup' &&
-        n.title === expected &&
+        (isTextOrQuote
+          ? n.title === expected
+          : typeof n.title === 'string' && n.title.startsWith(prefix)) &&
         Boolean(
           n.frame &&
           input.frame &&
@@ -2041,6 +2108,92 @@ export class SwiftCua {
     }
   }
 
+  async verifyNativeMentions(
+    state: CuaAppState,
+    job: CuaJob,
+    expectedPublicNames: string[],
+    signal: AbortSignal,
+  ): Promise<{ state: CuaAppState; axPrefix: string; copiedText: string }> {
+    const chat = this.chat(state, job.rule.title);
+    const axPrefix = chat.input.value ?? '';
+    if (!matchesInsertedMentionsAxValue(axPrefix, expectedPublicNames.length)) {
+      throw new Error('微信原生 @ 未插入预期的成员对象');
+    }
+    const saved = await this.pasteboard({ action: 'snapshot' }, signal);
+    try {
+      await this.focusInput(state, job.rule.title, signal);
+      await this.call('pressKey', { key: 'Cmd+a' }, signal, true);
+      await this.call('pressKey', { key: 'Cmd+c' }, signal, true);
+      const copied = await this.pasteboard({ action: 'read' }, signal);
+      const copiedText = copied.text ?? '';
+      const refreshed = await this.state(signal);
+      const after = this.chat(refreshed, job.rule.title).input;
+      if (
+        copied.count === saved.count ||
+        !matchesNativeMentionCopiedText(copiedText, expectedPublicNames) ||
+        after.value !== axPrefix ||
+        !after.states?.includes('focused')
+      ) {
+        throw new Error('原生 @ 名称或成员对象不一致');
+      }
+      await this.finishCopy(refreshed, job, signal);
+      return { state: await this.state(signal), axPrefix, copiedText };
+    } finally {
+      await this.pasteboard({ action: 'restore', items: saved.items ?? [] });
+    }
+  }
+
+  async cleanupNativeDraft(
+    job: CuaJob,
+    options: { clearInput: boolean; clearQuote: boolean; expectedMentionCount: number },
+  ): Promise<'cleaned' | 'already_clean'> {
+    const cleanup = AbortSignal.timeout(20000);
+    let current = await this.state(cleanup);
+    let currentChat = this.chat(current, job.rule.title);
+    const currentValue = currentChat.input.value ?? '';
+    const hasRemove = currentChat.nodes.some((n) => n.title === '删除引用消息');
+    if (current.info?.frontmostApp !== APP) {
+      throw new Error('草稿已改变');
+    }
+    if (
+      currentValue &&
+      (!options.clearInput || !matchesInsertedMentionsAxValue(currentValue, options.expectedMentionCount))
+    ) {
+      throw new Error('草稿已改变');
+    }
+    if (!currentValue && !hasRemove) {
+      return 'already_clean';
+    }
+    if (currentValue) {
+      if (!currentChat.input.states?.includes('focused')) {
+        current = await this.focusInput(current, job.rule.title, cleanup);
+        currentChat = this.chat(current, job.rule.title);
+      }
+      await this.call('pressKey', { key: 'Cmd+a' }, cleanup, true);
+      await this.call('pressKey', { key: 'Backspace' }, cleanup, true);
+      current = await this.state(cleanup);
+      currentChat = this.chat(current, job.rule.title);
+      if (currentChat.input.value) throw new Error('草稿清理未确认');
+    }
+    if (hasRemove) {
+      if (!options.clearQuote) {
+        throw new Error('出现了未选择的引用');
+      }
+      const removeButtons = currentChat.nodes.filter((n) => n.title === '删除引用消息');
+      if (removeButtons.length !== 1) {
+        throw new Error('无法唯一核对引用清理按钮');
+      }
+      await this.clickFrame(removeButtons[0].frame, cleanup);
+      await this.pause(150, cleanup);
+      current = await this.state(cleanup);
+      currentChat = this.chat(current, job.rule.title);
+    }
+    if (currentChat.input.value || currentChat.nodes.some((n) => n.title === '删除引用消息')) {
+      throw new Error('草稿或引用尚未清理');
+    }
+    return 'cleaned';
+  }
+
   async prepare(job: CuaJob, signal: AbortSignal): Promise<PreparedCommit> {
     if (job.event.kind === 'sns') return this.prepareMoment(job, signal);
     let state = await this.openChat(job.rule, signal);
@@ -2048,7 +2201,48 @@ export class SwiftCua {
     if (input.value || flatten(state.accessibility?.nodes).some((n) => n.title === '删除引用消息')) {
       throw new Error('目标会话中已有草稿或引用，未覆盖');
     }
-    if (!hasTrigger(state, quoteEvent(job))) {
+    const qEvent = quoteEvent(job);
+    const session = (qEvent.session || job.event.session || job.rule.sourceId || '').trim();
+    if (job.decision.replyTo === 'current' && (qEvent.recalled || qEvent.local_type === 10000)) {
+      job = dropReplyTo(job, '原消息已撤回，已取消引用并直接回复');
+    }
+    const triggerVisible = hasTrigger(state, qEvent);
+    const quoteServerId =
+      job.decision.replyTo === 'current' && isValidServerId(qEvent.serverId)
+        ? qEvent.serverId.trim()
+        : undefined;
+    const canNativeQuote = Boolean(
+      this.nativeCompose && session && quoteServerId && isNativeQuotableEvent(qEvent),
+    );
+    const requestedMentions = jobMentions(job);
+    const nativeMentionTargets: Array<{ mention: CuaMention; publicName: string }> = [];
+    if (this.nativeCompose && session && requestedMentions.length > 0) {
+      const retainedMentions: CuaMention[] = [];
+      let droppedMissingPublicName = false;
+      for (const mention of requestedMentions) {
+        if (!mention.id || isNotifyAllMention(mention.id)) {
+          continue;
+        }
+        const publicName = resolvePublicMentionName(mention);
+        if (!publicName) {
+          droppedMissingPublicName = true;
+          continue;
+        }
+        retainedMentions.push({ ...mention, publicMentionName: publicName });
+        nativeMentionTargets.push({ mention, publicName });
+      }
+      if (droppedMissingPublicName) {
+        job = {
+          ...appendDeliveryDetail(job, '群成员缺少公开昵称，已跳过原生 @'),
+          mentions: retainedMentions,
+          mention: retainedMentions[0] ?? null,
+        };
+      }
+    }
+    const canNativeMentions = Boolean(
+      this.nativeCompose && session && nativeMentionTargets.length > 0,
+    );
+    if (!triggerVisible && !canNativeQuote) {
       const { replyTo, ...decision } = job.decision;
       const note = replyTo
         ? '当前会话未显示触发原消息，已取消引用并直接回复'
@@ -2060,7 +2254,160 @@ export class SwiftCua {
       };
     }
     let quoteAttached = false;
-    if (job.decision.replyTo === 'current') {
+    let nativeQuoteApplied = false;
+    let nativeMentionsApplied = false;
+    if (canNativeQuote || canNativeMentions) {
+      state = await this.ensureMainWindowFocused(state, job.rule.title, signal);
+      state = await this.focusInput(state, job.rule.title, signal);
+      const preNative = this.chat(state, job.rule.title);
+      if (
+        preNative.input.value ||
+        !preNative.input.states?.includes('focused') ||
+        preNative.nodes.some((n) => n.title === '删除引用消息')
+      ) {
+        throw new Error('目标输入框未取得焦点或已有内容');
+      }
+      let tryQuote = canNativeQuote;
+      const tryMentions = canNativeMentions;
+      let nativeResult = await this.nativeCompose!(
+        {
+          session,
+          ...(tryQuote ? { quoteServerId } : {}),
+          ...(tryMentions
+            ? {
+                mentions: nativeMentionTargets.map(({ mention, publicName }) => ({
+                  wxid: mention.id,
+                  name: publicName,
+                })),
+              }
+            : {}),
+        },
+        signal,
+      );
+      if (!nativeResult.ok && nativeResult.code === 'quote_not_found' && tryQuote) {
+        job = dropReplyTo(job, '原消息未在微信本地库找到，已取消引用并直接回复');
+        tryQuote = false;
+        if (tryMentions) {
+          nativeResult = await this.nativeCompose!(
+            {
+              session,
+              mentions: nativeMentionTargets.map(({ mention, publicName }) => ({
+                wxid: mention.id,
+                name: publicName,
+              })),
+            },
+            signal,
+          );
+        } else {
+          nativeResult = { ok: true, code: 'ok', quoteApplied: false, mentionsApplied: 0 };
+        }
+      }
+      if (!nativeResult.ok && shouldFallbackToOcr(nativeResult.code)) {
+        if (job.decision.replyTo === 'current') {
+          if (!triggerVisible) {
+            job = dropReplyTo(job, '当前会话未显示触发原消息，已取消引用并直接回复');
+          } else if (job.quoteUnique === false) {
+            job = dropReplyTo(job, '原文在本会话重复，已取消引用并直接回复');
+          }
+        }
+        const fallbackMentions = jobMentions(job);
+        if (fallbackMentions.length > 0) {
+          const uniqueOnly = fallbackMentions.filter((m) => m.uniqueUiName === true);
+          if (uniqueOnly.length < fallbackMentions.length) {
+            job = {
+              ...appendDeliveryDetail(job, '群内存在重名显示名，已跳过重名成员的原生 @'),
+              mentions: uniqueOnly,
+              mention: uniqueOnly[0] ?? null,
+            };
+          }
+        }
+      } else if (!nativeResult.ok) {
+        const message = `微信原生编辑失败（${nativeResult.code}${nativeResult.detail ? `：${nativeResult.detail}` : ''}）`;
+        if (nativeResult.quoteApplied || nativeResult.mentionsApplied > 0) {
+          try {
+            await this.cleanupNativeDraft(job, {
+              clearInput: nativeResult.mentionsApplied > 0,
+              clearQuote: nativeResult.quoteApplied,
+              expectedMentionCount: nativeResult.mentionsApplied,
+            });
+          } catch {
+            throw markCleanupHandled(
+              new Error(message + '；半成品草稿无法安全清理，请核对微信输入框'),
+            );
+          }
+          throw markCleanupHandled(new Error(message + '；已清理本次未发送的草稿和引用'));
+        }
+        throw new Error(message);
+      } else {
+        if (
+          (tryQuote && !nativeResult.quoteApplied) ||
+          (tryMentions && nativeResult.mentionsApplied !== nativeMentionTargets.length)
+        ) {
+          const message = '微信原生引用或 @ 返回结果不完整';
+          if (nativeResult.quoteApplied || nativeResult.mentionsApplied > 0) {
+            try {
+              await this.cleanupNativeDraft(job, {
+                clearInput: nativeResult.mentionsApplied > 0,
+                clearQuote: nativeResult.quoteApplied,
+                expectedMentionCount: nativeResult.mentionsApplied,
+              });
+            } catch {
+              throw markCleanupHandled(
+                new Error(message + '；半成品草稿无法安全清理，请核对微信输入框'),
+              );
+            }
+            throw markCleanupHandled(new Error(message + '；已清理本次未发送的草稿和引用'));
+          }
+          throw new Error(message);
+        }
+        if (nativeResult.quoteApplied || nativeResult.mentionsApplied > 0) {
+          await this.pause(150, signal);
+          state = await this.state(signal);
+          try {
+            if (nativeResult.quoteApplied) {
+              quoteAttached = true;
+              nativeQuoteApplied = true;
+              this.verifyQuoteState(state, job);
+            }
+            if (nativeResult.mentionsApplied > 0) {
+              const verified = await this.verifyNativeMentions(
+                state,
+                job,
+                nativeMentionTargets.map(({ publicName }) => publicName),
+                signal,
+              );
+              state = verified.state;
+              nativeMentionsApplied = true;
+              job = {
+                ...job,
+                inputText: verified.copiedText + job.decision.text,
+                mentionProof: { axPrefix: verified.axPrefix },
+              };
+            }
+          } catch (verifyError) {
+            const message =
+              verifyError instanceof Error ? verifyError.message : String(verifyError);
+            try {
+              await this.cleanupNativeDraft(job, {
+                clearInput: nativeResult.mentionsApplied > 0,
+                clearQuote: nativeResult.quoteApplied,
+                expectedMentionCount: nativeResult.mentionsApplied,
+              });
+            } catch {
+              throw markCleanupHandled(
+                new Error(message + '；半成品草稿无法安全清理，请核对微信输入框', {
+                  cause: verifyError,
+                }),
+              );
+            }
+            throw markCleanupHandled(
+              new Error(message + '；已清理本次未发送的草稿和引用', { cause: verifyError }),
+            );
+          }
+        }
+      }
+    }
+    if (job.decision.replyTo === 'current' && !nativeQuoteApplied) {
       try {
         state = await this.prepareQuote(job, state, signal);
         quoteAttached = true;
@@ -2120,12 +2467,20 @@ export class SwiftCua {
     }
     let typedBody = false;
     try {
-      await this.focusInput(state, job.rule.title, signal);
-      const focused = this.chat(await this.state(signal), job.rule.title).input;
-      if (focused.value || !focused.states?.includes('focused')) {
-        throw new Error('目标输入框未取得焦点或已有内容');
+      if (nativeMentionsApplied) {
+        const expectedAxPrefix = job.mentionProof?.axPrefix ?? '';
+        const focused = this.chat(state, job.rule.title).input;
+        if (focused.value !== expectedAxPrefix || !focused.states?.includes('focused')) {
+          throw new Error('目标输入框未取得焦点或已有内容');
+        }
+      } else {
+        await this.focusInput(state, job.rule.title, signal);
+        const focused = this.chat(await this.state(signal), job.rule.title).input;
+        if (focused.value || !focused.states?.includes('focused')) {
+          throw new Error('目标输入框未取得焦点或已有内容');
+        }
+        if (jobMentions(job).length > 0) job = await this.prepareMention(job, signal);
       }
-      if (jobMentions(job).length > 0) job = await this.prepareMention(job, signal);
       typedBody = true;
       await this.call('typeText', { text: job.decision.text }, signal, true);
       return await this.preparedReply(job, signal);

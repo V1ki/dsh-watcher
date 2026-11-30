@@ -1,7 +1,7 @@
 import { randomUUID, timingSafeEqual } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { DatabaseSync } from 'node:sqlite';
-import { normalizeProactiveParts } from './automation.js';
+import { normalizeProactiveMentions, normalizeProactiveParts } from './automation.js';
 import { loadLocalImage } from './outgoing-image.js';
 
 const DEFAULT_FALLBACK_ORIGIN = 'http://localhost';
@@ -16,6 +16,7 @@ export interface HostBridgeSendRequest {
   chatId: string;
   text: string | string[];
   imagePath?: string;
+  mentions?: string[];
   idempotencyKey: string;
   mode?: 'send' | 'draft';
   reason?: string;
@@ -81,6 +82,7 @@ export interface HostBridgeDeliverContext {
   session: string;
   parts: string[];
   imagePath?: string;
+  mentions?: string[];
   mode: 'send' | 'draft';
   reason: string;
   signal?: AbortSignal;
@@ -477,6 +479,11 @@ export class WxarcHostBridge {
 
     const mode = input.mode === 'draft' ? 'draft' : 'send';
     const reason = typeof input.reason === 'string' ? input.reason.slice(0, 300) : '';
+    const mentionsCheck = normalizeProactiveMentions(input.mentions, session);
+    if (!mentionsCheck.ok) {
+      return { status: 'failed', detail: mentionsCheck.error };
+    }
+    const mentions = mentionsCheck.mentions;
 
     if (input.imagePath !== undefined && typeof input.imagePath !== 'string') {
       return { status: 'failed', detail: 'Invalid imagePath' };
@@ -628,6 +635,7 @@ export class WxarcHostBridge {
           session,
           parts: normalized.parts,
           ...(imagePath ? { imagePath } : {}),
+          ...(mentions.length > 0 ? { mentions } : {}),
           mode,
           reason,
           signal,
@@ -832,6 +840,7 @@ export class WxarcHostBridge {
           chatId: String(body.chatId || body.session || ''),
           text: body.text as string | string[],
           imagePath: typeof body.imagePath === 'string' ? body.imagePath : undefined,
+          ...(body.mentions !== undefined ? { mentions: body.mentions as string[] } : {}),
           idempotencyKey: String(body.idempotencyKey || ''),
           mode: body.mode === 'draft' ? 'draft' : 'send',
           reason: typeof body.reason === 'string' ? body.reason : undefined,

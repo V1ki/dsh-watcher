@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { homedir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
@@ -24,7 +25,11 @@ import {
 import { decide } from './ai.js';
 import { WechatApprovals } from './approvals.js';
 import { ArticleReader } from './article.js';
-import { Automation } from './automation.js';
+import {
+  Automation,
+  MAX_PROACTIVE_MENTIONS,
+  normalizeProactiveMentions,
+} from './automation.js';
 import { messagesOf } from './batch.js';
 import {
   WxarcBridge,
@@ -106,6 +111,22 @@ import {
   type NasSearchToolOutput,
   type NasSessionEntry,
 } from './nas-search.js';
+import {
+  DEFAULT_NATIVE_COMPOSE_TIMEOUT_MS,
+  MAX_NATIVE_COMPOSE_MENTIONS,
+  NATIVE_COMPOSE_OUTER_GRACE_MS,
+  createNativeCompose,
+  isNotifyAllMention,
+  isValidServerId,
+  parseNativeComposeOutput,
+  shouldFallbackToOcr,
+  type NativeComposeCode,
+  type NativeComposeConfig,
+  type NativeComposeFn,
+  type NativeComposeMention,
+  type NativeComposeRequest,
+  type NativeComposeResult,
+} from './native-compose.js';
 import { Personas } from './personas.js';
 import {
   WXARC_PROACTIVE_SEND_TOOL,
@@ -117,7 +138,11 @@ import {
   type ToolsRegistryLike,
   type WechatSendSinkConfig,
 } from './send-sink.js';
-import { createSenderEnricher } from './sender.js';
+import {
+  createGroupMembersResolver,
+  createSenderEnricher,
+  resolvePublicMentionName,
+} from './sender.js';
 import { contactTarget } from './source.js';
 import { Stickers } from './stickers.js';
 import {
@@ -258,6 +283,22 @@ export const Config = s.object({
     .string()
     .default(DEFAULT_FFMPEG_PATH)
     .description('短视频关键帧与音轨抽离使用的 ffmpeg 路径'),
+  nativeComposeEnabled: s
+    .boolean()
+    .default(true)
+    .description('是否启用微信原生引用与原生 @ 辅助模块（检测到 helper 时默认开启）'),
+  nativeComposePython: s
+    .string()
+    .default('')
+    .description('可选：原生引用与 @ 辅助模块使用的 Python 路径（留空沿用 pythonPath）'),
+  nativeComposeHelper: s
+    .string()
+    .default('')
+    .description('可选：native_compose_helper.py 路径（留空默认取 wxarcProject/scripts/native_compose_helper.py）'),
+  nativeComposeUseSudo: s
+    .boolean()
+    .default(true)
+    .description('调用原生引用与 @ 辅助模块时是否使用 sudo -n'),
 });
 
 export interface WechatBridgeConfig extends WechatTransportConfig, WechatSendSinkConfig {
@@ -323,6 +364,10 @@ export interface WxarcPluginConfig extends RawWechatBridgeConfig {
   nasArchivePath?: string;
   audioHelperPath?: string;
   ffmpegPath?: string;
+  nativeComposeEnabled?: boolean;
+  nativeComposePython?: string;
+  nativeComposeHelper?: string;
+  nativeComposeUseSudo?: boolean;
 }
 
 export function normalizeConfig(raw: RawWechatBridgeConfig = {}): WechatBridgeConfig {
@@ -895,8 +940,41 @@ export function apply(
     },
     () => (listener as any).wechatRoot,
   );
+  const resolveGroupMembers = createGroupMembersResolver(
+    {
+      home: config.wxarcHome as string,
+      project: config.wxarcProject as string,
+      python: config.pythonPath as string,
+    },
+    () => (listener as any).wechatRoot,
+  );
   try {
-    const cua = new SwiftCua(config.cuaPath as any);
+    const helperPath = (
+      config.nativeComposeHelper ||
+      (config.wxarcProject
+        ? join(config.wxarcProject, 'scripts', 'native_compose_helper.py')
+        : '')
+    ).trim();
+    const nativeComposeEnabled =
+      config.nativeComposeEnabled !== false &&
+      process.env.WXARC_NATIVE_COMPOSE !== '0' &&
+      Boolean(helperPath) &&
+      existsSync(helperPath);
+    const nativeCompose = nativeComposeEnabled
+      ? createNativeCompose({
+          enabled: true,
+          pythonPath: config.nativeComposePython || config.pythonPath,
+          helperPath,
+          useSudo: config.nativeComposeUseSudo,
+        })
+      : undefined;
+    const cua = new SwiftCua(
+      config.cuaPath as any,
+      undefined,
+      undefined,
+      undefined,
+      nativeCompose,
+    );
     const articles = new ArticleReader({
       store: store as any,
       listener: listener as any,
@@ -943,6 +1021,7 @@ export function apply(
           root as string,
           signal as AbortSignal,
         ),
+      resolveGroupMembers,
       logger: ctx.logger,
     });
   } catch (e) {
@@ -1971,29 +2050,47 @@ export {
   createWxarcBridge,
   createWxarcHostBridge,
   decodeMediaCursor,
+  DEFAULT_NATIVE_COMPOSE_TIMEOUT_MS,
+  MAX_NATIVE_COMPOSE_MENTIONS,
+  MAX_PROACTIVE_MENTIONS,
+  NATIVE_COMPOSE_OUTER_GRACE_MS,
+  createGroupMembersResolver,
+  createNativeCompose,
   encodeMediaCursor,
   ensureHostBridgeTables,
   formatNasSearchToolOutput,
   getNasArchiveContext,
   isDirectNasChatId,
   isOwnerGroupAtMentionTurn,
+  isNotifyAllMention,
   isSafePublicWebSearchAfterCrossRead,
+  isValidServerId,
   isVideoEvent,
   isVoiceEvent,
   listNasSessions,
   listRoomTargets,
   loadReferenceCardPart,
   normalizeNasSessionKey,
+  normalizeProactiveMentions,
+  parseNativeComposeOutput,
   readWechatMedia,
   registerWechatSendTool,
   resolveMemoTarget,
   resolveNasSessions,
   resolveOwnerId,
+  resolvePublicMentionName,
   resolveUniqueTarget,
   resolveWechatVaultCircle,
   searchNasArchive,
+  shouldFallbackToOcr,
   validateBridgeBaseUrl,
   validateNasArchiveUrl,
+  type NativeComposeCode,
+  type NativeComposeConfig,
+  type NativeComposeFn,
+  type NativeComposeMention,
+  type NativeComposeRequest,
+  type NativeComposeResult,
   type AgentBridgeHubLike,
   type BridgeCredentialStoreLike,
   type CordisWxarcBridgeLike,
