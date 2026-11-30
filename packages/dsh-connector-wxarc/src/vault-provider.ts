@@ -378,6 +378,11 @@ export function createWechatVaultProvider(options: WechatVaultProviderOptions): 
           occurredAt: toOccurredAtIso(tsMs, row.received_at),
           text: String(messageBody(ev) || ev.text || ''),
           isTarget,
+          metadata: {
+            seq: row.seq,
+            eventId: ev.id,
+            ...(ev.local_type !== undefined ? { localType: ev.local_type } : {}),
+          },
         };
       };
 

@@ -30,11 +30,16 @@ const WATCHER_MEMO_TOOLS = new Set([
   'watcher_memo_list',
   'watcher_memo_cancel',
 ]);
-const ADMIN_ONLY_WXARC_TOOLS = new Set(['wxarc_nas_search', 'wxarc_targets']);
+const ADMIN_ONLY_WXARC_TOOLS = new Set([
+  'wxarc_nas_search',
+  'wxarc_read_media',
+  'wxarc_targets',
+]);
 export const OWNER_GROUP_CROSS_READ_TOOLS = new Set([
   'vault_search',
   'vault_context',
   'wxarc_nas_search',
+  'wxarc_read_media',
   'wxarc_messages',
   'wxarc_targets',
 ]);
@@ -1563,7 +1568,7 @@ export class AgentBridge {
         ? `\n【当前群聊身份与本轮跨群及主人档案只读查档规则】你当前所在的微信群聊是「${roomName}」（群 ID：${currentChat}）。本轮由经核验的主人亲自 @ 你触发，系统已在本轮临时开放只读跨群查询权限与主人档案核查权限（仅限本轮有效，轮次结束自动撤销；仅开放只读查询，不放宽写文件、终端命令、跨群发消息或跨群改便签）。` +
           '\n1. 亲友称呼与个人背景先查主人档案：如果主人提到亲友称呼或代称（例如「东姐」等）、某人的常驻城市、关系或个人背景，而当前消息未明确说明，你必须先调用 vault_search（sources 填 ["persona"]，query 填该称呼或本群对应成员姓名）核实真实人物身份与常驻城市，严禁从本群其他群友无关的聊天话题（如别人聊到的城市）盲猜张冠李戴。' +
           '\n2. 查完档案再查公开实时信息：核实城市或对象后，若还需查询实时天气或公开事实，请调用 web_search（queries 仅填简短公开关键词，如 ["广州 下周天气"]，严禁夹带私密信息、域名或微信 ID；本轮查档后禁止调用 web_fetch）。' +
-          `\n3. 跨群聊天记录核查：如果主人点名询问另一个群（名称与当前群「${roomName}」不同）或私聊聊了什么，你必须先调用只读工具去查那个目标群（优先调用 wxarc_nas_search：session 填目标群名、query 可留空、按需填 since/until 覆盖目标日期或精确时段，若返回 hasMore 为 true 可带 cursor=nextCursor 继续翻页；也可配合 wxarc_targets、vault_search 查本地缓存），严禁不调工具、更严禁把当前群「${roomName}」的聊天记录张冠李戴冒充目标群。如果目标群在本地和 NAS 都查不到对应日期的消息，必须如实说明未查到或给出最新记录时间，绝不编造。` +
+          `\n3. 跨群聊天记录与图片核查：如果主人点名询问另一个群（名称与当前群「${roomName}」不同）或私聊聊了什么，你必须先调用只读工具去查那个目标群（优先调用 wxarc_nas_search：session 填目标群名、query 可留空、按需填 since/until 覆盖目标日期或精确时段，若返回 hasMore 为 true 可带 cursor=nextCursor 继续翻页；也可配合 wxarc_targets、vault_search 查本地缓存），严禁不调工具、更严禁把当前群「${roomName}」的聊天记录张冠李戴冒充目标群。若主人问到目标群或历史记录里的图片内容，直接调用 wxarc_read_media（可传 wxarc_nas_search 返回的 nasMessageIds 或按 session + since/until 定位）；群聊跨查为严格只读模式不会触发后台补拉原图，若返回 thumbnailOnly=true 且小字看不清必须如实说明仅看到缩略图，绝不编造。如果目标群在本地和 NAS 都查不到对应日期的消息，必须如实说明未查到或给出最新记录时间，绝不编造。` +
           '\n4. 代主人直接 @ 本群其他成员：如果主人让你在群里 @ 另一位群成员转达或告知某事（而不是回复主人本人），最终 JSON 请设 "replyTo": "none"，并从本群成员列表里把被点名成员的微信 ID 填入 "mentions" 数组，正文 text 直接对该成员自然说话且不要手写 @昵称。回复时只围绕主人所问要点精炼总结，避免顺带泄露无关私人信息。'
         : `\n【当前群聊身份与防张冠李戴规则】你当前仅在微信群聊「${roomName}」（群 ID：${currentChat}）中，无权查看其他微信群或私聊的历史记录。如果有人询问别的群（名称与当前群「${roomName}」不同）或私聊里聊了什么，请直接如实回复群里看不了其他群的记录、请私聊问你，严禁拿当前群「${roomName}」的聊天记录张冠李戴充数。`
       : '';

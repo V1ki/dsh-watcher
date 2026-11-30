@@ -101,8 +101,10 @@ export interface FetchResponseLike {
     get?: (name: string) => string | null;
     getSetCookie?: () => string[];
   };
+  body?: ReadableStream<Uint8Array> | null;
   json(): Promise<unknown>;
   text?: () => Promise<string>;
+  arrayBuffer?: () => Promise<ArrayBuffer>;
 }
 
 export type FetchLike = (url: string, init?: RequestInit) => Promise<FetchResponseLike>;

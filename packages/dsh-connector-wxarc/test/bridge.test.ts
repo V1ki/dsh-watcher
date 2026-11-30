@@ -372,6 +372,7 @@ test('/wxarc/bridge/* enforces Bearer auth and loopback host, provides wxarcBrid
       'wxarc_messages',
       'wxarc_targets',
       'wxarc_nas_search',
+      'wxarc_read_media',
     ]);
     assert.equal(typeof provided.get('wxarcMemoPrincipal'), 'function');
     assert.equal(typeof provided.get('wxarcTargetDirectory'), 'function');

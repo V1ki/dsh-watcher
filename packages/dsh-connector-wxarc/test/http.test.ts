@@ -134,6 +134,7 @@ test('mounted plugin exposes read-only HTTP and tools, reports unavailable sourc
         'wxarc_messages',
         'wxarc_targets',
         'wxarc_nas_search',
+        'wxarc_read_media',
       ],
     );
     await assert.rejects(

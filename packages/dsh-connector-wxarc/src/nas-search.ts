@@ -16,6 +16,7 @@ const NAS_CURSOR_PREFIX = 'nas1_';
 const LOCAL_SQLITE_CHUNK_SIZE = 1000;
 const MAX_LOCAL_SQLITE_ROWS = 50_000;
 const NAS_SESSIONS_CACHE_TTL_MS = 60_000;
+const NAS_SESSION_COOKIE_TTL_MS = 5 * 60_000;
 const DEFAULT_NAS_CONTEXT_WINDOW = 5;
 const MAX_NAS_CONTEXT_WINDOW = 15;
 const MAX_NAS_RESPONSE_BYTES = 4 * 1024 * 1024;
@@ -53,6 +54,17 @@ export interface NasSearchInput {
   cursor?: string;
 }
 
+export type NasMediaKind = 'image' | 'sticker' | 'voice' | 'video';
+export type NasMediaStatus = 'available' | 'missing';
+
+export interface NasAuthContext {
+  baseUrl: string;
+  passwordFile: string | null;
+  fetcher: FetchLike;
+  timeoutMs: number;
+  cookieHeader?: string;
+}
+
 export interface NasSearchItem {
   id?: string | number;
   session?: string;
@@ -61,6 +73,10 @@ export interface NasSearchItem {
   senderId?: string;
   text: string;
   ts?: number;
+  mediaKind?: NasMediaKind;
+  mediaStatus?: NasMediaStatus;
+  originalAvailable?: boolean;
+  canDownloadOriginal?: boolean;
 }
 
 export interface NasScannedRange {
@@ -98,6 +114,10 @@ export interface NasSearchCompactItem {
   senderId?: string;
   text: string;
   ts?: number;
+  mediaKind?: NasMediaKind;
+  mediaStatus?: NasMediaStatus;
+  originalAvailable?: boolean;
+  canDownloadOriginal?: boolean;
 }
 
 export interface NasSearchToolOutput {
@@ -270,7 +290,10 @@ export function normalizeNasSessionKey(value: string): string {
   return value.replace(/\s+/g, '').toLowerCase();
 }
 
-function parseTimeBoundMs(raw: string | number | undefined, isUpperBound: boolean): number | null {
+export function parseNasTimeBoundMs(
+  raw: string | number | undefined,
+  isUpperBound: boolean,
+): number | null {
   if (raw === undefined || raw === null) {
     return null;
   }
@@ -300,6 +323,10 @@ function parseTimeBoundMs(raw: string | number | undefined, isUpperBound: boolea
   return Number.isFinite(parsed) ? parsed : null;
 }
 
+function parseTimeBoundMs(raw: string | number | undefined, isUpperBound: boolean): number | null {
+  return parseNasTimeBoundMs(raw, isUpperBound);
+}
+
 function itemTimestampMs(ts: number | undefined): number | null {
   if (typeof ts !== 'number' || !Number.isFinite(ts) || ts <= 0) {
     return null;
@@ -307,7 +334,10 @@ function itemTimestampMs(ts: number | undefined): number | null {
   return ts < 10_000_000_000 ? Math.floor(ts * 1000) : Math.floor(ts);
 }
 
-function singleAsiaShanghaiDate(sinceMs: number | null, untilMs: number | null): string | null {
+export function singleAsiaShanghaiDate(
+  sinceMs: number | null,
+  untilMs: number | null,
+): string | null {
   if (sinceMs === null || untilMs === null || sinceMs > untilMs) {
     return null;
   }
@@ -619,6 +649,12 @@ export function formatNasSearchToolOutput(result: NasSearchResult): NasSearchToo
       ...(keepSenderId ? { senderId: item.senderId } : {}),
       text: item.text,
       ...(item.ts !== undefined ? { ts: item.ts } : {}),
+      ...(item.mediaKind !== undefined ? { mediaKind: item.mediaKind } : {}),
+      ...(item.mediaStatus !== undefined ? { mediaStatus: item.mediaStatus } : {}),
+      ...(item.originalAvailable !== undefined ? { originalAvailable: item.originalAvailable } : {}),
+      ...(item.canDownloadOriginal !== undefined
+        ? { canDownloadOriginal: item.canDownloadOriginal }
+        : {}),
     };
   });
 
@@ -648,6 +684,32 @@ export function formatNasSearchToolOutput(result: NasSearchResult): NasSearchToo
     ...(hasSenders ? { senders: sendersMap } : {}),
     items: compactItems,
   };
+}
+
+function extractNasMediaKind(rawLocalType: unknown, text: string): NasMediaKind | undefined {
+  if (typeof rawLocalType === 'number' && Number.isFinite(rawLocalType)) {
+    const baseType = ((Math.trunc(rawLocalType) % 4294967296) + 4294967296) % 4294967296;
+    if (baseType === 3) return 'image';
+    if (baseType === 47) return 'sticker';
+    if (baseType === 34) return 'voice';
+    if (baseType === 43) return 'video';
+    return undefined;
+  }
+  if (rawLocalType === undefined || rawLocalType === null) {
+    if (text === '[图片]') return 'image';
+    if (text === '[动画表情]') return 'sticker';
+  }
+  return undefined;
+}
+
+function extractNasMediaStatus(rec: Record<string, unknown>): NasMediaStatus | undefined {
+  const rich = rec.rich && typeof rec.rich === 'object' ? (rec.rich as Record<string, unknown>) : null;
+  const richMedia =
+    rich?.media && typeof rich.media === 'object' ? (rich.media as Record<string, unknown>) : null;
+  const directMedia =
+    rec.media && typeof rec.media === 'object' ? (rec.media as Record<string, unknown>) : null;
+  const status = richMedia?.status ?? directMedia?.status ?? rec.mediaStatus ?? rec.media_status;
+  return status === 'available' || status === 'missing' ? status : undefined;
 }
 
 function normalizeNasItem(raw: unknown): NasSearchItem | null {
@@ -680,6 +742,25 @@ function normalizeNasItem(raw: unknown): NasSearchItem | null {
         : senderName && senderRaw
           ? senderRaw
           : '';
+  const rawLocalType = rec.local_type ?? rec.localType;
+  const mediaKind = extractNasMediaKind(rawLocalType, text);
+  const mediaStatus = mediaKind ? extractNasMediaStatus(rec) : undefined;
+  const originalAvailable =
+    mediaKind !== undefined
+      ? typeof rec.original_available === 'boolean'
+        ? rec.original_available
+        : typeof rec.originalAvailable === 'boolean'
+          ? rec.originalAvailable
+          : undefined
+      : undefined;
+  const canDownloadOriginal =
+    mediaKind !== undefined
+      ? typeof rec.can_download_original === 'boolean'
+        ? rec.can_download_original
+        : typeof rec.canDownloadOriginal === 'boolean'
+          ? rec.canDownloadOriginal
+          : undefined
+      : undefined;
   return {
     ...(typeof rec.id === 'string' || typeof rec.id === 'number' ? { id: rec.id } : {}),
     ...(typeof rec.session === 'string' && rec.session.trim()
@@ -696,6 +777,10 @@ function normalizeNasItem(raw: unknown): NasSearchItem | null {
     ...(senderIdResolved ? { senderId: senderIdResolved } : {}),
     text: text.length > MAX_ITEM_TEXT_CHARS ? `${text.slice(0, MAX_ITEM_TEXT_CHARS)}...` : text,
     ...(Number.isFinite(tsNum) && tsNum > 0 ? { ts: Math.floor(tsNum) } : {}),
+    ...(mediaKind !== undefined ? { mediaKind } : {}),
+    ...(mediaStatus !== undefined ? { mediaStatus } : {}),
+    ...(originalAvailable !== undefined ? { originalAvailable } : {}),
+    ...(canDownloadOriginal !== undefined ? { canDownloadOriginal } : {}),
   };
 }
 
@@ -809,36 +894,90 @@ export function resolveNasSessions(
   return matched.sort((a, b) => b.lastTs - a.lastTs);
 }
 
+const sessionCookieCacheByFetcher = new WeakMap<
+  FetchLike,
+  Map<string, { expiresAt: number; cookie: string }>
+>();
+
+function getFetcherCookieCache(
+  fetcher: FetchLike,
+): Map<string, { expiresAt: number; cookie: string }> {
+  let map = sessionCookieCacheByFetcher.get(fetcher);
+  if (!map) {
+    map = new Map();
+    sessionCookieCacheByFetcher.set(fetcher, map);
+  }
+  return map;
+}
+
+export function clearNasSessionCookie(fetcher: FetchLike, baseUrl: string): void {
+  sessionCookieCacheByFetcher.get(fetcher)?.delete(baseUrl);
+}
+
+export function resolveNasAuthContext(
+  options: NasSearchOptions & { cookieHeader?: string } = {},
+): NasAuthContext {
+  const baseUrl = validateNasArchiveUrl(options.baseUrl ?? DEFAULT_NAS_ARCHIVE_URL);
+  const fetcher = options.fetcher ?? (globalThis.fetch as unknown as FetchLike);
+  const timeoutMs = Math.max(1000, Number(options.timeoutMs) || DEFAULT_NAS_TIMEOUT_MS);
+  const trimmedArchivePath = options.archivePath?.trim() || '';
+  const passwordFile = trimmedArchivePath ? resolveNasPasswordFile(trimmedArchivePath) : null;
+  return {
+    baseUrl,
+    passwordFile,
+    fetcher,
+    timeoutMs,
+    ...(options.cookieHeader ? { cookieHeader: options.cookieHeader } : {}),
+  };
+}
+
+export async function getNasSessionCookie(
+  auth: NasAuthContext,
+  signal?: AbortSignal,
+  forceRefresh = false,
+): Promise<string | undefined> {
+  if (auth.cookieHeader) {
+    return auth.cookieHeader;
+  }
+  if (!auth.passwordFile) {
+    return undefined;
+  }
+  const cache = getFetcherCookieCache(auth.fetcher);
+  const now = Date.now();
+  if (!forceRefresh) {
+    const cached = cache.get(auth.baseUrl);
+    if (cached && cached.expiresAt > now) {
+      return cached.cookie;
+    }
+  }
+  const password = readNasPassword(auth.passwordFile);
+  const cookie = await loginNasSession(
+    auth.baseUrl,
+    password,
+    auth.fetcher,
+    auth.timeoutMs,
+    signal,
+  );
+  cache.set(auth.baseUrl, { expiresAt: Date.now() + NAS_SESSION_COOKIE_TTL_MS, cookie });
+  return cookie;
+}
+
 export async function listNasSessions(
   options: NasSearchOptions & { cookieHeader?: string } = {},
   signal?: AbortSignal,
 ): Promise<NasSessionEntry[]> {
-  const baseUrl = validateNasArchiveUrl(options.baseUrl ?? DEFAULT_NAS_ARCHIVE_URL);
-  const fetcher = options.fetcher ?? (globalThis.fetch as unknown as FetchLike);
-  const timeoutMs = Math.max(1000, Number(options.timeoutMs) || DEFAULT_NAS_TIMEOUT_MS);
-  const cache = getFetcherSessionsCache(fetcher);
-  const cached = cache.get(baseUrl);
+  const auth = resolveNasAuthContext(options);
+  const cache = getFetcherSessionsCache(auth.fetcher);
+  const cached = cache.get(auth.baseUrl);
   const now = Date.now();
   if (cached && cached.expiresAt > now) {
     return cached.sessions;
   }
 
-  let cookieHeader = options.cookieHeader;
-  if (!cookieHeader) {
-    const trimmedArchivePath = options.archivePath?.trim() || '';
-    const passwordFile = trimmedArchivePath ? resolveNasPasswordFile(trimmedArchivePath) : null;
-    if (passwordFile) {
-      const password = readNasPassword(passwordFile);
-      cookieHeader = await loginNasSession(baseUrl, password, fetcher, timeoutMs, signal);
-    }
-  }
-
-  const rawPayload = await fetchNasJson(
-    `${baseUrl}/api/sessions`,
-    fetcher,
-    timeoutMs,
-    signal,
-    cookieHeader,
+  const rawPayload = await fetchNasJsonWithAuth(
+    `${auth.baseUrl}/api/sessions`,
+    { signal },
+    auth,
   );
   const rawList = Array.isArray(rawPayload)
     ? rawPayload
@@ -848,11 +987,11 @@ export async function listNasSessions(
   const sessions = rawList
     .map(normalizeNasSessionEntry)
     .filter((entry): entry is NasSessionEntry => entry !== null);
-  cache.set(baseUrl, { expiresAt: now + NAS_SESSIONS_CACHE_TTL_MS, sessions });
+  cache.set(auth.baseUrl, { expiresAt: now + NAS_SESSIONS_CACHE_TTL_MS, sessions });
   return sessions;
 }
 
-function resolveNasPasswordFile(archivePath: string): string | null {
+export function resolveNasPasswordFile(archivePath: string): string | null {
   if (!existsSync(archivePath)) {
     return null;
   }
@@ -1140,13 +1279,17 @@ function searchLocalArchive(
 
       const whereSql = whereClauses.length > 0 ? `WHERE ${whereClauses.join(' AND ')}` : '';
       const orderBySql = hasIdCol ? `${alias}ts DESC, ${alias}id DESC` : `${alias}ts DESC`;
+      const hasLocalTypeCol = colNames.has('local_type');
       let baseSelectSql: string;
       if (hasSessionNameCol && colNames.has('sender_id')) {
-        baseSelectSql = `SELECT id, session, session_name, sender, sender_id, text, ts FROM messages ${whereSql} ORDER BY ${orderBySql} LIMIT ? OFFSET ?`;
+        const ltCol = hasLocalTypeCol ? ', local_type' : '';
+        baseSelectSql = `SELECT id, session, session_name, sender, sender_id, text, ts${ltCol} FROM messages ${whereSql} ORDER BY ${orderBySql} LIMIT ? OFFSET ?`;
       } else if (hasNamesTable) {
-        baseSelectSql = `SELECT m.id, m.session, COALESCE(ns.name, '') AS session_name, COALESCE(nu.name, m.sender) AS sender_name, m.sender, m.text, m.ts FROM messages m LEFT JOIN names ns ON ns.username = m.session LEFT JOIN names nu ON nu.username = m.sender ${whereSql} ORDER BY ${orderBySql} LIMIT ? OFFSET ?`;
+        const ltCol = hasLocalTypeCol ? ', m.local_type' : '';
+        baseSelectSql = `SELECT m.id, m.session, COALESCE(ns.name, '') AS session_name, COALESCE(nu.name, m.sender) AS sender_name, m.sender, m.text, m.ts${ltCol} FROM messages m LEFT JOIN names ns ON ns.username = m.session LEFT JOIN names nu ON nu.username = m.sender ${whereSql} ORDER BY ${orderBySql} LIMIT ? OFFSET ?`;
       } else {
-        baseSelectSql = `SELECT id, session, sender, text, ts FROM messages ${whereSql} ORDER BY ${orderBySql} LIMIT ? OFFSET ?`;
+        const ltCol = hasLocalTypeCol ? ', local_type' : '';
+        baseSelectSql = `SELECT id, session, sender, text, ts${ltCol} FROM messages ${whereSql} ORDER BY ${orderBySql} LIMIT ? OFFSET ?`;
       }
       const stmt = db.prepare(baseSelectSql);
 
@@ -1327,25 +1470,65 @@ function searchLocalArchive(
   }
 }
 
-async function fetchNasJson(
+export async function fetchNasWithAuth(
   url: string,
-  fetcher: FetchLike,
-  timeoutMs: number,
-  signal?: AbortSignal,
-  cookieHeader?: string,
-): Promise<unknown> {
-  const timeoutSignal = AbortSignal.timeout(timeoutMs);
-  const reqSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
-  const headers: Record<string, string> = { Accept: 'application/json' };
-  if (cookieHeader) {
-    headers.Cookie = cookieHeader;
+  init: {
+    method?: string;
+    headers?: Record<string, string>;
+    body?: string;
+    timeoutMs?: number;
+    signal?: AbortSignal;
+  },
+  auth: NasAuthContext,
+): Promise<FetchResponseLike> {
+  const timeoutMs = Math.max(1000, Number(init.timeoutMs) || auth.timeoutMs);
+  const runOnce = async (cookieHeader: string | undefined): Promise<FetchResponseLike> => {
+    const timeoutSignal = AbortSignal.timeout(timeoutMs);
+    const reqSignal = init.signal ? AbortSignal.any([init.signal, timeoutSignal]) : timeoutSignal;
+    const headers: Record<string, string> = { ...(init.headers ?? {}) };
+    if (cookieHeader) {
+      headers.Cookie = cookieHeader;
+    }
+    return auth.fetcher(url, {
+      method: init.method ?? 'GET',
+      headers,
+      ...(init.body !== undefined ? { body: init.body } : {}),
+      redirect: 'error',
+      signal: reqSignal,
+    });
+  };
+
+  const initialCookie = await getNasSessionCookie(auth, init.signal, false);
+  const firstResponse = await runOnce(initialCookie);
+  if (firstResponse.status === 401 && auth.passwordFile && !auth.cookieHeader) {
+    const bodyLike = (firstResponse as unknown as { body?: { cancel?: () => Promise<unknown> } }).body;
+    await bodyLike?.cancel?.().catch(() => {});
+    clearNasSessionCookie(auth.fetcher, auth.baseUrl);
+    const refreshedCookie = await getNasSessionCookie(auth, init.signal, true);
+    return runOnce(refreshedCookie);
   }
-  const response = await fetcher(url, {
-    method: 'GET',
-    headers,
-    redirect: 'error',
-    signal: reqSignal,
-  });
+  return firstResponse;
+}
+
+export async function fetchNasJsonWithAuth(
+  url: string,
+  init: {
+    method?: string;
+    headers?: Record<string, string>;
+    body?: string;
+    timeoutMs?: number;
+    signal?: AbortSignal;
+  },
+  auth: NasAuthContext,
+): Promise<unknown> {
+  const response = await fetchNasWithAuth(
+    url,
+    {
+      ...init,
+      headers: { Accept: 'application/json', ...(init.headers ?? {}) },
+    },
+    auth,
+  );
   if (!response.ok) {
     throw new WxarcBridgeHttpError(response.status, `NAS archive HTTP ${response.status}`);
   }
@@ -1359,7 +1542,7 @@ async function fetchNasJson(
   return response.json();
 }
 
-function extractResponseArray(payload: unknown): unknown[] {
+export function extractNasResponseArray(payload: unknown): unknown[] {
   if (Array.isArray(payload)) {
     return payload;
   }
@@ -1374,7 +1557,11 @@ function extractResponseArray(payload: unknown): unknown[] {
   return [];
 }
 
-function extractNextCursor(payload: unknown): string | null {
+function extractResponseArray(payload: unknown): unknown[] {
+  return extractNasResponseArray(payload);
+}
+
+export function extractNasNextCursor(payload: unknown): string | null {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
     return null;
   }
@@ -1388,53 +1575,46 @@ function extractNextCursor(payload: unknown): string | null {
   return null;
 }
 
+function extractNextCursor(payload: unknown): string | null {
+  return extractNasNextCursor(payload);
+}
+
 async function fetchNasPage(
-  baseUrl: string,
+  auth: NasAuthContext,
   params: URLSearchParams,
   preferMessagesApi: boolean,
-  fetcher: FetchLike,
-  timeoutMs: number,
   signal?: AbortSignal,
-  cookieHeader?: string,
 ): Promise<unknown> {
   if (preferMessagesApi) {
     try {
-      return await fetchNasJson(
-        `${baseUrl}/api/messages?${params.toString()}`,
-        fetcher,
-        timeoutMs,
-        signal,
-        cookieHeader,
+      return await fetchNasJsonWithAuth(
+        `${auth.baseUrl}/api/messages?${params.toString()}`,
+        { signal },
+        auth,
       );
     } catch (err) {
       if (err instanceof WxarcBridgeHttpError && err.statusCode === 404) {
-        return fetchNasJson(
-          `${baseUrl}/api/search?${params.toString()}`,
-          fetcher,
-          timeoutMs,
-          signal,
-          cookieHeader,
+        return fetchNasJsonWithAuth(
+          `${auth.baseUrl}/api/search?${params.toString()}`,
+          { signal },
+          auth,
         );
       }
       throw err;
     }
   }
   try {
-    return await fetchNasJson(
-      `${baseUrl}/api/search?${params.toString()}`,
-      fetcher,
-      timeoutMs,
-      signal,
-      cookieHeader,
+    return await fetchNasJsonWithAuth(
+      `${auth.baseUrl}/api/search?${params.toString()}`,
+      { signal },
+      auth,
     );
   } catch (err) {
     if (err instanceof WxarcBridgeHttpError && err.statusCode === 404) {
-      return fetchNasJson(
-        `${baseUrl}/search?${params.toString()}`,
-        fetcher,
-        timeoutMs,
-        signal,
-        cookieHeader,
+      return fetchNasJsonWithAuth(
+        `${auth.baseUrl}/search?${params.toString()}`,
+        { signal },
+        auth,
       );
     }
     throw err;
@@ -1524,21 +1704,19 @@ export async function searchNasArchive(
     };
   }
 
-  const baseUrl = validateNasArchiveUrl(options.baseUrl ?? DEFAULT_NAS_ARCHIVE_URL);
-  const fetcher = options.fetcher ?? (globalThis.fetch as unknown as FetchLike);
-  const timeoutMs = Math.max(1000, Number(options.timeoutMs) || DEFAULT_NAS_TIMEOUT_MS);
-
-  let cookieHeader: string | undefined;
-  if (passwordFile) {
-    const password = readNasPassword(passwordFile);
-    cookieHeader = await loginNasSession(baseUrl, password, fetcher, timeoutMs, signal);
-  }
+  const auth = resolveNasAuthContext(options);
+  const { baseUrl, fetcher, timeoutMs } = auth;
 
   let resolvedTargets: NasSessionEntry[] | null = null;
   if (sessionFilter && !isDirectNasChatId(sessionFilter)) {
     try {
       const allSessions = await listNasSessions(
-        { baseUrl, fetcher, timeoutMs, cookieHeader },
+        {
+          baseUrl,
+          archivePath: options.archivePath,
+          fetcher,
+          timeoutMs,
+        },
         signal,
       );
       const matched = resolveNasSessions(allSessions, sessionFilter);
@@ -1679,13 +1857,10 @@ export async function searchNasArchive(
       }
 
       const rawPayload = await fetchNasPage(
-        baseUrl,
+        auth,
         params,
         preferMessagesApi,
-        fetcher,
-        timeoutMs,
         signal,
-        cookieHeader,
       );
       totalPagesFetched += 1;
       state.pagesFetched += 1;
@@ -2053,23 +2228,27 @@ function readLocalArchiveContext(
         ),
       );
       const hasNamesTable = tables.includes('names');
+      const hasLocalTypeCol = colNames.has('local_type');
       let rows: Array<Record<string, unknown>>;
       if (colNames.has('session_name') && colNames.has('sender_id')) {
+        const ltCol = hasLocalTypeCol ? ', local_type' : '';
         rows = db
           .prepare(
-            'SELECT id, session, session_name, sender, sender_id, text, ts FROM messages WHERE session = ? ORDER BY ts ASC, id ASC',
+            `SELECT id, session, session_name, sender, sender_id, text, ts${ltCol} FROM messages WHERE session = ? ORDER BY ts ASC, id ASC`,
           )
           .all(session) as unknown as Array<Record<string, unknown>>;
       } else if (hasNamesTable) {
+        const ltCol = hasLocalTypeCol ? ', m.local_type' : '';
         rows = db
           .prepare(
-            "SELECT m.id, m.session, COALESCE(ns.name, '') AS session_name, COALESCE(nu.name, m.sender) AS sender_name, m.sender, m.text, m.ts FROM messages m LEFT JOIN names ns ON ns.username = m.session LEFT JOIN names nu ON nu.username = m.sender WHERE m.session = ? ORDER BY m.ts ASC, m.id ASC",
+            `SELECT m.id, m.session, COALESCE(ns.name, '') AS session_name, COALESCE(nu.name, m.sender) AS sender_name, m.sender, m.text, m.ts${ltCol} FROM messages m LEFT JOIN names ns ON ns.username = m.session LEFT JOIN names nu ON nu.username = m.sender WHERE m.session = ? ORDER BY m.ts ASC, m.id ASC`,
           )
           .all(session) as unknown as Array<Record<string, unknown>>;
       } else {
+        const ltCol = hasLocalTypeCol ? ', local_type' : '';
         rows = db
           .prepare(
-            'SELECT id, session, sender, text, ts FROM messages WHERE session = ? ORDER BY ts ASC, id ASC',
+            `SELECT id, session, sender, text, ts${ltCol} FROM messages WHERE session = ? ORDER BY ts ASC, id ASC`,
           )
           .all(session) as unknown as Array<Record<string, unknown>>;
       }
@@ -2125,15 +2304,7 @@ export async function getNasArchiveContext(
     return readLocalArchiveContext(trimmedArchivePath, session, targetId, targetTs, before, after);
   }
 
-  const baseUrl = validateNasArchiveUrl(options.baseUrl ?? DEFAULT_NAS_ARCHIVE_URL);
-  const fetcher = options.fetcher ?? (globalThis.fetch as unknown as FetchLike);
-  const timeoutMs = Math.max(1000, Number(options.timeoutMs) || DEFAULT_NAS_TIMEOUT_MS);
-
-  let cookieHeader: string | undefined;
-  if (passwordFile) {
-    const password = readNasPassword(passwordFile);
-    cookieHeader = await loginNasSession(baseUrl, password, fetcher, timeoutMs, signal);
-  }
+  const auth = resolveNasAuthContext(options);
 
   const params = new URLSearchParams();
   params.set('session', session);
@@ -2150,21 +2321,17 @@ export async function getNasArchiveContext(
 
   let rawPayload: unknown;
   try {
-    rawPayload = await fetchNasJson(
-      `${baseUrl}/api/messages?${params.toString()}`,
-      fetcher,
-      timeoutMs,
-      signal,
-      cookieHeader,
+    rawPayload = await fetchNasJsonWithAuth(
+      `${auth.baseUrl}/api/messages?${params.toString()}`,
+      { signal },
+      auth,
     );
   } catch (err) {
     if (err instanceof WxarcBridgeHttpError && err.statusCode === 404) {
-      rawPayload = await fetchNasJson(
-        `${baseUrl}/api/search?${params.toString()}`,
-        fetcher,
-        timeoutMs,
-        signal,
-        cookieHeader,
+      rawPayload = await fetchNasJsonWithAuth(
+        `${auth.baseUrl}/api/search?${params.toString()}`,
+        { signal },
+        auth,
       );
     } else {
       throw err;

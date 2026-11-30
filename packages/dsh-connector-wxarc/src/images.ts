@@ -10,7 +10,8 @@ import {
 import { join, dirname } from 'node:path';
 import { createHash } from 'node:crypto';
 
-const MAX = 8 * 1024 * 1024;
+export const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
+const MAX = MAX_IMAGE_BYTES;
 const PROVENANCE_KEYS = ['session', 'text', 'ts', 'local_type'] as const;
 const DEFAULT_THUMB_GRACE_SECONDS = 35;
 const THUMB_MAX_BYTES = 20_480;
@@ -18,18 +19,20 @@ const THUMB_MAX_DIMENSION = 260;
 
 export type ImageMediaType = 'image/png' | 'image/jpeg' | 'image/gif' | 'image/webp';
 export type ImageMediaVariant = 'high' | 'image' | 'thumb';
+export type LocalRefreshKind = 'text' | 'message';
 
 export interface ImageDimensions {
   width: number;
   height: number;
 }
 
-const EXT_BY_TYPE: Record<ImageMediaType, string> = {
+export const EXT_BY_IMAGE_TYPE: Record<ImageMediaType, string> = {
   'image/png': 'png',
   'image/jpeg': 'jpg',
   'image/gif': 'gif',
   'image/webp': 'webp',
 };
+const EXT_BY_TYPE = EXT_BY_IMAGE_TYPE;
 
 export interface EnrichedImage {
   path: string;
@@ -80,6 +83,23 @@ export interface ImageListener {
 }
 
 export type ImageFetcher = (input: string, init?: RequestInit) => Promise<Response>;
+
+export interface ImageReadOptions {
+  refreshKind?: LocalRefreshKind;
+  thumbGraceSeconds?: number;
+  fetchTimeoutMs?: number;
+}
+
+export interface ImageReadResult {
+  status: 'ok' | 'unavailable' | 'error';
+  image?: EnrichedImage;
+  bytes?: Buffer;
+  error?: string;
+  thumbnailOnly?: boolean;
+  variant?: ImageMediaVariant;
+  width?: number;
+  height?: number;
+}
 
 export interface ImageReaderOptions {
   listener: ImageListener;
@@ -265,6 +285,88 @@ export function loadReferenceCardPart(card: ReferenceCardImageInput): ImagePart 
   }
 }
 
+export function isLikelyThumbnailImage(
+  bytesLength: number,
+  dimensions: ImageDimensions | null,
+): boolean {
+  return (
+    bytesLength < THUMB_MAX_BYTES &&
+    dimensions !== null &&
+    dimensions.width <= THUMB_MAX_DIMENSION &&
+    dimensions.height <= THUMB_MAX_DIMENSION
+  );
+}
+
+export async function readBoundedResponseBytes(
+  response: {
+    headers?: { get?(name: string): string | null };
+    body?: ReadableStream<Uint8Array> | null;
+    arrayBuffer?: () => Promise<ArrayBuffer>;
+  },
+  maxBytes = MAX_IMAGE_BYTES,
+): Promise<Buffer> {
+  const contentLength = Number(response.headers?.get?.('content-length'));
+  if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+    await response.body?.cancel?.().catch(() => {});
+    throw new Error('图片超过 8 MiB，未发送给模型');
+  }
+  if (response.body && typeof response.body.getReader === 'function') {
+    const reader = response.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        size += value.length;
+        if (size > maxBytes) {
+          throw new Error('图片超过 8 MiB，未发送给模型');
+        }
+        chunks.push(value);
+      }
+    } finally {
+      await reader.cancel().catch(() => {});
+    }
+    return Buffer.concat(chunks);
+  }
+  if (typeof response.arrayBuffer === 'function') {
+    const bytes = Buffer.from(await response.arrayBuffer());
+    if (bytes.length > maxBytes) {
+      throw new Error('图片超过 8 MiB，未发送给模型');
+    }
+    return bytes;
+  }
+  throw new Error('读取微信图片失败');
+}
+
+export function writeCachedImageFile(
+  dir: string,
+  bytes: Buffer,
+  mediaType: ImageMediaType,
+): { path: string; hash: string } {
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const hash = createHash('sha256').update(bytes).digest('hex');
+  const filename = `${hash}.${EXT_BY_TYPE[mediaType]}`;
+  const filePath = join(dir, filename);
+  writeFileSync(filePath, bytes, { mode: 0o600 });
+  const files = readdirSync(dir)
+    .filter((f) => /^[a-f0-9]{64}\.(png|jpg|gif|webp)$/.test(f))
+    .map((f) => {
+      const full = join(dir, f);
+      const st = statSync(full);
+      return { path: full, size: st.size, mtimeMs: st.mtimeMs };
+    })
+    .sort((a, b) => b.mtimeMs - a.mtimeMs);
+  let total = 0;
+  for (const f of files) {
+    total += f.size;
+    if (total > 128 * 1024 * 1024 && f.path !== filePath) {
+      unlinkSync(f.path);
+    }
+  }
+  return { path: filePath, hash };
+}
+
 export class ImageReader {
   listener: ImageListener;
   dir: string;
@@ -287,18 +389,18 @@ export class ImageReader {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
   }
 
-  async enrich<T extends ImageEvent>(
-    event: T,
-    _rule: unknown,
+  private async fetchLocalMedia(
+    event: ImageEvent,
     signal: AbortSignal,
-  ): Promise<T & { image?: EnrichedImage }> {
+    refreshKind: LocalRefreshKind,
+    graceSeconds: number,
+    fetchTimeoutMs: number,
+  ): Promise<{ image: EnrichedImage; bytes: Buffer }> {
     const localType = event.local_type ?? 0;
-    const sticker = localType % 4294967296 === 47;
-    if (event.kind !== 'text' || ![3, 47].includes(localType % 4294967296)) {
-      return event;
-    }
+    const baseType = ((Math.trunc(localType) % 4294967296) + 4294967296) % 4294967296;
+    const sticker = baseType === 47;
     const rows = (await this.listener.get(
-      `/ui/refresh?kind=text&ids=${event.id}`,
+      `/ui/refresh?kind=${refreshKind}&ids=${event.id}`,
     )) as RefreshMediaRow[];
     const original = rows.find((r) => r.id === event.id);
     if (!original || PROVENANCE_KEYS.some((k) => original[k] !== event[k])) {
@@ -317,75 +419,31 @@ export class ImageReader {
     const variant = sticker ? undefined : parseVariant(media.variant);
     const withinGrace =
       !sticker &&
+      graceSeconds > 0 &&
       typeof event.ts === 'number' &&
       Number.isFinite(event.ts) &&
       event.ts > 0 &&
-      this.now() / 1000 - event.ts < this.thumbGraceSeconds;
+      this.now() / 1000 - event.ts < graceSeconds;
     if (!sticker && variant === 'thumb' && withinGrace) {
       throw pendingImageError('wxarc 当前仅有缩略图，等待大图同步');
     }
     const response = await this.fetcher(this.listener.base + mediaUrl, {
-      signal: AbortSignal.any([signal, AbortSignal.timeout(30000)]),
+      signal: AbortSignal.any([signal, AbortSignal.timeout(fetchTimeoutMs)]),
       redirect: 'error',
     });
     if (!response.ok) {
-      await response.body?.cancel();
+      await response.body?.cancel?.().catch(() => {});
       throw new Error('读取微信图片失败');
     }
-    if (Number(response.headers.get('content-length')) > MAX) {
-      await response.body?.cancel();
-      throw new Error('图片超过 8 MiB，未发送给模型');
-    }
-    if (!response.body) {
-      throw new Error('读取微信图片失败');
-    }
-    const reader = response.body.getReader();
-    const chunks: Uint8Array[] = [];
-    let size = 0;
-    try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        size += value.length;
-        if (size > MAX) throw new Error('图片超过 8 MiB，未发送给模型');
-        chunks.push(value);
-      }
-    } finally {
-      await reader.cancel().catch(() => {});
-    }
-    const bytes = Buffer.concat(chunks);
+    const bytes = await readBoundedResponseBytes(response, MAX);
     const mediaType = imageType(bytes);
     const dimensions = imageDimensions(bytes, mediaType);
-    const likelyThumb =
-      !sticker &&
-      !variant &&
-      bytes.length < THUMB_MAX_BYTES &&
-      dimensions !== null &&
-      dimensions.width <= THUMB_MAX_DIMENSION &&
-      dimensions.height <= THUMB_MAX_DIMENSION;
+    const likelyThumb = !sticker && !variant && isLikelyThumbnailImage(bytes.length, dimensions);
     const isThumb = !sticker && (variant === 'thumb' || likelyThumb);
     if (isThumb && withinGrace) {
       throw pendingImageError('wxarc 当前仅有低清缩略图，等待大图同步');
     }
-    const hash = createHash('sha256').update(bytes).digest('hex');
-    const filename = hash + '.' + EXT_BY_TYPE[mediaType];
-    const filePath = join(this.dir, filename);
-    writeFileSync(filePath, bytes, { mode: 0o600 });
-    const files = readdirSync(this.dir)
-      .filter((f) => /^[a-f0-9]{64}\.(png|jpg|gif|webp)$/.test(f))
-      .map((f) => {
-        const full = join(this.dir, f);
-        const st = statSync(full);
-        return { path: full, size: st.size, mtimeMs: st.mtimeMs };
-      })
-      .sort((a, b) => b.mtimeMs - a.mtimeMs);
-    let total = 0;
-    for (const f of files) {
-      total += f.size;
-      if (total > 128 * 1024 * 1024 && f.path !== filePath) {
-        unlinkSync(f.path);
-      }
-    }
+    const { path: filePath, hash } = writeCachedImageFile(this.dir, bytes, mediaType);
     const image: EnrichedImage = {
       path: filePath,
       hash,
@@ -398,7 +456,73 @@ export class ImageReader {
       ...(dimensions ? { width: dimensions.width, height: dimensions.height } : {}),
       ...(isThumb ? { thumbnailOnly: true } : {}),
     };
+    return { image, bytes };
+  }
+
+  async enrich<T extends ImageEvent>(
+    event: T,
+    _rule: unknown,
+    signal: AbortSignal,
+  ): Promise<T & { image?: EnrichedImage }> {
+    const localType = event.local_type ?? 0;
+    const baseType = ((Math.trunc(localType) % 4294967296) + 4294967296) % 4294967296;
+    if (event.kind !== 'text' || ![3, 47].includes(baseType)) {
+      return event;
+    }
+    const { image } = await this.fetchLocalMedia(
+      event,
+      signal,
+      'text',
+      this.thumbGraceSeconds,
+      30_000,
+    );
     return { ...event, image };
+  }
+
+  async readOnDemand(
+    event: ImageEvent,
+    signal: AbortSignal,
+    options: ImageReadOptions = {},
+  ): Promise<ImageReadResult> {
+    const localType = event.local_type ?? 0;
+    const baseType = ((Math.trunc(localType) % 4294967296) + 4294967296) % 4294967296;
+    if ((event.kind !== 'text' && event.kind !== 'message') || ![3, 47].includes(baseType)) {
+      return { status: 'unavailable', error: '该消息不是图片或表情消息' };
+    }
+    const refreshKind: LocalRefreshKind =
+      options.refreshKind ?? (event.kind === 'message' ? 'message' : 'text');
+    const graceSeconds = options.thumbGraceSeconds ?? 0;
+    const fetchTimeoutMs = Math.max(1000, Number(options.fetchTimeoutMs) || 10_000);
+    try {
+      const { image, bytes } = await this.fetchLocalMedia(
+        event,
+        signal,
+        refreshKind,
+        graceSeconds,
+        fetchTimeoutMs,
+      );
+      return {
+        status: 'ok',
+        image,
+        bytes,
+        thumbnailOnly: Boolean(image.thumbnailOnly),
+        ...(image.variant ? { variant: image.variant } : {}),
+        ...(image.width !== undefined ? { width: image.width } : {}),
+        ...(image.height !== undefined ? { height: image.height } : {}),
+      };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if ((err as PendingImageError | null)?.code === 'WXARC_IMAGE_PENDING') {
+        return {
+          status: 'unavailable',
+          error: message,
+        };
+      }
+      return {
+        status: 'error',
+        error: message,
+      };
+    }
   }
 
   part(event: { id: number | string; image?: EnrichedImage }): ImagePart {
