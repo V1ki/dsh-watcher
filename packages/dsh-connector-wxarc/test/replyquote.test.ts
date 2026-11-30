@@ -445,6 +445,11 @@ test('retryableDetail whitelists quote menu location errors with optional OCR su
   assert.equal(retryableDetail('找不到微信原生引用菜单'), true);
   assert.equal(retryableDetail('找不到微信原生引用菜单（OCR=复制 | 转发）'), true);
   assert.equal(retryableDetail('找不到微信原生引用菜单（命中多项，OCR=引用 | 引用）'), true);
+  assert.equal(retryableDetail('找不到微信聊天入口'), true);
+  assert.equal(
+    retryableDetail('找不到微信聊天入口（当前活动窗口为「朴朴超市」，请切回微信主窗口）'),
+    true,
+  );
   assert.equal(retryableDetail('原文在本会话重复，无法唯一定位对应的引用消息'), true);
   assert.equal(retryableDetail('需要引用的消息没有完整显示'), true);
   assert.equal(retryableDetail('微信中已有未发送草稿或引用，暂停自动操作'), false);

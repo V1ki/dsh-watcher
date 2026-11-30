@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { SwiftCua, hasTrigger } from '../src/cua.js';
+import { SwiftCua, hasTrigger, resolveMainWechatWindow } from '../src/cua.js';
 import type { CuaAppState, CuaJob, CuaNode, CuaRule, CuaRunner } from '../src/cua.js';
 import type { ClipboardFn } from '../src/clipboard.js';
 
@@ -876,4 +876,194 @@ test('prepare() cleans up owned draft when post-typeText verification fails, but
   );
   assert.equal(input, '用户中途修改了输入框');
   assert.ok(!editedActions.some((a) => a.method === 'pressKey' && a.params.key === 'Backspace'));
+});
+
+test('resolveMainWechatWindow ignores off-screen hidden login windows and small QR popovers', () => {
+  const miniProgramState: CuaAppState = {
+    info: {
+      frontmostApp: 'com.tencent.xinWeChat',
+      permissions: { accessibility: true },
+      window: { id: 958, title: '朴朴超市', bounds: { x: 788, y: 162, width: 414, height: 780 } },
+    },
+    windows: [
+      {
+        id: 958,
+        title: '朴朴超市',
+        isOnScreen: true,
+        isFocused: true,
+        layer: 0,
+        bounds: { x: 788, y: 162, width: 414, height: 780 },
+      },
+      {
+        id: 76,
+        title: '',
+        isOnScreen: false,
+        isFocused: false,
+        layer: 0,
+        bounds: { x: 340, y: 93, width: 1546, height: 983 },
+      },
+      {
+        id: 73,
+        title: '微信',
+        isOnScreen: true,
+        isFocused: false,
+        layer: 0,
+        bounds: { x: 40, y: 28, width: 1880, height: 1052 },
+      },
+      {
+        id: 68,
+        title: '微信',
+        isOnScreen: false,
+        isFocused: false,
+        layer: 0,
+        bounds: { x: 785, y: 337, width: 280, height: 380 },
+      },
+    ],
+  };
+  assert.equal(resolveMainWechatWindow(miniProgramState)?.id, 73);
+
+  const loginOnlyState: CuaAppState = {
+    info: {
+      frontmostApp: 'com.tencent.xinWeChat',
+      permissions: { accessibility: true },
+      window: { id: 958, title: '朴朴超市', bounds: { x: 788, y: 162, width: 414, height: 780 } },
+    },
+    windows: [
+      {
+        id: 68,
+        title: '微信',
+        isOnScreen: true,
+        layer: 0,
+        bounds: { x: 785, y: 337, width: 280, height: 380 },
+      },
+    ],
+  };
+  assert.equal(resolveMainWechatWindow(loginOnlyState), undefined);
+});
+
+test('openChat recovers from Mini Program focus via uncovered titlebar click when AX windowId is unexposed', async () => {
+  const mainBounds = { x: 40, y: 28, width: 1880, height: 1052 };
+  const miniBounds = { x: 788, y: 162, width: 414, height: 780 };
+  const usable = { x: 70, y: 25, width: 1850, height: 1055 };
+
+  const runScenario = async (draftOnMain: string, initialFrontmost = 'com.tencent.xinWeChat') => {
+    let activeWindowId = 958;
+    let frontmostApp = initialFrontmost;
+    const pauses: number[] = [];
+    const actions: RecordedAction[] = [];
+    const runner: CuaRunner = async (path, args) => {
+      if (path === '/usr/bin/osascript') {
+        actions.push({ method: 'desktop-layout', params: { windowId: args.at(-1) } });
+        return {
+          stdout: JSON.stringify({
+            bounds: mainBounds,
+            usable: [usable],
+            covers: [miniBounds],
+          }),
+        };
+      }
+      const method = args.at(-2) ?? '';
+      const params = JSON.parse(args.at(-1) ?? '{}') as Record<string, unknown>;
+      const activated = args.includes('--activate');
+      actions.push({ method, params: { ...params, activated } });
+      if (activated) frontmostApp = 'com.tencent.xinWeChat';
+      if (method === 'getAppState') {
+        if (params.windowId === 73 && activeWindowId !== 73) {
+          throw Object.assign(new Error('not exposed'), {
+            code: 1,
+            stderr: '[1006] Requested window is not exposed in the app accessibility tree',
+          });
+        }
+        const onMain = activeWindowId === 73 && frontmostApp === 'com.tencent.xinWeChat';
+        return {
+          stdout: JSON.stringify({
+            state: {
+              info: {
+                frontmostApp,
+                permissions: { accessibility: true },
+                window: onMain
+                  ? { id: 73, title: '微信', bounds: mainBounds }
+                  : { id: 958, title: '朴朴超市', bounds: miniBounds },
+              },
+              windows: [
+                { id: 958, title: '朴朴超市', isOnScreen: true, isFocused: !onMain, layer: 0, bounds: miniBounds },
+                { id: 73, title: '微信', isOnScreen: true, isFocused: onMain, layer: 0, bounds: mainBounds },
+                {
+                  id: 68,
+                  title: '微信',
+                  isOnScreen: false,
+                  isFocused: false,
+                  layer: 0,
+                  bounds: { x: 785, y: 337, width: 280, height: 380 },
+                },
+              ],
+              accessibility: {
+                nodes: onMain
+                  ? [
+                      { role: 'AXWindow', index: 0, title: '微信' },
+                      { identifier: 'current_chat_name_label', value: '三只小猪' },
+                      {
+                        identifier: 'chat_input_field',
+                        role: 'AXTextArea',
+                        value: draftOnMain,
+                        states: [],
+                        frame: { x: 400, y: 920, width: 600, height: 40 },
+                      },
+                    ]
+                  : [],
+              },
+            },
+          }),
+        };
+      }
+      if (method === 'click' && params.windowId === 73 && params.coordinateSpace === 'global') {
+        activeWindowId = 73;
+      }
+      return { stdout: '{}' };
+    };
+    const cua = new SwiftCua('/test/cua', runner, async (ms) => {
+      pauses.push(ms);
+    });
+    const state = await cua.openChat(
+      { sourceId: '49156093013@chatroom', title: '三只小猪', search: '三只小猪', wechatId: '', uniqueTitle: true },
+      new AbortController().signal,
+    );
+    return { cua, state, actions, pauses };
+  };
+
+  const ok = await runScenario('');
+  assert.equal(ok.cua.chat(ok.state, '三只小猪').input.value, '');
+  assert.ok(!ok.pauses.includes(150), 'windowId [1006] must fail fast without transient state retry');
+  const titlebarClick = ok.actions.find(
+    (a) => a.method === 'click' && a.params.windowId === 73 && a.params.coordinateSpace === 'global',
+  );
+  assert.ok(titlebarClick);
+  assert.ok(Number(titlebarClick.params.x) >= mainBounds.x + 96);
+  assert.equal(Number(titlebarClick.params.y), mainBounds.y + 10);
+
+  const fromBackground = await runScenario('', 'com.google.Chrome');
+  assert.equal(fromBackground.cua.chat(fromBackground.state, '三只小猪').input.value, '');
+
+  await assert.rejects(runScenario('主人未发草稿'), /未发送草稿/);
+});
+
+test('openChat reports explicit elements=0 diagnostic when focused WeChat main window exposes empty AX tree', async () => {
+  const runner: CuaRunner = async () => ({
+    stdout: JSON.stringify({
+      state: {
+        info: {
+          frontmostApp: 'com.tencent.xinWeChat',
+          permissions: { accessibility: true },
+          window: { id: 73, title: '微信', bounds: { x: 40, y: 28, width: 1880, height: 1052 } },
+        },
+        windows: [{ id: 73, title: '微信', isOnScreen: true, isFocused: true }],
+        accessibility: { nodes: [], tree: 'Window: "微信"; elements=0; truncated=false' },
+      },
+    }),
+  });
+  const cua = new SwiftCua('/test/cua', runner, async () => {});
+  await assert.rejects(
+    cua.openChat({ sourceId: 'peer', title: 'Peer', search: 'peer', wechatId: 'peer' }, new AbortController().signal),
+    /找不到微信聊天入口（微信主窗口无障碍树为空 elements=0/,
+  );
 });

@@ -22,6 +22,12 @@ export interface SessionPointResult {
 }
 
 const RECT_KEYS = ['x', 'y', 'width', 'height'] as const;
+const MIN_MAIN_WINDOW_WIDTH = 420;
+const MIN_MAIN_WINDOW_HEIGHT = 360;
+const SAFE_TITLEBAR_LEFT_INSET = 96;
+const SAFE_TITLEBAR_RIGHT_INSET = 120;
+const SAFE_TITLEBAR_DY = [10, 14, 8] as const;
+const SAFE_TITLEBAR_FX = [0.5, 0.25, 0.75, 0.1, 0.9, 0.38, 0.62] as const;
 
 const inside = (p: Point, r: Rect): boolean =>
   p.x >= r.x && p.y >= r.y && p.x < r.x + r.width && p.y < r.y + r.height;
@@ -85,4 +91,41 @@ export function sessionPoint(
     }
   }
   throw Error('微信会话列表被遮挡，没有可核对的点击位置；未点击或发送');
+}
+
+export function mainWindowPoint(
+  win: Rect | null | undefined,
+  { bounds, usable, covers }: DesktopLayout,
+): Point | undefined {
+  if (!isValidRect(bounds)) {
+    return undefined;
+  }
+  if (win !== undefined && win !== null) {
+    if (!isValidRect(win) || !RECT_KEYS.every((k) => Math.abs(bounds[k] - win[k]) <= 2)) {
+      throw Error('微信主窗口位置已改变');
+    }
+  }
+  if (bounds.width < MIN_MAIN_WINDOW_WIDTH || bounds.height < MIN_MAIN_WINDOW_HEIGHT) {
+    return undefined;
+  }
+  const minX = bounds.x + SAFE_TITLEBAR_LEFT_INSET;
+  const maxX = bounds.x + bounds.width - SAFE_TITLEBAR_RIGHT_INSET;
+  if (maxX <= minX) {
+    return undefined;
+  }
+  const span = maxX - minX;
+  for (const dy of SAFE_TITLEBAR_DY) {
+    const y = Math.round(bounds.y + dy);
+    for (const fx of SAFE_TITLEBAR_FX) {
+      const p: Point = { x: Math.round(minX + span * fx), y };
+      if (
+        inside(p, bounds) &&
+        usable.some((r) => inside(p, r)) &&
+        !covers.some((r) => inside(p, r))
+      ) {
+        return p;
+      }
+    }
+  }
+  return undefined;
 }

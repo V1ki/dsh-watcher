@@ -34,6 +34,7 @@ const RETRYABLE_EXACT_DETAILS = [
 const RETRYABLE_DETAIL_PREFIXES = [
   '找不到微信原生引用菜单',
   '无法唯一确认微信原生引用菜单',
+  '找不到微信聊天入口',
 ];
 
 export const retryableDetail = (detail: string): boolean => {
