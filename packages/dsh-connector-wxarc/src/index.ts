@@ -178,6 +178,19 @@ import {
   STICKER_MAX_DIM,
 } from './sticker-gif.js';
 import {
+  StickerAutoTagger,
+  parseStickerAutoTagOutput,
+  type StaticGifToPngConverter,
+  type StickerAutoTagAttachmentRef,
+  type StickerAutoTagAttachments,
+  type StickerAutoTagBatchResult,
+  type StickerAutoTagGenerated,
+  type StickerAutoTagLlm,
+  type StickerAutoTagResult,
+  type StickerAutoTagSkipReason,
+  type StickerAutoTaggerOptions,
+} from './sticker-autotag.js';
+import {
   DEFAULT_LIBRARY_MAX_BYTES,
   DEFAULT_LIBRARY_MAX_COUNT,
   StickerLibrary,
@@ -361,6 +374,10 @@ export const Config = s.object({
     .boolean()
     .default(true)
     .description('是否自动收纳群聊与私聊中收到的可用表情包'),
+  stickerAutoTag: s
+    .boolean()
+    .default(true)
+    .description('收纳新表情包后是否后台自动识图生成中文描述与检索标签'),
   stickerLibraryMaxCount: s
     .number()
     .min(10)
@@ -440,6 +457,7 @@ export interface WxarcPluginConfig extends RawWechatBridgeConfig {
   nativeComposeUseSudo?: boolean;
   stickerLibraryDir?: string;
   stickerAutoHarvest?: boolean;
+  stickerAutoTag?: boolean;
   stickerLibraryMaxCount?: number;
 }
 
@@ -1143,6 +1161,7 @@ export function apply(
         stickerLibrary,
         stickerReader: images,
         stickerAutoHarvest: config.stickerAutoHarvest !== false,
+        stickerAutoTag: config.stickerAutoTag !== false,
         resolveChatCircle: (chatId: string) => personas.getChatCircle?.(chatId)?.circle ?? null,
         enrich: async (event, rule, signal) => {
           const enrichedImage = await images.enrich(
@@ -1224,6 +1243,17 @@ export function apply(
     );
   const stickers = (automation.stickers = new Stickers(automation as any, bridge as any));
   const stickerLibrary = automation.stickerLibrary!;
+  const stickerAutoTagger = (automation.stickerAutoTagger = new StickerAutoTagger({
+    library: stickerLibrary,
+    llm: ctx.llm,
+    attachments: ctx.attachments,
+    getModel: () => {
+      const policy = automation.settings().policy;
+      return { provider: policy.provider, model: policy.model };
+    },
+    enabled: config.stickerAutoTag !== false,
+    logger: ctx.logger,
+  }));
   const wxarcBridge = createWxarcBridge({
     automation,
     listener: listener as any,
@@ -1295,7 +1325,14 @@ export function apply(
           return json(res, rejected, { error: '请先通过 DSH 启动链接登录' });
         }
         if (
-          await handleStickerHttpRequest(req, res, url, stickerLibrary, lifetime.signal)
+          await handleStickerHttpRequest(
+            req,
+            res,
+            url,
+            stickerLibrary,
+            lifetime.signal,
+            stickerAutoTagger,
+          )
         ) {
           return;
         }
@@ -2552,12 +2589,14 @@ export {
   STORYBOARD_DEFAULT_GAP,
   STORYBOARD_DEFAULT_PADDING,
   STORYBOARD_MAX_BYTES,
+  StickerAutoTagger,
   StickerLibrary,
   formatGifStoryboardPromptNote,
   handleStickerHttpRequest,
   inspectGifHeader,
   inspectGifTimeline,
   normalizeStickerGif,
+  parseStickerAutoTagOutput,
   planGifStoryboard,
   renderGifStoryboard,
   sanitizeStickerTags,
@@ -2579,6 +2618,15 @@ export {
   type PublicStickerItem,
   type PublicStickerStats,
   type RenderGifStoryboardOptions,
+  type StaticGifToPngConverter,
+  type StickerAutoTagAttachmentRef,
+  type StickerAutoTagAttachments,
+  type StickerAutoTagBatchResult,
+  type StickerAutoTagGenerated,
+  type StickerAutoTagLlm,
+  type StickerAutoTagResult,
+  type StickerAutoTagSkipReason,
+  type StickerAutoTaggerOptions,
   type StickerHarvestInput,
   type StickerHarvestResult,
   type StickerLibraryItem,

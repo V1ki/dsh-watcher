@@ -28,6 +28,7 @@ import { archiveHistory, matchHistory, OBSTRUCTED, retryableDetail } from './res
 import { isNotifyAllMention, isValidServerId } from './native-compose.js';
 import { resolvePublicMentionName } from './sender.js';
 import { sourceMessage, validateAccount } from './source.js';
+import type { StickerAutoTagger } from './sticker-autotag.js';
 import type { StickerLibrary, StickerLibraryItem } from './sticker-library.js';
 
 export interface PolicyRule {
@@ -203,6 +204,8 @@ export interface AutomationOptions {
   identify?: (event: any, signal?: AbortSignal) => Promise<any>;
   prepareOutgoingImage?: typeof prepareImage;
   stickerLibrary?: StickerLibrary;
+  stickerAutoTagger?: StickerAutoTagger;
+  stickerAutoTag?: boolean;
   stickerReader?: Pick<ImageReader, 'readOnDemand'>;
   outgoingStickerSender?: OutgoingStickerSender;
   stickerAutoHarvest?: boolean;
@@ -883,6 +886,8 @@ export class Automation {
   agentBridge?: AgentBridge;
   stickers?: any;
   stickerLibrary?: StickerLibrary;
+  stickerAutoTagger?: StickerAutoTagger;
+  stickerAutoTag: boolean;
   stickerReader?: Pick<ImageReader, 'readOnDemand'>;
   outgoingStickerSender?: OutgoingStickerSender;
   stickerAutoHarvest: boolean;
@@ -919,6 +924,8 @@ export class Automation {
     identify = async (event: any) => event,
     prepareOutgoingImage = prepareImage,
     stickerLibrary,
+    stickerAutoTagger,
+    stickerAutoTag = true,
     stickerReader,
     outgoingStickerSender,
     stickerAutoHarvest = true,
@@ -941,6 +948,8 @@ export class Automation {
     this.identify = identify;
     this.prepareOutgoingImage = prepareOutgoingImage;
     this.stickerLibrary = stickerLibrary;
+    this.stickerAutoTagger = stickerAutoTagger;
+    this.stickerAutoTag = stickerAutoTag !== false;
     this.stickerReader = stickerReader;
     this.outgoingStickerSender =
       outgoingStickerSender ??
@@ -1394,6 +1403,13 @@ export class Automation {
     );
   }
 
+  scheduleStickerAutoTag(stickerId: string): void {
+    if (!this.stickerAutoTag || !this.stickerAutoTagger || this.stopped) {
+      return;
+    }
+    this.stickerAutoTagger.schedule(stickerId);
+  }
+
   async harvestEnrichedSticker(
     event: Record<string, any>,
     signal?: AbortSignal,
@@ -1435,6 +1451,9 @@ export class Automation {
         signal,
       });
       completed = this.isPermanentHarvestOutcome(result);
+      if ((result.added || result.upgraded) && result.item) {
+        this.scheduleStickerAutoTag(result.item.id);
+      }
     } catch {
       void 0;
     } finally {
@@ -1507,6 +1526,9 @@ export class Automation {
           signal,
         });
         completed = this.isPermanentHarvestOutcome(result);
+        if ((result.added || result.upgraded) && result.item) {
+          this.scheduleStickerAutoTag(result.item.id);
+        }
       } catch {
         void 0;
       } finally {
@@ -4544,6 +4566,7 @@ export class Automation {
 
   stop(): void {
     this.agentBridge?.cancelAll('监听插件停止，任务不会自动重放');
+    this.stickerAutoTagger?.stop();
     this.stopped = true;
     this.controller.abort();
     this.active?.abort();
@@ -4552,7 +4575,11 @@ export class Automation {
   async close(): Promise<void> {
     this.stop();
     await this.manual?.catch(() => {});
-    await Promise.allSettled([...this.pendingAdminTasks, ...this.pendingHarvestTasks]);
+    await Promise.allSettled([
+      ...this.pendingAdminTasks,
+      ...this.pendingHarvestTasks,
+      ...(this.stickerAutoTagger ? [this.stickerAutoTagger.flush()] : []),
+    ]);
     await this.proactiveQueue.catch(() => {});
     if (this.lease) {
       this.lease.close();

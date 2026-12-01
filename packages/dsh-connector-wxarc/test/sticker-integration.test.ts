@@ -41,12 +41,21 @@ test('auto-harvest on inbound type=47: harvests animated & static stickers, skip
   const gifDm = makeGif(32, 32, 2, 5);
   const gifRetry = makeGif(36, 36, 3, 6);
   const readCalls: number[] = [];
+  const scheduledAutoTags: string[] = [];
   const auto = new Automation({
     store: store as any,
     listener: { status: () => ({ healthy: true }), wechatRoot: '' },
     cua: {},
     wxarcHome: dir,
     stickerLibrary: library,
+    stickerAutoTagger: {
+      schedule: (id: string) => {
+        scheduledAutoTags.push(id);
+        return true;
+      },
+      stop: () => {},
+      flush: async () => {},
+    } as any,
     resolveChatCircle: (chatId) => (chatId === 'secret@chatroom' ? 'blocked' : 'external'),
     stickerReader: {
       readOnDemand: async (ev) => {
@@ -137,6 +146,32 @@ test('auto-harvest on inbound type=47: harvests animated & static stickers, skip
   assert.ok(retryItem);
   assert.equal(retryItem.animated, true);
   assert.equal(retryItem.caption, '延迟加载');
+  assert.equal(scheduledAutoTags.length, 5);
+  assert.ok(scheduledAutoTags.includes(retryItem.id));
+
+  const upgradedAnimPath = join(dir, 'upgrade-static.gif');
+  writeFileSync(upgradedAnimPath, makeGif(32, 32, 3, 2));
+  await auto.harvestEnrichedSticker({
+    seq: retrySeq + 1,
+    id: 109,
+    kind: 'text',
+    session: 'fun@chatroom',
+    text: '[动画表情]',
+    ts,
+    local_type: 47,
+    image: {
+      path: upgradedAnimPath,
+      hash: 'upgrade109',
+      mediaType: 'image/gif',
+      bytes: makeGif(32, 32, 3, 2).length,
+      source: '/emoji/' + 'b'.repeat(32),
+      status: 'read',
+      sticker: true,
+      preview: 'unknown',
+    },
+  });
+  assert.equal(scheduledAutoTags.length, 6);
+  assert.equal(scheduledAutoTags[5], staticItem.id);
 });
 
 test('unified wxarc_sticker_search (library-first vs panel fallback) and owner-gated wxarc_sticker_library', async (t) => {

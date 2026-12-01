@@ -33,10 +33,39 @@ test('mounted plugin exposes read-only HTTP and tools, reports unavailable sourc
   });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   const port = (server.address() as AddressInfo).port;
+  let llmAutoTagCalls = 0;
+  let visionModalities = ['text', 'image'];
   const ctx = {
     on: () => () => {},
     systemPrompt: { section: () => () => {} },
     agents: { get: () => undefined },
+    attachments: {
+      saveImage: async (input: { data: Buffer; mediaType: string; name?: string }) => ({
+        attachmentId: `att_${llmAutoTagCalls + 1}`,
+        mediaType: input.mediaType,
+        bytes: input.data.length,
+        width: 224,
+        height: 224,
+        name: input.name,
+      }),
+    },
+    llm: {
+      listProviders: () => [{ id: 'openai', name: 'OpenAI' }],
+      resolveModelInfo: async () => ({ inputModalities: visionModalities }),
+      prepareCall: async () => {
+        llmAutoTagCalls += 1;
+        return {
+          config: {},
+          stream: async function* () {
+            yield {
+              type: 'text-delta',
+              text: JSON.stringify({ caption: 'AI识别小猫', tags: ['AI标签', '可爱猫'] }),
+            };
+            yield { type: 'finish', reason: { kind: 'stop' } };
+          },
+        };
+      },
+    },
     connection: {
       requestRejection: (req: IncomingMessage) =>
         req.headers.cookie === 'test-auth=yes' ? undefined : 401,
@@ -181,10 +210,39 @@ test('/wxarc/automation caches targets by text max_seq and refreshes when new te
   });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   const port = (server.address() as AddressInfo).port;
+  let llmAutoTagCalls = 0;
+  let visionModalities = ['text', 'image'];
   const ctx = {
     on: () => () => {},
     systemPrompt: { section: () => () => {} },
     agents: { get: () => undefined },
+    attachments: {
+      saveImage: async (input: { data: Buffer; mediaType: string; name?: string }) => ({
+        attachmentId: `att_${llmAutoTagCalls + 1}`,
+        mediaType: input.mediaType,
+        bytes: input.data.length,
+        width: 224,
+        height: 224,
+        name: input.name,
+      }),
+    },
+    llm: {
+      listProviders: () => [{ id: 'openai', name: 'OpenAI' }],
+      resolveModelInfo: async () => ({ inputModalities: visionModalities }),
+      prepareCall: async () => {
+        llmAutoTagCalls += 1;
+        return {
+          config: {},
+          stream: async function* () {
+            yield {
+              type: 'text-delta',
+              text: JSON.stringify({ caption: 'AI识别小猫', tags: ['AI标签', '可爱猫'] }),
+            };
+            yield { type: 'finish', reason: { kind: 'stop' } };
+          },
+        };
+      },
+    },
     connection: {
       requestRejection: (req: IncomingMessage) =>
         req.headers.cookie === 'test-auth=yes' ? undefined : 401,
@@ -304,10 +362,39 @@ test('/wxarc/stickers* HTTP endpoints support import, browse, search, image, pat
   });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   const port = (server.address() as AddressInfo).port;
+  let llmAutoTagCalls = 0;
+  let visionModalities = ['text', 'image'];
   const ctx = {
     on: () => () => {},
     systemPrompt: { section: () => () => {} },
     agents: { get: () => undefined },
+    attachments: {
+      saveImage: async (input: { data: Buffer; mediaType: string; name?: string }) => ({
+        attachmentId: `att_${llmAutoTagCalls + 1}`,
+        mediaType: input.mediaType,
+        bytes: input.data.length,
+        width: 224,
+        height: 224,
+        name: input.name,
+      }),
+    },
+    llm: {
+      listProviders: () => [{ id: 'openai', name: 'OpenAI' }],
+      resolveModelInfo: async () => ({ inputModalities: visionModalities }),
+      prepareCall: async () => {
+        llmAutoTagCalls += 1;
+        return {
+          config: {},
+          stream: async function* () {
+            yield {
+              type: 'text-delta',
+              text: JSON.stringify({ caption: 'AI识别小猫', tags: ['AI标签', '可爱猫'] }),
+            };
+            yield { type: 'finish', reason: { kind: 'stop' } };
+          },
+        };
+      },
+    },
     connection: {
       requestRejection: (req: IncomingMessage) =>
         req.headers.cookie === 'test-auth=yes' ? undefined : 401,
@@ -482,6 +569,84 @@ test('/wxarc/stickers* HTTP endpoints support import, browse, search, image, pat
     assert.deepEqual(await delRes.json(), { ok: true, id: uploaded.item.id });
     assert.equal((await req(uploaded.item.imageUrl)).status, 404);
     assert.equal((await req(`/wxarc/stickers/${uploaded.item.id}`, { method: 'DELETE' })).status, 404);
+
+    assert.equal((await req('/wxarc/stickers/auto-tag-missing', { method: 'GET' })).status, 405);
+    assert.equal(
+      (await reqJson('/wxarc/stickers/missing1234/auto-tag', 'POST', {})).status,
+      404,
+    );
+    assert.equal(
+      (await reqJson(`/wxarc/stickers/${pathImported.item.id}/auto-tag`, 'POST', { overwrite: 'yes' }))
+        .status,
+      400,
+    );
+    assert.equal(
+      (await reqJson(`/wxarc/stickers/${pathImported.item.id}/auto-tag`, 'POST', {})).status,
+      503,
+    );
+    assert.equal(
+      (await reqJson('/wxarc/stickers/auto-tag-missing', 'POST', { limit: 5 })).status,
+      503,
+    );
+
+    const autoSettings = (await (await req('/wxarc/automation')).json()) as {
+      policy: Record<string, any>;
+      revision: number;
+    };
+    const saveModelRes = await reqJson('/wxarc/automation', 'PUT', {
+      policy: { ...autoSettings.policy, provider: 'openai', model: 'gpt-4o' },
+      revision: autoSettings.revision,
+    });
+    assert.equal(saveModelRes.status, 200);
+
+    visionModalities = ['text'];
+    assert.equal(
+      (await reqJson(`/wxarc/stickers/${pathImported.item.id}/auto-tag`, 'POST', {})).status,
+      503,
+    );
+    visionModalities = ['text', 'image'];
+
+    if (process.platform === 'darwin') {
+      const untaggedGif = makeTestGif(30, 30, 2, 33);
+      const untaggedImport = (await (
+        await reqJson('/wxarc/stickers/import', 'POST', {
+          dataBase64: untaggedGif.toString('base64'),
+          filename: 'untagged.gif',
+        })
+      ).json()) as Record<string, any>;
+      assert.equal(untaggedImport.ok, true);
+
+      const singleTagRes = await reqJson(
+        `/wxarc/stickers/${pathImported.item.id}/auto-tag`,
+        'POST',
+        { overwrite: true },
+      );
+      assert.equal(singleTagRes.status, 200);
+      const singleTagged = (await singleTagRes.json()) as Record<string, any>;
+      assert.equal(singleTagged.ok, true);
+      assert.equal(singleTagged.item.caption, 'AI识别小猫');
+      assert.deepEqual(singleTagged.item.tags, ['AI标签', '可爱猫']);
+      assert.deepEqual(singleTagged.generated, {
+        caption: 'AI识别小猫',
+        tags: ['AI标签', '可爱猫'],
+      });
+
+      const blankGif = makeTestGif(28, 28, 1, 44);
+      const blankImport = (await (
+        await reqJson('/wxarc/stickers/import', 'POST', {
+          dataBase64: blankGif.toString('base64'),
+          tags: ['临时'],
+        })
+      ).json()) as Record<string, any>;
+      assert.equal(blankImport.ok, true);
+      const batchRes = await reqJson('/wxarc/stickers/auto-tag-missing', 'POST', { limit: 10 });
+      assert.equal(batchRes.status, 200);
+      const batchBody = (await batchRes.json()) as Record<string, any>;
+      assert.equal(batchBody.ok, true);
+      assert.ok(batchBody.tagged >= 1);
+      assert.equal(batchBody.failed, 0);
+      assert.ok(batchBody.items.some((it: Record<string, any>) => it.id === blankImport.item.id));
+    }
   } finally {
     for (const dispose of disposers.reverse()) {
       await dispose();

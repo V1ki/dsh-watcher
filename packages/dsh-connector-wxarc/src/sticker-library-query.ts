@@ -60,6 +60,7 @@ export interface StickerHarvestResult {
   ok: boolean;
   added: boolean;
   duplicate: boolean;
+  upgraded?: boolean;
   skipped?: string;
   item?: StickerLibraryItem;
 }

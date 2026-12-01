@@ -1,6 +1,7 @@
 import { closeSync, constants, fstatSync, openSync, readSync, realpathSync } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { extname, isAbsolute, relative } from 'node:path';
+import type { StickerAutoTagger } from './sticker-autotag.js';
 import type {
   StickerLibrary,
   StickerLibraryItem,
@@ -58,6 +59,7 @@ function sendJson(res: ServerResponse, code: number, payload: unknown): void {
 async function readJsonBody(
   req: IncomingMessage,
   maxBytes: number,
+  allowEmpty = false,
 ): Promise<Record<string, unknown>> {
   let size = 0;
   const chunks: Buffer[] = [];
@@ -69,9 +71,13 @@ async function readJsonBody(
     }
     chunks.push(buf);
   }
+  const text = Buffer.concat(chunks).toString('utf8');
+  if (allowEmpty && text.trim() === '') {
+    return {};
+  }
   let parsed: unknown;
   try {
-    parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    parsed = JSON.parse(text);
   } catch {
     throw new HttpPayloadError(400, '请求 JSON 格式无效');
   }
@@ -215,6 +221,7 @@ export async function handleStickerHttpRequest(
   url: URL,
   stickerLibrary: StickerLibrary,
   signal?: AbortSignal,
+  autoTagger?: StickerAutoTagger,
 ): Promise<boolean> {
   if (url.pathname !== '/wxarc/stickers' && !url.pathname.startsWith('/wxarc/stickers/')) {
     return false;
@@ -315,6 +322,11 @@ export async function handleStickerHttpRequest(
           });
           return true;
         }
+        const suppliedCaption = typeof caption === 'string' && caption.trim().length > 0;
+        const suppliedTags = Array.isArray(tags) && tags.some((t) => t.trim().length > 0);
+        if (result.added && result.item && !suppliedCaption && !suppliedTags) {
+          autoTagger?.schedule(result.item.id);
+        }
         sendJson(res, 200, {
           ok: result.ok,
           added: result.added,
@@ -345,6 +357,11 @@ export async function handleStickerHttpRequest(
         });
         return true;
       }
+      const suppliedCaption = typeof caption === 'string' && caption.trim().length > 0;
+      const suppliedTags = Array.isArray(tags) && tags.some((t) => t.trim().length > 0);
+      if (result.added && result.item && !suppliedCaption && !suppliedTags) {
+        autoTagger?.schedule(result.item.id);
+      }
       sendJson(res, 200, {
         ok: result.ok,
         added: result.added,
@@ -359,6 +376,106 @@ export async function handleStickerHttpRequest(
         return true;
       }
       sendJson(res, 400, { error: e instanceof Error ? e.message : String(e) });
+      return true;
+    }
+  }
+
+  if (url.pathname === '/wxarc/stickers/auto-tag-missing') {
+    if (req.method !== 'POST') {
+      sendJson(res, 405, { error: '该接口仅支持 POST 请求' });
+      return true;
+    }
+    if (!autoTagger) {
+      sendJson(res, 503, { error: '表情自动识图服务不可用' });
+      return true;
+    }
+    try {
+      const input = await readJsonBody(req, DEFAULT_JSON_BODY_BYTES, true);
+      let limit = 10;
+      if (input.limit !== undefined) {
+        if (typeof input.limit !== 'number' || !Number.isFinite(input.limit)) {
+          sendJson(res, 400, { error: 'limit 必须是数字' });
+          return true;
+        }
+        limit = Math.max(1, Math.min(20, Math.floor(input.limit)));
+      }
+      const batch = await autoTagger.autoTagMissing({ limit, signal });
+      if (!batch.ok) {
+        sendJson(res, 503, { error: batch.error || '批量自动识图失败' });
+        return true;
+      }
+      sendJson(res, 200, {
+        ok: true,
+        tagged: batch.tagged,
+        failed: batch.failed,
+        skipped: batch.skipped,
+        items: batch.items.map(toPublicStickerItem),
+      });
+      return true;
+    } catch (e) {
+      if (e instanceof HttpPayloadError) {
+        sendJson(res, e.statusCode, { error: e.message });
+        return true;
+      }
+      sendJson(res, 503, { error: e instanceof Error ? e.message : String(e) });
+      return true;
+    }
+  }
+
+  const autoTagRoute = url.pathname.match(/^\/wxarc\/stickers\/([^/]+)\/auto-tag$/);
+  if (autoTagRoute) {
+    if (req.method !== 'POST') {
+      sendJson(res, 405, { error: '该接口仅支持 POST 请求' });
+      return true;
+    }
+    const id = decodeStickerId(autoTagRoute[1]);
+    if (!id) {
+      sendJson(res, 400, { error: '表情 ID 格式无效' });
+      return true;
+    }
+    if (!autoTagger) {
+      sendJson(res, 503, { error: '表情自动识图服务不可用' });
+      return true;
+    }
+    try {
+      const input = await readJsonBody(req, DEFAULT_JSON_BODY_BYTES, true);
+      if (input.overwrite !== undefined && typeof input.overwrite !== 'boolean') {
+        sendJson(res, 400, { error: 'overwrite 必须是布尔值' });
+        return true;
+      }
+      const result = await autoTagger.autoTagOne(id, {
+        overwrite: input.overwrite === true,
+        signal,
+      });
+      if (result.skipped === 'not_found') {
+        sendJson(res, 404, { error: result.error || '表情不存在' });
+        return true;
+      }
+      if (!result.ok || !result.item || !result.generated) {
+        const status =
+          result.skipped === 'no_model' ||
+          result.skipped === 'no_vision' ||
+          result.skipped === 'no_attachments' ||
+          result.skipped === 'disabled'
+            ? 503
+            : result.skipped === 'missing_file'
+              ? 400
+              : 503;
+        sendJson(res, status, { error: result.error || '表情识图失败' });
+        return true;
+      }
+      sendJson(res, 200, {
+        ok: true,
+        item: toPublicStickerItem(result.item),
+        generated: result.generated,
+      });
+      return true;
+    } catch (e) {
+      if (e instanceof HttpPayloadError) {
+        sendJson(res, e.statusCode, { error: e.message });
+        return true;
+      }
+      sendJson(res, 503, { error: e instanceof Error ? e.message : String(e) });
       return true;
     }
   }

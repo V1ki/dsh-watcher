@@ -249,6 +249,23 @@
     error?: string;
   }
 
+  interface StickerAutoTagResponse {
+    ok: boolean;
+    item: StickerItem;
+    generated: {
+      caption: string;
+      tags: string[];
+    };
+  }
+
+  interface StickerAutoTagMissingResponse {
+    ok: boolean;
+    tagged: number;
+    failed: number;
+    skipped: number;
+    items: StickerItem[];
+  }
+
   interface SelectedImportFile {
     dataBase64: string;
     previewUrl: string;
@@ -1813,24 +1830,30 @@
         item,
         onClose,
         onSaved,
+        onAutoTagged,
       }: {
         item: StickerItem;
         onClose: () => void;
         onSaved: (updated: StickerItem) => void;
+        onAutoTagged: (updated: StickerItem) => void;
       }): ReactElement {
         const [caption, setCaption] = useState(item.caption || '');
         const [tags, setTags] = useState<string[]>(() => [...item.tags]);
         const [tagInput, setTagInput] = useState('');
         const [busy, setBusy] = useState(false);
+        const [autoTagging, setAutoTagging] = useState(false);
         const [error, setError] = useState('');
+        const [statusMsg, setStatusMsg] = useState('');
+
+        const locked = busy || autoTagging;
 
         useEffect(() => {
           const onKey = (e: KeyboardEvent): void => {
-            if (e.key === 'Escape' && !busy) onClose();
+            if (e.key === 'Escape' && !locked) onClose();
           };
           window.addEventListener('keydown', onKey);
           return () => window.removeEventListener('keydown', onKey);
-        }, [busy, onClose]);
+        }, [locked, onClose]);
 
         const addPendingTags = (): void => {
           const added = parseTagsInput(tagInput);
@@ -1843,11 +1866,34 @@
           setTags((prev) => prev.filter((t) => t !== target));
         };
 
+        const runAiRecognize = async (): Promise<void> => {
+          setAutoTagging(true);
+          setError('');
+          setStatusMsg('');
+          try {
+            const res = await requestJson<StickerAutoTagResponse>(
+              `/wxarc/stickers/${encodeURIComponent(item.id)}/auto-tag`,
+              'POST',
+              { overwrite: true },
+            );
+            setCaption(res.item.caption || res.generated.caption || '');
+            setTags([...(res.item.tags || res.generated.tags || [])]);
+            setTagInput('');
+            onAutoTagged(res.item);
+            setStatusMsg('AI 已重新识图并更新标签，可直接关闭或微调后再次保存。');
+          } catch (e) {
+            setError(errMessage(e));
+          } finally {
+            setAutoTagging(false);
+          }
+        };
+
         const save = async (): Promise<void> => {
           const extra = parseTagsInput(tagInput);
           const finalTags = Array.from(new Set([...tags, ...extra]));
           setBusy(true);
           setError('');
+          setStatusMsg('');
           try {
             const res = await requestJson<StickerPatchResponse>(
               `/wxarc/stickers/${encodeURIComponent(item.id)}`,
@@ -1873,7 +1919,7 @@
             'aria-modal': true,
             'aria-label': '编辑表情标签与说明',
             onClick: (e: ClickEvent) => {
-              if (e.target === e.currentTarget && !busy) onClose();
+              if (e.target === e.currentTarget && !locked) onClose();
             },
           },
           h(
@@ -1883,7 +1929,7 @@
               'div',
               { className: 'wxarc-modal-head' },
               h('h2', null, '编辑表情标签'),
-              h('button', { type: 'button', disabled: busy, onClick: onClose }, '关闭'),
+              h('button', { type: 'button', disabled: locked, onClick: onClose }, '关闭'),
             ),
             h(
               'div',
@@ -1902,6 +1948,7 @@
               ),
             ),
             error && h('p', { className: 'wxarc-notice-err', role: 'alert' }, error),
+            statusMsg && h('p', { className: 'wxarc-notice-ok', role: 'status' }, statusMsg),
             h(
               'label',
               { className: 'wxarc-modal-field' },
@@ -1909,7 +1956,7 @@
               h('input', {
                 value: caption,
                 maxLength: 200,
-                disabled: busy,
+                disabled: locked,
                 placeholder: '用一句话描述这个表情的画面或情绪',
                 onChange: (e: ChangeEvent) => setCaption(e.target.value),
               }),
@@ -1931,7 +1978,7 @@
                           'button',
                           {
                             type: 'button',
-                            disabled: busy,
+                            disabled: locked,
                             'aria-label': `移除标签 ${tag}`,
                             onClick: () => removeTag(tag),
                           },
@@ -1947,7 +1994,7 @@
                 h('input', {
                   value: tagInput,
                   maxLength: 200,
-                  disabled: busy,
+                  disabled: locked,
                   placeholder: '输入标签（逗号或空格分隔），回车添加',
                   onChange: (e: ChangeEvent) => setTagInput(e.target.value),
                   onKeyDown: (e: KeyEvent) => {
@@ -1961,7 +2008,7 @@
                   'button',
                   {
                     type: 'button',
-                    disabled: busy || !tagInput.trim(),
+                    disabled: locked || !tagInput.trim(),
                     onClick: addPendingTags,
                   },
                   '添加标签',
@@ -1976,12 +2023,21 @@
                 {
                   type: 'button',
                   className: 'wxarc-primary',
-                  disabled: busy,
+                  disabled: locked,
                   onClick: save,
                 },
                 busy ? '正在保存…' : '保存修改',
               ),
-              h('button', { type: 'button', disabled: busy, onClick: onClose }, '取消'),
+              h(
+                'button',
+                {
+                  type: 'button',
+                  disabled: locked,
+                  onClick: runAiRecognize,
+                },
+                autoTagging ? '识别中…' : 'AI 重新识图',
+              ),
+              h('button', { type: 'button', disabled: locked, onClick: onClose }, '取消'),
             ),
           ),
         );
@@ -2005,6 +2061,8 @@
         const [editing, setEditing] = useState<StickerItem | null>(null);
         const [confirmDeleteId, setConfirmDeleteId] = useState('');
         const [deletingId, setDeletingId] = useState('');
+        const [autoTaggingId, setAutoTaggingId] = useState('');
+        const [batchTagging, setBatchTagging] = useState(false);
 
         useEffect(() => {
           const trimmed = searchInput.trim();
@@ -2096,6 +2154,62 @@
           }
         };
 
+        const autoTagSticker = async (item: StickerItem): Promise<void> => {
+          setAutoTaggingId(item.id);
+          setConfirmDeleteId('');
+          setError('');
+          setNotice('');
+          try {
+            const res = await requestJson<StickerAutoTagResponse>(
+              `/wxarc/stickers/${encodeURIComponent(item.id)}/auto-tag`,
+              'POST',
+              { overwrite: false },
+            );
+            setItems((prev) => prev.map((it) => (it.id === res.item.id ? res.item : it)));
+            const desc = res.item.caption || res.item.id;
+            setNotice(`已完成 AI 识图：${desc}（共 ${res.item.tags.length} 个标签）。`);
+          } catch (e) {
+            setError(errMessage(e));
+          } finally {
+            setAutoTaggingId('');
+          }
+        };
+
+        const autoTagMissing = async (): Promise<void> => {
+          setBatchTagging(true);
+          setError('');
+          setNotice('');
+          try {
+            const res = await requestJson<StickerAutoTagMissingResponse>(
+              '/wxarc/stickers/auto-tag-missing',
+              'POST',
+              { limit: 10 },
+            );
+            if (res.tagged > 0) {
+              const extra = [
+                res.failed > 0 ? `${res.failed} 张失败` : '',
+                res.skipped > 0 ? `${res.skipped} 张跳过` : '',
+              ]
+                .filter(Boolean)
+                .join('，');
+              setNotice(
+                `已自动识别并补全 ${res.tagged} 张表情标签${extra ? `（${extra}）` : ''}。`,
+              );
+              setReloadTick((n) => n + 1);
+            } else if (res.failed > 0) {
+              setError(
+                `未能补全标签：${res.failed} 张识别失败${res.skipped > 0 ? `，${res.skipped} 张跳过` : ''}。`,
+              );
+            } else {
+              setNotice('没有需要补全标签的表情。');
+            }
+          } catch (e) {
+            setError(errMessage(e));
+          } finally {
+            setBatchTagging(false);
+          }
+        };
+
         const totalPages = Math.max(1, Math.ceil(total / STICKER_PAGE_SIZE));
         const staticCount = stats ? Math.max(0, stats.totalCount - stats.animatedCount) : 0;
 
@@ -2177,7 +2291,16 @@
                 'button',
                 {
                   type: 'button',
-                  disabled: loading,
+                  disabled: batchTagging || Boolean(autoTaggingId),
+                  onClick: autoTagMissing,
+                },
+                batchTagging ? '识别中…' : 'AI 补全标签',
+              ),
+              h(
+                'button',
+                {
+                  type: 'button',
+                  disabled: loading || batchTagging,
                   onClick: () => setReloadTick((n) => n + 1),
                 },
                 loading ? '加载中…' : '刷新',
@@ -2334,6 +2457,20 @@
                                 'button',
                                 {
                                   type: 'button',
+                                  disabled: Boolean(autoTaggingId) || batchTagging,
+                                  title:
+                                    item.caption.trim() || item.tags.length > 0
+                                      ? '使用 AI 补充识别标签（保留已有内容）'
+                                      : '使用 AI 识别表情说明与标签',
+                                  onClick: () => autoTagSticker(item),
+                                },
+                                autoTaggingId === item.id ? '识别中…' : 'AI 识图',
+                              ),
+                              h(
+                                'button',
+                                {
+                                  type: 'button',
+                                  disabled: autoTaggingId === item.id || batchTagging,
                                   onClick: () => {
                                     setNotice('');
                                     setError('');
@@ -2347,6 +2484,7 @@
                                 {
                                   type: 'button',
                                   className: 'wxarc-danger',
+                                  disabled: autoTaggingId === item.id || batchTagging,
                                   onClick: () => setConfirmDeleteId(item.id),
                                 },
                                 '删除',
@@ -2410,6 +2548,10 @@
                 setItems((prev) => prev.map((it) => (it.id === updated.id ? updated : it)));
                 setEditing(null);
                 setNotice('已更新表情标签与说明。');
+              },
+              onAutoTagged: (updated: StickerItem) => {
+                setItems((prev) => prev.map((it) => (it.id === updated.id ? updated : it)));
+                setEditing(updated);
               },
             }),
         );

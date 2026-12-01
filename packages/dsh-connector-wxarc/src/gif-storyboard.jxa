@@ -13,6 +13,68 @@ function run() {
   const src = $.CGImageSourceCreateWithURL(srcUrl, null);
   if (!src) throw new Error('cannot open gif source');
   const actualCount = Number($.CGImageSourceGetCount(src));
+  if (req.mode === 'single-png') {
+    if (!(actualCount >= 1)) {
+      throw new Error('gif has no frames');
+    }
+    const img = $.CGImageSourceCreateImageAtIndex(src, 0, null);
+    if (!img) throw new Error('cannot decode gif frame 0');
+    const maxDim = Math.max(64, Math.min(1024, Math.floor(Number(req.maxDim) || 512)));
+    const maxBytes = Math.max(32768, Math.floor(Number(req.maxBytes) || 524288));
+    const iw = Number($.CGImageGetWidth(img));
+    const ih = Number($.CGImageGetHeight(img));
+    if (!(iw > 0 && ih > 0)) throw new Error('invalid gif dimensions');
+    const scale = Math.min(1, maxDim / Math.max(iw, ih));
+    const dw = Math.max(1, Math.round(iw * scale));
+    const dh = Math.max(1, Math.round(ih * scale));
+    const rep = $.NSBitmapImageRep.alloc.initWithBitmapDataPlanesPixelsWidePixelsHighBitsPerSampleSamplesPerPixelHasAlphaIsPlanarColorSpaceNameBytesPerRowBitsPerPixel(
+      null,
+      dw,
+      dh,
+      8,
+      4,
+      true,
+      false,
+      $.NSDeviceRGBColorSpace,
+      0,
+      0,
+    );
+    if (!rep) throw new Error('cannot allocate single frame canvas');
+    const gctx = $.NSGraphicsContext.graphicsContextWithBitmapImageRep(rep);
+    if (!gctx) throw new Error('cannot create graphics context');
+    $.NSGraphicsContext.saveGraphicsState;
+    $.NSGraphicsContext.setCurrentContext(gctx);
+    const cg = gctx.CGContext;
+    $.CGContextSetInterpolationQuality(cg, $.kCGInterpolationHigh);
+    $.NSColor.colorWithDeviceRedGreenBlueAlpha(249 / 255, 250 / 255, 251 / 255, 1.0).setFill;
+    $.NSBezierPath.fillRect($.NSMakeRect(0, 0, dw, dh));
+    $.CGContextDrawImage(cg, $.CGRectMake(0, 0, dw, dh), img);
+    $.NSGraphicsContext.restoreGraphicsState;
+    let mediaType = 'image/png';
+    let data = rep.representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $({}));
+    if (!data || Number(data.length) > maxBytes) {
+      mediaType = 'image/jpeg';
+      data = rep.representationUsingTypeProperties(
+        $.NSBitmapImageFileTypeJPEG,
+        $({ NSImageCompressionFactor: 0.85 }),
+      );
+    }
+    if (!data || Number(data.length) === 0) {
+      throw new Error('failed to encode static png');
+    }
+    if (!Boolean(data.writeToFileAtomically($(req.outputPath), true))) {
+      throw new Error('failed to write static png');
+    }
+    return JSON.stringify({
+      ok: true,
+      width: dw,
+      height: dh,
+      frameCount: actualCount,
+      sampledFrames: 1,
+      mediaType,
+      bytes: Number(data.length),
+    });
+  }
   if (!(actualCount > 1)) {
     throw new Error('gif is not animated');
   }

@@ -293,6 +293,77 @@ export async function renderGifStoryboardWithJxa(
   }
 }
 
+export async function convertStaticGifToPngWithJxa(
+  bytes: Buffer,
+  opts?: { maxDim?: number; maxBytes?: number; signal?: AbortSignal },
+): Promise<{ bytes: Buffer; mediaType: 'image/png' | 'image/jpeg'; width: number; height: number }> {
+  const workDir = mkdtempSync(join(tmpdir(), 'dsh-gif-static-'));
+  const inputPath = join(workDir, 'input.gif');
+  const outputPath = join(workDir, 'static.img');
+  try {
+    writeFileSync(inputPath, bytes);
+    const meta = await new Promise<{
+      width: number;
+      height: number;
+      mediaType: 'image/png' | 'image/jpeg';
+    }>((resolve, reject) => {
+      const child = execFile(
+        '/usr/bin/osascript',
+        ['-l', 'JavaScript', fileURLToPath(new URL('./gif-storyboard.jxa', import.meta.url))],
+        { signal: opts?.signal, timeout: 15_000, maxBuffer: 2 * 1024 * 1024 },
+        (error, stdout) => {
+          if (error) return reject(new Error(`静态表情转 PNG 失败：${error.message}`));
+          try {
+            const parsed = JSON.parse(stdout) as {
+              ok?: boolean;
+              width?: number;
+              height?: number;
+              mediaType?: string;
+            };
+            if (
+              !parsed.ok ||
+              typeof parsed.width !== 'number' ||
+              typeof parsed.height !== 'number' ||
+              (parsed.mediaType !== 'image/png' && parsed.mediaType !== 'image/jpeg')
+            ) {
+              return reject(new Error('静态表情转 PNG 返回结果无效'));
+            }
+            resolve({
+              width: parsed.width,
+              height: parsed.height,
+              mediaType: parsed.mediaType,
+            });
+          } catch {
+            reject(new Error('静态表情转 PNG 输出解析失败'));
+          }
+        },
+      );
+      child.stdin?.on('error', () => {});
+      child.stdin?.end(
+        JSON.stringify({
+          mode: 'single-png',
+          inputPath,
+          outputPath,
+          maxDim: opts?.maxDim ?? 512,
+          maxBytes: opts?.maxBytes ?? STORYBOARD_MAX_BYTES,
+        }),
+      );
+    });
+    const outBytes = readFileSync(outputPath);
+    if (!isValidStoryboardImage(outBytes, meta.mediaType)) {
+      throw new Error('静态表情转 PNG 产物无效');
+    }
+    return {
+      bytes: outBytes,
+      mediaType: meta.mediaType,
+      width: meta.width,
+      height: meta.height,
+    };
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
+}
+
 export async function renderGifStoryboard(
   bytes: Buffer,
   opts?: RenderGifStoryboardOptions,

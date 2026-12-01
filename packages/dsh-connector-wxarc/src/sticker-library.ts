@@ -265,7 +265,13 @@ export class StickerLibrary {
             } catch {}
           }
           this.evictLru(sha256);
-          return { ok: true, added: false, duplicate: true, item: this.get(existingByMd5.id) ?? undefined };
+          return {
+            ok: true,
+            added: false,
+            duplicate: true,
+            upgraded: true,
+            item: this.get(existingByMd5.id) ?? undefined,
+          };
         }
         this.db
           .prepare('UPDATE sticker_library SET tags_json = ?, caption = ?, updated_at = ? WHERE id = ?')
@@ -329,6 +335,16 @@ export class StickerLibrary {
     const rows = params?.source
       ? (this.db.prepare('SELECT * FROM sticker_library WHERE source = ? ORDER BY updated_at DESC, created_at DESC LIMIT ? OFFSET ?').all(params.source, limit, offset) as unknown as LibraryRow[])
       : (this.db.prepare('SELECT * FROM sticker_library ORDER BY updated_at DESC, created_at DESC LIMIT ? OFFSET ?').all(limit, offset) as unknown as LibraryRow[]);
+    return rows.map(rowToLibraryItem);
+  }
+
+  listUntagged(limit = 10): StickerLibraryItem[] {
+    const safeLimit = Math.max(1, Math.min(50, Math.floor(limit)));
+    const rows = this.db
+      .prepare(
+        "SELECT * FROM sticker_library WHERE TRIM(caption) = '' OR tags_json = '[]' OR TRIM(tags_json) = '' ORDER BY updated_at DESC, created_at DESC LIMIT ?",
+      )
+      .all(safeLimit) as unknown as LibraryRow[];
     return rows.map(rowToLibraryItem);
   }
 
