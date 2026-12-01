@@ -8,7 +8,7 @@ import { parseDecision } from '../src/ai.js';
 import { Automation } from '../src/automation.js';
 import { createWxarcBridge } from '../src/bridge.js';
 import { Store } from '../src/core.js';
-import { apply, attachWatcherBridge, StickerWardrobe } from '../src/index.js';
+import { apply, attachWatcherBridge, StickerLibrary } from '../src/index.js';
 import { taskReusable } from '../src/task-permissions.js';
 
 function makeGif(width = 16, height = 16, frames = 2, tag = 0): Buffer {
@@ -32,8 +32,8 @@ test('auto-harvest on inbound type=47: harvests valid sticker, skips static prev
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const store = new Store(dir);
   t.after(() => store.close());
-  const wardrobe = new StickerWardrobe({ dir: join(dir, 'stickers') });
-  t.after(() => wardrobe.close());
+  const library = new StickerLibrary({ dir: join(dir, 'stickers') });
+  t.after(() => library.close());
 
   const gifNormal = makeGif(32, 32, 2, 1);
   const gifStatic = makeGif(32, 32, 1, 2);
@@ -45,7 +45,7 @@ test('auto-harvest on inbound type=47: harvests valid sticker, skips static prev
     listener: { status: () => ({ healthy: true }), wechatRoot: '' },
     cua: {},
     wxarcHome: dir,
-    stickerWardrobe: wardrobe,
+    stickerLibrary: library,
     resolveChatCircle: (chatId) => (chatId === 'secret@chatroom' ? 'blocked' : 'external'),
     stickerReader: {
       readOnDemand: async (ev) => {
@@ -84,7 +84,7 @@ test('auto-harvest on inbound type=47: harvests valid sticker, skips static prev
   await auto.flushStickerHarvests();
 
   assert.deepEqual(readCalls, [102, 103, 105, 107]);
-  const items = wardrobe.list();
+  const items = library.list();
   assert.equal(items.length, 3);
   const first = items.find((i) => i.wechatMd5 === 'a'.repeat(32))!;
   assert.equal(first.caption, '爆笑');
@@ -98,7 +98,7 @@ test('auto-harvest on inbound type=47: harvests valid sticker, skips static prev
   assert.ok(!dmItem.tags.some((tag) => tag.includes('机密口令')));
 });
 
-test('unified wxarc_sticker_search (wardrobe-first vs panel fallback) and owner-gated wxarc_sticker_wardrobe', async (t) => {
+test('unified wxarc_sticker_search (library-first vs panel fallback) and owner-gated wxarc_sticker_library', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'wxarc-sticker-tools-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const db = openHubDb({ inMemory: true });
@@ -140,16 +140,16 @@ test('unified wxarc_sticker_search (wardrobe-first vs panel fallback) and owner-
   };
   t.after(async () => { for (const d of disposers.reverse()) await d(); });
 
-  apply(ctx, { stateDir: dir, url: 'http://127.0.0.1:28765', pollMs: 60_000, retain: 100, wxarcHome: dir, stickerWardrobeDir: join(dir, 'stickers') });
+  apply(ctx, { stateDir: dir, url: 'http://127.0.0.1:28765', pollMs: 60_000, retain: 100, wxarcHome: dir, stickerLibraryDir: join(dir, 'stickers') });
   const searchTool = tools.get('wxarc_sticker_search')!;
-  const wardrobeTool = tools.get('wxarc_sticker_wardrobe')!;
+  const libraryTool = tools.get('wxarc_sticker_library')!;
 
-  assert.equal(wardrobeTool.opts?.when?.({ agent: { id: 'ext-sess' } }), false);
-  assert.equal(wardrobeTool.opts?.when?.({ agent: { id: 'owner-sess' } }), true);
+  assert.equal(libraryTool.opts?.when?.({ agent: { id: 'ext-sess' } }), false);
+  assert.equal(libraryTool.opts?.when?.({ agent: { id: 'owner-sess' } }), true);
   assert.equal(searchTool.opts?.when?.({ agent: { id: 'owner-sess' } }), true);
-  assert.equal(taskReusable({ name: 'wxarc_sticker_wardrobe', arguments: { action: 'search' } }), true);
-  assert.equal(taskReusable({ name: 'wxarc_sticker_wardrobe', arguments: { action: 'remove' } }), false);
-  await assert.rejects(() => wardrobeTool.def.execute({ action: 'list' }, { agent: { id: 'ext-sess' } }), /OWNER_TOOL_FORBIDDEN|仅允许/);
+  assert.equal(taskReusable({ name: 'wxarc_sticker_library', arguments: { action: 'search' } }), true);
+  assert.equal(taskReusable({ name: 'wxarc_sticker_library', arguments: { action: 'remove' } }), false);
+  await assert.rejects(() => libraryTool.def.execute({ action: 'list' }, { agent: { id: 'ext-sess' } }), /OWNER_TOOL_FORBIDDEN|仅允许/);
   await assert.rejects(
     () => searchTool.def.execute({ query: '猫猫' }, { agent: { id: 'ext-sess' }, signal: AbortSignal.timeout(5000) }),
     /OWNER_TOOL_FORBIDDEN|仅允许/,
@@ -161,30 +161,30 @@ test('unified wxarc_sticker_search (wardrobe-first vs panel fallback) and owner-
 
   const gifFile = join(dir, 'cat.gif');
   writeFileSync(gifFile, makeGif(24, 24, 2, 7));
-  const imported = await wardrobeTool.def.execute({ action: 'import', filePath: gifFile, tags: ['猫猫', '开心'], caption: '开心小猫' }, { agent: { id: 'owner-sess' } });
+  const imported = await libraryTool.def.execute({ action: 'import', filePath: gifFile, tags: ['猫猫', '开心'], caption: '开心小猫' }, { agent: { id: 'owner-sess' } });
   assert.equal(imported.ok, true);
   const stickerId = imported.item.stickerId as string;
 
   const hit = await searchTool.def.execute({ query: '猫猫' }, { agent: { id: 'owner-sess' }, signal: AbortSignal.timeout(5000) });
-  assert.equal(hit.source, 'wardrobe');
+  assert.equal(hit.source, 'library');
   assert.equal(hit.items[0].stickerId, stickerId);
   assert.equal(hit.images.length, 1);
   const rendered = searchTool.def.output.render({}, hit);
   assert.ok(!rendered[0].text.includes('"images"') && rendered[1].type === 'image');
 
   const missOwner = await searchTool.def.execute({ query: '完全不存在' }, { agent: { id: 'owner-sess' }, signal: AbortSignal.timeout(5000) });
-  assert.equal(missOwner.source, 'wardrobe');
+  assert.equal(missOwner.source, 'library');
   assert.equal(missOwner.items.length, 0);
   await assert.rejects(
     () => searchTool.def.execute({ query: '测试', source: 'panel' }, { agent: { id: 'owner-sess' }, signal: AbortSignal.timeout(5000) }),
     /仅支持在微信自动回复/,
   );
 
-  const tagged = await wardrobeTool.def.execute({ action: 'tag', stickerId, tags: ['猫猫', '点赞'], caption: '点赞猫' }, { agent: { id: 'owner-sess' } });
+  const tagged = await libraryTool.def.execute({ action: 'tag', stickerId, tags: ['猫猫', '点赞'], caption: '点赞猫' }, { agent: { id: 'owner-sess' } });
   assert.equal(tagged.ok, true);
-  assert.equal((await wardrobeTool.def.execute({ action: 'search', query: '点赞' }, { agent: { id: 'owner-sess' } })).images.length, 1);
-  assert.equal((await wardrobeTool.def.execute({ action: 'remove', stickerId }, { agent: { id: 'owner-sess' } })).ok, true);
-  assert.equal((await wardrobeTool.def.execute({ action: 'stats' }, { agent: { id: 'owner-sess' } })).count, 0);
+  assert.equal((await libraryTool.def.execute({ action: 'search', query: '点赞' }, { agent: { id: 'owner-sess' } })).images.length, 1);
+  assert.equal((await libraryTool.def.execute({ action: 'remove', stickerId }, { agent: { id: 'owner-sess' } })).ok, true);
+  assert.equal((await libraryTool.def.execute({ action: 'stats' }, { agent: { id: 'owner-sess' } })).count, 0);
 });
 
 test('2-bubble [Text] -> [Sticker] reply combo and proactive stickerId DoorGuard staging -> approveDraft replay', async (t) => {
@@ -192,9 +192,9 @@ test('2-bubble [Text] -> [Sticker] reply combo and proactive stickerId DoorGuard
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const store = new Store(dir);
   t.after(() => store.close());
-  const wardrobe = new StickerWardrobe({ dir: join(dir, 'stickers') });
-  t.after(() => wardrobe.close());
-  const seeded = await wardrobe.harvest({ bytes: makeGif(20, 20, 2, 9), mime: 'image/gif', tags: ['收到'], caption: '收到表情', source: 'manual' });
+  const library = new StickerLibrary({ dir: join(dir, 'stickers') });
+  t.after(() => library.close());
+  const seeded = await library.harvest({ bytes: makeGif(20, 20, 2, 9), mime: 'image/gif', tags: ['收到'], caption: '收到表情', source: 'manual' });
   const stickerId = seeded.item!.id;
 
   const combo = parseDecision(JSON.stringify({ action: 'reply', text: '收到啦', stickerId, reason: 'combo' }), 'text', false, true);
@@ -214,7 +214,7 @@ test('2-bubble [Text] -> [Sticker] reply combo and proactive stickerId DoorGuard
       },
     },
     wxarcHome: dir,
-    stickerWardrobe: wardrobe,
+    stickerLibrary: library,
     outgoingStickerSender: {
       prepare: async (job: any) => {
         sequence.push(`sticker:${job.label}`);
@@ -232,7 +232,7 @@ test('2-bubble [Text] -> [Sticker] reply combo and proactive stickerId DoorGuard
     .run(cur.revision + 1, JSON.stringify({ kind: 'text', session: 'team@chatroom', senderId: 'wxid_u', text: '辛苦了', ts, local_type: 1 }), JSON.stringify({ kind: 'text', sourceId: 'team@chatroom', title: '产品群' }), JSON.stringify(combo), Date.now(), Date.now());
   await auto.deliver(auto.job(1), AbortSignal.timeout(5000));
   assert.deepEqual(sequence, ['text:收到啦', 'sticker:收到表情']);
-  assert.equal(wardrobe.get(stickerId)?.useCount, 1);
+  assert.equal(library.get(stickerId)?.useCount, 1);
 
   sequence.length = 0;
   const hubDb = openHubDb({ inMemory: true });
@@ -244,7 +244,7 @@ test('2-bubble [Text] -> [Sticker] reply combo and proactive stickerId DoorGuard
   attachWatcherBridge(
     { hub, tools: { register: (def) => { regTools.set(def.name, def); return () => regTools.delete(def.name); } } },
     hub,
-    { mode: 'cordis', ownId: 'wxid_bot', allowedTargets: ['team@chatroom'], requireApprovalByDefault: true, resolveSticker: (id) => wardrobe.get(id) },
+    { mode: 'cordis', ownId: 'wxid_bot', allowedTargets: ['team@chatroom'], requireApprovalByDefault: true, resolveSticker: (id) => library.get(id) },
     wxBridge,
   );
   const sendTool = regTools.get('wxarc_proactive_send');
@@ -259,7 +259,7 @@ test('2-bubble [Text] -> [Sticker] reply combo and proactive stickerId DoorGuard
   const approved = await hub.approveDraft(draft.id);
   assert.equal(approved.status, 'executed');
   assert.deepEqual(sequence, ['text:下午开会啦', 'sticker:收到表情']);
-  assert.equal(wardrobe.get(stickerId)?.useCount, 2);
+  assert.equal(library.get(stickerId)?.useCount, 2);
 
   const liveListener: { status: () => { healthy: boolean }; wechatRoot?: string } = { status: () => ({ healthy: true }), wechatRoot: undefined };
   let failSticker = false;
@@ -273,7 +273,7 @@ test('2-bubble [Text] -> [Sticker] reply combo and proactive stickerId DoorGuard
     listener: liveListener,
     cua: { prepare: async (j: any) => { soloSeq.push(`text:${j.decision.text}`); return async () => ({ confirmed: true }); } },
     wxarcHome: dir,
-    stickerWardrobe: wardrobe,
+    stickerLibrary: library,
     resolveTarget: async (ev) => ({ kind: 'text', sourceId: ev.session, title: '产品群', search: '产品群', wechatId: ev.session }),
   });
   t.after(async () => soloAuto.close());
@@ -294,7 +294,7 @@ test('2-bubble [Text] -> [Sticker] reply combo and proactive stickerId DoorGuard
     .run(sc.revision + 1, JSON.stringify(atEvent), JSON.stringify({ kind: 'text', sourceId: 'team@chatroom', title: '产品群' }), JSON.stringify(solo), Date.now(), Date.now());
   await soloAuto.deliver(soloAuto.job(1), AbortSignal.timeout(5000));
   assert.deepEqual(soloSeq, ['sticker:收到表情']);
-  assert.equal(wardrobe.get(stickerId)?.useCount, 3);
+  assert.equal(library.get(stickerId)?.useCount, 3);
 
   soloSeq.length = 0;
   failSticker = true;

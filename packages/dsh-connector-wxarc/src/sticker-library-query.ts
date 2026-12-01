@@ -9,7 +9,7 @@ const TOKEN_SPLIT_RE = /[\s,，。、;；:：!！?？/\\|()（）[\]【】"'`~]+
 
 export type StickerSource = 'harvest' | 'search' | 'manual';
 
-export interface StickerWardrobeItem {
+export interface StickerLibraryItem {
   id: string;
   sha256: string;
   wechatMd5: string | null;
@@ -29,11 +29,11 @@ export interface StickerWardrobeItem {
   updatedAt: number;
 }
 
-export interface StickerSearchHit extends StickerWardrobeItem {
+export interface StickerSearchHit extends StickerLibraryItem {
   score: number;
 }
 
-export interface StickerWardrobeOptions {
+export interface StickerLibraryOptions {
   dbPath?: string;
   dir?: string;
   maxCount?: number;
@@ -61,7 +61,7 @@ export interface StickerHarvestResult {
   added: boolean;
   duplicate: boolean;
   skipped?: string;
-  item?: StickerWardrobeItem;
+  item?: StickerLibraryItem;
 }
 
 export interface StickerImportOptions {
@@ -79,6 +79,7 @@ export interface StickerImportOptions {
 export interface StickerSearchParams {
   query?: string;
   limit?: number;
+  offset?: number;
   animatedOnly?: boolean;
   source?: StickerSource;
 }
@@ -89,7 +90,21 @@ export interface StickerListParams {
   source?: StickerSource;
 }
 
-export interface StickerWardrobeStats {
+export interface StickerQueryParams {
+  query?: string;
+  source?: StickerSource;
+  animatedOnly?: boolean;
+  limit?: number;
+  offset?: number;
+}
+
+export interface StickerQueryPageResult {
+  items: StickerLibraryItem[];
+  total: number;
+  hasMore: boolean;
+}
+
+export interface StickerLibraryStats {
   count: number;
   totalBytes: number;
   animatedCount: number;
@@ -98,7 +113,7 @@ export interface StickerWardrobeStats {
   maxBytes: number;
 }
 
-export interface WardrobeRow {
+export interface LibraryRow {
   id: string;
   sha256: string;
   wechat_md5: string | null;
@@ -173,7 +188,7 @@ export function parseTagsJson(raw: string): string[] {
   }
 }
 
-export function rowToWardrobeItem(row: WardrobeRow): StickerWardrobeItem {
+export function rowToLibraryItem(row: LibraryRow): StickerLibraryItem {
   return {
     id: row.id,
     sha256: row.sha256,
@@ -195,7 +210,7 @@ export function rowToWardrobeItem(row: WardrobeRow): StickerWardrobeItem {
   };
 }
 
-export function scoreStickerItem(item: StickerWardrobeItem, query: string, nowMs: number): number {
+export function scoreStickerItem(item: StickerLibraryItem, query: string, nowMs: number): number {
   const recencyBase = item.lastUsedAt ?? item.createdAt;
   const ageDays = Math.max(0, (nowMs - recencyBase) / 86_400_000);
   const recencyBoost = 2 / (1 + ageDays / 14);

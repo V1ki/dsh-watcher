@@ -28,7 +28,7 @@ import { archiveHistory, matchHistory, OBSTRUCTED, retryableDetail } from './res
 import { isNotifyAllMention, isValidServerId } from './native-compose.js';
 import { resolvePublicMentionName } from './sender.js';
 import { sourceMessage, validateAccount } from './source.js';
-import type { StickerWardrobe, StickerWardrobeItem } from './sticker-wardrobe.js';
+import type { StickerLibrary, StickerLibraryItem } from './sticker-library.js';
 
 export interface PolicyRule {
   kind: 'text' | 'sns';
@@ -202,7 +202,7 @@ export interface AutomationOptions {
   enrich?: (event: any, rule: any, signal?: AbortSignal) => Promise<any>;
   identify?: (event: any, signal?: AbortSignal) => Promise<any>;
   prepareOutgoingImage?: typeof prepareImage;
-  stickerWardrobe?: StickerWardrobe;
+  stickerLibrary?: StickerLibrary;
   stickerReader?: Pick<ImageReader, 'readOnDemand'>;
   outgoingStickerSender?: OutgoingStickerSender;
   stickerAutoHarvest?: boolean;
@@ -882,7 +882,7 @@ export class Automation {
   approvals?: WechatApprovals;
   agentBridge?: AgentBridge;
   stickers?: any;
-  stickerWardrobe?: StickerWardrobe;
+  stickerLibrary?: StickerLibrary;
   stickerReader?: Pick<ImageReader, 'readOnDemand'>;
   outgoingStickerSender?: OutgoingStickerSender;
   stickerAutoHarvest: boolean;
@@ -917,7 +917,7 @@ export class Automation {
     enrich = async (event: any) => event,
     identify = async (event: any) => event,
     prepareOutgoingImage = prepareImage,
-    stickerWardrobe,
+    stickerLibrary,
     stickerReader,
     outgoingStickerSender,
     stickerAutoHarvest = true,
@@ -939,7 +939,7 @@ export class Automation {
     this.enrich = enrich;
     this.identify = identify;
     this.prepareOutgoingImage = prepareOutgoingImage;
-    this.stickerWardrobe = stickerWardrobe;
+    this.stickerLibrary = stickerLibrary;
     this.stickerReader = stickerReader;
     this.outgoingStickerSender =
       outgoingStickerSender ??
@@ -1375,7 +1375,7 @@ export class Automation {
     event: Record<string, any>,
     signal?: AbortSignal,
   ): Promise<void> {
-    if (!this.stickerAutoHarvest || !this.stickerWardrobe || this.stopped) {
+    if (!this.stickerAutoHarvest || !this.stickerLibrary || this.stopped) {
       return;
     }
     const img = event?.image;
@@ -1397,7 +1397,7 @@ export class Automation {
       const circle = this.resolveStickerCircle(session);
       const recent = this.recentSessionTextsForSticker(session, Number(event.seq) || 0, event.ts, circle);
       const meta = extractStickerMetadata(event, recent.texts, img.source, undefined, recent.blockedTerms);
-      await this.stickerWardrobe.harvest({
+      await this.stickerLibrary.harvest({
         bytes,
         mime: img.mediaType,
         wechatMd5: meta.wechatMd5,
@@ -1419,7 +1419,7 @@ export class Automation {
     event: Record<string, any>,
     opts?: { source?: 'harvest' | 'search'; extraTags?: string[] },
   ): void {
-    if (!this.stickerAutoHarvest || !this.stickerWardrobe || !this.stickerReader || this.stopped) {
+    if (!this.stickerAutoHarvest || !this.stickerLibrary || !this.stickerReader || this.stopped) {
       return;
     }
     const session = typeof event?.session === 'string' ? event.session.trim() : '';
@@ -1435,7 +1435,7 @@ export class Automation {
     }
     this.harvestTimestamps.push(nowMs);
     const reader = this.stickerReader;
-    const wardrobe = this.stickerWardrobe;
+    const library = this.stickerLibrary;
     const circle = this.resolveStickerCircle(session);
     const task = (async () => {
       const signal = AbortSignal.any([this.controller.signal, AbortSignal.timeout(15_000)]);
@@ -1462,7 +1462,7 @@ export class Automation {
         opts?.extraTags,
         recent.blockedTerms,
       );
-      await wardrobe.harvest({
+      await library.harvest({
         bytes: res.bytes,
         mime: res.image.mediaType,
         wechatMd5: meta.wechatMd5,
@@ -1487,7 +1487,7 @@ export class Automation {
     session: string | undefined,
     query?: string,
   ): void {
-    if (!this.stickerAutoHarvest || !this.stickerWardrobe || !this.stickerReader || !session) {
+    if (!this.stickerAutoHarvest || !this.stickerLibrary || !this.stickerReader || !session) {
       return;
     }
     try {
@@ -2724,10 +2724,10 @@ export class Automation {
         ? job.decision!.stickerId.trim()
         : '';
     const replyStickerItem =
-      replyStickerId && this.stickerWardrobe
-        ? this.stickerWardrobe.get(replyStickerId)
+      replyStickerId && this.stickerLibrary
+        ? this.stickerLibrary.get(replyStickerId)
         : null;
-    const isStandaloneWardrobeSticker =
+    const isStandaloneLibrarySticker =
       job.decision!.action === 'sticker' &&
       typeof job.decision!.stickerId === 'string' &&
       job.decision!.stickerId.trim().length > 0;
@@ -2743,7 +2743,7 @@ export class Automation {
             ...(Array.isArray(job.decision!.text) ? job.decision!.text : [job.decision!.text]),
             `[表情包:${replyStickerItem.id}]`,
           ]
-        : isStandaloneWardrobeSticker
+        : isStandaloneLibrarySticker
           ? [job.decision!.text || `[表情包:${String(job.decision!.stickerId).trim()}]`]
           : Array.isArray(job.decision!.text)
             ? job.decision!.text
@@ -2786,7 +2786,7 @@ export class Automation {
           }
         } else if (replyStickerItem) {
           if (index === parts.length - 1) {
-            piece.wardrobeSticker = replyStickerItem;
+            piece.librarySticker = replyStickerItem;
             piece.decision = {
               action: 'sticker',
               stickerId: replyStickerItem.id,
@@ -2805,7 +2805,7 @@ export class Automation {
                   }
                 : { ...decision, action: 'reply', text: parts[index] };
           }
-        } else if (isStandaloneWardrobeSticker) {
+        } else if (isStandaloneLibrarySticker) {
           piece.decision = {
             ...job.decision!,
             text: typeof job.decision!.text === 'string' ? job.decision!.text : '',
@@ -2876,7 +2876,7 @@ export class Automation {
   async deliverOne(
     jobInput: AutomationJob & {
       imageBytes?: any;
-      wardrobeSticker?: StickerWardrobeItem;
+      librarySticker?: StickerLibraryItem;
       retrying?: false | { part: number; rows: Array<Record<string, any>> };
       quoteEvent?: Record<string, any>;
       quoteUnique?: boolean;
@@ -2930,17 +2930,17 @@ export class Automation {
     ) {
       throw Error('群消息的原生 @ 来源暂不可核对，未降级为普通回复');
     }
-    const isStandaloneWardrobeSticker =
+    const isStandaloneLibrarySticker =
       job.decision?.action === 'sticker' &&
       typeof job.decision.stickerId === 'string' &&
       job.decision.stickerId.trim().length > 0;
     const target =
-      partIndex === 0 && !isStandaloneWardrobeSticker
+      partIndex === 0 && !isStandaloneLibrarySticker
         ? replyTarget(job.event as any, job.decision as any, currentPolicy.ownId)
         : null;
     const requestedMentions =
       partIndex === 0 &&
-      !isStandaloneWardrobeSticker &&
+      !isStandaloneLibrarySticker &&
       job.event.session?.endsWith('@chatroom') &&
       Array.isArray(job.decision?.mentions)
         ? (job.decision!.mentions as string[]).slice(0, 3)
@@ -3193,23 +3193,23 @@ export class Automation {
       job = { ...job, decision };
     }
     let commit: any;
-    let usedWardrobeStickerId: string | null = null;
+    let usedLibraryStickerId: string | null = null;
     let tier2BeforeSeq = 0;
     let tier2Query: string | undefined;
     if (job.decision!.action === 'image') {
       commit = await prepareImage(this as any, job as any, job.imageBytes, signal);
     }
     if (job.decision!.action === 'sticker') {
-      const wardrobeStickerId =
+      const libraryStickerId =
         typeof job.decision!.stickerId === 'string' && job.decision!.stickerId.trim()
           ? job.decision!.stickerId.trim()
           : '';
-      if (wardrobeStickerId) {
+      if (libraryStickerId) {
         try {
           const item =
-            job.wardrobeSticker ?? this.stickerWardrobe?.get(wardrobeStickerId) ?? null;
+            job.librarySticker ?? this.stickerLibrary?.get(libraryStickerId) ?? null;
           if (!item || !this.outgoingStickerSender) {
-            throw new Error('表情衣柜中未找到指定表情或表情发送器不可用');
+            throw new Error('表情库中未找到指定表情或表情发送器不可用');
           }
           commit = await this.outgoingStickerSender.prepare(
             {
@@ -3220,7 +3220,7 @@ export class Automation {
             },
             signal,
           );
-          usedWardrobeStickerId = item.id;
+          usedLibraryStickerId = item.id;
         } catch (e) {
           const msg = e instanceof Error ? e.message : String(e);
           const fallbackText =
@@ -3232,7 +3232,7 @@ export class Automation {
           const fallback = {
             action: 'reply',
             text: fallbackText,
-            reason: '衣柜表情未发送，改用文字：' + msg,
+            reason: '表情库表情未发送，改用文字：' + msg,
           };
           this.state(job.id, 'preparing', fallback.reason, fallback);
           job = { ...job, decision: fallback };
@@ -3345,7 +3345,7 @@ export class Automation {
     if (this.batches.enabled(job.event as any)) {
       await this.collect();
       if (this.batches.pending(job as any).length) {
-        if (job.decision!.action === 'sticker' && !usedWardrobeStickerId) {
+        if (job.decision!.action === 'sticker' && !usedLibraryStickerId) {
           await this.stickers?.release(signal);
         } else if (commit.discard) {
           await commit.discard(signal);
@@ -3415,8 +3415,8 @@ export class Automation {
     if (!receipt.confirmed) {
       throw new Error(receipt.detail || '发送结果未确认');
     }
-    if (usedWardrobeStickerId) {
-      this.stickerWardrobe?.recordUse(usedWardrobeStickerId);
+    if (usedLibraryStickerId) {
+      this.stickerLibrary?.recordUse(usedLibraryStickerId);
     } else if (job.decision!.action === 'sticker') {
       this.harvestOutboundTier2Sticker(tier2BeforeSeq, job.event.session, tier2Query);
     }
@@ -3872,14 +3872,14 @@ export class Automation {
       return warnOutcome('failed', 'Invalid stickerId');
     }
     const stickerId = typeof input.stickerId === 'string' ? input.stickerId.trim() : '';
-    let stickerItem: StickerWardrobeItem | null = null;
+    let stickerItem: StickerLibraryItem | null = null;
     if (stickerId) {
-      if (!this.stickerWardrobe) {
-        return warnOutcome('failed', 'Sticker wardrobe unavailable');
+      if (!this.stickerLibrary) {
+        return warnOutcome('failed', 'Sticker library unavailable');
       }
-      stickerItem = this.stickerWardrobe.get(stickerId);
+      stickerItem = this.stickerLibrary.get(stickerId);
       if (!stickerItem) {
-        return warnOutcome('failed', `Sticker "${stickerId}" not found in sticker wardrobe`);
+        return warnOutcome('failed', `Sticker "${stickerId}" not found in sticker library`);
       }
       try {
         validateStickerGifFile(stickerItem.filePath);
@@ -4375,7 +4375,7 @@ export class Automation {
               this.updateProactiveStatus(deliveryId, 'uncertain', detail);
               return warnOutcome('uncertain', detail, deliveryId);
             }
-            this.stickerWardrobe?.recordUse(stickerItem.id);
+            this.stickerLibrary?.recordUse(stickerItem.id);
           } catch (err) {
             const detail = `Mid-send sticker failure (${err instanceof Error ? err.message : String(err)}); marked uncertain and never automatically replayed`;
             this.updateProactiveStatus(deliveryId, 'uncertain', detail);

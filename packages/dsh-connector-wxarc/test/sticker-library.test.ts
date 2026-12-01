@@ -12,13 +12,14 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { setFileUrl } from '../src/clipboard.js';
 import type { ClipboardRequest } from '../src/clipboard.js';
 import { OutgoingStickerSender } from '../src/outgoing-sticker.js';
 import type { OutgoingStickerCua } from '../src/outgoing-sticker.js';
 import { inspectGifHeader, normalizeStickerGif, stageStickerForWechat } from '../src/sticker-gif.js';
-import { StickerWardrobe } from '../src/sticker-wardrobe.js';
-import { sanitizeStickerCaption } from '../src/sticker-wardrobe-query.js';
+import { StickerLibrary } from '../src/sticker-library.js';
+import { sanitizeStickerCaption } from '../src/sticker-library-query.js';
 
 function makeGif(opts: { version?: 'GIF89a' | 'GIF87a'; width?: number; height?: number; frames?: number; pad?: number } = {}): Buffer {
   const ver = opts.version ?? 'GIF89a';
@@ -106,20 +107,20 @@ test('stageStickerForWechat prefers container tmp dir, falls back to downloads, 
   assert.equal(existsSync(fallback.stagedPath), false);
 });
 
-test('StickerWardrobe handles harvest dedupe, static skip, tag sanitization, ranked search, LRU, remove', async (t) => {
-  const root = mkdtempSync(join(tmpdir(), 'wxwardrobe-'));
+test('StickerLibrary handles harvest dedupe, static skip, tag sanitization, ranked search, queryPage, LRU, remove', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'wxlibrary-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   let clock = 1_700_000_000_000;
-  const wardrobe = new StickerWardrobe({
-    dbPath: join(root, 'wardrobe.sqlite'),
+  const library = new StickerLibrary({
+    dbPath: join(root, 'library.sqlite'),
     dir: join(root, 'blobs'),
     maxCount: 2,
     now: () => (clock += 1000),
   });
-  t.after(() => wardrobe.close());
-  assert.equal((await wardrobe.harvest({ bytes: makeGif(), preview: 'static' })).skipped, 'static_preview');
+  t.after(() => library.close());
+  assert.equal((await library.harvest({ bytes: makeGif(), preview: 'static' })).skipped, 'static_preview');
   const gifA = makeGif({ width: 48, height: 48, frames: 2 });
-  const h1 = await wardrobe.harvest({
+  const h1 = await library.harvest({
     bytes: gifA,
     sourceChat: '家庭群',
     tags: ['开心', 'wxid_secret123', '12345@chatroom', '家庭群', '老王备注', 'laugh'],
@@ -129,36 +130,125 @@ test('StickerWardrobe handles harvest dedupe, static skip, tag sanitization, ran
   assert.equal(h1.added, true);
   assert.deepEqual(h1.item?.tags, ['开心', 'laugh']);
   assert.equal(h1.item?.caption, '开心大笑');
-  const h1Dup = await wardrobe.harvest({ bytes: gifA, tags: ['哈哈', '开心'] });
+  const h1Dup = await library.harvest({ bytes: gifA, tags: ['哈哈', '开心'] });
   assert.equal(h1Dup.duplicate, true);
   assert.deepEqual(h1Dup.item?.tags, ['开心', 'laugh', '哈哈']);
   const manualFile = join(root, 'manual.gif');
   writeFileSync(manualFile, makeGif({ width: 50, height: 50, frames: 1 }));
-  const h2 = await wardrobe.importFile(manualFile, { tags: ['开心', '鼓掌'], caption: '欢迎鼓掌' });
+  const h2 = await library.importFile(manualFile, { tags: ['开心', '鼓掌'], caption: '欢迎鼓掌' });
   assert.equal(h2.item?.source, 'manual');
-  wardrobe.recordUse(h2.item!.id);
-  assert.equal(wardrobe.search({ query: '开心鼓掌', limit: 5 })[0].id, h2.item!.id);
-  assert.equal(wardrobe.search({ query: '开心', animatedOnly: true }).length, 1);
-  assert.equal((await wardrobe.harvest({ bytes: makeGif({ width: 52, height: 52, frames: 2 }), tags: ['摸鱼'] })).added, true);
-  assert.equal(wardrobe.stats().count, 2);
-  assert.equal(wardrobe.get(h1.item!.id), null);
+  library.recordUse(h2.item!.id);
+  assert.equal(library.search({ query: '开心鼓掌', limit: 5 })[0].id, h2.item!.id);
+  assert.equal(library.search({ query: '开心', animatedOnly: true }).length, 1);
+
+  const page1 = library.queryPage({ query: '开心', limit: 1, offset: 0 });
+  assert.equal(page1.total, 2);
+  assert.equal(page1.items.length, 1);
+  assert.equal(page1.hasMore, true);
+  const page2 = library.queryPage({ query: '开心', limit: 1, offset: 1 });
+  assert.equal(page2.total, 2);
+  assert.equal(page2.items.length, 1);
+  assert.equal(page2.hasMore, false);
+  const animOnlyPage = library.queryPage({ animatedOnly: true, limit: 10, offset: 0 });
+  assert.equal(animOnlyPage.total, 1);
+  assert.equal(animOnlyPage.items[0].id, h1.item!.id);
+
+  assert.equal((await library.harvest({ bytes: makeGif({ width: 52, height: 52, frames: 2 }), tags: ['摸鱼'] })).added, true);
+  assert.equal(library.stats().count, 2);
+  assert.equal(library.get(h1.item!.id), null);
   assert.equal(existsSync(h1.item!.filePath), false);
-  assert.equal(wardrobe.remove(h2.item!.id), true);
+  assert.equal(library.remove(h2.item!.id), true);
   assert.equal(existsSync(h2.item!.filePath), false);
-  assert.equal(wardrobe.list().length, 1);
+  assert.equal(library.list().length, 1);
 
   assert.equal(sanitizeStickerCaption('Alice：你好世界', ['alice']), '你好世界');
-  await assert.rejects(() => wardrobe.importFile('relative.gif'), /绝对路径/);
+  await assert.rejects(() => library.importFile('relative.gif'), /绝对路径/);
   const badExt = join(root, 'note.txt');
   writeFileSync(badExt, 'hello');
-  await assert.rejects(() => wardrobe.importFile(badExt), /仅支持/);
+  await assert.rejects(() => library.importFile(badExt), /仅支持/);
   const symGif = join(root, 'sym.gif');
   symlinkSync(manualFile, symGif);
-  await assert.rejects(() => wardrobe.importFile(symGif));
+  await assert.rejects(() => library.importFile(symGif));
   const bigGif = join(root, 'big.gif');
   writeFileSync(bigGif, makeGif());
   truncateSync(bigGif, 16 * 1024 * 1024 + 1);
-  await assert.rejects(() => wardrobe.importFile(bigGif), /16 MiB/);
+  await assert.rejects(() => library.importFile(bigGif), /16 MiB/);
+});
+
+test('StickerLibrary automatically migrates legacy wardrobe.sqlite and sticker_wardrobe table', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'wxlibrary-migrate-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const legacyDbPath = join(root, 'wardrobe.sqlite');
+  const gifPath = join(root, 'legacy-sha256.gif');
+  const gifBytes = makeGif({ width: 64, height: 64, frames: 2 });
+  writeFileSync(gifPath, gifBytes);
+
+  const legacyDb = new DatabaseSync(legacyDbPath);
+  legacyDb.exec(`
+    PRAGMA journal_mode = WAL;
+    CREATE TABLE sticker_wardrobe (
+      id TEXT PRIMARY KEY,
+      sha256 TEXT NOT NULL UNIQUE,
+      wechat_md5 TEXT,
+      file_path TEXT NOT NULL,
+      width INTEGER NOT NULL,
+      height INTEGER NOT NULL,
+      bytes INTEGER NOT NULL,
+      animated INTEGER NOT NULL,
+      source TEXT NOT NULL,
+      source_chat TEXT,
+      source_circle TEXT,
+      tags_json TEXT NOT NULL,
+      caption TEXT NOT NULL,
+      use_count INTEGER NOT NULL DEFAULT 0,
+      last_used_at INTEGER,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+    CREATE INDEX idx_sticker_wardrobe_lru ON sticker_wardrobe(COALESCE(last_used_at, created_at) ASC, updated_at ASC);
+    CREATE INDEX idx_sticker_wardrobe_md5 ON sticker_wardrobe(wechat_md5);
+  `);
+  legacyDb
+    .prepare(
+      `INSERT INTO sticker_wardrobe (
+        id, sha256, wechat_md5, file_path, width, height, bytes, animated,
+        source, source_chat, source_circle, tags_json, caption, use_count,
+        last_used_at, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    )
+    .run(
+      'legacy0123456789',
+      'legacy-sha256',
+      'a'.repeat(32),
+      gifPath,
+      64,
+      64,
+      gifBytes.length,
+      1,
+      'harvest',
+      'fun@chatroom',
+      'external',
+      JSON.stringify(['老表情', '开心']),
+      '旧衣柜迁移表情',
+      5,
+      1_700_000_005_000,
+      1_700_000_001_000,
+      1_700_000_005_000,
+    );
+  legacyDb.close();
+
+  const migrated = new StickerLibrary({ dir: root });
+  t.after(() => migrated.close());
+  assert.equal(migrated.dbPath, join(root, 'library.sqlite'));
+  assert.equal(existsSync(join(root, 'library.sqlite')), true);
+  assert.equal(existsSync(legacyDbPath), false);
+  const item = migrated.get('legacy0123456789');
+  assert.ok(item);
+  assert.equal(item.caption, '旧衣柜迁移表情');
+  assert.deepEqual(item.tags, ['老表情', '开心']);
+  assert.equal(item.useCount, 5);
+  assert.equal(migrated.stats().count, 1);
+  assert.equal(migrated.search({ query: '老表情' }).length, 1);
 });
 
 test('clipboard setFileUrl wires exact request and rejects relative path', async () => {

@@ -52,7 +52,7 @@ export function taskReusable(exec: ToolExecutionLike): boolean {
     return true;
   }
   if (
-    exec.name === 'wxarc_sticker_wardrobe' &&
+    exec.name === 'wxarc_sticker_library' &&
     (!exec.arguments?.action || ['list', 'search', 'stats'].includes(String(exec.arguments.action)))
   ) {
     return true;

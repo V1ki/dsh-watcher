@@ -96,7 +96,7 @@ export function parseDecision(
     value.text = '';
   }
   const action = kind === 'sns' ? 'comment' : 'reply';
-  const hasWardrobeStickerId =
+  const hasLibraryStickerId =
     value?.action === 'sticker' &&
     typeof value.stickerId === 'string' &&
     value.stickerId.trim().length > 0;
@@ -111,7 +111,7 @@ export function parseDecision(
     : typeof value?.text === 'string' &&
       value.text.length <= 1500 &&
       (['ignore', 'image'].includes(String(value.action)) ||
-        hasWardrobeStickerId ||
+        hasLibraryStickerId ||
         Boolean(value.text.trim()));
   const allowedActions = [action, 'ignore', ...(stickers && kind === 'text' ? ['sticker', 'image'] : [])];
   if (
@@ -164,7 +164,7 @@ export function parseDecision(
       typeof value.stickerId !== 'string' ||
       !/^[a-zA-Z0-9_-]{4,64}$/.test(value.stickerId.trim())
     ) {
-      throw new Error('表情衣柜 stickerId 格式无效');
+      throw new Error('表情库 stickerId 格式无效');
     }
     parsedStickerId = value.stickerId.trim();
   }
@@ -173,8 +173,8 @@ export function parseDecision(
   }
   if (value.action === 'sticker') {
     const hasPanel = value.sticker !== undefined;
-    const hasWardrobe = parsedStickerId !== undefined;
-    if (hasPanel === hasWardrobe) {
+    const hasLibrary = parsedStickerId !== undefined;
+    if (hasPanel === hasLibrary) {
       throw Error('表情选择格式无效');
     }
     if (hasPanel) {

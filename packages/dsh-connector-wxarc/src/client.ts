@@ -11,7 +11,30 @@
   }
 
   interface ChangeEvent {
-    target: { value: string };
+    target: { value: string; checked?: boolean; files?: FileList | null };
+  }
+
+  interface KeyEvent {
+    key: string;
+    preventDefault(): void;
+  }
+
+  interface DropLikeEvent {
+    preventDefault(): void;
+    stopPropagation(): void;
+    dataTransfer?: { files?: FileList | null } | null;
+  }
+
+  interface ClickEvent {
+    target: unknown;
+    currentTarget: unknown;
+    stopPropagation(): void;
+  }
+
+  interface StickerDecisionFields {
+    text?: string | string[];
+    sticker?: { index: number };
+    stickerId?: string;
   }
 
   interface NativeRunData {
@@ -23,6 +46,8 @@
       action?: string;
       reason?: string;
       text?: string | string[];
+      sticker?: { index: number };
+      stickerId?: string;
     } | null;
   }
 
@@ -115,6 +140,7 @@
       text?: string | string[];
       image?: string;
       sticker?: { index: number };
+      stickerId?: string;
     } | null;
   }
 
@@ -168,6 +194,69 @@
     local_type?: number;
   }
 
+  type StickerSource = 'harvest' | 'search' | 'manual';
+
+  interface StickerItem {
+    id: string;
+    caption: string;
+    tags: string[];
+    animated: boolean;
+    width: number;
+    height: number;
+    bytes: number;
+    source: StickerSource;
+    useCount: number;
+    lastUsedAt: number | null;
+    createdAt: number;
+    updatedAt: number;
+    imageUrl: string;
+  }
+
+  interface StickerStats {
+    totalCount: number;
+    totalBytes: number;
+    animatedCount: number;
+    bySource: {
+      harvest: number;
+      search: number;
+      manual: number;
+    };
+  }
+
+  interface StickerListResponse {
+    items: StickerItem[];
+    stats: StickerStats;
+    total: number;
+    hasMore: boolean;
+  }
+
+  interface StickerPatchResponse {
+    ok: boolean;
+    item: StickerItem;
+  }
+
+  interface StickerDeleteResponse {
+    ok: boolean;
+    id: string;
+  }
+
+  interface StickerImportResponse {
+    ok: boolean;
+    added: boolean;
+    duplicate: boolean;
+    skipped?: string;
+    item?: StickerItem;
+    error?: string;
+  }
+
+  interface SelectedImportFile {
+    dataBase64: string;
+    previewUrl: string;
+    filename: string;
+    mime: string;
+    size: number;
+  }
+
   interface PluginContext {
     uiWorkspace: {
       openSession(id: string): void;
@@ -199,6 +288,30 @@
       const errMessage = (e: unknown): string => (e instanceof Error ? e.message : String(e));
       const replyText = (value: string | string[] | undefined): string =>
         Array.isArray(value) ? value.map((text, i) => `${i + 1}. ${text}`).join('\n\n') : (value ?? '');
+      const formatStickerDecision = (decision: StickerDecisionFields): string => {
+        const fallback = replyText(decision.text).trim();
+        const suffix = fallback ? `（文字备用：${fallback}）` : '';
+        if (decision.stickerId) {
+          return `表情库：${decision.stickerId}${suffix}`;
+        }
+        if (typeof decision.sticker?.index === 'number') {
+          return `表情搜图：候选 ${decision.sticker.index}${suffix}`;
+        }
+        return `表情库${suffix}`;
+      };
+      const formatBytes = (bytes: number): string => {
+        if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+        if (bytes < 1024) return `${Math.round(bytes)} B`;
+        if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+        return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+      };
+      const parseTagsInput = (raw: string): string[] => {
+        const parts = raw
+          .split(/[\s,，、;；]+/)
+          .map((t) => t.trim())
+          .filter(Boolean);
+        return Array.from(new Set(parts));
+      };
       const PANEL = 'wxarc-listener';
       let openSession: (id: string) => void = () => {};
       const labels: Record<string, string> = { text: '微信消息', sns: '朋友圈', media: '媒体' };
@@ -213,7 +326,117 @@
 .wxarc-auto{background:#fff;border:1px solid #dee6e0;border-radius:10px;padding:16px 20px;margin:20px 0}.wxarc-auto .wxarc-state{white-space:normal}.wxarc-auto summary{font-size:17px;font-weight:600;cursor:pointer}.wxarc-auto-grid{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:14px}.wxarc-auto label{display:flex;flex-direction:column;gap:4px}.wxarc-auto textarea{font:inherit;border:1px solid #cbd8d0;border-radius:6px;padding:10px;min-height:90px;resize:vertical;width:100%;box-sizing:border-box;color:#22342d;background:white}.wxarc-auto input,.wxarc-auto select{width:100%;box-sizing:border-box}.wxarc-wide{grid-column:1/-1}.wxarc-rule{border-top:1px solid #e8eeea;margin-top:14px;padding-top:12px}.wxarc-job{border-top:1px solid #e8eeea;padding:14px 0}.wxarc-actions{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:16px}.wxarc-auto small{color:#65776e}.wxarc-actions .wxarc-save{background:#227455;color:white;border-color:#227455}
 @media(max-width:600px){.wxarc-wrap{padding:20px 16px}.wxarc-head{align-items:flex-start}.wxarc-row{grid-template-columns:1fr;gap:5px;padding:16px}.wxarc-meta{display:flex;gap:12px;align-items:center}.wxarc-time{margin:0}.wxarc-foot{align-items:flex-start}}
 @media(max-width:600px){.wxarc-auto-grid{grid-template-columns:1fr}.wxarc-auto{padding:14px}.wxarc-wide{grid-column:auto}}
+.wxarc-tabs{display:flex;gap:8px;flex-wrap:wrap;margin:0 0 20px;padding-bottom:14px;border-bottom:1px solid #dee6e0}
+.wxarc-tab{border:1px solid #cbd8d0;background:white;color:#22342d;border-radius:8px;padding:8px 16px;font-weight:500;cursor:pointer}
+.wxarc-tab:hover{background:#e8f0eb}
+.wxarc-tab.active{background:#227455;border-color:#227455;color:white;font-weight:600}
+.wxarc-tab.active:hover{background:#1c6247}
+.wxarc-sticker-stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin:0 0 16px}
+.wxarc-stat-card{background:white;border:1px solid #dee6e0;border-radius:10px;padding:14px 16px}
+.wxarc-stat-label{font-size:12px;color:#65776e}
+.wxarc-stat-value{font-size:20px;font-weight:650;color:#22342d;margin-top:2px;line-height:1.3}
+.wxarc-stat-sub{font-size:12px;color:#65776e;margin-top:4px;overflow-wrap:anywhere}
+.wxarc-sticker-toolbar{background:white;border:1px solid #dee6e0;border-radius:10px;padding:14px 16px;margin:0 0 16px;display:flex;flex-direction:column;gap:12px}
+.wxarc-sticker-search{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.wxarc-sticker-search input{flex:1;min-width:180px}
+.wxarc-sticker-filters{display:flex;gap:8px;flex-wrap:wrap;align-items:center;justify-content:space-between}
+.wxarc-pill-group{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+.wxarc-filter-pill{border:1px solid #cbd8d0;background:white;color:#22342d;border-radius:16px;padding:5px 12px;font-size:13px;cursor:pointer}
+.wxarc-filter-pill:hover{background:#e8f0eb}
+.wxarc-filter-pill.active{background:#227455;border-color:#227455;color:white}
+.wxarc-filter-pill.active:hover{background:#1c6247}
+.wxarc-check-label{display:inline-flex;align-items:center;gap:6px;font-size:13px;color:#22342d;cursor:pointer;user-select:none}
+.wxarc-check-label input{flex:0 0 auto;min-width:0;width:16px;height:16px;margin:0;padding:0;accent-color:#227455}
+.wxarc-active-query{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:13px;color:#206545;background:#e2f2e9;border-radius:8px;padding:6px 12px}
+.wxarc-active-query button{padding:3px 10px;font-size:12px}
+.wxarc-import-box{background:white;border:1px solid #227455;border-radius:10px;padding:18px 20px;margin:0 0 16px}
+.wxarc-import-head{display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:12px;flex-wrap:wrap}
+.wxarc-import-head h2{font-size:17px;margin:0}
+.wxarc-import-modes{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px}
+.wxarc-dropzone{border:2px dashed #a9bfb3;border-radius:10px;background:#f7faf8;padding:20px 16px;text-align:center;cursor:pointer;transition:background .15s,border-color .15s}
+.wxarc-dropzone:hover,.wxarc-dropzone.dragover{border-color:#227455;background:#eaf4ee}
+.wxarc-dropzone input[type="file"]{display:none}
+.wxarc-import-preview{display:flex;align-items:center;gap:14px;justify-content:center;flex-wrap:wrap;text-align:left}
+.wxarc-import-preview img{width:84px;height:84px;object-fit:contain;background:white;border:1px solid #dee6e0;border-radius:8px;padding:4px}
+.wxarc-import-fields{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:14px}
+.wxarc-import-fields label{display:flex;flex-direction:column;gap:4px;font-size:13px}
+.wxarc-import-fields input{width:100%;box-sizing:border-box}
+.wxarc-sticker-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(215px,1fr));gap:14px}
+.wxarc-sticker-card{background:white;border:1px solid #dee6e0;border-radius:10px;overflow:hidden;display:flex;flex-direction:column}
+.wxarc-sticker-thumb{position:relative;height:168px;background:#f3f6f4;display:flex;align-items:center;justify-content:center;padding:10px;border-bottom:1px solid #e8eeea}
+.wxarc-sticker-thumb img{max-width:100%;max-height:100%;object-fit:contain;border-radius:4px}
+.wxarc-sticker-badge{position:absolute;top:8px;font-size:11px;line-height:1.2;padding:3px 7px;border-radius:10px;background:rgba(255,255,255,.92);color:#22342d;border:1px solid #d5e0d9}
+.wxarc-sticker-badge.left{left:8px}
+.wxarc-sticker-badge.right{right:8px}
+.wxarc-sticker-badge.anim{background:#e2f2e9;color:#206545;border-color:#b8dec8;font-weight:600}
+.wxarc-sticker-body{padding:12px 14px;display:flex;flex-direction:column;gap:8px;flex:1}
+.wxarc-sticker-caption{font-weight:600;font-size:14px;color:#22342d;overflow-wrap:anywhere;line-height:1.4}
+.wxarc-sticker-caption.muted{color:#65776e;font-weight:400}
+.wxarc-sticker-tags{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+.wxarc-tag-pill{padding:2px 8px;border-radius:12px;font-size:12px;line-height:1.4;border:1px solid #d2e0d7;background:#f3f8f5;color:#206545;cursor:pointer}
+.wxarc-tag-pill:hover{background:#e2f2e9;border-color:#227455}
+.wxarc-tag-pill.active{background:#227455;border-color:#227455;color:white}
+.wxarc-sticker-meta{font-size:12px;color:#65776e;margin-top:auto;padding-top:4px;display:flex;flex-wrap:wrap;gap:4px 10px}
+.wxarc-sticker-actions{display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding-top:8px;border-top:1px solid #eef3f0}
+.wxarc-sticker-actions button{padding:5px 10px;font-size:13px}
+.wxarc-panel button.wxarc-primary{background:#227455;border-color:#227455;color:white}
+.wxarc-panel button.wxarc-primary:hover{background:#1c6247}
+.wxarc-panel button.wxarc-danger{color:#a12e2e;border-color:#e8c4c4;background:white}
+.wxarc-panel button.wxarc-danger:hover{background:#fdf0f0}
+.wxarc-panel button.wxarc-danger-solid{background:#a12e2e;border-color:#a12e2e;color:white}
+.wxarc-panel button.wxarc-danger-solid:hover{background:#852424}
+.wxarc-notice-ok{background:#e2f2e9;color:#206545;border:1px solid #c2e1cf;border-radius:8px;padding:8px 12px;margin:10px 0}
+.wxarc-notice-warn{background:#fff0dc;color:#825314;border:1px solid #eed2aa;border-radius:8px;padding:8px 12px;margin:10px 0}
+.wxarc-notice-err{background:#fdecec;color:#a12e2e;border:1px solid #efc5c5;border-radius:8px;padding:8px 12px;margin:10px 0}
+.wxarc-modal-backdrop{position:fixed;inset:0;background:rgba(20,34,28,.45);display:flex;align-items:center;justify-content:center;padding:20px;z-index:1000}
+.wxarc-modal{background:white;border:1px solid #dee6e0;border-radius:12px;width:100%;max-width:520px;max-height:90vh;overflow:auto;padding:20px 22px;box-shadow:0 16px 40px rgba(0,0,0,.18)}
+.wxarc-modal-head{display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:14px}
+.wxarc-modal-head h2{margin:0;font-size:18px}
+.wxarc-modal-preview{display:flex;gap:14px;align-items:center;background:#f3f6f4;border-radius:8px;padding:12px;margin-bottom:14px}
+.wxarc-modal-preview img{width:88px;height:88px;object-fit:contain;background:white;border-radius:6px;border:1px solid #dee6e0;padding:4px;flex:0 0 auto}
+.wxarc-modal-field{display:flex;flex-direction:column;gap:6px;margin-bottom:14px}
+.wxarc-modal-field input{width:100%;box-sizing:border-box}
+.wxarc-chip-list{display:flex;flex-wrap:wrap;gap:6px;min-height:28px;align-items:center}
+.wxarc-chip{display:inline-flex;align-items:center;gap:4px;background:#e2f2e9;color:#206545;border-radius:12px;padding:3px 8px;font-size:12px}
+.wxarc-chip button{border:0;background:transparent;color:#206545;padding:0 2px;font-size:14px;line-height:1;cursor:pointer}
+.wxarc-chip button:hover{background:transparent;color:#a12e2e}
+.wxarc-tag-adder{display:flex;gap:8px;align-items:center}
+.wxarc-tag-adder input{flex:1;min-width:0}
+@media(max-width:760px){.wxarc-sticker-stats{grid-template-columns:repeat(2,minmax(0,1fr))}.wxarc-import-fields{grid-template-columns:1fr}}
 `;
+
+      async function requestJson<T>(
+        path: string,
+        method: string,
+        body?: unknown,
+      ): Promise<T> {
+        const init: RequestInit = {
+          method,
+          credentials: 'same-origin',
+          headers: body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
+          body: body !== undefined ? JSON.stringify(body) : undefined,
+        };
+        const r = await fetch(path, init);
+        const text = await r.text();
+        let parsed: Record<string, unknown> = {};
+        if (text) {
+          try {
+            parsed = JSON.parse(text) as Record<string, unknown>;
+          } catch {
+            if (!r.ok) throw new Error(`请求失败（${r.status}）`);
+          }
+        }
+        if (!r.ok) {
+          const base =
+            typeof parsed.error === 'string' && parsed.error
+              ? parsed.error
+              : `操作失败（${r.status}）`;
+          const skipped =
+            typeof parsed.skipped === 'string' && parsed.skipped ? `（${parsed.skipped}）` : '';
+          throw new Error(`${base}${skipped}`);
+        }
+        return parsed as T;
+      }
 
       async function api<T>(path: string, signal?: AbortSignal): Promise<T> {
         const r = await fetch(path, { signal, credentials: 'same-origin' });
@@ -292,7 +515,9 @@
               { className: 'wxarc-text' },
               run.decision.action === 'ignore'
                 ? run.decision.reason
-                : replyText(run.decision.text),
+                : run.decision.action === 'sticker'
+                  ? formatStickerDecision(run.decision)
+                  : replyText(run.decision.text),
             ),
           h('button', { onClick: () => openSession(run.session_id) }, '打开 DSH 会话'),
         );
@@ -1142,13 +1367,18 @@
                         h('p', { className: 'wxarc-text' }, j.event.text),
                         j.event.personaName && h('small', null, `回复人物：${j.event.personaName}`),
                         j.decision?.action === 'image' && h('p', null, '图片：' + j.decision.image),
-                        j.decision?.text &&
+                        j.decision?.action === 'sticker' &&
                           h(
                             'p',
                             { className: 'wxarc-text' },
-                            j.decision.action === 'sticker'
-                              ? `表情包：候选 ${j.decision.sticker?.index}（文字备用：${replyText(j.decision.text)}）`
-                              : `回复：${replyText(j.decision.text)}`,
+                            formatStickerDecision(j.decision),
+                          ),
+                        j.decision?.action !== 'sticker' &&
+                          j.decision?.text &&
+                          h(
+                            'p',
+                            { className: 'wxarc-text' },
+                            `回复：${replyText(j.decision.text)}`,
                           ),
                         j.event.image?.status === 'read' &&
                           h('p', { className: 'wxarc-note' }, '已将实际图片附加到 DSH 会话'),
@@ -1267,7 +1497,926 @@
         );
       }
 
+      const STICKER_PAGE_SIZE = 24;
+      const MAX_STICKER_UPLOAD_BYTES = 16 * 1024 * 1024;
+      const STICKER_SOURCE_BADGES: Record<StickerSource, string> = {
+        harvest: '群聊收纳',
+        search: '搜图收纳',
+        manual: '手动导入',
+      };
+      const STICKER_SOURCE_FILTERS: Array<{ value: '' | StickerSource; label: string }> = [
+        { value: '', label: '全部' },
+        { value: 'harvest', label: '自动收纳' },
+        { value: 'search', label: '搜图收纳' },
+        { value: 'manual', label: '手动导入' },
+      ];
+
+      function StickerImportPanel({
+        onClose,
+        onImported,
+      }: {
+        onClose: () => void;
+        onImported: (message: string) => void;
+      }): ReactElement {
+        const [mode, setMode] = useState<'file' | 'path'>('file');
+        const [selectedFile, setSelectedFile] = useState<SelectedImportFile | null>(null);
+        const [filePath, setFilePath] = useState('');
+        const [caption, setCaption] = useState('');
+        const [tagsInput, setTagsInput] = useState('');
+        const [dragOver, setDragOver] = useState(false);
+        const [busy, setBusy] = useState(false);
+        const [feedback, setFeedback] = useState<{ kind: 'ok' | 'warn' | 'err'; text: string } | null>(
+          null,
+        );
+        const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+        const readFile = (file: File): void => {
+          setFeedback(null);
+          if (!/\.(gif|png|jpe?g|webp)$/i.test(file.name) && !/^image\/(gif|png|jpeg|webp)$/i.test(file.type)) {
+            setFeedback({ kind: 'err', text: '仅支持 .gif、.png、.jpg、.jpeg 或 .webp 图片文件。' });
+            return;
+          }
+          if (file.size < 1 || file.size > MAX_STICKER_UPLOAD_BYTES) {
+            setFeedback({ kind: 'err', text: '图片不能为空且大小不能超过 16 MiB。' });
+            return;
+          }
+          const reader = new FileReader();
+          reader.onload = () => {
+            const result = typeof reader.result === 'string' ? reader.result : '';
+            const idx = result.indexOf(',');
+            const dataBase64 = idx >= 0 ? result.slice(idx + 1) : result;
+            if (!dataBase64) {
+              setFeedback({ kind: 'err', text: '读取图片内容失败，请重试。' });
+              return;
+            }
+            setSelectedFile({
+              dataBase64,
+              previewUrl: result,
+              filename: file.name,
+              mime: file.type || '',
+              size: file.size,
+            });
+          };
+          reader.onerror = () => {
+            setFeedback({ kind: 'err', text: '读取本地图片失败，请重试。' });
+          };
+          reader.readAsDataURL(file);
+        };
+
+        const handleFileChange = (e: ChangeEvent): void => {
+          const file = e.target.files?.[0];
+          if (file) readFile(file);
+          if (fileInputRef.current) fileInputRef.current.value = '';
+        };
+
+        const handleDrop = (e: DropLikeEvent): void => {
+          e.preventDefault();
+          e.stopPropagation();
+          setDragOver(false);
+          const file = e.dataTransfer?.files?.[0];
+          if (file) readFile(file);
+        };
+
+        const resetForm = (): void => {
+          setSelectedFile(null);
+          setFilePath('');
+          setCaption('');
+          setTagsInput('');
+          setFeedback(null);
+        };
+
+        const submitImport = async (): Promise<void> => {
+          const parsedTags = parseTagsInput(tagsInput);
+          const trimmedCaption = caption.trim();
+          const trimmedPath = filePath.trim();
+          if (mode === 'file' && !selectedFile) {
+            setFeedback({ kind: 'err', text: '请先选择或拖入一张图片。' });
+            return;
+          }
+          if (mode === 'path' && !trimmedPath) {
+            setFeedback({ kind: 'err', text: '请输入本机图片的绝对路径。' });
+            return;
+          }
+          setBusy(true);
+          setFeedback(null);
+          try {
+            const body =
+              mode === 'file' && selectedFile
+                ? {
+                    dataBase64: selectedFile.dataBase64,
+                    filename: selectedFile.filename,
+                    ...(selectedFile.mime ? { mime: selectedFile.mime } : {}),
+                    ...(parsedTags.length > 0 ? { tags: parsedTags } : {}),
+                    ...(trimmedCaption ? { caption: trimmedCaption } : {}),
+                  }
+                : {
+                    filePath: trimmedPath,
+                    ...(parsedTags.length > 0 ? { tags: parsedTags } : {}),
+                    ...(trimmedCaption ? { caption: trimmedCaption } : {}),
+                  };
+            const res = await requestJson<StickerImportResponse>('/wxarc/stickers/import', 'POST', body);
+            if (res.added) {
+              const label = res.item?.caption || res.item?.id || '新表情';
+              resetForm();
+              setFeedback({ kind: 'ok', text: `已成功导入表情库：${label}` });
+              onImported(`已导入表情：${label}`);
+            } else if (res.duplicate) {
+              setFeedback({
+                kind: 'warn',
+                text: `该图片已在表情库中（重复表情${res.item?.id ? `：${res.item.id}` : ''}），未重复添加。`,
+              });
+            } else {
+              setFeedback({
+                kind: 'err',
+                text: `导入未完成：${res.error || res.skipped || '图片无法入库'}`,
+              });
+            }
+          } catch (e) {
+            setFeedback({ kind: 'err', text: errMessage(e) });
+          } finally {
+            setBusy(false);
+          }
+        };
+
+        const previewTags = parseTagsInput(tagsInput);
+
+        return h(
+          'section',
+          { className: 'wxarc-import-box', 'aria-label': '手动导入表情' },
+          h(
+            'div',
+            { className: 'wxarc-import-head' },
+            h('h2', null, '手动导入表情'),
+            h('button', { type: 'button', onClick: onClose }, '收起'),
+          ),
+          h(
+            'div',
+            { className: 'wxarc-import-modes' },
+            h(
+              'button',
+              {
+                type: 'button',
+                className: `wxarc-filter-pill ${mode === 'file' ? 'active' : ''}`,
+                onClick: () => {
+                  setMode('file');
+                  setFeedback(null);
+                },
+              },
+              '上传本地图片',
+            ),
+            h(
+              'button',
+              {
+                type: 'button',
+                className: `wxarc-filter-pill ${mode === 'path' ? 'active' : ''}`,
+                onClick: () => {
+                  setMode('path');
+                  setFeedback(null);
+                },
+              },
+              '输入本机路径',
+            ),
+          ),
+          mode === 'file'
+            ? h(
+                'div',
+                {
+                  className: `wxarc-dropzone ${dragOver ? 'dragover' : ''}`,
+                  role: 'button',
+                  tabIndex: 0,
+                  onClick: () => fileInputRef.current?.click(),
+                  onKeyDown: (e: KeyEvent) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      fileInputRef.current?.click();
+                    }
+                  },
+                  onDragOver: (e: DropLikeEvent) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    if (!dragOver) setDragOver(true);
+                  },
+                  onDragLeave: (e: DropLikeEvent) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setDragOver(false);
+                  },
+                  onDrop: handleDrop,
+                },
+                h('input', {
+                  ref: fileInputRef,
+                  type: 'file',
+                  accept: '.gif,.png,.jpg,.jpeg,.webp,image/gif,image/png,image/jpeg,image/webp',
+                  onChange: handleFileChange,
+                }),
+                selectedFile
+                  ? h(
+                      'div',
+                      { className: 'wxarc-import-preview' },
+                      h('img', { src: selectedFile.previewUrl, alt: selectedFile.filename }),
+                      h(
+                        'div',
+                        null,
+                        h('div', { className: 'wxarc-title' }, selectedFile.filename),
+                        h(
+                          'div',
+                          { className: 'wxarc-sub' },
+                          `${formatBytes(selectedFile.size)} · 点击或拖入新图片可更换`,
+                        ),
+                      ),
+                    )
+                  : h(
+                      'div',
+                      null,
+                      h('strong', null, '点击选择图片，或直接拖拽到此处'),
+                      h('p', { className: 'wxarc-sub' }, '支持 GIF / PNG / JPG / WebP，最大 16 MiB'),
+                    ),
+              )
+            : h(
+                'label',
+                { className: 'wxarc-modal-field' },
+                '本机图片绝对路径',
+                h('input', {
+                  value: filePath,
+                  placeholder: '例如 /Users/v1ki/Pictures/meme.gif',
+                  disabled: busy,
+                  onChange: (e: ChangeEvent) => setFilePath(e.target.value),
+                }),
+              ),
+          h(
+            'div',
+            { className: 'wxarc-import-fields' },
+            h(
+              'label',
+              null,
+              '说明（可选，留空自动识别）',
+              h('input', {
+                value: caption,
+                maxLength: 200,
+                placeholder: '例如：开心比耶、摸鱼中',
+                disabled: busy,
+                onChange: (e: ChangeEvent) => setCaption(e.target.value),
+              }),
+            ),
+            h(
+              'label',
+              null,
+              '标签（可选，逗号或空格分隔）',
+              h('input', {
+                value: tagsInput,
+                maxLength: 200,
+                placeholder: '例如：开心 摸鱼 哈哈',
+                disabled: busy,
+                onChange: (e: ChangeEvent) => setTagsInput(e.target.value),
+              }),
+            ),
+          ),
+          previewTags.length > 0 &&
+            h(
+              'div',
+              { className: 'wxarc-sticker-tags', style: { marginTop: '10px' } },
+              ...previewTags.map((tag) => h('span', { key: tag, className: 'wxarc-chip' }, `#${tag}`)),
+            ),
+          feedback &&
+            h(
+              'p',
+              {
+                className:
+                  feedback.kind === 'ok'
+                    ? 'wxarc-notice-ok'
+                    : feedback.kind === 'warn'
+                      ? 'wxarc-notice-warn'
+                      : 'wxarc-notice-err',
+                role: feedback.kind === 'err' ? 'alert' : 'status',
+              },
+              feedback.text,
+            ),
+          h(
+            'div',
+            { className: 'wxarc-actions' },
+            h(
+              'button',
+              {
+                type: 'button',
+                className: 'wxarc-primary',
+                disabled: busy || (mode === 'file' ? !selectedFile : !filePath.trim()),
+                onClick: submitImport,
+              },
+              busy ? '正在导入…' : '导入表情库',
+            ),
+            h('button', { type: 'button', disabled: busy, onClick: resetForm }, '重置'),
+          ),
+        );
+      }
+
+      function StickerEditModal({
+        item,
+        onClose,
+        onSaved,
+      }: {
+        item: StickerItem;
+        onClose: () => void;
+        onSaved: (updated: StickerItem) => void;
+      }): ReactElement {
+        const [caption, setCaption] = useState(item.caption || '');
+        const [tags, setTags] = useState<string[]>(() => [...item.tags]);
+        const [tagInput, setTagInput] = useState('');
+        const [busy, setBusy] = useState(false);
+        const [error, setError] = useState('');
+
+        useEffect(() => {
+          const onKey = (e: KeyboardEvent): void => {
+            if (e.key === 'Escape' && !busy) onClose();
+          };
+          window.addEventListener('keydown', onKey);
+          return () => window.removeEventListener('keydown', onKey);
+        }, [busy, onClose]);
+
+        const addPendingTags = (): void => {
+          const added = parseTagsInput(tagInput);
+          if (!added.length) return;
+          setTags((prev) => Array.from(new Set([...prev, ...added])));
+          setTagInput('');
+        };
+
+        const removeTag = (target: string): void => {
+          setTags((prev) => prev.filter((t) => t !== target));
+        };
+
+        const save = async (): Promise<void> => {
+          const extra = parseTagsInput(tagInput);
+          const finalTags = Array.from(new Set([...tags, ...extra]));
+          setBusy(true);
+          setError('');
+          try {
+            const res = await requestJson<StickerPatchResponse>(
+              `/wxarc/stickers/${encodeURIComponent(item.id)}`,
+              'PATCH',
+              {
+                caption: caption.trim(),
+                tags: finalTags,
+              },
+            );
+            onSaved(res.item);
+          } catch (e) {
+            setError(errMessage(e));
+          } finally {
+            setBusy(false);
+          }
+        };
+
+        return h(
+          'div',
+          {
+            className: 'wxarc-modal-backdrop',
+            role: 'dialog',
+            'aria-modal': true,
+            'aria-label': '编辑表情标签与说明',
+            onClick: (e: ClickEvent) => {
+              if (e.target === e.currentTarget && !busy) onClose();
+            },
+          },
+          h(
+            'div',
+            { className: 'wxarc-modal' },
+            h(
+              'div',
+              { className: 'wxarc-modal-head' },
+              h('h2', null, '编辑表情标签'),
+              h('button', { type: 'button', disabled: busy, onClick: onClose }, '关闭'),
+            ),
+            h(
+              'div',
+              { className: 'wxarc-modal-preview' },
+              h('img', { src: item.imageUrl, alt: item.caption || item.id }),
+              h(
+                'div',
+                null,
+                h('div', { className: 'wxarc-title' }, item.id),
+                h(
+                  'div',
+                  { className: 'wxarc-sub' },
+                  `${STICKER_SOURCE_BADGES[item.source] || item.source} · ${item.animated ? '动图' : '静图'} · ${item.width}×${item.height} · ${formatBytes(item.bytes)}`,
+                ),
+                h('div', { className: 'wxarc-sub' }, `已使用 ${item.useCount} 次`),
+              ),
+            ),
+            error && h('p', { className: 'wxarc-notice-err', role: 'alert' }, error),
+            h(
+              'label',
+              { className: 'wxarc-modal-field' },
+              '表情说明',
+              h('input', {
+                value: caption,
+                maxLength: 200,
+                disabled: busy,
+                placeholder: '用一句话描述这个表情的画面或情绪',
+                onChange: (e: ChangeEvent) => setCaption(e.target.value),
+              }),
+            ),
+            h(
+              'div',
+              { className: 'wxarc-modal-field' },
+              h('span', null, '标签列表'),
+              h(
+                'div',
+                { className: 'wxarc-chip-list' },
+                tags.length > 0
+                  ? tags.map((tag) =>
+                      h(
+                        'span',
+                        { key: tag, className: 'wxarc-chip' },
+                        `#${tag}`,
+                        h(
+                          'button',
+                          {
+                            type: 'button',
+                            disabled: busy,
+                            'aria-label': `移除标签 ${tag}`,
+                            onClick: () => removeTag(tag),
+                          },
+                          '×',
+                        ),
+                      ),
+                    )
+                  : h('span', { className: 'wxarc-sub' }, '暂无标签，可在下方添加。'),
+              ),
+              h(
+                'div',
+                { className: 'wxarc-tag-adder' },
+                h('input', {
+                  value: tagInput,
+                  maxLength: 200,
+                  disabled: busy,
+                  placeholder: '输入标签（逗号或空格分隔），回车添加',
+                  onChange: (e: ChangeEvent) => setTagInput(e.target.value),
+                  onKeyDown: (e: KeyEvent) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      addPendingTags();
+                    }
+                  },
+                }),
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    disabled: busy || !tagInput.trim(),
+                    onClick: addPendingTags,
+                  },
+                  '添加标签',
+                ),
+              ),
+            ),
+            h(
+              'div',
+              { className: 'wxarc-actions' },
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'wxarc-primary',
+                  disabled: busy,
+                  onClick: save,
+                },
+                busy ? '正在保存…' : '保存修改',
+              ),
+              h('button', { type: 'button', disabled: busy, onClick: onClose }, '取消'),
+            ),
+          ),
+        );
+      }
+
+      function StickerLibraryPanel(): ReactElement {
+        const [items, setItems] = useState<StickerItem[]>([]);
+        const [stats, setStats] = useState<StickerStats | null>(null);
+        const [total, setTotal] = useState(0);
+        const [hasMore, setHasMore] = useState(false);
+        const [searchInput, setSearchInput] = useState('');
+        const [appliedQuery, setAppliedQuery] = useState('');
+        const [sourceFilter, setSourceFilter] = useState<'' | StickerSource>('');
+        const [animatedOnly, setAnimatedOnly] = useState(false);
+        const [page, setPage] = useState(0);
+        const [reloadTick, setReloadTick] = useState(0);
+        const [loading, setLoading] = useState(true);
+        const [error, setError] = useState('');
+        const [notice, setNotice] = useState('');
+        const [showImport, setShowImport] = useState(false);
+        const [editing, setEditing] = useState<StickerItem | null>(null);
+        const [confirmDeleteId, setConfirmDeleteId] = useState('');
+        const [deletingId, setDeletingId] = useState('');
+
+        useEffect(() => {
+          const trimmed = searchInput.trim();
+          if (trimmed === appliedQuery) return;
+          const timer = setTimeout(() => {
+            setAppliedQuery(trimmed);
+            setPage(0);
+          }, 300);
+          return () => clearTimeout(timer);
+        }, [searchInput, appliedQuery]);
+
+        useEffect(() => {
+          const abort = new AbortController();
+          const load = async (): Promise<void> => {
+            setLoading(true);
+            try {
+              const params = new URLSearchParams();
+              if (appliedQuery) params.set('query', appliedQuery);
+              if (sourceFilter) params.set('source', sourceFilter);
+              if (animatedOnly) params.set('animatedOnly', '1');
+              params.set('limit', String(STICKER_PAGE_SIZE));
+              params.set('offset', String(page * STICKER_PAGE_SIZE));
+              const data = await api<StickerListResponse>(
+                `/wxarc/stickers?${params.toString()}`,
+                abort.signal,
+              );
+              if (!abort.signal.aborted) {
+                setItems(data.items);
+                setStats(data.stats);
+                setTotal(data.total);
+                setHasMore(data.hasMore);
+                setError('');
+              }
+            } catch (e) {
+              if (!abort.signal.aborted) setError(errMessage(e));
+            } finally {
+              if (!abort.signal.aborted) setLoading(false);
+            }
+          };
+          load();
+          return () => abort.abort();
+        }, [appliedQuery, sourceFilter, animatedOnly, page, reloadTick]);
+
+        const commitSearch = (): void => {
+          const trimmed = searchInput.trim();
+          setAppliedQuery(trimmed);
+          setPage(0);
+          if (trimmed === appliedQuery && page === 0) {
+            setReloadTick((n) => n + 1);
+          }
+        };
+
+        const clearSearch = (): void => {
+          setSearchInput('');
+          setAppliedQuery('');
+          setPage(0);
+        };
+
+        const toggleTagFilter = (tag: string): void => {
+          if (appliedQuery === tag) {
+            clearSearch();
+            return;
+          }
+          setSearchInput(tag);
+          setAppliedQuery(tag);
+          setPage(0);
+        };
+
+        const deleteSticker = async (id: string): Promise<void> => {
+          setDeletingId(id);
+          setError('');
+          setNotice('');
+          try {
+            await requestJson<StickerDeleteResponse>(
+              `/wxarc/stickers/${encodeURIComponent(id)}`,
+              'DELETE',
+            );
+            setConfirmDeleteId('');
+            setNotice('已删除该表情。');
+            if (items.length <= 1 && page > 0) {
+              setPage((p) => Math.max(0, p - 1));
+            } else {
+              setReloadTick((n) => n + 1);
+            }
+          } catch (e) {
+            setError(errMessage(e));
+          } finally {
+            setDeletingId('');
+          }
+        };
+
+        const totalPages = Math.max(1, Math.ceil(total / STICKER_PAGE_SIZE));
+        const staticCount = stats ? Math.max(0, stats.totalCount - stats.animatedCount) : 0;
+
+        return h(
+          'section',
+          { 'aria-label': '表情库管理' },
+          stats &&
+            h(
+              'div',
+              { className: 'wxarc-sticker-stats' },
+              h(
+                'div',
+                { className: 'wxarc-stat-card' },
+                h('div', { className: 'wxarc-stat-label' }, '表情总数'),
+                h('div', { className: 'wxarc-stat-value' }, `${stats.totalCount} 张`),
+                h('div', { className: 'wxarc-stat-sub' }, `当前筛选命中 ${total} 张`),
+              ),
+              h(
+                'div',
+                { className: 'wxarc-stat-card' },
+                h('div', { className: 'wxarc-stat-label' }, '动图数量'),
+                h('div', { className: 'wxarc-stat-value' }, `${stats.animatedCount} 张`),
+                h('div', { className: 'wxarc-stat-sub' }, `静图 ${staticCount} 张`),
+              ),
+              h(
+                'div',
+                { className: 'wxarc-stat-card' },
+                h('div', { className: 'wxarc-stat-label' }, '占用空间'),
+                h('div', { className: 'wxarc-stat-value' }, formatBytes(stats.totalBytes)),
+                h('div', { className: 'wxarc-stat-sub' }, '本地表情库存储'),
+              ),
+              h(
+                'div',
+                { className: 'wxarc-stat-card' },
+                h('div', { className: 'wxarc-stat-label' }, '来源分布'),
+                h(
+                  'div',
+                  { className: 'wxarc-stat-sub', style: { marginTop: '6px' } },
+                  `群聊收纳 ${stats.bySource.harvest} · 搜图收纳 ${stats.bySource.search} · 手动导入 ${stats.bySource.manual}`,
+                ),
+              ),
+            ),
+          h(
+            'div',
+            { className: 'wxarc-sticker-toolbar' },
+            h(
+              'div',
+              { className: 'wxarc-sticker-search' },
+              h('input', {
+                value: searchInput,
+                maxLength: 200,
+                placeholder: '搜索说明或标签，回车立即查找',
+                'aria-label': '搜索表情库',
+                onChange: (e: ChangeEvent) => setSearchInput(e.target.value),
+                onKeyDown: (e: KeyEvent) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    commitSearch();
+                  }
+                },
+              }),
+              h(
+                'button',
+                { type: 'button', className: 'wxarc-primary', onClick: commitSearch },
+                '搜索',
+              ),
+              (searchInput || appliedQuery) &&
+                h('button', { type: 'button', onClick: clearSearch }, '清空'),
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: showImport ? '' : 'wxarc-primary',
+                  onClick: () => setShowImport((v) => !v),
+                },
+                showImport ? '收起导入' : '+ 手动导入',
+              ),
+              h(
+                'button',
+                {
+                  type: 'button',
+                  disabled: loading,
+                  onClick: () => setReloadTick((n) => n + 1),
+                },
+                loading ? '加载中…' : '刷新',
+              ),
+            ),
+            h(
+              'div',
+              { className: 'wxarc-sticker-filters' },
+              h(
+                'div',
+                { className: 'wxarc-pill-group', role: 'group', 'aria-label': '按来源筛选' },
+                ...STICKER_SOURCE_FILTERS.map((opt) =>
+                  h(
+                    'button',
+                    {
+                      key: opt.value || 'all',
+                      type: 'button',
+                      className: `wxarc-filter-pill ${sourceFilter === opt.value ? 'active' : ''}`,
+                      onClick: () => {
+                        setSourceFilter(opt.value);
+                        setPage(0);
+                      },
+                    },
+                    opt.label,
+                  ),
+                ),
+              ),
+              h(
+                'label',
+                { className: 'wxarc-check-label' },
+                h('input', {
+                  type: 'checkbox',
+                  checked: animatedOnly,
+                  onChange: (e: ChangeEvent) => {
+                    setAnimatedOnly(Boolean(e.target.checked));
+                    setPage(0);
+                  },
+                }),
+                '仅看动图',
+              ),
+            ),
+            appliedQuery &&
+              h(
+                'div',
+                { className: 'wxarc-active-query' },
+                h('span', null, `当前搜索：「${appliedQuery}」`),
+                h('button', { type: 'button', onClick: clearSearch }, '清除筛选'),
+              ),
+          ),
+          showImport &&
+            h(StickerImportPanel, {
+              onClose: () => setShowImport(false),
+              onImported: (msg: string) => {
+                setNotice(msg);
+                setPage(0);
+                setReloadTick((n) => n + 1);
+              },
+            }),
+          error && h('p', { className: 'wxarc-notice-err', role: 'alert' }, error),
+          notice && h('p', { className: 'wxarc-notice-ok', role: 'status' }, notice),
+          items.length > 0
+            ? h(
+                'div',
+                { className: 'wxarc-sticker-grid' },
+                ...items.map((item) =>
+                  h(
+                    'article',
+                    { key: item.id, className: 'wxarc-sticker-card' },
+                    h(
+                      'div',
+                      { className: 'wxarc-sticker-thumb' },
+                      h('img', {
+                        src: item.imageUrl || `/wxarc/stickers/${encodeURIComponent(item.id)}/image`,
+                        alt: item.caption || item.id,
+                        loading: 'lazy',
+                      }),
+                      h(
+                        'span',
+                        { className: 'wxarc-sticker-badge left' },
+                        STICKER_SOURCE_BADGES[item.source] || item.source,
+                      ),
+                      h(
+                        'span',
+                        { className: `wxarc-sticker-badge right ${item.animated ? 'anim' : ''}` },
+                        item.animated ? '动图' : '静图',
+                      ),
+                    ),
+                    h(
+                      'div',
+                      { className: 'wxarc-sticker-body' },
+                      h(
+                        'div',
+                        { className: `wxarc-sticker-caption ${item.caption ? '' : 'muted'}` },
+                        item.caption || '（暂无说明）',
+                      ),
+                      h(
+                        'div',
+                        { className: 'wxarc-sticker-tags' },
+                        item.tags.length > 0
+                          ? item.tags.map((tag) =>
+                              h(
+                                'button',
+                                {
+                                  key: tag,
+                                  type: 'button',
+                                  className: `wxarc-tag-pill ${appliedQuery === tag ? 'active' : ''}`,
+                                  title: `按标签「${tag}」筛选`,
+                                  onClick: () => toggleTagFilter(tag),
+                                },
+                                `#${tag}`,
+                              ),
+                            )
+                          : h('span', { className: 'wxarc-sub' }, '无标签'),
+                      ),
+                      h(
+                        'div',
+                        { className: 'wxarc-sticker-meta' },
+                        h('span', null, `${item.width}×${item.height}`),
+                        h('span', null, formatBytes(item.bytes)),
+                        h('span', null, `已用 ${item.useCount} 次`),
+                      ),
+                      h(
+                        'div',
+                        { className: 'wxarc-sticker-actions' },
+                        confirmDeleteId === item.id
+                          ? h(
+                              React.Fragment,
+                              null,
+                              h('span', { className: 'wxarc-error' }, '确认删除？'),
+                              h(
+                                'button',
+                                {
+                                  type: 'button',
+                                  className: 'wxarc-danger-solid',
+                                  disabled: deletingId === item.id,
+                                  onClick: () => deleteSticker(item.id),
+                                },
+                                deletingId === item.id ? '删除中…' : '确认删除',
+                              ),
+                              h(
+                                'button',
+                                {
+                                  type: 'button',
+                                  disabled: deletingId === item.id,
+                                  onClick: () => setConfirmDeleteId(''),
+                                },
+                                '取消',
+                              ),
+                            )
+                          : h(
+                              React.Fragment,
+                              null,
+                              h(
+                                'button',
+                                {
+                                  type: 'button',
+                                  onClick: () => {
+                                    setNotice('');
+                                    setError('');
+                                    setEditing(item);
+                                  },
+                                },
+                                '编辑标签',
+                              ),
+                              h(
+                                'button',
+                                {
+                                  type: 'button',
+                                  className: 'wxarc-danger',
+                                  onClick: () => setConfirmDeleteId(item.id),
+                                },
+                                '删除',
+                              ),
+                            ),
+                      ),
+                    ),
+                  ),
+                ),
+              )
+            : h(
+                'div',
+                { className: 'wxarc-feed' },
+                h(
+                  'div',
+                  { className: 'wxarc-empty' },
+                  loading
+                    ? '正在加载表情库…'
+                    : appliedQuery || sourceFilter || animatedOnly
+                      ? '当前筛选条件下没有匹配的表情。'
+                      : '表情库还没有表情。可在群聊中自动收纳，或点击上方「+ 手动导入」添加本地图片。',
+                ),
+              ),
+          h(
+            'div',
+            { className: 'wxarc-foot' },
+            h(
+              'span',
+              null,
+              `共 ${total} 张表情 · 第 ${page + 1} / ${totalPages} 页`,
+            ),
+            h(
+              'div',
+              null,
+              h(
+                'button',
+                {
+                  type: 'button',
+                  disabled: page === 0 || loading,
+                  onClick: () => setPage((p) => Math.max(0, p - 1)),
+                },
+                '上一页',
+              ),
+              ' ',
+              h(
+                'button',
+                {
+                  type: 'button',
+                  disabled: !hasMore || loading,
+                  onClick: () => setPage((p) => p + 1),
+                },
+                '下一页',
+              ),
+            ),
+          ),
+          editing &&
+            h(StickerEditModal, {
+              item: editing,
+              onClose: () => setEditing(null),
+              onSaved: (updated: StickerItem) => {
+                setItems((prev) => prev.map((it) => (it.id === updated.id ? updated : it)));
+                setEditing(null);
+                setNotice('已更新表情标签与说明。');
+              },
+            }),
+        );
+      }
+
       function Panel(): ReactElement {
+        const [activeTab, setActiveTab] = useState<'feed' | 'stickers'>('feed');
         const [status, setStatus] = useState<StatusResponse | null>(null);
         const [events, setEvents] = useState<FeedEvent[]>([]);
         const [error, setError] = useState('');
@@ -1343,8 +2492,39 @@
               ),
             ),
             h(
-              'div',
-              { className: 'wxarc-details' },
+              'nav',
+              { className: 'wxarc-tabs', role: 'tablist', 'aria-label': '微信面板功能切换' },
+              h(
+                'button',
+                {
+                  type: 'button',
+                  role: 'tab',
+                  'aria-selected': activeTab === 'feed',
+                  className: `wxarc-tab ${activeTab === 'feed' ? 'active' : ''}`,
+                  onClick: () => setActiveTab('feed'),
+                },
+                '消息与设置',
+              ),
+              h(
+                'button',
+                {
+                  type: 'button',
+                  role: 'tab',
+                  'aria-selected': activeTab === 'stickers',
+                  className: `wxarc-tab ${activeTab === 'stickers' ? 'active' : ''}`,
+                  onClick: () => setActiveTab('stickers'),
+                },
+                '表情库',
+              ),
+            ),
+            activeTab === 'stickers'
+              ? h(StickerLibraryPanel)
+              : h(
+                  React.Fragment,
+                  null,
+                  h(
+                    'div',
+                    { className: 'wxarc-details' },
               h(
                 'p',
                 null,
@@ -1502,6 +2682,7 @@
               { className: 'wxarc-note' },
               '消息来自本机已同步的数据。AI 处理与发送行为以展开面板中的设置为准。图片、视频和更早的完整记录请在 wxarc 中查看。',
             ),
+                ),
           ),
         );
       }

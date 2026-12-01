@@ -345,7 +345,7 @@ export function createWechatSendSink(options: CreateWechatSendSinkOptions): Acti
         if (!resolvedSticker) {
           return {
             status: 'failed',
-            detail: `Sticker "${stickerId}" not found in sticker wardrobe`,
+            detail: `Sticker "${stickerId}" not found in sticker library`,
           };
         }
       }
@@ -554,7 +554,7 @@ export function registerWechatSendTool(
       stickerId: {
         type: 'string',
         description:
-          'Optional wardrobe stickerId from wxarc_sticker_search or wxarc_sticker_wardrobe; send standalone or after text as a 2-bubble combo',
+          'Optional library stickerId from wxarc_sticker_search or wxarc_sticker_library; send standalone or after text as a 2-bubble combo',
       },
       reason: {
         type: 'string',
@@ -654,7 +654,7 @@ export function registerWechatSendTool(
       if (stickerId && config.resolveSticker && !config.resolveSticker(stickerId)) {
         return {
           status: 'failed',
-          detail: `Sticker "${stickerId}" not found in sticker wardrobe`,
+          detail: `Sticker "${stickerId}" not found in sticker library`,
         };
       }
       const rawText = args.text as string | string[] | undefined;

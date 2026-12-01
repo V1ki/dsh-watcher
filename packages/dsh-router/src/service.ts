@@ -94,7 +94,7 @@ const OWNER_SAFE_READ_TOOLS = new Set([
   'wxarc_nas_search',
   'wxarc_read_media',
   'wxarc_sticker_search',
-  'wxarc_sticker_wardrobe',
+  'wxarc_sticker_library',
   'watcher_memo_add',
   'watcher_memo_list',
   'watcher_memo_cancel',

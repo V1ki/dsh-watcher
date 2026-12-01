@@ -370,7 +370,7 @@ export function taskReusable(exec: ToolExecutionLike): boolean {
   if (['job_output', 'web_search', 'web_fetch', 'wxarc_sticker_search'].includes(exec.name)) {
     return true;
   }
-  if (exec.name === 'wxarc_sticker_wardrobe') {
+  if (exec.name === 'wxarc_sticker_library') {
     return (
       !exec.arguments?.action ||
       ['list', 'search', 'stats'].includes(String(exec.arguments.action))

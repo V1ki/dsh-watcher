@@ -370,7 +370,7 @@ test('/wxarc/bridge/* enforces Bearer auth and loopback host, provides wxarcBrid
     });
     assert.deepEqual(registeredTools, [
       'wxarc_sticker_search',
-      'wxarc_sticker_wardrobe',
+      'wxarc_sticker_library',
       'wxarc_status',
       'wxarc_messages',
       'wxarc_targets',

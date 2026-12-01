@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -130,7 +130,7 @@ test('mounted plugin exposes read-only HTTP and tools, reports unavailable sourc
       definitions.map((d) => d.name),
       [
         'wxarc_sticker_search',
-        'wxarc_sticker_wardrobe',
+        'wxarc_sticker_library',
         'wxarc_status',
         'wxarc_messages',
         'wxarc_targets',
@@ -270,6 +270,218 @@ test('/wxarc/automation caches targets by text max_seq and refreshes when new te
     } finally {
       db.close();
     }
+  } finally {
+    for (const dispose of disposers.reverse()) {
+      await dispose();
+    }
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function makeTestGif(width = 24, height = 24, frames = 2, seed = 1): Buffer {
+  const header = Buffer.alloc(19);
+  header.write('GIF89a', 0, 6, 'ascii');
+  header.writeUInt16LE(width, 6);
+  header.writeUInt16LE(height, 8);
+  header[10] = 0x80;
+  header.set([seed & 0xff, (seed * 7) & 0xff, 0, 255, 255, 255], 13);
+  const parts: Buffer[] = [header];
+  for (let i = 0; i < frames; i++) {
+    parts.push(Buffer.from([0x21, 0xf9, 0x04, 0x00, 0x0a, 0x00, 0x00, 0x00]));
+    parts.push(Buffer.from([0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0x02, 0x02, 0x44, 0x01, 0x00]));
+  }
+  parts.push(Buffer.from([0x3b]));
+  return Buffer.concat(parts);
+}
+
+test('/wxarc/stickers* HTTP endpoints support import, browse, search, image, patch, delete, and validation', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wxarc-http-stickers-'));
+  const disposers: Array<() => unknown> = [];
+  let handler!: (req: IncomingMessage, res: ServerResponse) => Promise<void> | void;
+  const server = createServer((req, res) => {
+    void handler(req, res);
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = (server.address() as AddressInfo).port;
+  const ctx = {
+    on: () => () => {},
+    systemPrompt: { section: () => () => {} },
+    agents: { get: () => undefined },
+    connection: {
+      requestRejection: (req: IncomingMessage) =>
+        req.headers.cookie === 'test-auth=yes' ? undefined : 401,
+    },
+    webServer: {
+      host: '127.0.0.1',
+      port,
+      register: (route: { handler: typeof handler }) => {
+        handler = route.handler;
+        return () => {};
+      },
+    },
+    effect: (fn: () => () => unknown) => disposers.push(fn()),
+    inject: (_keys: string[], fn: (child: any) => void) =>
+      fn({
+        effect: (effectFn: () => () => unknown) => disposers.push(effectFn()),
+        tools: { register: () => () => {} },
+      }),
+    logger: { info() {} },
+  };
+  try {
+    apply(ctx, { stateDir: dir, url: 'http://127.0.0.1:1', pollMs: 3000, retain: 1000 });
+    const req = (path: string, opts: RequestInit = {}) =>
+      fetch(`http://127.0.0.1:${port}${path}`, {
+        ...opts,
+        headers: { Cookie: 'test-auth=yes', ...(opts.headers as Record<string, string>) },
+      });
+    const reqJson = (path: string, method: string, payload: unknown) =>
+      req(path, {
+        method,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+
+    assert.equal((await req('/wxarc/stickers', { headers: { Cookie: '' } })).status, 401);
+    assert.equal(
+      (await req('/wxarc/stickers', { headers: { Origin: 'http://evil.test' } })).status,
+      403,
+    );
+    assert.equal((await req('/wxarc/stickers', { method: 'POST' })).status, 405);
+    assert.equal((await req('/wxarc/stickers?limit=0')).status, 400);
+    assert.equal((await req('/wxarc/stickers?limit=101')).status, 400);
+    assert.equal((await req('/wxarc/stickers?offset=-1')).status, 400);
+    assert.equal((await req('/wxarc/stickers?source=unknown')).status, 400);
+
+    const emptyRes = (await (await req('/wxarc/stickers')).json()) as Record<string, any>;
+    assert.deepEqual(emptyRes.items, []);
+    assert.equal(emptyRes.total, 0);
+    assert.equal(emptyRes.hasMore, false);
+    assert.equal(emptyRes.stats.count, 0);
+    assert.equal(emptyRes.stats.totalCount, 0);
+
+    const animGif = makeTestGif(32, 32, 2, 11);
+    const staticGif = makeTestGif(40, 40, 1, 22);
+    const uploadRes = await reqJson('/wxarc/stickers/import', 'POST', {
+      dataBase64: `data:image/gif;base64,${animGif.toString('base64')}`,
+      filename: 'cat.gif',
+      mime: 'image/gif',
+      tags: ['猫猫', '开心'],
+      caption: '开心小猫',
+    });
+    assert.equal(uploadRes.status, 200);
+    const uploaded = (await uploadRes.json()) as Record<string, any>;
+    assert.equal(uploaded.ok, true);
+    assert.equal(uploaded.added, true);
+    assert.equal(uploaded.duplicate, false);
+    assert.equal(uploaded.item.caption, '开心小猫');
+    assert.deepEqual(uploaded.item.tags, ['猫猫', '开心']);
+    assert.equal(uploaded.item.animated, true);
+    assert.equal(
+      uploaded.item.imageUrl,
+      `/wxarc/stickers/${encodeURIComponent(uploaded.item.id)}/image`,
+    );
+
+    const dupRes = (await (
+      await reqJson('/wxarc/stickers/import', 'POST', {
+        dataBase64: animGif.toString('base64'),
+        tags: ['哈哈'],
+      })
+    ).json()) as Record<string, any>;
+    assert.equal(dupRes.ok, true);
+    assert.equal(dupRes.added, false);
+    assert.equal(dupRes.duplicate, true);
+    assert.deepEqual(dupRes.item.tags, ['猫猫', '开心', '哈哈']);
+
+    const localGifPath = join(dir, 'static-local.gif');
+    writeFileSync(localGifPath, staticGif);
+    const pathRes = await reqJson('/wxarc/stickers/import', 'POST', {
+      filePath: localGifPath,
+      tags: ['猫猫', '发呆'],
+      caption: '静态发呆猫',
+    });
+    assert.equal(pathRes.status, 200);
+    const pathImported = (await pathRes.json()) as Record<string, any>;
+    assert.equal(pathImported.ok, true);
+    assert.equal(pathImported.added, true);
+    assert.equal(pathImported.item.animated, false);
+
+    assert.equal(
+      (await reqJson('/wxarc/stickers/import', 'POST', { filePath: 'relative.gif' })).status,
+      400,
+    );
+    assert.equal(
+      (
+        await reqJson('/wxarc/stickers/import', 'POST', {
+          dataBase64: Buffer.from('not-an-image').toString('base64'),
+          filename: 'fake.gif',
+        })
+      ).status,
+      400,
+    );
+    assert.equal(
+      (
+        await reqJson('/wxarc/stickers/import', 'POST', {
+          dataBase64: animGif.toString('base64'),
+          filename: 'bad.txt',
+        })
+      ).status,
+      400,
+    );
+    assert.equal((await reqJson('/wxarc/stickers/import', 'POST', {})).status, 400);
+
+    const listPage1 = (await (await req('/wxarc/stickers?limit=1&offset=0')).json()) as Record<
+      string,
+      any
+    >;
+    assert.equal(listPage1.total, 2);
+    assert.equal(listPage1.items.length, 1);
+    assert.equal(listPage1.hasMore, true);
+    assert.equal(listPage1.stats.count, 2);
+    assert.equal(listPage1.stats.totalCount, 2);
+    assert.equal(listPage1.stats.animatedCount, 1);
+    assert.equal(listPage1.stats.bySource.manual, 2);
+
+    const searchAnim = (await (
+      await req('/wxarc/stickers?query=%E7%8C%AB%E7%8C%AB&animatedOnly=1&source=manual')
+    ).json()) as Record<string, any>;
+    assert.equal(searchAnim.total, 1);
+    assert.equal(searchAnim.items[0].id, uploaded.item.id);
+    assert.equal(searchAnim.hasMore, false);
+
+    const imgResp = await req(uploaded.item.imageUrl);
+    assert.equal(imgResp.status, 200);
+    assert.equal(imgResp.headers.get('content-type'), 'image/gif');
+    assert.equal(imgResp.headers.get('cache-control'), 'private, max-age=3600');
+    const imgBuf = Buffer.from(await imgResp.arrayBuffer());
+    assert.deepEqual(imgBuf, animGif);
+    assert.equal((await req('/wxarc/stickers/missing1234/image')).status, 404);
+    assert.equal((await req('/wxarc/stickers/bad!id/image')).status, 400);
+
+    assert.equal(
+      (await reqJson(`/wxarc/stickers/${uploaded.item.id}`, 'PATCH', { tags: 'not-array' })).status,
+      400,
+    );
+    assert.equal(
+      (await reqJson('/wxarc/stickers/missing1234', 'PATCH', { caption: 'nope' })).status,
+      404,
+    );
+    const patchRes = await reqJson(`/wxarc/stickers/${uploaded.item.id}`, 'PATCH', {
+      tags: ['猫猫', '点赞'],
+      caption: '点赞小猫',
+    });
+    assert.equal(patchRes.status, 200);
+    const patched = (await patchRes.json()) as Record<string, any>;
+    assert.equal(patched.ok, true);
+    assert.equal(patched.item.caption, '点赞小猫');
+    assert.deepEqual(patched.item.tags, ['猫猫', '点赞']);
+    assert.equal(patched.item.imageUrl, uploaded.item.imageUrl);
+
+    const delRes = await req(`/wxarc/stickers/${uploaded.item.id}`, { method: 'DELETE' });
+    assert.equal(delRes.status, 200);
+    assert.deepEqual(await delRes.json(), { ok: true, id: uploaded.item.id });
+    assert.equal((await req(uploaded.item.imageUrl)).status, 404);
+    assert.equal((await req(`/wxarc/stickers/${uploaded.item.id}`, { method: 'DELETE' })).status, 404);
   } finally {
     for (const dispose of disposers.reverse()) {
       await dispose();
