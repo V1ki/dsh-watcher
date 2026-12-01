@@ -3,6 +3,7 @@ import { resolveOwnerId } from './admin.js';
 import { replyMessages, replyTargetContext } from './reply-target.js';
 import { messageBody, isQuote } from './core.js';
 import type { WxarcEvent } from './core.js';
+import { formatGifStoryboardPromptNote } from './gif-storyboard.js';
 import { speakerLabel } from './sender.js';
 import { validateAccount } from './source.js';
 import type { SourceMessage } from './source.js';
@@ -455,7 +456,9 @@ export function batchContent(event: WxarcEvent, images?: BatchImageProvider): Ba
     }
     if (typeof e.local_type === 'number' && [3, 47].includes(e.local_type % 4294967296)) {
       const notes: string[] = [];
-      if (e.image?.sticker) {
+      if (e.image?.storyboard) {
+        notes.push(formatGifStoryboardPromptNote(e.image.storyboard, Boolean(e.image.sticker)));
+      } else if (e.image?.sticker) {
         notes.push('表情可能只有静态预览，不能声称看过完整动画');
       }
       if (e.image?.thumbnailOnly) {

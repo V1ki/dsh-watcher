@@ -63,11 +63,26 @@ export interface EventArticle {
   [key: string]: unknown;
 }
 
+export interface EventImageStoryboard {
+  path?: string;
+  hash?: string;
+  mediaType?: 'image/png' | 'image/jpeg';
+  bytes?: number;
+  width: number;
+  height: number;
+  frameCount: number;
+  sampledFrames: number;
+  durationMs: number;
+  gridCols: number;
+  gridRows: number;
+}
+
 export interface EventImage {
   sticker?: boolean;
   thumbnailOnly?: boolean;
   variant?: 'high' | 'image' | 'thumb';
   dhash?: string;
+  storyboard?: EventImageStoryboard;
   [key: string]: unknown;
 }
 

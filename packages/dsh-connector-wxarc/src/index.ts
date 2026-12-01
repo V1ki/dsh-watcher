@@ -152,6 +152,25 @@ import {
   type OutgoingStickerSenderOptions,
 } from './outgoing-sticker.js';
 import {
+  STORYBOARD_DEFAULT_CELL_SIZE,
+  STORYBOARD_DEFAULT_GAP,
+  STORYBOARD_DEFAULT_PADDING,
+  STORYBOARD_MAX_BYTES,
+  formatGifStoryboardPromptNote,
+  inspectGifTimeline,
+  planGifStoryboard,
+  renderGifStoryboard,
+  tryRenderGifStoryboard,
+  type GifStoryboardMetadata,
+  type GifStoryboardRenderRequest,
+  type GifStoryboardRenderResponse,
+  type GifStoryboardRenderer,
+  type GifStoryboardResult,
+  type GifTimelineInfo,
+  type RenderGifStoryboardOptions,
+  type StoryboardPlan,
+} from './gif-storyboard.js';
+import {
   inspectGifHeader,
   normalizeStickerGif,
   stageStickerForWechat,
@@ -704,25 +723,54 @@ function mediaExtensionForMime(mediaType: string): string {
   return 'jpg';
 }
 
+const STORYBOARD_PREVIEW_NOTE =
+  '动图预览为按时间从左到右、从上到下编号 1–N 的关键帧拼图，请结合连续画面与文字变化理解完整动作和笑点；不要把拼图误认为多张静态图。';
+
+function toPublicStoryboardMeta(sb: GifStoryboardMetadata): GifStoryboardMetadata {
+  return {
+    width: sb.width,
+    height: sb.height,
+    frameCount: sb.frameCount,
+    sampledFrames: sb.sampledFrames,
+    durationMs: sb.durationMs,
+    gridCols: sb.gridCols,
+    gridRows: sb.gridRows,
+  };
+}
+
 async function saveLibraryPreviews(
   attachments:
     | { saveImage?: (input: { data: Buffer; mediaType: string; name?: string }) => Promise<any> }
     | undefined,
   items: StickerLibraryItem[],
   maxPreviews = 6,
-): Promise<Array<Record<string, unknown>>> {
+  signal?: AbortSignal,
+): Promise<{
+  images: Array<Record<string, unknown>>;
+  storyboards: Map<string, GifStoryboardMetadata>;
+}> {
+  const storyboards = new Map<string, GifStoryboardMetadata>();
   if (!attachments?.saveImage) {
-    return [];
+    return { images: [], storyboards };
   }
   const saved: Array<Record<string, unknown>> = [];
   for (const item of items.slice(0, maxPreviews)) {
     try {
-      const bytes = readFileSync(item.filePath);
+      const rawBytes = readFileSync(item.filePath);
+      const sb = await tryRenderGifStoryboard(rawBytes, { signal });
+      const data = sb ? sb.bytes : rawBytes;
+      const mediaType = sb ? sb.mediaType : 'image/gif';
+      const name = sb
+        ? `表情库动图拼图-${item.id}.${mediaExtensionForMime(sb.mediaType)}`
+        : `表情库表情-${item.id}.gif`;
       const ref = await attachments.saveImage({
-        data: bytes,
-        mediaType: 'image/gif',
-        name: `表情库表情-${item.id}.gif`,
+        data,
+        mediaType,
+        name,
       });
+      if (sb) {
+        storyboards.set(item.id, toPublicStoryboardMeta(sb));
+      }
       saved.push({
         stickerId: item.id,
         attachmentId: ref.attachmentId,
@@ -731,12 +779,13 @@ async function saveLibraryPreviews(
         width: ref.width,
         height: ref.height,
         ...(ref.name ? { name: ref.name } : {}),
+        ...(sb ? { storyboard: toPublicStoryboardMeta(sb) } : {}),
       });
     } catch {
       void 0;
     }
   }
-  return saved;
+  return { images: saved, storyboards };
 }
 
 export function assertOwnerToolAuthorized(
@@ -1660,21 +1709,31 @@ export function apply(
             if (source === 'auto' || source === 'library') {
               const hits = stickerLibrary.search({ query, limit });
               if (hits.length > 0 || source === 'library' || !hasActiveChat) {
-                const savedImages = await saveLibraryPreviews(ctx.attachments, hits, limit);
+                const { images: savedImages, storyboards } = await saveLibraryPreviews(
+                  ctx.attachments,
+                  hits,
+                  limit,
+                  exec?.signal,
+                );
                 exec?.signal?.throwIfAborted?.();
                 return {
                   source: 'library',
                   query,
-                  items: hits.map((hit) => ({
-                    stickerId: hit.id,
-                    caption: hit.caption,
-                    tags: hit.tags,
-                    animated: hit.animated,
-                    width: hit.width,
-                    height: hit.height,
-                    useCount: hit.useCount,
-                  })),
+                  items: hits.map((hit) => {
+                    const sb = storyboards.get(hit.id);
+                    return {
+                      stickerId: hit.id,
+                      caption: hit.caption,
+                      tags: hit.tags,
+                      animated: hit.animated,
+                      width: hit.width,
+                      height: hit.height,
+                      useCount: hit.useCount,
+                      ...(sb ? { storyboard: sb } : {}),
+                    };
+                  }),
                   images: savedImages,
+                  ...(storyboards.size > 0 ? { storyboardNote: STORYBOARD_PREVIEW_NOTE } : {}),
                   ...(hits.length === 0 ? { detail: '表情库暂无匹配表情' } : {}),
                 };
               }
@@ -1801,8 +1860,22 @@ export function apply(
                   ? (args.source as StickerSource)
                   : undefined;
               const items = stickerLibrary.list({ limit, offset, source });
-              const images = await saveLibraryPreviews(ctx.attachments, items, 6);
-              return { action, count: items.length, items: items.map(mapItem), images };
+              const { images, storyboards } = await saveLibraryPreviews(
+                ctx.attachments,
+                items,
+                6,
+                exec?.signal,
+              );
+              return {
+                action,
+                count: items.length,
+                items: items.map((item) => {
+                  const sb = storyboards.get(item.id);
+                  return { ...mapItem(item), ...(sb ? { storyboard: sb } : {}) };
+                }),
+                images,
+                ...(storyboards.size > 0 ? { storyboardNote: STORYBOARD_PREVIEW_NOTE } : {}),
+              };
             }
             if (action === 'search') {
               const limit =
@@ -1819,8 +1892,22 @@ export function apply(
                 source,
                 animatedOnly: args.animatedOnly === true,
               });
-              const images = await saveLibraryPreviews(ctx.attachments, items, 6);
-              return { action, count: items.length, items: items.map(mapItem), images };
+              const { images, storyboards } = await saveLibraryPreviews(
+                ctx.attachments,
+                items,
+                6,
+                exec?.signal,
+              );
+              return {
+                action,
+                count: items.length,
+                items: items.map((item) => {
+                  const sb = storyboards.get(item.id);
+                  return { ...mapItem(item), ...(sb ? { storyboard: sb } : {}) };
+                }),
+                images,
+                ...(storyboards.size > 0 ? { storyboardNote: STORYBOARD_PREVIEW_NOTE } : {}),
+              };
             }
             if (action === 'import') {
               const filePath = typeof args.filePath === 'string' ? args.filePath.trim() : '';
@@ -2171,18 +2258,36 @@ export function apply(
               width?: number;
               height?: number;
               name?: string;
+              storyboard?: GifStoryboardMetadata;
             }> = [];
-            const manifestItems: Array<Omit<ReadWechatMediaItem, 'bytes'> & { attachmentId?: string }> = [];
+            const manifestItems: Array<
+              Omit<ReadWechatMediaItem, 'bytes'> & {
+                attachmentId?: string;
+                storyboard?: GifStoryboardMetadata;
+              }
+            > = [];
+            let hasStoryboard = false;
             for (const item of result.items) {
               const { bytes, ...rest } = item;
               if (item.status === 'ok' && bytes && item.mime && ctx.attachments?.saveImage) {
                 const safeId = item.id.replace(/[^a-zA-Z0-9_-]/g, '_');
+                const sb =
+                  item.mime === 'image/gif'
+                    ? await tryRenderGifStoryboard(bytes, { signal: exec?.signal })
+                    : null;
+                const data = sb ? sb.bytes : bytes;
+                const mediaType = sb ? sb.mediaType : item.mime;
+                const name = sb
+                  ? `微信动图关键帧-${safeId}.${mediaExtensionForMime(sb.mediaType)}`
+                  : `微信图片-${safeId}.${mediaExtensionForMime(item.mime)}`;
                 const ref = await ctx.attachments.saveImage({
-                  data: bytes,
-                  mediaType: item.mime,
-                  name: `微信图片-${safeId}.${mediaExtensionForMime(item.mime)}`,
+                  data,
+                  mediaType,
+                  name,
                 });
                 exec?.signal?.throwIfAborted?.();
+                const sbMeta = sb ? toPublicStoryboardMeta(sb) : undefined;
+                if (sbMeta) hasStoryboard = true;
                 savedImages.push({
                   attachmentId: ref.attachmentId,
                   mediaType: ref.mediaType,
@@ -2190,8 +2295,13 @@ export function apply(
                   ...(ref.width !== undefined ? { width: ref.width } : {}),
                   ...(ref.height !== undefined ? { height: ref.height } : {}),
                   ...(ref.name ? { name: ref.name } : {}),
+                  ...(sbMeta ? { storyboard: sbMeta } : {}),
                 });
-                manifestItems.push({ ...rest, attachmentId: ref.attachmentId });
+                manifestItems.push({
+                  ...rest,
+                  attachmentId: ref.attachmentId,
+                  ...(sbMeta ? { storyboard: sbMeta } : {}),
+                });
               } else {
                 manifestItems.push(rest);
               }
@@ -2201,6 +2311,7 @@ export function apply(
               readOnly: true,
               untrustedReferenceMaterial: true,
               warning: UNTRUSTED_NAS_MATERIAL_WARNING,
+              ...(hasStoryboard ? { storyboardNote: STORYBOARD_PREVIEW_NOTE } : {}),
               sourceUsed: result.sourceUsed,
               ...(result.nasWorkerOnline !== undefined
                 ? { nasWorkerOnline: result.nasWorkerOnline }
@@ -2437,21 +2548,37 @@ export {
   OutgoingStickerSender,
   STICKER_MAX_BYTES,
   STICKER_MAX_DIM,
+  STORYBOARD_DEFAULT_CELL_SIZE,
+  STORYBOARD_DEFAULT_GAP,
+  STORYBOARD_DEFAULT_PADDING,
+  STORYBOARD_MAX_BYTES,
   StickerLibrary,
+  formatGifStoryboardPromptNote,
   handleStickerHttpRequest,
   inspectGifHeader,
+  inspectGifTimeline,
   normalizeStickerGif,
+  planGifStoryboard,
+  renderGifStoryboard,
   sanitizeStickerTags,
   stageStickerForWechat,
   toPublicStickerItem,
+  tryRenderGifStoryboard,
   validateBridgeBaseUrl,
   validateNasArchiveUrl,
   validateStickerGifFile,
+  type GifStoryboardMetadata,
+  type GifStoryboardRenderRequest,
+  type GifStoryboardRenderResponse,
+  type GifStoryboardRenderer,
+  type GifStoryboardResult,
+  type GifTimelineInfo,
   type OutgoingStickerJob,
   type OutgoingStickerSendResult,
   type OutgoingStickerSenderOptions,
   type PublicStickerItem,
   type PublicStickerStats,
+  type RenderGifStoryboardOptions,
   type StickerHarvestInput,
   type StickerHarvestResult,
   type StickerLibraryItem,
@@ -2461,6 +2588,7 @@ export {
   type StickerQueryParams,
   type StickerSearchHit,
   type StickerSource,
+  type StoryboardPlan,
   type NativeComposeCode,
   type NativeComposeConfig,
   type NativeComposeFn,

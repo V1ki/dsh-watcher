@@ -1,0 +1,157 @@
+ObjC.import('Foundation');
+ObjC.import('ImageIO');
+ObjC.import('CoreGraphics');
+ObjC.import('AppKit');
+
+function run() {
+  const raw = $.NSFileHandle.fileHandleWithStandardInput.readDataToEndOfFile;
+  const req = JSON.parse(ObjC.unwrap($.NSString.alloc.initWithDataEncoding(raw, $.NSUTF8StringEncoding)));
+  if (typeof req.inputPath !== 'string' || typeof req.outputPath !== 'string') {
+    throw new Error('invalid storyboard paths');
+  }
+  const srcUrl = $.NSURL.fileURLWithPath($(req.inputPath));
+  const src = $.CGImageSourceCreateWithURL(srcUrl, null);
+  if (!src) throw new Error('cannot open gif source');
+  const actualCount = Number($.CGImageSourceGetCount(src));
+  if (!(actualCount > 1)) {
+    throw new Error('gif is not animated');
+  }
+  const rawIndices = Array.isArray(req.indices) ? req.indices : [0, actualCount - 1];
+  const seen = {};
+  const indices = [];
+  for (let i = 0; i < rawIndices.length; i++) {
+    const idx = Math.max(0, Math.min(actualCount - 1, Math.floor(Number(rawIndices[i]) || 0)));
+    if (!seen[idx]) {
+      seen[idx] = true;
+      indices.push(idx);
+    }
+  }
+  if (indices.length < 2) {
+    throw new Error('insufficient unique storyboard frames');
+  }
+  const cols = Math.max(1, Math.floor(Number(req.gridCols) || 2));
+  const rows = Math.max(1, Math.floor(Number(req.gridRows) || 1));
+  const cell = Math.max(64, Math.min(512, Math.floor(Number(req.cellSize) || 224)));
+  const pad = Math.max(0, Math.floor(Number(req.padding) || 8));
+  const gap = Math.max(0, Math.floor(Number(req.gap) || 8));
+  const maxBytes = Math.max(32768, Math.floor(Number(req.maxBytes) || 524288));
+  const canvasW = pad * 2 + cols * cell + (cols - 1) * gap;
+  const canvasH = pad * 2 + rows * cell + (rows - 1) * gap;
+
+  const rep = $.NSBitmapImageRep.alloc.initWithBitmapDataPlanesPixelsWidePixelsHighBitsPerSampleSamplesPerPixelHasAlphaIsPlanarColorSpaceNameBytesPerRowBitsPerPixel(
+    null,
+    canvasW,
+    canvasH,
+    8,
+    4,
+    true,
+    false,
+    $.NSDeviceRGBColorSpace,
+    0,
+    0,
+  );
+  if (!rep) throw new Error('cannot allocate storyboard canvas');
+  const gctx = $.NSGraphicsContext.graphicsContextWithBitmapImageRep(rep);
+  if (!gctx) throw new Error('cannot create graphics context');
+  $.NSGraphicsContext.saveGraphicsState;
+  $.NSGraphicsContext.setCurrentContext(gctx);
+  const cg = gctx.CGContext;
+  $.CGContextSetInterpolationQuality(cg, $.kCGInterpolationHigh);
+
+  $.NSColor.colorWithDeviceRedGreenBlueAlpha(243 / 255, 244 / 255, 246 / 255, 1.0).setFill;
+  $.NSBezierPath.fillRect($.NSMakeRect(0, 0, canvasW, canvasH));
+
+  const tileBg = $.NSColor.colorWithDeviceRedGreenBlueAlpha(249 / 255, 250 / 255, 251 / 255, 1.0);
+  const borderColor = $.NSColor.colorWithDeviceRedGreenBlueAlpha(209 / 255, 213 / 255, 219 / 255, 1.0);
+  const badgeBg = $.NSColor.colorWithDeviceRedGreenBlueAlpha(17 / 255, 24 / 255, 39 / 255, 0.82);
+  const font = $.NSFont.boldSystemFontOfSize(12);
+  const attrs = $({
+    NSFont: font,
+    NSColor: $.NSColor.whiteColor,
+  });
+
+  for (let k = 0; k < indices.length; k++) {
+    const col = k % cols;
+    const row = Math.floor(k / cols);
+    const tileX = pad + col * (cell + gap);
+    const tileY = canvasH - pad - (row + 1) * cell - row * gap;
+
+    tileBg.setFill;
+    $.NSBezierPath.fillRect($.NSMakeRect(tileX, tileY, cell, cell));
+
+    const img = $.CGImageSourceCreateImageAtIndex(src, indices[k], null);
+    if (!img) {
+      $.NSGraphicsContext.restoreGraphicsState;
+      throw new Error('cannot decode gif frame ' + indices[k]);
+    }
+    const iw = Number($.CGImageGetWidth(img));
+    const ih = Number($.CGImageGetHeight(img));
+    if (iw > 0 && ih > 0) {
+      const inset = 4;
+      const maxSide = Math.max(16, cell - inset * 2);
+      const scale = Math.min(maxSide / iw, maxSide / ih);
+      const dw = Math.max(1, Math.round(iw * scale));
+      const dh = Math.max(1, Math.round(ih * scale));
+      const dx = tileX + Math.floor((cell - dw) / 2);
+      const dy = tileY + Math.floor((cell - dh) / 2);
+      $.CGContextDrawImage(cg, $.CGRectMake(dx, dy, dw, dh), img);
+    }
+
+    borderColor.setStroke;
+    const borderPath = $.NSBezierPath.bezierPathWithRect(
+      $.NSMakeRect(tileX + 0.5, tileY + 0.5, cell - 1, cell - 1),
+    );
+    borderPath.lineWidth = 1;
+    borderPath.stroke;
+
+    const badgeW = 22;
+    const badgeH = 20;
+    const badgeX = tileX + 6;
+    const badgeY = tileY + cell - badgeH - 6;
+    badgeBg.setFill;
+    $.NSBezierPath.bezierPathWithRoundedRectXRadiusYRadius(
+      $.NSMakeRect(badgeX, badgeY, badgeW, badgeH),
+      5,
+      5,
+    ).fill;
+
+    const label = $(String(k + 1));
+    const sz = label.sizeWithAttributes(attrs);
+    const tx = badgeX + (badgeW - sz.width) / 2;
+    const ty = badgeY + (badgeH - sz.height) / 2;
+    label.drawAtPointWithAttributes($.NSMakePoint(tx, ty), attrs);
+  }
+
+  $.NSGraphicsContext.restoreGraphicsState;
+
+  let mediaType = 'image/png';
+  let data = rep.representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $({}));
+  if (!data || Number(data.length) > maxBytes) {
+    mediaType = 'image/jpeg';
+    data = rep.representationUsingTypeProperties(
+      $.NSBitmapImageFileTypeJPEG,
+      $({ NSImageCompressionFactor: 0.85 }),
+    );
+    if (data && Number(data.length) > maxBytes) {
+      data = rep.representationUsingTypeProperties(
+        $.NSBitmapImageFileTypeJPEG,
+        $({ NSImageCompressionFactor: 0.72 }),
+      );
+    }
+  }
+  if (!data || Number(data.length) === 0) {
+    throw new Error('failed to encode storyboard');
+  }
+  if (!Boolean(data.writeToFileAtomically($(req.outputPath), true))) {
+    throw new Error('failed to write storyboard output');
+  }
+  return JSON.stringify({
+    ok: true,
+    width: canvasW,
+    height: canvasH,
+    frameCount: actualCount,
+    sampledFrames: indices.length,
+    mediaType,
+    bytes: Number(data.length),
+  });
+}

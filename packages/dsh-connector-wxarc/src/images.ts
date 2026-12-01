@@ -9,6 +9,11 @@ import {
 } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { createHash } from 'node:crypto';
+import {
+  tryRenderGifStoryboard,
+  type GifStoryboardMetadata,
+  type GifStoryboardRenderer,
+} from './gif-storyboard.js';
 
 export const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
 const MAX = MAX_IMAGE_BYTES;
@@ -34,6 +39,13 @@ export const EXT_BY_IMAGE_TYPE: Record<ImageMediaType, string> = {
 };
 const EXT_BY_TYPE = EXT_BY_IMAGE_TYPE;
 
+export interface EnrichedGifStoryboard extends GifStoryboardMetadata {
+  path: string;
+  hash: string;
+  mediaType: 'image/png' | 'image/jpeg';
+  bytes: number;
+}
+
 export interface EnrichedImage {
   path: string;
   hash: string;
@@ -48,6 +60,7 @@ export interface EnrichedImage {
   height?: number;
   thumbnailOnly?: boolean;
   dhash?: string;
+  storyboard?: EnrichedGifStoryboard;
 }
 
 export interface ReferenceCardImageInput {
@@ -107,6 +120,7 @@ export interface ImageReaderOptions {
   fetcher?: ImageFetcher;
   now?: () => number;
   thumbGraceSeconds?: number;
+  storyboardRenderer?: GifStoryboardRenderer;
 }
 
 interface RefreshMediaRow {
@@ -373,6 +387,7 @@ export class ImageReader {
   fetcher: ImageFetcher;
   now: () => number;
   thumbGraceSeconds: number;
+  storyboardRenderer?: GifStoryboardRenderer;
 
   constructor({
     listener,
@@ -380,12 +395,14 @@ export class ImageReader {
     fetcher = fetch,
     now = Date.now,
     thumbGraceSeconds = DEFAULT_THUMB_GRACE_SECONDS,
+    storyboardRenderer,
   }: ImageReaderOptions) {
     this.listener = listener;
     this.dir = dir;
     this.fetcher = fetcher;
     this.now = now;
     this.thumbGraceSeconds = thumbGraceSeconds;
+    this.storyboardRenderer = storyboardRenderer;
     mkdirSync(dir, { recursive: true, mode: 0o700 });
   }
 
@@ -469,13 +486,35 @@ export class ImageReader {
     if (event.kind !== 'text' || ![3, 47].includes(baseType)) {
       return event;
     }
-    const { image } = await this.fetchLocalMedia(
+    const { image, bytes } = await this.fetchLocalMedia(
       event,
       signal,
       'text',
       this.thumbGraceSeconds,
       30_000,
     );
+    if (image.mediaType === 'image/gif') {
+      const sb = await tryRenderGifStoryboard(bytes, {
+        renderer: this.storyboardRenderer,
+        signal,
+      });
+      if (sb) {
+        const cached = writeCachedImageFile(this.dir, sb.bytes, sb.mediaType);
+        image.storyboard = {
+          path: cached.path,
+          hash: cached.hash,
+          mediaType: sb.mediaType,
+          bytes: sb.bytes.length,
+          width: sb.width,
+          height: sb.height,
+          frameCount: sb.frameCount,
+          sampledFrames: sb.sampledFrames,
+          durationMs: sb.durationMs,
+          gridCols: sb.gridCols,
+          gridRows: sb.gridRows,
+        };
+      }
+    }
     return { ...event, image };
   }
 
@@ -527,7 +566,8 @@ export class ImageReader {
 
   part(event: { id: number | string; image?: EnrichedImage }): ImagePart {
     const v = event.image;
-    if (!v || v.status !== 'read' || dirname(realpathSync(v.path)) !== realpathSync(this.dir)) {
+    const resolvedDir = realpathSync(this.dir);
+    if (!v || v.status !== 'read' || dirname(realpathSync(v.path)) !== resolvedDir) {
       throw new Error('图片附件路径无法核实');
     }
     if (statSync(v.path).size > MAX) {
@@ -540,6 +580,28 @@ export class ImageReader {
       imageType(bytes) !== v.mediaType
     ) {
       throw new Error('图片附件校验失败');
+    }
+    const sb = v.storyboard;
+    if (sb) {
+      try {
+        if (dirname(realpathSync(sb.path)) === resolvedDir && statSync(sb.path).size <= MAX) {
+          const sbBytes = readFileSync(sb.path);
+          if (
+            sbBytes.length === sb.bytes &&
+            createHash('sha256').update(sbBytes).digest('hex') === sb.hash &&
+            imageType(sbBytes) === sb.mediaType
+          ) {
+            return {
+              type: 'image',
+              mediaType: sb.mediaType,
+              data: sbBytes.toString('base64'),
+              name: `微信动图关键帧-${event.id}.${EXT_BY_TYPE[sb.mediaType]}`,
+            };
+          }
+        }
+      } catch {
+        void 0;
+      }
     }
     return {
       type: 'image',
