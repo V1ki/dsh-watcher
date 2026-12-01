@@ -107,7 +107,7 @@ test('stageStickerForWechat prefers container tmp dir, falls back to downloads, 
   assert.equal(existsSync(fallback.stagedPath), false);
 });
 
-test('StickerLibrary handles harvest dedupe, static skip, tag sanitization, ranked search, queryPage, LRU, remove', async (t) => {
+test('StickerLibrary handles harvest dedupe, static preview harvest & animated upgrade, tag sanitization, ranked search, queryPage, LRU, remove', async (t) => {
   const root = mkdtempSync(join(tmpdir(), 'wxlibrary-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   let clock = 1_700_000_000_000;
@@ -118,7 +118,43 @@ test('StickerLibrary handles harvest dedupe, static skip, tag sanitization, rank
     now: () => (clock += 1000),
   });
   t.after(() => library.close());
-  assert.equal((await library.harvest({ bytes: makeGif(), preview: 'static' })).skipped, 'static_preview');
+  const staticMd5 = 'c'.repeat(32);
+  const staticHarvest = await library.harvest({
+    bytes: makeGif({ width: 40, height: 40, frames: 1 }),
+    preview: 'static',
+    wechatMd5: staticMd5,
+    tags: ['静图'],
+    caption: '静图猫',
+  });
+  assert.equal(staticHarvest.ok, true);
+  assert.equal(staticHarvest.added, true);
+  assert.equal(staticHarvest.item?.animated, false);
+  const oldStaticPath = staticHarvest.item!.filePath;
+  const animatedBytes = makeGif({ width: 40, height: 40, frames: 3 });
+  const upgraded = await library.harvest({
+    bytes: animatedBytes,
+    wechatMd5: staticMd5,
+    tags: ['动图'],
+  });
+  assert.equal(upgraded.ok, true);
+  assert.equal(upgraded.duplicate, true);
+  assert.equal(upgraded.item?.id, staticHarvest.item!.id);
+  assert.equal(upgraded.item?.animated, true);
+  assert.deepEqual(upgraded.item?.tags, ['静图', '动图']);
+  assert.equal(upgraded.item?.caption, '静图猫');
+  assert.deepEqual(readFileSync(upgraded.item!.filePath), animatedBytes);
+  assert.equal(existsSync(oldStaticPath), false);
+  const noDowngrade = await library.harvest({
+    bytes: makeGif({ width: 40, height: 40, frames: 1 }),
+    preview: 'static',
+    wechatMd5: staticMd5,
+    tags: ['补充'],
+  });
+  assert.equal(noDowngrade.ok, true);
+  assert.equal(noDowngrade.duplicate, true);
+  assert.equal(noDowngrade.item?.animated, true);
+  assert.equal(library.remove(staticHarvest.item!.id), true);
+
   const gifA = makeGif({ width: 48, height: 48, frames: 2 });
   const h1 = await library.harvest({
     bytes: gifA,
@@ -128,6 +164,7 @@ test('StickerLibrary handles harvest dedupe, static skip, tag sanitization, rank
     blockedTerms: ['老王备注'],
   });
   assert.equal(h1.added, true);
+  assert.deepEqual(readFileSync(h1.item!.filePath), gifA);
   assert.deepEqual(h1.item?.tags, ['开心', 'laugh']);
   assert.equal(h1.item?.caption, '开心大笑');
   const h1Dup = await library.harvest({ bytes: gifA, tags: ['哈哈', '开心'] });

@@ -203,9 +203,6 @@ export class StickerLibrary {
   }
 
   async harvest(input: StickerHarvestInput): Promise<StickerHarvestResult> {
-    if (input.preview === 'static') {
-      return { ok: false, added: false, duplicate: false, skipped: 'static_preview' };
-    }
     if (!Buffer.isBuffer(input.bytes) || input.bytes.length === 0) {
       return { ok: false, added: false, duplicate: false, skipped: 'empty' };
     }
@@ -219,6 +216,10 @@ export class StickerLibrary {
       return { ok: false, added: false, duplicate: false, skipped: 'normalize_failed' };
     }
     const sha256 = createHash('sha256').update(normalized.bytes).digest('hex');
+    const wechatMd5 =
+      typeof input.wechatMd5 === 'string' && input.wechatMd5.trim()
+        ? input.wechatMd5.trim().toLowerCase()
+        : null;
     const blocked = [...(input.blockedTerms ?? []), ...(input.sourceChat ? [input.sourceChat] : [])];
     const cleanTags = sanitizeStickerTags(input.tags, blocked);
     const cleanCaption = sanitizeStickerCaption(input.caption, blocked);
@@ -231,8 +232,46 @@ export class StickerLibrary {
       if (!existsSync(existing.file_path)) writeFileSync(existing.file_path, normalized.bytes);
       this.db
         .prepare('UPDATE sticker_library SET tags_json = ?, caption = ?, wechat_md5 = ?, updated_at = ? WHERE id = ?')
-        .run(JSON.stringify(merged), existing.caption || cleanCaption, existing.wechat_md5 ?? input.wechatMd5 ?? null, ts, existing.id);
+        .run(JSON.stringify(merged), existing.caption || cleanCaption, existing.wechat_md5 ?? wechatMd5, ts, existing.id);
       return { ok: true, added: false, duplicate: true, item: this.get(existing.id) ?? rowToLibraryItem(existing) };
+    }
+    if (wechatMd5) {
+      const existingByMd5 = this.db
+        .prepare('SELECT * FROM sticker_library WHERE wechat_md5 = ? LIMIT 1')
+        .get(wechatMd5) as LibraryRow | undefined;
+      if (existingByMd5) {
+        const merged = sanitizeStickerTags([...parseTagsJson(existingByMd5.tags_json), ...cleanTags], blocked);
+        if (existingByMd5.animated === 0 && normalized.animated) {
+          const nextPath = join(this.dir, `${sha256}.gif`);
+          writeFileSync(nextPath, normalized.bytes);
+          this.db
+            .prepare(
+              'UPDATE sticker_library SET sha256 = ?, file_path = ?, width = ?, height = ?, bytes = ?, animated = 1, tags_json = ?, caption = ?, updated_at = ? WHERE id = ?',
+            )
+            .run(
+              sha256,
+              nextPath,
+              normalized.width,
+              normalized.height,
+              normalized.bytes.length,
+              JSON.stringify(merged),
+              existingByMd5.caption || cleanCaption,
+              ts,
+              existingByMd5.id,
+            );
+          if (existingByMd5.file_path !== nextPath) {
+            try {
+              rmSync(existingByMd5.file_path, { force: true });
+            } catch {}
+          }
+          this.evictLru(sha256);
+          return { ok: true, added: false, duplicate: true, item: this.get(existingByMd5.id) ?? undefined };
+        }
+        this.db
+          .prepare('UPDATE sticker_library SET tags_json = ?, caption = ?, updated_at = ? WHERE id = ?')
+          .run(JSON.stringify(merged), existingByMd5.caption || cleanCaption, ts, existingByMd5.id);
+        return { ok: true, added: false, duplicate: true, item: this.get(existingByMd5.id) ?? rowToLibraryItem(existingByMd5) };
+      }
     }
     const id = sha256.slice(0, 16);
     const filePath = join(this.dir, `${sha256}.gif`);
@@ -246,7 +285,7 @@ export class StickerLibrary {
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?)`,
       )
       .run(
-        id, sha256, input.wechatMd5 ?? null, filePath, normalized.width, normalized.height,
+        id, sha256, wechatMd5, filePath, normalized.width, normalized.height,
         normalized.bytes.length, normalized.animated ? 1 : 0, input.source ?? 'harvest',
         input.sourceChat ?? null, input.sourceCircle ?? null, JSON.stringify(cleanTags),
         cleanCaption, ts, ts,

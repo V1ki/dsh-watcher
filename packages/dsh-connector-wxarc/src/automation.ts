@@ -900,6 +900,7 @@ export class Automation {
   private readonly inFlightProactive: Map<string, Promise<ProactiveSendResult>>;
   private readonly pendingAdminTasks: Set<Promise<void>>;
   private readonly pendingHarvestTasks: Set<Promise<void>>;
+  private readonly harvestingSeqs: Set<number>;
   private readonly harvestedSeqs: Set<number>;
   private readonly harvestTimestamps: number[];
   private nextOwnerRecoveryAt = 0;
@@ -985,6 +986,7 @@ export class Automation {
     this.inFlightProactive = new Map();
     this.pendingAdminTasks = new Set();
     this.pendingHarvestTasks = new Set();
+    this.harvestingSeqs = new Set();
     this.harvestedSeqs = new Set();
     this.harvestTimestamps = [];
     store.db.exec(`CREATE TABLE IF NOT EXISTS automation_jobs (
@@ -1343,12 +1345,30 @@ export class Automation {
     }
   }
 
-  private markHarvestedSeq(seq: unknown): boolean {
-    if (typeof seq !== 'number' || !Number.isFinite(seq) || seq <= 0) {
+  private validHarvestSeq(seq: unknown): number | null {
+    return typeof seq === 'number' && Number.isFinite(seq) && seq > 0 ? seq : null;
+  }
+
+  private beginPassiveHarvestSeq(seq: unknown): boolean {
+    const valid = this.validHarvestSeq(seq);
+    if (valid === null) {
       return true;
     }
-    if (this.harvestedSeqs.has(seq)) {
+    if (this.harvestedSeqs.has(valid) || this.harvestingSeqs.has(valid)) {
       return false;
+    }
+    this.harvestingSeqs.add(valid);
+    return true;
+  }
+
+  private finishHarvestSeq(seq: unknown, completed: boolean): void {
+    const valid = this.validHarvestSeq(seq);
+    if (valid === null) {
+      return;
+    }
+    this.harvestingSeqs.delete(valid);
+    if (!completed) {
+      return;
     }
     if (this.harvestedSeqs.size >= 1000) {
       const oldest = this.harvestedSeqs.values().next().value;
@@ -1356,8 +1376,11 @@ export class Automation {
         this.harvestedSeqs.delete(oldest);
       }
     }
-    this.harvestedSeqs.add(seq);
-    return true;
+    this.harvestedSeqs.add(valid);
+  }
+
+  private isPermanentHarvestOutcome(result: { ok: boolean; skipped?: string }): boolean {
+    return result.ok || result.skipped === 'empty' || result.skipped === 'normalize_failed';
   }
 
   private canStartPassiveHarvest(nowMs: number): boolean {
@@ -1383,21 +1406,22 @@ export class Automation {
     if (
       !img ||
       img.sticker !== true ||
-      img.preview === 'static' ||
       typeof img.path !== 'string' ||
       this.isStickerHarvestBlocked(session)
     ) {
       return;
     }
-    if (!this.markHarvestedSeq(event.seq)) {
+    const validSeq = this.validHarvestSeq(event.seq);
+    if (validSeq !== null && this.harvestedSeqs.has(validSeq)) {
       return;
     }
+    let completed = false;
     try {
       const bytes = readFileSync(img.path);
       const circle = this.resolveStickerCircle(session);
       const recent = this.recentSessionTextsForSticker(session, Number(event.seq) || 0, event.ts, circle);
       const meta = extractStickerMetadata(event, recent.texts, img.source, undefined, recent.blockedTerms);
-      await this.stickerLibrary.harvest({
+      const result = await this.stickerLibrary.harvest({
         bytes,
         mime: img.mediaType,
         wechatMd5: meta.wechatMd5,
@@ -1410,8 +1434,13 @@ export class Automation {
         blockedTerms: meta.blockedTerms,
         signal,
       });
+      completed = this.isPermanentHarvestOutcome(result);
     } catch {
       void 0;
+    } finally {
+      if (completed) {
+        this.finishHarvestSeq(event.seq, true);
+      }
     }
   }
 
@@ -1430,7 +1459,7 @@ export class Automation {
     if (!this.canStartPassiveHarvest(nowMs)) {
       return;
     }
-    if (!this.markHarvestedSeq(event.seq)) {
+    if (!this.beginPassiveHarvestSeq(event.seq)) {
       return;
     }
     this.harvestTimestamps.push(nowMs);
@@ -1438,46 +1467,52 @@ export class Automation {
     const library = this.stickerLibrary;
     const circle = this.resolveStickerCircle(session);
     const task = (async () => {
-      const signal = AbortSignal.any([this.controller.signal, AbortSignal.timeout(15_000)]);
-      const res = await reader.readOnDemand(
-        {
-          id: Number(event.id),
-          kind: String(event.kind || 'text'),
-          session,
-          text: typeof event.text === 'string' ? event.text : '',
-          ts: typeof event.ts === 'number' ? event.ts : undefined,
-          local_type: typeof event.local_type === 'number' ? event.local_type : 47,
-        },
-        signal,
-        { refreshKind: 'text', thumbGraceSeconds: 0, fetchTimeoutMs: 10_000 },
-      );
-      if (res.status !== 'ok' || !res.bytes || !res.image || res.image.preview === 'static') {
-        return;
+      let completed = false;
+      try {
+        const signal = AbortSignal.any([this.controller.signal, AbortSignal.timeout(15_000)]);
+        const res = await reader.readOnDemand(
+          {
+            id: Number(event.id),
+            kind: String(event.kind || 'text'),
+            session,
+            text: typeof event.text === 'string' ? event.text : '',
+            ts: typeof event.ts === 'number' ? event.ts : undefined,
+            local_type: typeof event.local_type === 'number' ? event.local_type : 47,
+          },
+          signal,
+          { refreshKind: 'text', thumbGraceSeconds: 0, fetchTimeoutMs: 10_000 },
+        );
+        if (res.status !== 'ok' || !res.bytes || !res.image) {
+          return;
+        }
+        const recent = this.recentSessionTextsForSticker(session, Number(event.seq) || 0, event.ts, circle);
+        const meta = extractStickerMetadata(
+          event,
+          recent.texts,
+          res.image.source,
+          opts?.extraTags,
+          recent.blockedTerms,
+        );
+        const result = await library.harvest({
+          bytes: res.bytes,
+          mime: res.image.mediaType,
+          wechatMd5: meta.wechatMd5,
+          preview: res.image.preview,
+          source: opts?.source ?? 'harvest',
+          sourceChat: session,
+          sourceCircle: circle,
+          caption: meta.caption,
+          tags: meta.tags,
+          blockedTerms: meta.blockedTerms,
+          signal,
+        });
+        completed = this.isPermanentHarvestOutcome(result);
+      } catch {
+        void 0;
+      } finally {
+        this.finishHarvestSeq(event.seq, completed);
       }
-      const recent = this.recentSessionTextsForSticker(session, Number(event.seq) || 0, event.ts, circle);
-      const meta = extractStickerMetadata(
-        event,
-        recent.texts,
-        res.image.source,
-        opts?.extraTags,
-        recent.blockedTerms,
-      );
-      await library.harvest({
-        bytes: res.bytes,
-        mime: res.image.mediaType,
-        wechatMd5: meta.wechatMd5,
-        preview: res.image.preview,
-        source: opts?.source ?? 'harvest',
-        sourceChat: session,
-        sourceCircle: circle,
-        caption: meta.caption,
-        tags: meta.tags,
-        blockedTerms: meta.blockedTerms,
-        signal,
-      });
-    })().catch(() => {
-      void 0;
-    });
+    })();
     this.pendingHarvestTasks.add(task);
     void task.finally(() => this.pendingHarvestTasks.delete(task));
   }

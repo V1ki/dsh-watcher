@@ -27,7 +27,7 @@ function makeGif(width = 16, height = 16, frames = 2, tag = 0): Buffer {
   return Buffer.concat(parts);
 }
 
-test('auto-harvest on inbound type=47: harvests valid sticker, skips static preview & blocked chats', async (t) => {
+test('auto-harvest on inbound type=47: harvests animated & static stickers, skips blocked chats, retries after transient unavailable', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'wxarc-sticker-harvest-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const store = new Store(dir);
@@ -39,6 +39,7 @@ test('auto-harvest on inbound type=47: harvests valid sticker, skips static prev
   const gifStatic = makeGif(32, 32, 1, 2);
   const gifXmlNoDesc = makeGif(32, 32, 2, 4);
   const gifDm = makeGif(32, 32, 2, 5);
+  const gifRetry = makeGif(36, 36, 3, 6);
   const readCalls: number[] = [];
   const auto = new Automation({
     store: store as any,
@@ -50,6 +51,9 @@ test('auto-harvest on inbound type=47: harvests valid sticker, skips static prev
     stickerReader: {
       readOnDemand: async (ev) => {
         readCalls.push(ev.id);
+        if (ev.id === 108) {
+          return { status: 'unavailable', error: 'wxarc 尚未提供可核对的图片，等待图片同步' };
+        }
         const bytes = ev.id === 102 ? gifNormal : ev.id === 105 ? gifXmlNoDesc : ev.id === 107 ? gifDm : gifStatic;
         const preview = ev.id === 103 ? 'static' : 'animated';
         const hex = ev.id === 102 ? 'a' : ev.id === 105 ? 'd' : ev.id === 107 ? 'e' : 'b';
@@ -85,17 +89,54 @@ test('auto-harvest on inbound type=47: harvests valid sticker, skips static prev
 
   assert.deepEqual(readCalls, [102, 103, 105, 107]);
   const items = library.list();
-  assert.equal(items.length, 3);
+  assert.equal(items.length, 4);
   const first = items.find((i) => i.wechatMd5 === 'a'.repeat(32))!;
   assert.equal(first.caption, '爆笑');
+  assert.equal(first.animated, true);
   assert.ok(first.tags.includes('爆笑') && first.tags.some((tag) => tag.includes('笑死')));
   assert.ok(!first.tags.some((tag) => tag.includes('摸鱼群') || tag.includes('wxid_') || tag.includes('张三')));
+  const staticItem = items.find((i) => i.wechatMd5 === 'b'.repeat(32))!;
+  assert.ok(staticItem);
+  assert.equal(staticItem.animated, false);
   const xmlItem = items.find((i) => i.wechatMd5 === 'd'.repeat(32))!;
   assert.equal(xmlItem.caption, '');
   assert.ok(!xmlItem.tags.some((tag) => tag.includes('custom_id_99')));
   const dmItem = items.find((i) => i.wechatMd5 === 'e'.repeat(32))!;
   assert.equal(dmItem.caption, '晚安');
   assert.ok(!dmItem.tags.some((tag) => tag.includes('机密口令')));
+
+  const retryInsert = addEv({ id: 108, kind: 'text', session: 'fun@chatroom', session_name: '摸鱼群', sender: '张三', senderId: 'wxid_zs', text: '<emoji desc="延迟加载"/>', ts, local_type: 47 });
+  const retrySeq = Number(retryInsert.lastInsertRowid);
+  await auto.collect();
+  await auto.flushStickerHarvests();
+  assert.deepEqual(readCalls, [102, 103, 105, 107, 108]);
+  assert.equal(library.list().find((i) => i.wechatMd5 === 'f'.repeat(32)), undefined);
+
+  const retryGifPath = join(dir, 'retry-anim.gif');
+  writeFileSync(retryGifPath, gifRetry);
+  await auto.harvestEnrichedSticker({
+    seq: retrySeq,
+    id: 108,
+    kind: 'text',
+    session: 'fun@chatroom',
+    text: '<emoji desc="延迟加载"/>',
+    ts,
+    local_type: 47,
+    image: {
+      path: retryGifPath,
+      hash: 'retry108',
+      mediaType: 'image/gif',
+      bytes: gifRetry.length,
+      source: '/emoji/' + 'f'.repeat(32),
+      status: 'read',
+      sticker: true,
+      preview: 'unknown',
+    },
+  });
+  const retryItem = library.list().find((i) => i.wechatMd5 === 'f'.repeat(32));
+  assert.ok(retryItem);
+  assert.equal(retryItem.animated, true);
+  assert.equal(retryItem.caption, '延迟加载');
 });
 
 test('unified wxarc_sticker_search (library-first vs panel fallback) and owner-gated wxarc_sticker_library', async (t) => {
