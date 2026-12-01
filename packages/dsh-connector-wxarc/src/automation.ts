@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { chmodSync } from 'node:fs';
+import { chmodSync, readFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as pause } from 'node:timers/promises';
@@ -14,6 +14,7 @@ import type { WechatApprovals } from './approvals.js';
 import type { AgentBridge } from './agent.js';
 import { ChatBatches, messagesOf } from './batch.js';
 import { isQuote, messageBody, type GroupMemberIdentity } from './core.js';
+import type { ImageReader } from './images.js';
 import {
   loadLocalImage,
   outgoingImage,
@@ -21,11 +22,13 @@ import {
   prepareImage,
   type OutgoingImageData,
 } from './outgoing-image.js';
+import { OutgoingStickerSender, validateStickerGifFile } from './outgoing-sticker.js';
 import { replyTarget } from './reply-target.js';
 import { archiveHistory, matchHistory, OBSTRUCTED, retryableDetail } from './resend.js';
 import { isNotifyAllMention, isValidServerId } from './native-compose.js';
 import { resolvePublicMentionName } from './sender.js';
 import { sourceMessage, validateAccount } from './source.js';
+import type { StickerWardrobe, StickerWardrobeItem } from './sticker-wardrobe.js';
 
 export interface PolicyRule {
   kind: 'text' | 'sns';
@@ -103,6 +106,7 @@ export interface ProactiveSendInput {
   session: string;
   text: string | string[];
   imagePath?: string;
+  stickerId?: string;
   mentions?: string[];
   mode?: 'send' | 'draft';
   reason?: string;
@@ -198,6 +202,12 @@ export interface AutomationOptions {
   enrich?: (event: any, rule: any, signal?: AbortSignal) => Promise<any>;
   identify?: (event: any, signal?: AbortSignal) => Promise<any>;
   prepareOutgoingImage?: typeof prepareImage;
+  stickerWardrobe?: StickerWardrobe;
+  stickerReader?: Pick<ImageReader, 'readOnDemand'>;
+  outgoingStickerSender?: OutgoingStickerSender;
+  stickerAutoHarvest?: boolean;
+  maxStickerHarvestPerMinute?: number;
+  resolveChatCircle?: (chatId: string) => string | null | undefined;
   logger?: { warn?: (...args: unknown[]) => void; info?: (...args: unknown[]) => void };
   now?: () => number;
   proactiveRetryDelaysMs?: readonly number[];
@@ -298,7 +308,7 @@ function isRetryableProactivePrepareError(msg: string): boolean {
 
 function parseStoredProactivePayload(
   partsJson: string,
-): { text: string[]; imagePath?: string } | null {
+): { text: string[]; imagePath?: string; stickerId?: string } | null {
   let parsed: unknown;
   try {
     parsed = JSON.parse(partsJson);
@@ -308,16 +318,114 @@ function parseStoredProactivePayload(
   if (!Array.isArray(parsed) || parsed.some((item) => typeof item !== 'string')) {
     return null;
   }
-  const parts = parsed as string[];
+  const parts = [...(parsed as string[])];
   if (parts.length === 0) {
     return null;
   }
-  const last = parts[parts.length - 1];
-  const imageMatch = last.match(/^\[image:(\/.+)\]$/);
-  if (imageMatch) {
-    return { text: parts.slice(0, -1), imagePath: imageMatch[1] };
+  let stickerId: string | undefined;
+  let imagePath: string | undefined;
+  const stickerMatch = parts[parts.length - 1]?.match(/^\[sticker:([a-zA-Z0-9_-]{4,64})\]$/);
+  if (stickerMatch) {
+    stickerId = stickerMatch[1];
+    parts.pop();
   }
-  return { text: parts };
+  const imageMatch = parts[parts.length - 1]?.match(/^\[image:(\/.+)\]$/);
+  if (imageMatch) {
+    imagePath = imageMatch[1];
+    parts.pop();
+  }
+  if (parts.length === 0 && !imagePath && !stickerId) {
+    return null;
+  }
+  return {
+    text: parts,
+    ...(imagePath ? { imagePath } : {}),
+    ...(stickerId ? { stickerId } : {}),
+  };
+}
+
+const DEFAULT_MAX_STICKER_HARVEST_PER_MINUTE = 10;
+const MAX_PENDING_STICKER_HARVESTS = 4;
+const STICKER_CONTEXT_WINDOW_SECONDS = 180;
+const STICKER_PLACEHOLDER_RE = /^\[(?:动画表情|表情|图片|语音|视频|链接|文件|位置|名片)\]$/;
+const STICKER_TOKEN_SPLIT_RE = /[\s,，。、;；:：!！?？/\\|()（）[\]【】"'`~<>《》]+/u;
+
+function extractStickerMetadata(
+  event: Record<string, any>,
+  recentTexts: string[],
+  emojiUrl?: string,
+  extraTags?: string[],
+  extraBlockedTerms?: string[],
+): { wechatMd5?: string; caption: string; tags: string[]; blockedTerms: string[] } {
+  const rawText = typeof event.text === 'string' ? event.text : '';
+  const urlMd5 = emojiUrl?.match(/^\/emoji\/([a-f0-9]{32})$/i)?.[1];
+  const xmlMd5 = rawText.match(/\bmd5=["']([a-f0-9]{32})["']/i)?.[1];
+  const directMd5 =
+    typeof event.emoji_md5 === 'string' && /^[a-f0-9]{32}$/i.test(event.emoji_md5.trim())
+      ? event.emoji_md5.trim()
+      : undefined;
+  const wechatMd5 = (urlMd5 || directMd5 || xmlMd5)?.toLowerCase();
+
+  const xmlDesc =
+    rawText.match(/\bdesc=["']([^"']{1,80})["']/i)?.[1] ??
+    rawText.match(/\btitle=["']([^"']{1,80})["']/i)?.[1] ??
+    rawText.match(/<desc>([^<]{1,80})<\/desc>/i)?.[1] ??
+    '';
+  const hasXmlMarkup = /<(?:msg|emoji)\b/i.test(rawText);
+  const strippedText = hasXmlMarkup
+    ? ''
+    : rawText
+        .replace(/<[^>]+>/g, ' ')
+        .replace(/\[(?:动画表情|表情)\]/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+  const caption = (
+    xmlDesc.trim() ||
+    (strippedText && !STICKER_PLACEHOLDER_RE.test(strippedText) ? strippedText : '')
+  ).slice(0, 80);
+
+  const tags: string[] = [];
+  const pushTokens = (text: string, limit: number): void => {
+    const cleaned = text
+      .replace(/https?:\/\/\S+/gi, ' ')
+      .replace(/wxid_[a-z0-9_-]+/gi, ' ')
+      .replace(/\S+@chatroom/gi, ' ');
+    for (const part of cleaned.split(STICKER_TOKEN_SPLIT_RE)) {
+      const token = part.trim();
+      if (token.length < 2 || token.length > 14) continue;
+      if (STICKER_PLACEHOLDER_RE.test(token) || /^\d+$/.test(token)) continue;
+      if (!tags.includes(token)) {
+        tags.push(token);
+        if (tags.length >= limit) break;
+      }
+    }
+  };
+  if (extraTags?.length) {
+    for (const t of extraTags) {
+      pushTokens(t, 16);
+    }
+  }
+  if (caption) {
+    pushTokens(caption, 16);
+  }
+  for (const ctxText of recentTexts) {
+    if (tags.length >= 16) break;
+    pushTokens(ctxText, 16);
+  }
+
+  const blockedTerms = Array.from(
+    new Set(
+      [
+        event.session,
+        event.session_name,
+        event.sender,
+        event.senderId,
+        ...(extraBlockedTerms ?? []),
+      ].filter((value): value is string => typeof value === 'string' && value.trim().length >= 2),
+    ),
+  );
+
+  return { wechatMd5, caption, tags, blockedTerms };
 }
 
 function policyDefaults(input: Record<string, any>): AutomationPolicy {
@@ -774,6 +882,12 @@ export class Automation {
   approvals?: WechatApprovals;
   agentBridge?: AgentBridge;
   stickers?: any;
+  stickerWardrobe?: StickerWardrobe;
+  stickerReader?: Pick<ImageReader, 'readOnDemand'>;
+  outgoingStickerSender?: OutgoingStickerSender;
+  stickerAutoHarvest: boolean;
+  maxStickerHarvestPerMinute: number;
+  resolveChatCircle?: (chatId: string) => string | null | undefined;
   adminWechatHandler?: AdminWechatHandler;
   prepareOutgoingImage: typeof prepareImage;
   logger?: { warn?: (...args: unknown[]) => void; info?: (...args: unknown[]) => void };
@@ -785,6 +899,9 @@ export class Automation {
   private activeProactiveId: string | null;
   private readonly inFlightProactive: Map<string, Promise<ProactiveSendResult>>;
   private readonly pendingAdminTasks: Set<Promise<void>>;
+  private readonly pendingHarvestTasks: Set<Promise<void>>;
+  private readonly harvestedSeqs: Set<number>;
+  private readonly harvestTimestamps: number[];
   private nextOwnerRecoveryAt = 0;
 
   constructor({
@@ -800,6 +917,12 @@ export class Automation {
     enrich = async (event: any) => event,
     identify = async (event: any) => event,
     prepareOutgoingImage = prepareImage,
+    stickerWardrobe,
+    stickerReader,
+    outgoingStickerSender,
+    stickerAutoHarvest = true,
+    maxStickerHarvestPerMinute = DEFAULT_MAX_STICKER_HARVEST_PER_MINUTE,
+    resolveChatCircle,
     logger,
     now = Date.now,
     proactiveRetryDelaysMs = DEFAULT_PROACTIVE_RETRY_DELAYS_MS,
@@ -816,6 +939,28 @@ export class Automation {
     this.enrich = enrich;
     this.identify = identify;
     this.prepareOutgoingImage = prepareOutgoingImage;
+    this.stickerWardrobe = stickerWardrobe;
+    this.stickerReader = stickerReader;
+    this.outgoingStickerSender =
+      outgoingStickerSender ??
+      (cua
+        ? new OutgoingStickerSender({
+            cua,
+            confirm: {
+              wxarcHome,
+              tail: () => this.tail(),
+              ownId: () => this.settings().policy.ownId,
+              get wechatRoot() {
+                return listener.wechatRoot;
+              },
+              store: this.store,
+              resolveSource: this.resolveSource,
+            },
+          })
+        : undefined);
+    this.stickerAutoHarvest = stickerAutoHarvest !== false;
+    this.maxStickerHarvestPerMinute = Math.max(1, maxStickerHarvestPerMinute);
+    this.resolveChatCircle = resolveChatCircle;
     this.logger = logger;
     this.now = now;
     this.proactiveRetryDelaysMs = proactiveRetryDelaysMs;
@@ -839,6 +984,9 @@ export class Automation {
     this.activeProactiveId = null;
     this.inFlightProactive = new Map();
     this.pendingAdminTasks = new Set();
+    this.pendingHarvestTasks = new Set();
+    this.harvestedSeqs = new Set();
+    this.harvestTimestamps = [];
     store.db.exec(`CREATE TABLE IF NOT EXISTS automation_jobs (
       id INTEGER PRIMARY KEY AUTOINCREMENT, event_seq INTEGER NOT NULL UNIQUE, source_key TEXT NOT NULL UNIQUE,
       revision INTEGER NOT NULL, event TEXT NOT NULL, rule TEXT NOT NULL, status TEXT NOT NULL,
@@ -1128,6 +1276,258 @@ export class Automation {
     void task.finally(() => this.pendingAdminTasks.delete(task));
   }
 
+  private resolveStickerCircle(session: string): string | undefined {
+    const fromResolver = this.resolveChatCircle?.(session);
+    if (typeof fromResolver === 'string' && fromResolver.trim()) {
+      return fromResolver.trim();
+    }
+    const fromPersona = this.personas?.getChatCircle?.(session)?.circle;
+    return typeof fromPersona === 'string' && fromPersona.trim() ? fromPersona.trim() : undefined;
+  }
+
+  private isStickerHarvestBlocked(session: string): boolean {
+    if (!session || session === 'filehelper' || session.startsWith('gh_')) {
+      return true;
+    }
+    return this.resolveStickerCircle(session) === 'blocked';
+  }
+
+  private recentSessionTextsForSticker(
+    session: string,
+    beforeSeq: number,
+    stickerTs?: number,
+    circle?: string,
+  ): { texts: string[]; blockedTerms: string[] } {
+    if (
+      !session ||
+      !session.endsWith('@chatroom') ||
+      circle === 'owner_private' ||
+      circle === 'family' ||
+      !Number.isFinite(beforeSeq) ||
+      beforeSeq <= 0
+    ) {
+      return { texts: [], blockedTerms: [] };
+    }
+    try {
+      const rows = this.store.db
+        .prepare(
+          "SELECT payload FROM events WHERE kind='text' AND seq < ? AND json_extract(payload,'$.session')=? ORDER BY seq DESC LIMIT 6",
+        )
+        .all(beforeSeq, session) as unknown as Array<{ payload: string }>;
+      const texts: string[] = [];
+      const blockedTerms: string[] = [];
+      for (const row of rows) {
+        const parsed = JSON.parse(row.payload) as Record<string, any>;
+        for (const field of [parsed.sender, parsed.senderId, parsed.session_name]) {
+          if (typeof field === 'string' && field.trim().length >= 2) {
+            blockedTerms.push(field.trim());
+          }
+        }
+        const lt = typeof parsed.local_type === 'number' ? parsed.local_type % 4294967296 : 1;
+        if (lt !== 1) continue;
+        if (
+          typeof stickerTs === 'number' &&
+          typeof parsed.ts === 'number' &&
+          stickerTs - parsed.ts > STICKER_CONTEXT_WINDOW_SECONDS
+        ) {
+          continue;
+        }
+        const body = typeof parsed.text === 'string' ? parsed.text.trim() : '';
+        if (!body || STICKER_PLACEHOLDER_RE.test(body)) continue;
+        texts.push(body);
+        if (texts.length >= 3) break;
+      }
+      return { texts, blockedTerms };
+    } catch {
+      return { texts: [], blockedTerms: [] };
+    }
+  }
+
+  private markHarvestedSeq(seq: unknown): boolean {
+    if (typeof seq !== 'number' || !Number.isFinite(seq) || seq <= 0) {
+      return true;
+    }
+    if (this.harvestedSeqs.has(seq)) {
+      return false;
+    }
+    if (this.harvestedSeqs.size >= 1000) {
+      const oldest = this.harvestedSeqs.values().next().value;
+      if (oldest !== undefined) {
+        this.harvestedSeqs.delete(oldest);
+      }
+    }
+    this.harvestedSeqs.add(seq);
+    return true;
+  }
+
+  private canStartPassiveHarvest(nowMs: number): boolean {
+    const cutoff = nowMs - 60_000;
+    while (this.harvestTimestamps.length > 0 && this.harvestTimestamps[0] < cutoff) {
+      this.harvestTimestamps.shift();
+    }
+    return (
+      this.pendingHarvestTasks.size < MAX_PENDING_STICKER_HARVESTS &&
+      this.harvestTimestamps.length < this.maxStickerHarvestPerMinute
+    );
+  }
+
+  async harvestEnrichedSticker(
+    event: Record<string, any>,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    if (!this.stickerAutoHarvest || !this.stickerWardrobe || this.stopped) {
+      return;
+    }
+    const img = event?.image;
+    const session = typeof event?.session === 'string' ? event.session.trim() : '';
+    if (
+      !img ||
+      img.sticker !== true ||
+      img.preview === 'static' ||
+      typeof img.path !== 'string' ||
+      this.isStickerHarvestBlocked(session)
+    ) {
+      return;
+    }
+    if (!this.markHarvestedSeq(event.seq)) {
+      return;
+    }
+    try {
+      const bytes = readFileSync(img.path);
+      const circle = this.resolveStickerCircle(session);
+      const recent = this.recentSessionTextsForSticker(session, Number(event.seq) || 0, event.ts, circle);
+      const meta = extractStickerMetadata(event, recent.texts, img.source, undefined, recent.blockedTerms);
+      await this.stickerWardrobe.harvest({
+        bytes,
+        mime: img.mediaType,
+        wechatMd5: meta.wechatMd5,
+        preview: img.preview,
+        source: 'harvest',
+        sourceChat: session,
+        sourceCircle: circle,
+        caption: meta.caption,
+        tags: meta.tags,
+        blockedTerms: meta.blockedTerms,
+        signal,
+      });
+    } catch {
+      void 0;
+    }
+  }
+
+  schedulePassiveStickerHarvest(
+    event: Record<string, any>,
+    opts?: { source?: 'harvest' | 'search'; extraTags?: string[] },
+  ): void {
+    if (!this.stickerAutoHarvest || !this.stickerWardrobe || !this.stickerReader || this.stopped) {
+      return;
+    }
+    const session = typeof event?.session === 'string' ? event.session.trim() : '';
+    if (this.isStickerHarvestBlocked(session)) {
+      return;
+    }
+    const nowMs = this.now();
+    if (!this.canStartPassiveHarvest(nowMs)) {
+      return;
+    }
+    if (!this.markHarvestedSeq(event.seq)) {
+      return;
+    }
+    this.harvestTimestamps.push(nowMs);
+    const reader = this.stickerReader;
+    const wardrobe = this.stickerWardrobe;
+    const circle = this.resolveStickerCircle(session);
+    const task = (async () => {
+      const signal = AbortSignal.any([this.controller.signal, AbortSignal.timeout(15_000)]);
+      const res = await reader.readOnDemand(
+        {
+          id: Number(event.id),
+          kind: String(event.kind || 'text'),
+          session,
+          text: typeof event.text === 'string' ? event.text : '',
+          ts: typeof event.ts === 'number' ? event.ts : undefined,
+          local_type: typeof event.local_type === 'number' ? event.local_type : 47,
+        },
+        signal,
+        { refreshKind: 'text', thumbGraceSeconds: 0, fetchTimeoutMs: 10_000 },
+      );
+      if (res.status !== 'ok' || !res.bytes || !res.image || res.image.preview === 'static') {
+        return;
+      }
+      const recent = this.recentSessionTextsForSticker(session, Number(event.seq) || 0, event.ts, circle);
+      const meta = extractStickerMetadata(
+        event,
+        recent.texts,
+        res.image.source,
+        opts?.extraTags,
+        recent.blockedTerms,
+      );
+      await wardrobe.harvest({
+        bytes: res.bytes,
+        mime: res.image.mediaType,
+        wechatMd5: meta.wechatMd5,
+        preview: res.image.preview,
+        source: opts?.source ?? 'harvest',
+        sourceChat: session,
+        sourceCircle: circle,
+        caption: meta.caption,
+        tags: meta.tags,
+        blockedTerms: meta.blockedTerms,
+        signal,
+      });
+    })().catch(() => {
+      void 0;
+    });
+    this.pendingHarvestTasks.add(task);
+    void task.finally(() => this.pendingHarvestTasks.delete(task));
+  }
+
+  private harvestOutboundTier2Sticker(
+    beforeSeq: number,
+    session: string | undefined,
+    query?: string,
+  ): void {
+    if (!this.stickerAutoHarvest || !this.stickerWardrobe || !this.stickerReader || !session) {
+      return;
+    }
+    try {
+      const ownId = this.settings().policy.ownId;
+      const rows = this.store.db
+        .prepare("SELECT seq, payload FROM events WHERE seq > ? AND kind='text' ORDER BY seq DESC LIMIT 20")
+        .all(beforeSeq) as unknown as Array<{ seq: number; payload: string }>;
+      for (const row of rows) {
+        const parsed = JSON.parse(row.payload) as Record<string, any>;
+        try {
+          const verified = this.resolveSource(this.wxarcHome, parsed);
+          validateAccount(verified, ownId, this.listener.wechatRoot as string);
+          const lt = typeof verified.local_type === 'number' ? verified.local_type % 4294967296 : 0;
+          if (verified.session === session && verified.senderId === ownId && lt === 47) {
+            this.schedulePassiveStickerHarvest(
+              { ...parsed, seq: row.seq },
+              { source: 'search', extraTags: query ? [query] : undefined },
+            );
+            break;
+          }
+        } catch {
+          continue;
+        }
+      }
+    } catch {
+      void 0;
+    }
+  }
+
+  async flushStickerHarvests(): Promise<void> {
+    await Promise.allSettled([...this.pendingHarvestTasks]);
+  }
+
+  private hasActiveStickerPanelLease(): boolean {
+    if (!this.stickers) return false;
+    return typeof this.stickers.hasActiveLease === 'function'
+      ? Boolean(this.stickers.hasActiveLease())
+      : Boolean(this.stickers.lease);
+  }
+
   async collect(
     selectedRows?: Array<{ seq: number; payload: string }>,
     manualAt = 0,
@@ -1335,6 +1735,13 @@ export class Automation {
           pendingAdminReply.replyText || '',
           pendingAdminReply.imagePath,
         );
+      }
+      if (
+        event.kind === 'text' &&
+        baseLocalType === 47 &&
+        (manualAt || this.now() / 1000 - event.ts <= Math.max(policy.maxAgeSeconds, 300))
+      ) {
+        this.schedulePassiveStickerHarvest(event);
       }
     }
   }
@@ -1724,7 +2131,7 @@ export class Automation {
     ]);
     try {
       await this.stickers?.reconcile(signal);
-      if (!this.stickers?.lease) {
+      if (!this.hasActiveStickerPanelLease()) {
         await this.sendApprovalNotices(signal);
       }
       const previewRuns = this.store.db
@@ -1757,12 +2164,12 @@ export class Automation {
           if (await this.batches.supersede(job as any)) {
             continue;
           }
-          if (this.stickers?.lease && this.stickers.lease.runId !== run.id) {
+          if (this.hasActiveStickerPanelLease() && this.stickers?.lease?.runId !== run.id) {
             continue;
           }
           const policy = this.assertCurrent(job, signal);
           const decision = run.decision!;
-          if (decision.action !== 'sticker') {
+          if (decision.action !== 'sticker' || decision.stickerId) {
             await this.stickers?.release(signal);
           }
           if (!job.event.memoTrigger) {
@@ -1810,7 +2217,7 @@ export class Automation {
           }
         }
       }
-      if (this.stickers?.lease) {
+      if (this.hasActiveStickerPanelLease()) {
         return;
       }
       await this.checkReceipts(signal);
@@ -2310,6 +2717,20 @@ export class Automation {
             Array.isArray(job.decision!.mentions) &&
             job.decision!.mentions.length > 0,
         ));
+    const replyStickerId =
+      job.decision!.action === 'reply' &&
+      typeof job.decision!.stickerId === 'string' &&
+      job.decision!.stickerId.trim()
+        ? job.decision!.stickerId.trim()
+        : '';
+    const replyStickerItem =
+      replyStickerId && this.stickerWardrobe
+        ? this.stickerWardrobe.get(replyStickerId)
+        : null;
+    const isStandaloneWardrobeSticker =
+      job.decision!.action === 'sticker' &&
+      typeof job.decision!.stickerId === 'string' &&
+      job.decision!.stickerId.trim().length > 0;
     const parts: string[] = isImage
       ? [
           ...(job.decision!.text || needsMention
@@ -2317,9 +2738,16 @@ export class Automation {
             : []),
           '[图片]',
         ]
-      : Array.isArray(job.decision!.text)
-        ? job.decision!.text
-        : [job.decision!.text];
+      : replyStickerItem
+        ? [
+            ...(Array.isArray(job.decision!.text) ? job.decision!.text : [job.decision!.text]),
+            `[表情包:${replyStickerItem.id}]`,
+          ]
+        : isStandaloneWardrobeSticker
+          ? [job.decision!.text || `[表情包:${String(job.decision!.stickerId).trim()}]`]
+          : Array.isArray(job.decision!.text)
+            ? job.decision!.text
+            : [job.decision!.text];
     if (
       this.deliveryParts(job.id).some(
         (p) => p.part_index >= startPart && ['sent', 'sending', 'uncertain'].includes(p.status),
@@ -2330,7 +2758,12 @@ export class Automation {
     let index = startPart;
     try {
       for (; index < parts.length; index++) {
-        const { replyTo: _replyTo, mentions: _mentions, ...decision } = job.decision!;
+        const {
+          replyTo: _replyTo,
+          mentions: _mentions,
+          stickerId: _stickerId,
+          ...decision
+        } = job.decision!;
         const piece: Record<string, any> = {
           ...job,
           event: this.job(job.id).event,
@@ -2351,6 +2784,32 @@ export class Automation {
               ...(job.decision!.mentions ? { mentions: job.decision!.mentions } : {}),
             };
           }
+        } else if (replyStickerItem) {
+          if (index === parts.length - 1) {
+            piece.wardrobeSticker = replyStickerItem;
+            piece.decision = {
+              action: 'sticker',
+              stickerId: replyStickerItem.id,
+              text: '',
+              reason: job.decision!.reason || '',
+            };
+          } else {
+            piece.decision =
+              index === 0
+                ? {
+                    ...decision,
+                    action: 'reply',
+                    text: parts[index],
+                    ...(job.decision!.replyTo ? { replyTo: job.decision!.replyTo } : {}),
+                    ...(job.decision!.mentions ? { mentions: job.decision!.mentions } : {}),
+                  }
+                : { ...decision, action: 'reply', text: parts[index] };
+          }
+        } else if (isStandaloneWardrobeSticker) {
+          piece.decision = {
+            ...job.decision!,
+            text: typeof job.decision!.text === 'string' ? job.decision!.text : '',
+          };
         }
         const sent = await this.deliverOne({ ...piece, retrying } as any, signal, index, parts.length);
         if (!sent) {
@@ -2417,6 +2876,7 @@ export class Automation {
   async deliverOne(
     jobInput: AutomationJob & {
       imageBytes?: any;
+      wardrobeSticker?: StickerWardrobeItem;
       retrying?: false | { part: number; rows: Array<Record<string, any>> };
       quoteEvent?: Record<string, any>;
       quoteUnique?: boolean;
@@ -2470,10 +2930,17 @@ export class Automation {
     ) {
       throw Error('群消息的原生 @ 来源暂不可核对，未降级为普通回复');
     }
+    const isStandaloneWardrobeSticker =
+      job.decision?.action === 'sticker' &&
+      typeof job.decision.stickerId === 'string' &&
+      job.decision.stickerId.trim().length > 0;
     const target =
-      partIndex === 0 ? replyTarget(job.event as any, job.decision as any, currentPolicy.ownId) : null;
+      partIndex === 0 && !isStandaloneWardrobeSticker
+        ? replyTarget(job.event as any, job.decision as any, currentPolicy.ownId)
+        : null;
     const requestedMentions =
       partIndex === 0 &&
+      !isStandaloneWardrobeSticker &&
       job.event.session?.endsWith('@chatroom') &&
       Array.isArray(job.decision?.mentions)
         ? (job.decision!.mentions as string[]).slice(0, 3)
@@ -2726,23 +3193,76 @@ export class Automation {
       job = { ...job, decision };
     }
     let commit: any;
+    let usedWardrobeStickerId: string | null = null;
+    let tier2BeforeSeq = 0;
+    let tier2Query: string | undefined;
     if (job.decision!.action === 'image') {
       commit = await prepareImage(this as any, job as any, job.imageBytes, signal);
     }
     if (job.decision!.action === 'sticker') {
-      try {
-        commit = await this.stickers.prepare(job, signal);
-      } catch (e) {
-        const msg = e instanceof Error ? e.message : String(e);
-        await this.stickers?.release(signal);
-        this.assertCurrent(job, signal);
-        const fallback = {
-          action: 'reply',
-          text: job.decision!.text,
-          reason: '表情未发送，改用文字：' + msg,
-        };
-        this.state(job.id, 'preparing', fallback.reason, fallback);
-        job = { ...job, decision: fallback };
+      const wardrobeStickerId =
+        typeof job.decision!.stickerId === 'string' && job.decision!.stickerId.trim()
+          ? job.decision!.stickerId.trim()
+          : '';
+      if (wardrobeStickerId) {
+        try {
+          const item =
+            job.wardrobeSticker ?? this.stickerWardrobe?.get(wardrobeStickerId) ?? null;
+          if (!item || !this.outgoingStickerSender) {
+            throw new Error('表情衣柜中未找到指定表情或表情发送器不可用');
+          }
+          commit = await this.outgoingStickerSender.prepare(
+            {
+              rule: job.rule as any,
+              gifPath: item.filePath,
+              session: job.event.session,
+              label: item.caption || item.id,
+            },
+            signal,
+          );
+          usedWardrobeStickerId = item.id;
+        } catch (e) {
+          const msg = e instanceof Error ? e.message : String(e);
+          const fallbackText =
+            typeof job.decision!.text === 'string' ? job.decision!.text.trim() : '';
+          if (!fallbackText) {
+            throw e;
+          }
+          this.assertCurrent(job, signal);
+          const fallback = {
+            action: 'reply',
+            text: fallbackText,
+            reason: '衣柜表情未发送，改用文字：' + msg,
+          };
+          this.state(job.id, 'preparing', fallback.reason, fallback);
+          job = { ...job, decision: fallback };
+        }
+      } else {
+        tier2BeforeSeq = this.tail();
+        const ticketQuery =
+          typeof (this.stickers as any)?.queryForTicket === 'function'
+            ? (this.stickers as any).queryForTicket(job.decision?.sticker?.ticket)
+            : undefined;
+        tier2Query =
+          typeof ticketQuery === 'string'
+            ? ticketQuery
+            : typeof this.stickers?.lease?.query === 'string'
+              ? this.stickers.lease.query
+              : undefined;
+        try {
+          commit = await this.stickers.prepare(job, signal);
+        } catch (e) {
+          const msg = e instanceof Error ? e.message : String(e);
+          await this.stickers?.release(signal);
+          this.assertCurrent(job, signal);
+          const fallback = {
+            action: 'reply',
+            text: job.decision!.text,
+            reason: '表情未发送，改用文字：' + msg,
+          };
+          this.state(job.id, 'preparing', fallback.reason, fallback);
+          job = { ...job, decision: fallback };
+        }
       }
     }
     if (!commit) {
@@ -2825,7 +3345,7 @@ export class Automation {
     if (this.batches.enabled(job.event as any)) {
       await this.collect();
       if (this.batches.pending(job as any).length) {
-        if (job.decision!.action === 'sticker') {
+        if (job.decision!.action === 'sticker' && !usedWardrobeStickerId) {
           await this.stickers?.release(signal);
         } else if (commit.discard) {
           await commit.discard(signal);
@@ -2878,7 +3398,14 @@ export class Automation {
       .prepare(
         "INSERT INTO automation_deliveries(job_id,part_index,text,status,detail,updated_at,clicked_at) VALUES (?,?,?,'sending',?,?,?)",
       )
-      .run(job.id, partIndex, job.decision!.text, commit.deliveryDetail || '', this.now(), this.now());
+      .run(
+        job.id,
+        partIndex,
+        job.decision!.text || commit.deliveryDetail || '',
+        commit.deliveryDetail || '',
+        this.now(),
+        this.now(),
+      );
     this.state(
       job.id,
       'sending',
@@ -2887,6 +3414,11 @@ export class Automation {
     const receipt = await commit(signal);
     if (!receipt.confirmed) {
       throw new Error(receipt.detail || '发送结果未确认');
+    }
+    if (usedWardrobeStickerId) {
+      this.stickerWardrobe?.recordUse(usedWardrobeStickerId);
+    } else if (job.decision!.action === 'sticker') {
+      this.harvestOutboundTier2Sticker(tier2BeforeSeq, job.event.session, tier2Query);
     }
     this.store.db
       .prepare(
@@ -3336,7 +3868,29 @@ export class Automation {
         return warnOutcome('failed', err instanceof Error ? err.message : String(err));
       }
     }
-    const normalized = normalizeProactiveParts(input.text, Boolean(imageData));
+    if (input.stickerId !== undefined && typeof input.stickerId !== 'string') {
+      return warnOutcome('failed', 'Invalid stickerId');
+    }
+    const stickerId = typeof input.stickerId === 'string' ? input.stickerId.trim() : '';
+    let stickerItem: StickerWardrobeItem | null = null;
+    if (stickerId) {
+      if (!this.stickerWardrobe) {
+        return warnOutcome('failed', 'Sticker wardrobe unavailable');
+      }
+      stickerItem = this.stickerWardrobe.get(stickerId);
+      if (!stickerItem) {
+        return warnOutcome('failed', `Sticker "${stickerId}" not found in sticker wardrobe`);
+      }
+      try {
+        validateStickerGifFile(stickerItem.filePath);
+      } catch (err) {
+        return warnOutcome('failed', err instanceof Error ? err.message : String(err));
+      }
+      if (!this.outgoingStickerSender) {
+        return warnOutcome('failed', 'Outgoing sticker sender unavailable');
+      }
+    }
+    const normalized = normalizeProactiveParts(input.text, Boolean(imageData || stickerItem));
     if (!normalized.ok) {
       return warnOutcome('failed', normalized.error);
     }
@@ -3390,9 +3944,11 @@ export class Automation {
     }
     const nowMs = this.now();
     const deliveryId = existing?.id ?? `wxp_${randomUUID()}`;
-    const storedParts = imageData
-      ? [...normalized.parts, `[image:${imagePath}]`]
-      : normalized.parts;
+    const storedParts = [
+      ...normalized.parts,
+      ...(imageData ? [`[image:${imagePath}]`] : []),
+      ...(stickerItem ? [`[sticker:${stickerItem.id}]`] : []),
+    ];
     if (mode === 'draft') {
       this.upsertProactiveDelivery({
         id: deliveryId,
@@ -3406,12 +3962,17 @@ export class Automation {
         clickedAt: null,
         nowMs,
       });
+      const extras = [
+        ...(imageData ? ['1 image'] : []),
+        ...(stickerItem ? ['1 sticker'] : []),
+      ];
       return {
         status: 'staged',
         deliveryId,
-        detail: imageData
-          ? `Staged ${normalized.parts.length} segment(s) and 1 image for ${session}`
-          : `Staged ${normalized.parts.length} segment(s) for ${session}`,
+        detail:
+          extras.length > 0
+            ? `Staged ${normalized.parts.length} segment(s) and ${extras.join(' + ')} for ${session}`
+            : `Staged ${normalized.parts.length} segment(s) for ${session}`,
       };
     }
     this.upsertProactiveDelivery({
@@ -3470,7 +4031,7 @@ export class Automation {
           this.updateProactiveStatus(deliveryId, 'skipped', detail);
           return warnOutcome('skipped', detail, deliveryId);
         }
-        if (this.stickers?.lease) {
+        if (this.hasActiveStickerPanelLease()) {
           const detail = 'Sticker panel lease active; skipped GUI conflict';
           this.updateProactiveStatus(deliveryId, 'skipped', detail);
           return warnOutcome('skipped', detail, deliveryId);
@@ -3491,7 +4052,7 @@ export class Automation {
         const syntheticEvent = {
           kind: 'text',
           session,
-          text: normalized.parts[0] || '[图片]',
+          text: normalized.parts[0] || (imageData ? '[图片]' : '[动画表情]'),
           ts: Math.floor(this.now() / 1000),
           local_type: 1,
         };
@@ -3601,13 +4162,14 @@ export class Automation {
             });
           }
         }
-        const totalSteps = normalized.parts.length + (imageData ? 1 : 0);
+        const totalSteps =
+          normalized.parts.length + (imageData ? 1 : 0) + (stickerItem ? 1 : 0);
         let sentSteps = 0;
         const prepareWithRetry = async <T>(prepareFn: () => Promise<T>): Promise<T> => {
           const delays = skipPrepareRetry ? [] : this.proactiveRetryDelaysMs.slice(0, 2);
           for (let attempt = 0; ; attempt++) {
             try {
-              if (this.stickers?.lease) {
+              if (this.hasActiveStickerPanelLease()) {
                 throw new Error('Sticker panel lease active');
               }
               return await prepareFn();
@@ -3759,12 +4321,74 @@ export class Automation {
             return warnOutcome('uncertain', detail, deliveryId);
           }
           sentSteps += 1;
+          if (sentSteps < totalSteps) {
+            try {
+              await pause(350, undefined, { signal: combinedSignal });
+            } catch (err) {
+              const detail = `Interrupted before sticker (${err instanceof Error ? err.message : String(err)}); marked uncertain`;
+              this.updateProactiveStatus(deliveryId, 'uncertain', detail);
+              return warnOutcome('uncertain', detail, deliveryId);
+            }
+          }
         }
-        const detail = imageData
-          ? normalized.parts.length > 0
-            ? `Delivered ${normalized.parts.length} segment(s) and 1 image to ${session}`
-            : `Delivered 1 image to ${session}`
-          : `Delivered ${normalized.parts.length} segment(s) to ${session}`;
+        if (stickerItem) {
+          let stickerCommit: any;
+          try {
+            stickerCommit = await prepareWithRetry(() =>
+              this.outgoingStickerSender!.prepare(
+                {
+                  rule,
+                  gifPath: stickerItem!.filePath,
+                  session,
+                  label: stickerItem!.caption || stickerItem!.id,
+                },
+                combinedSignal,
+              ),
+            );
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            if (sentSteps > 0) {
+              const detail = `Pre-send sticker prepare failed after ${sentSteps} segment(s) sent (${msg}); marked uncertain`;
+              this.updateProactiveStatus(deliveryId, 'uncertain', detail);
+              return warnOutcome('uncertain', detail, deliveryId);
+            }
+            const detail = `Pre-send sticker prepare failed: ${msg}`;
+            this.updateProactiveStatus(deliveryId, 'failed', detail);
+            return warnOutcome('failed', detail, deliveryId);
+          }
+          const clickedAt = this.now();
+          this.store.db
+            .prepare(
+              `UPDATE proactive_deliveries
+               SET status = 'sending',
+                   detail = ?,
+                   clicked_at = ?,
+                   updated_at = ?
+               WHERE id = ?`,
+            )
+            .run(`Commit in progress (${sentSteps + 1}/${totalSteps})`, clickedAt, clickedAt, deliveryId);
+          try {
+            const receipt = await stickerCommit(combinedSignal);
+            if (!receipt?.confirmed) {
+              const detail =
+                receipt?.detail || 'Sticker send confirmation missing; marked uncertain and never automatically replayed';
+              this.updateProactiveStatus(deliveryId, 'uncertain', detail);
+              return warnOutcome('uncertain', detail, deliveryId);
+            }
+            this.stickerWardrobe?.recordUse(stickerItem.id);
+          } catch (err) {
+            const detail = `Mid-send sticker failure (${err instanceof Error ? err.message : String(err)}); marked uncertain and never automatically replayed`;
+            this.updateProactiveStatus(deliveryId, 'uncertain', detail);
+            return warnOutcome('uncertain', detail, deliveryId);
+          }
+          sentSteps += 1;
+        }
+        const deliveredParts = [
+          ...(normalized.parts.length > 0 ? [`${normalized.parts.length} segment(s)`] : []),
+          ...(imageData ? ['1 image'] : []),
+          ...(stickerItem ? ['1 sticker'] : []),
+        ];
+        const detail = `Delivered ${deliveredParts.join(' and ')} to ${session}`;
         this.updateProactiveStatus(deliveryId, 'sent', detail);
         return { status: 'sent', deliveryId, detail };
       } finally {
@@ -3786,7 +4410,7 @@ export class Automation {
       this.active ||
       this.activeProactiveId ||
       this.proactiveQueueDepth > 0 ||
-      this.stickers?.lease
+      this.hasActiveStickerPanelLease()
     ) {
       return 0;
     }
@@ -3843,6 +4467,7 @@ export class Automation {
         session: row.session,
         text: payload.text,
         imagePath: payload.imagePath,
+        stickerId: payload.stickerId,
         idempotencyKey: row.idempotency_key,
         mode: 'send',
         reason: row.reason,
@@ -3892,7 +4517,7 @@ export class Automation {
   async close(): Promise<void> {
     this.stop();
     await this.manual?.catch(() => {});
-    await Promise.allSettled([...this.pendingAdminTasks]);
+    await Promise.allSettled([...this.pendingAdminTasks, ...this.pendingHarvestTasks]);
     await this.proactiveQueue.catch(() => {});
     if (this.lease) {
       this.lease.close();

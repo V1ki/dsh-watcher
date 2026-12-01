@@ -1,4 +1,4 @@
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { homedir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
@@ -144,6 +144,32 @@ import {
   resolvePublicMentionName,
 } from './sender.js';
 import { contactTarget } from './source.js';
+import {
+  OutgoingStickerSender,
+  validateStickerGifFile,
+  type OutgoingStickerJob,
+  type OutgoingStickerSendResult,
+  type OutgoingStickerSenderOptions,
+} from './outgoing-sticker.js';
+import {
+  inspectGifHeader,
+  normalizeStickerGif,
+  stageStickerForWechat,
+  STICKER_MAX_BYTES,
+  STICKER_MAX_DIM,
+} from './sticker-gif.js';
+import {
+  DEFAULT_WARDROBE_MAX_BYTES,
+  DEFAULT_WARDROBE_MAX_COUNT,
+  StickerWardrobe,
+  sanitizeStickerTags,
+  type StickerHarvestInput,
+  type StickerHarvestResult,
+  type StickerSearchHit,
+  type StickerSource,
+  type StickerWardrobeItem,
+  type StickerWardrobeStats,
+} from './sticker-wardrobe.js';
 import { Stickers } from './stickers.js';
 import {
   listRoomTargets,
@@ -299,6 +325,21 @@ export const Config = s.object({
     .boolean()
     .default(true)
     .description('调用原生引用与 @ 辅助模块时是否使用 sudo -n'),
+  stickerWardrobeDir: s
+    .string()
+    .default('')
+    .description('可选：表情衣柜存储目录（留空默认取 stateDir/stickers）'),
+  stickerAutoHarvest: s
+    .boolean()
+    .default(true)
+    .description('是否自动收纳群聊与私聊中收到的可用表情包'),
+  stickerWardrobeMaxCount: s
+    .number()
+    .min(10)
+    .max(5000)
+    .step(1)
+    .default(DEFAULT_WARDROBE_MAX_COUNT)
+    .description('表情衣柜最多保留的表情包数量（超出按 LRU 清理）'),
 });
 
 export interface WechatBridgeConfig extends WechatTransportConfig, WechatSendSinkConfig {
@@ -331,6 +372,7 @@ export interface RawWechatBridgeConfig {
   httpTimeoutMs?: number;
   controllerId?: string;
   resolveTargetCircle?: (chatId: string) => VaultVisibility | null | undefined;
+  resolveSticker?: (stickerId: string) => { id: string; caption?: string } | null | undefined;
 }
 
 export interface WechatBridgePluginContext {
@@ -368,6 +410,9 @@ export interface WxarcPluginConfig extends RawWechatBridgeConfig {
   nativeComposePython?: string;
   nativeComposeHelper?: string;
   nativeComposeUseSudo?: boolean;
+  stickerWardrobeDir?: string;
+  stickerAutoHarvest?: boolean;
+  stickerWardrobeMaxCount?: number;
 }
 
 export function normalizeConfig(raw: RawWechatBridgeConfig = {}): WechatBridgeConfig {
@@ -411,6 +456,7 @@ export function normalizeConfig(raw: RawWechatBridgeConfig = {}): WechatBridgeCo
     httpTimeoutMs: raw.httpTimeoutMs,
     controllerId: typeof raw.controllerId === 'string' ? raw.controllerId.trim() || undefined : undefined,
     resolveTargetCircle: raw.resolveTargetCircle,
+    resolveSticker: raw.resolveSticker,
   };
 }
 
@@ -647,6 +693,41 @@ function mediaExtensionForMime(mediaType: string): string {
   if (mediaType === 'image/gif') return 'gif';
   if (mediaType === 'image/webp') return 'webp';
   return 'jpg';
+}
+
+async function saveWardrobePreviews(
+  attachments:
+    | { saveImage?: (input: { data: Buffer; mediaType: string; name?: string }) => Promise<any> }
+    | undefined,
+  items: StickerWardrobeItem[],
+  maxPreviews = 6,
+): Promise<Array<Record<string, unknown>>> {
+  if (!attachments?.saveImage) {
+    return [];
+  }
+  const saved: Array<Record<string, unknown>> = [];
+  for (const item of items.slice(0, maxPreviews)) {
+    try {
+      const bytes = readFileSync(item.filePath);
+      const ref = await attachments.saveImage({
+        data: bytes,
+        mediaType: 'image/gif',
+        name: `衣柜表情-${item.id}.gif`,
+      });
+      saved.push({
+        stickerId: item.id,
+        attachmentId: ref.attachmentId,
+        mediaType: ref.mediaType,
+        bytes: ref.bytes,
+        width: ref.width,
+        height: ref.height,
+        ...(ref.name ? { name: ref.name } : {}),
+      });
+    } catch {
+      void 0;
+    }
+  }
+  return saved;
 }
 
 export function assertOwnerToolAuthorized(
@@ -981,49 +1062,73 @@ export function apply(
       cua: cua as any,
       python: config.pythonPath as string,
     });
-    automation = new Automation({
-      store: store as any,
-      listener: listener as any,
-      personas,
-      llm: ctx.llm,
-      cua,
-      identify: enrichSender as any,
-      enrich: async (event, rule, signal) => {
-        const enrichedImage = await images.enrich(
-          await articles.enrich(
-            await (listener as any).enrichQuote(await enrichSender(event, signal as AbortSignal)),
+    const wardrobeDir =
+      typeof config.stickerWardrobeDir === 'string' && config.stickerWardrobeDir.trim()
+        ? config.stickerWardrobeDir.trim()
+        : join(config.stateDir, 'stickers');
+    const stickerWardrobe = new StickerWardrobe({
+      dir: wardrobeDir,
+      maxCount:
+        typeof config.stickerWardrobeMaxCount === 'number' &&
+        Number.isFinite(config.stickerWardrobeMaxCount)
+          ? config.stickerWardrobeMaxCount
+          : DEFAULT_WARDROBE_MAX_COUNT,
+    });
+    try {
+      automation = new Automation({
+        store: store as any,
+        listener: listener as any,
+        personas,
+        llm: ctx.llm,
+        cua,
+        identify: enrichSender as any,
+        stickerWardrobe,
+        stickerReader: images,
+        stickerAutoHarvest: config.stickerAutoHarvest !== false,
+        resolveChatCircle: (chatId: string) => personas.getChatCircle?.(chatId)?.circle ?? null,
+        enrich: async (event, rule, signal) => {
+          const enrichedImage = await images.enrich(
+            await articles.enrich(
+              await (listener as any).enrichQuote(await enrichSender(event, signal as AbortSignal)),
+              rule,
+              signal as AbortSignal,
+            ),
             rule,
             signal as AbortSignal,
+          );
+          if (enrichedImage.image?.sticker) {
+            await automation.harvestEnrichedSticker(enrichedImage, signal as AbortSignal);
+          }
+          const chatId =
+            enrichedImage.kind === 'text' && typeof enrichedImage.session === 'string'
+              ? enrichedImage.session.trim()
+              : '';
+          const circle = chatId ? personas.getChatCircle?.(chatId)?.circle || 'external' : 'external';
+          return media.enrich(
+            enrichedImage as any,
+            { allowDeepVideo: circle === 'family', circle },
+            signal as AbortSignal,
+          );
+        },
+        wxarcHome: config.wxarcHome as string,
+        resolveTarget: (event, root, signal) =>
+          contactTarget(
+            {
+              home: config.wxarcHome as string,
+              project: config.wxarcProject as string,
+              python: config.pythonPath as string,
+            },
+            event,
+            root as string,
+            signal as AbortSignal,
           ),
-          rule,
-          signal as AbortSignal,
-        );
-        const chatId =
-          enrichedImage.kind === 'text' && typeof enrichedImage.session === 'string'
-            ? enrichedImage.session.trim()
-            : '';
-        const circle = chatId ? personas.getChatCircle?.(chatId)?.circle || 'external' : 'external';
-        return media.enrich(
-          enrichedImage as any,
-          { allowDeepVideo: circle === 'family', circle },
-          signal as AbortSignal,
-        );
-      },
-      wxarcHome: config.wxarcHome as string,
-      resolveTarget: (event, root, signal) =>
-        contactTarget(
-          {
-            home: config.wxarcHome as string,
-            project: config.wxarcProject as string,
-            python: config.pythonPath as string,
-          },
-          event,
-          root as string,
-          signal as AbortSignal,
-        ),
-      resolveGroupMembers,
-      logger: ctx.logger,
-    });
+        resolveGroupMembers,
+        logger: ctx.logger,
+      });
+    } catch (e) {
+      stickerWardrobe.close();
+      throw e;
+    }
   } catch (e) {
     store.close();
     throw e;
@@ -1060,6 +1165,7 @@ export function apply(
       ),
     );
   const stickers = (automation.stickers = new Stickers(automation as any, bridge as any));
+  const stickerWardrobe = automation.stickerWardrobe!;
   const wxarcBridge = createWxarcBridge({
     automation,
     listener: listener as any,
@@ -1071,6 +1177,7 @@ export function apply(
     circleForRoom: (chatId: string) => personas.getChatCircle?.(chatId)?.circle,
   });
   ctx.provide?.('wxarcBridge', wxarcBridge);
+  ctx.provide?.('wxarcStickerWardrobe', stickerWardrobe);
   ctx.provide?.('wxarcSessionChat', (sessionId: string) => bridge.chatIdForSession(sessionId));
   ctx.provide?.('wxarcMemoPrincipal', (sessionId: string, exec?: any) =>
     bridge.memoPrincipalForSession(sessionId, exec),
@@ -1106,6 +1213,7 @@ export function apply(
     await automation.close();
     await bridge.close();
     await stickers.release(AbortSignal.timeout(3000));
+    stickerWardrobe.close();
     store.close();
   });
   ctx.effect(() =>
@@ -1486,25 +1594,81 @@ export function apply(
         {
           name: 'wxarc_sticker_search',
           description:
-            '在当前微信聊天的原生表情面板搜索表情包，返回实际候选图片供选择；不发送。只有需要用表情回应当前聊天时调用，关键词简短自然。',
+            '搜索可用表情包并返回预览图（不发送）。默认 auto 优先查询本地表情衣柜（<100ms，返回 stickerId）；衣柜无命中且处于微信回复会话时再回退微信内置表情面板（返回 ticket/index）。',
           parameters: {
             type: 'object',
-            properties: { query: { type: 'string', minLength: 1, maxLength: 30 } },
+            properties: {
+              query: { type: 'string', minLength: 1, maxLength: 30 },
+              source: { type: 'string', enum: ['auto', 'wardrobe', 'panel'] },
+              limit: { type: 'integer', minimum: 1, maximum: 6 },
+            },
             required: ['query'],
             additionalProperties: false,
           },
           output: {
             schema: { type: 'object', additionalProperties: true },
             render: (_args: unknown, value: Record<string, any>) => {
-              const { image, ...details } = value;
-              return [
-                { type: 'text', text: JSON.stringify(details) },
+              const { image, images, ...details } = value;
+              const imageParts = [
                 ...(image?.attachmentId ? [{ type: 'image', attachment: image }] : []),
+                ...(Array.isArray(images)
+                  ? images
+                      .filter((img: any) => img?.attachmentId)
+                      .map((img: any) => ({ type: 'image', attachment: img }))
+                  : []),
               ];
+              return [{ type: 'text', text: JSON.stringify(details) }, ...imageParts];
             },
           },
           execute: async (args: Record<string, any>, exec: Record<string, any>) => {
-            const value = await stickers.search(args as any, exec as any);
+            if (!exec?.agent?.id || bridge.delegationDepthOf(exec.agent as any) !== 0) {
+              throw new WxarcBridgeSecurityError(
+                'OWNER_TOOL_FORBIDDEN',
+                'wxarc_sticker_search 仅允许顶层会话（delegationDepth=0）调用。',
+              );
+            }
+            const hasActiveChat = Boolean(bridge.conversation(exec.agent.id));
+            if (!hasActiveChat) {
+              assertOwnerToolAuthorized(
+                'wxarc_sticker_search',
+                exec as ToolExecutionContext | undefined,
+                attachedHub,
+                bridge,
+              );
+            }
+            const query = String(args.query || '').trim();
+            const source =
+              args.source === 'wardrobe' || args.source === 'panel' ? args.source : 'auto';
+            const limit =
+              typeof args.limit === 'number' && Number.isFinite(args.limit)
+                ? Math.max(1, Math.min(6, Math.floor(args.limit)))
+                : 6;
+            if (source === 'auto' || source === 'wardrobe') {
+              const hits = stickerWardrobe.search({ query, limit });
+              if (hits.length > 0 || source === 'wardrobe' || !hasActiveChat) {
+                const savedImages = await saveWardrobePreviews(ctx.attachments, hits, limit);
+                exec?.signal?.throwIfAborted?.();
+                return {
+                  source: 'wardrobe',
+                  query,
+                  items: hits.map((hit) => ({
+                    stickerId: hit.id,
+                    caption: hit.caption,
+                    tags: hit.tags,
+                    animated: hit.animated,
+                    width: hit.width,
+                    height: hit.height,
+                    useCount: hit.useCount,
+                  })),
+                  images: savedImages,
+                  ...(hits.length === 0 ? { detail: '表情衣柜暂无匹配表情' } : {}),
+                };
+              }
+            }
+            if (!hasActiveChat) {
+              throw new Error('微信内置表情面板仅支持在微信自动回复会话中使用，当前会话请使用表情衣柜搜索');
+            }
+            const value = await stickers.search({ query } as any, exec as any);
             try {
               const ref = await ctx.attachments.saveImage({
                 data: Buffer.from(value.image.data, 'base64'),
@@ -1513,6 +1677,7 @@ export function apply(
               });
               exec.signal.throwIfAborted();
               return {
+                source: 'panel',
                 ...value,
                 image: {
                   attachmentId: ref.attachmentId,
@@ -1535,8 +1700,172 @@ export function apply(
             Boolean(
               agent?.id &&
                 bridge.delegationDepthOf(agent as any) === 0 &&
-                bridge.conversation(agent.id),
+                (bridge.conversation(agent.id) ||
+                  isOwnerToolVisible(
+                    'wxarc_sticker_search',
+                    agent as ToolExecutionContext['agent'],
+                    attachedHub,
+                    bridge,
+                  )),
             ),
+        },
+      ),
+    );
+    child.effect(() =>
+      child.tools.register(
+        {
+          name: 'wxarc_sticker_wardrobe',
+          description:
+            '仅限经核验的主人顶层会话（tier=3, delegationDepth=0）使用：管理本地微信表情衣柜（list/search/stats/import/tag/remove），list 与 search 附带最多 6 张预览图。',
+          parameters: {
+            type: 'object',
+            properties: {
+              action: {
+                type: 'string',
+                enum: ['list', 'search', 'stats', 'import', 'tag', 'remove'],
+              },
+              query: { type: 'string', maxLength: 60 },
+              limit: { type: 'integer', minimum: 1, maximum: 50 },
+              offset: { type: 'integer', minimum: 0 },
+              source: { type: 'string', enum: ['harvest', 'search', 'manual'] },
+              animatedOnly: { type: 'boolean' },
+              stickerId: { type: 'string', minLength: 4, maxLength: 64 },
+              filePath: { type: 'string', minLength: 1, maxLength: 1024 },
+              tags: { type: 'array', items: { type: 'string', maxLength: 32 }, maxItems: 24 },
+              caption: { type: 'string', maxLength: 160 },
+            },
+            required: ['action'],
+            additionalProperties: false,
+          },
+          output: {
+            schema: { type: 'object', additionalProperties: true },
+            render: (_args: unknown, value: Record<string, any>) => {
+              const { images, ...details } = value;
+              const imageParts = Array.isArray(images)
+                ? images
+                    .filter((img: any) => img?.attachmentId)
+                    .map((img: any) => ({ type: 'image', attachment: img }))
+                : [];
+              return [{ type: 'text', text: JSON.stringify(details) }, ...imageParts];
+            },
+          },
+          execute: async (args: Record<string, any>, exec: Record<string, any>) => {
+            assertOwnerToolAuthorized(
+              'wxarc_sticker_wardrobe',
+              exec as ToolExecutionContext | undefined,
+              attachedHub,
+              bridge,
+            );
+            const action = String(args.action || '');
+            const mapItem = (item: StickerWardrobeItem) => ({
+              stickerId: item.id,
+              caption: item.caption,
+              tags: item.tags,
+              animated: item.animated,
+              width: item.width,
+              height: item.height,
+              bytes: item.bytes,
+              source: item.source,
+              useCount: item.useCount,
+              lastUsedAt: item.lastUsedAt,
+              createdAt: item.createdAt,
+            });
+            if (action === 'stats') {
+              return { action, ...stickerWardrobe.stats() };
+            }
+            if (action === 'list') {
+              const limit =
+                typeof args.limit === 'number' && Number.isFinite(args.limit)
+                  ? Math.max(1, Math.min(50, Math.floor(args.limit)))
+                  : 20;
+              const offset =
+                typeof args.offset === 'number' && Number.isFinite(args.offset)
+                  ? Math.max(0, Math.floor(args.offset))
+                  : 0;
+              const source =
+                args.source === 'harvest' || args.source === 'search' || args.source === 'manual'
+                  ? (args.source as StickerSource)
+                  : undefined;
+              const items = stickerWardrobe.list({ limit, offset, source });
+              const images = await saveWardrobePreviews(ctx.attachments, items, 6);
+              return { action, count: items.length, items: items.map(mapItem), images };
+            }
+            if (action === 'search') {
+              const limit =
+                typeof args.limit === 'number' && Number.isFinite(args.limit)
+                  ? Math.max(1, Math.min(50, Math.floor(args.limit)))
+                  : 20;
+              const source =
+                args.source === 'harvest' || args.source === 'search' || args.source === 'manual'
+                  ? (args.source as StickerSource)
+                  : undefined;
+              const items = stickerWardrobe.search({
+                query: typeof args.query === 'string' ? args.query : '',
+                limit,
+                source,
+                animatedOnly: args.animatedOnly === true,
+              });
+              const images = await saveWardrobePreviews(ctx.attachments, items, 6);
+              return { action, count: items.length, items: items.map(mapItem), images };
+            }
+            if (action === 'import') {
+              const filePath = typeof args.filePath === 'string' ? args.filePath.trim() : '';
+              if (!filePath || !isAbsolute(filePath)) {
+                throw new Error('filePath 必须是本地绝对路径');
+              }
+              const tags = Array.isArray(args.tags)
+                ? args.tags.filter((v): v is string => typeof v === 'string')
+                : undefined;
+              const caption = typeof args.caption === 'string' ? args.caption : undefined;
+              const result = await stickerWardrobe.importFile(filePath, {
+                tags,
+                caption,
+                source: 'manual',
+                signal: exec?.signal,
+              });
+              return {
+                action,
+                ok: result.ok,
+                added: result.added,
+                duplicate: result.duplicate,
+                ...(result.skipped ? { skipped: result.skipped } : {}),
+                ...(result.item ? { item: mapItem(result.item) } : {}),
+              };
+            }
+            if (action === 'tag') {
+              const stickerId = typeof args.stickerId === 'string' ? args.stickerId.trim() : '';
+              if (!stickerId) {
+                throw new Error('tag 操作必须提供 stickerId');
+              }
+              const tags = Array.isArray(args.tags)
+                ? args.tags.filter((v): v is string => typeof v === 'string')
+                : undefined;
+              const caption = typeof args.caption === 'string' ? args.caption : undefined;
+              const updated = stickerWardrobe.updateTags(stickerId, { tags, caption });
+              return {
+                action,
+                ok: Boolean(updated),
+                item: updated ? mapItem(updated) : null,
+              };
+            }
+            if (action === 'remove') {
+              const stickerId = typeof args.stickerId === 'string' ? args.stickerId.trim() : '';
+              if (!stickerId) {
+                throw new Error('remove 操作必须提供 stickerId');
+              }
+              return {
+                action,
+                ok: stickerWardrobe.remove(stickerId),
+                stickerId,
+              };
+            }
+            throw new Error(`不支持的表情衣柜操作：${action}`);
+          },
+          timeoutMs: 30_000,
+        },
+        {
+          when: ({ agent }: { agent?: ToolExecutionContext['agent'] }) =>
+            isOwnerToolVisible('wxarc_sticker_wardrobe', agent, attachedHub, bridge),
         },
       ),
     );
@@ -1951,11 +2280,17 @@ export function apply(
     } else {
       targetCtx.on?.('dispose', resetFlag);
     }
+    const rawBridge = rawConfig as RawWechatBridgeConfig;
     const bridgeConfig: RawWechatBridgeConfig = {
-      ...(rawConfig as RawWechatBridgeConfig),
+      ...rawBridge,
       controllerId: resolveOwnerId(automation.settings().policy) || undefined,
       resolveTargetCircle: (chatId: string): VaultVisibility =>
         resolveWechatVaultCircle(chatId, getWardrobe()),
+      resolveSticker:
+        rawBridge.resolveSticker ??
+        (rawBridge.mode !== 'http'
+          ? (stickerId: string) => stickerWardrobe.get(stickerId)
+          : undefined),
     };
     attachWatcherBridge(
       targetCtx,
@@ -2083,8 +2418,28 @@ export {
   resolveWechatVaultCircle,
   searchNasArchive,
   shouldFallbackToOcr,
+  DEFAULT_WARDROBE_MAX_BYTES,
+  DEFAULT_WARDROBE_MAX_COUNT,
+  OutgoingStickerSender,
+  STICKER_MAX_BYTES,
+  STICKER_MAX_DIM,
+  StickerWardrobe,
+  inspectGifHeader,
+  normalizeStickerGif,
+  sanitizeStickerTags,
+  stageStickerForWechat,
   validateBridgeBaseUrl,
   validateNasArchiveUrl,
+  validateStickerGifFile,
+  type OutgoingStickerJob,
+  type OutgoingStickerSendResult,
+  type OutgoingStickerSenderOptions,
+  type StickerHarvestInput,
+  type StickerHarvestResult,
+  type StickerSearchHit,
+  type StickerSource,
+  type StickerWardrobeItem,
+  type StickerWardrobeStats,
   type NativeComposeCode,
   type NativeComposeConfig,
   type NativeComposeFn,

@@ -130,6 +130,7 @@ test('mounted plugin exposes read-only HTTP and tools, reports unavailable sourc
       definitions.map((d) => d.name),
       [
         'wxarc_sticker_search',
+        'wxarc_sticker_wardrobe',
         'wxarc_status',
         'wxarc_messages',
         'wxarc_targets',

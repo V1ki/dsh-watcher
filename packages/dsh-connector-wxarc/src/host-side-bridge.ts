@@ -16,6 +16,7 @@ export interface HostBridgeSendRequest {
   chatId: string;
   text: string | string[];
   imagePath?: string;
+  stickerId?: string;
   mentions?: string[];
   idempotencyKey: string;
   mode?: 'send' | 'draft';
@@ -74,7 +75,7 @@ export interface HostBridgeListenerLike {
 export interface HostBridgeAutomationLike {
   active?: unknown;
   settings?: () => { policy?: { ownId?: string; personaId?: string; controllerId?: string } };
-  stickers?: { lease?: unknown };
+  stickers?: { lease?: unknown; hasActiveLease?: () => boolean };
 }
 
 export interface HostBridgeDeliverContext {
@@ -82,6 +83,7 @@ export interface HostBridgeDeliverContext {
   session: string;
   parts: string[];
   imagePath?: string;
+  stickerId?: string;
   mentions?: string[];
   mode: 'send' | 'draft';
   reason: string;
@@ -496,10 +498,17 @@ export class WxarcHostBridge {
         return { status: 'failed', detail: formatError(err) };
       }
     }
+    if (input.stickerId !== undefined && typeof input.stickerId !== 'string') {
+      return { status: 'failed', detail: 'Invalid stickerId' };
+    }
+    const stickerId = typeof input.stickerId === 'string' ? input.stickerId.trim() : '';
 
-    const normalized = normalizeParts(input.text, Boolean(imagePath));
+    const normalized = normalizeParts(input.text, Boolean(imagePath || stickerId));
     if (!normalized.ok) {
       return { status: 'failed', detail: normalized.error };
+    }
+    if (mentions.length > 0 && normalized.parts.length === 0) {
+      return { status: 'failed', detail: 'mentions requires at least one text segment' };
     }
 
     const currentOwnId = this.getOwnId();
@@ -553,7 +562,11 @@ export class WxarcHostBridge {
 
     const nowMs = this.now();
     const deliveryId = existing?.id ?? `wxp_${randomUUID()}`;
-    const storedParts = imagePath ? [...normalized.parts, `[image:${imagePath}]`] : normalized.parts;
+    const storedParts = [
+      ...normalized.parts,
+      ...(imagePath ? [`[image:${imagePath}]`] : []),
+      ...(stickerId ? [`[sticker:${stickerId}]`] : []),
+    ];
 
     if (mode === 'draft') {
       this.upsertDelivery({
@@ -568,12 +581,17 @@ export class WxarcHostBridge {
         clickedAt: null,
         nowMs,
       });
+      const extras = [
+        ...(imagePath ? ['1 image'] : []),
+        ...(stickerId ? ['1 sticker'] : []),
+      ];
       return {
         status: 'staged',
         deliveryId,
-        detail: imagePath
-          ? `Staged ${normalized.parts.length} segment(s) and 1 image for ${session}`
-          : `Staged ${normalized.parts.length} segment(s) for ${session}`,
+        detail:
+          extras.length > 0
+            ? `Staged ${normalized.parts.length} segment(s) and ${extras.join(' + ')} for ${session}`
+            : `Staged ${normalized.parts.length} segment(s) for ${session}`,
       };
     }
 
@@ -617,7 +635,11 @@ export class WxarcHostBridge {
           return { status: 'failed', deliveryId, detail: 'Aborted before send started' };
         }
 
-        if (this.automation?.stickers?.lease) {
+        const stickerLeaseActive =
+          typeof this.automation?.stickers?.hasActiveLease === 'function'
+            ? Boolean(this.automation.stickers.hasActiveLease())
+            : Boolean(this.automation?.stickers?.lease);
+        if (stickerLeaseActive) {
           this.updateDeliveryStatus(
             deliveryId,
             'failed',
@@ -635,6 +657,7 @@ export class WxarcHostBridge {
           session,
           parts: normalized.parts,
           ...(imagePath ? { imagePath } : {}),
+          ...(stickerId ? { stickerId } : {}),
           ...(mentions.length > 0 ? { mentions } : {}),
           mode,
           reason,
@@ -683,11 +706,12 @@ export class WxarcHostBridge {
           return { status: 'uncertain', deliveryId, detail };
         }
 
-        const detail = imagePath
-          ? normalized.parts.length > 0
-            ? `Delivered ${normalized.parts.length} segment(s) and 1 image to ${session}`
-            : `Delivered 1 image to ${session}`
-          : `Delivered ${normalized.parts.length} segment(s) to ${session}`;
+        const deliveredItems = [
+          ...(normalized.parts.length > 0 ? [`${normalized.parts.length} segment(s)`] : []),
+          ...(imagePath ? ['1 image'] : []),
+          ...(stickerId ? ['1 sticker'] : []),
+        ];
+        const detail = `Delivered ${deliveredItems.join(' and ')} to ${session}`;
         this.updateDeliveryStatus(deliveryId, 'sent', detail);
         return {
           status: 'sent',
@@ -840,6 +864,7 @@ export class WxarcHostBridge {
           chatId: String(body.chatId || body.session || ''),
           text: body.text as string | string[],
           imagePath: typeof body.imagePath === 'string' ? body.imagePath : undefined,
+          stickerId: typeof body.stickerId === 'string' ? body.stickerId : undefined,
           ...(body.mentions !== undefined ? { mentions: body.mentions as string[] } : {}),
           idempotencyKey: String(body.idempotencyKey || ''),
           mode: body.mode === 'draft' ? 'draft' : 'send',

@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { isAbsolute } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export type ClipboardItem = Record<string, string>;
@@ -9,6 +10,7 @@ export type ClipboardRequest =
   | { action: 'image' }
   | { action: 'count' }
   | { action: 'setImage'; count: number; type: 'public.png' | 'public.jpeg'; data: string }
+  | { action: 'setFileUrl'; path: string; count?: number }
   | { action: 'restore'; items: ClipboardItem[]; count?: number };
 
 export interface ClipboardSnapshotResult {
@@ -68,6 +70,10 @@ export function clipboard(
   signal?: AbortSignal,
 ): Promise<ClipboardCountResult>;
 export function clipboard(
+  request: { action: 'setFileUrl'; path: string; count?: number },
+  signal?: AbortSignal,
+): Promise<ClipboardCountResult>;
+export function clipboard(
   request: { action: 'restore'; items: ClipboardItem[]; count?: number },
   signal?: AbortSignal,
 ): Promise<ClipboardRestoreResult>;
@@ -96,4 +102,24 @@ export function clipboard(
     child.stdin?.on('error', () => {});
     child.stdin?.end(JSON.stringify(request));
   });
+}
+
+export async function setFileUrl(
+  filePath: string,
+  options?: { count?: number; signal?: AbortSignal; pasteboard?: ClipboardFn },
+): Promise<ClipboardCountResult> {
+  const trimmed = filePath.trim();
+  if (!trimmed || trimmed.includes('\0') || !isAbsolute(trimmed)) {
+    throw new Error('剪贴板文件路径必须是本地绝对路径');
+  }
+  const fn = options?.pasteboard ?? clipboard;
+  const req: ClipboardRequest =
+    options?.count !== undefined
+      ? { action: 'setFileUrl', path: trimmed, count: options.count }
+      : { action: 'setFileUrl', path: trimmed };
+  const result = await fn(req, options?.signal);
+  if (typeof result.count !== 'number') {
+    throw new Error('剪贴板写入文件地址失败');
+  }
+  return { count: result.count };
 }

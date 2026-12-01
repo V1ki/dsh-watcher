@@ -31,6 +31,16 @@ function run() {
     if(!pb.setDataForType(img.TIFFRepresentation,$.NSPasteboardTypeTIFF)||!pb.setDataForType(bytes,$(request.type)))throw Error('cannot write image');
     return JSON.stringify({count:Number(pb.changeCount)});
   }
+  if(request.action==='setFileUrl'){
+    if(typeof request.path!=='string'||!request.path.startsWith('/'))throw Error('invalid file path');
+    if(!$.NSFileManager.defaultManager.fileExistsAtPath($(request.path)))throw Error('file not found');
+    if(request.count!==undefined&&Number(pb.changeCount)!==request.count)throw Error('clipboard changed');
+    const url=$.NSURL.fileURLWithPath($(request.path));
+    if(!url)throw Error('cannot create file url');
+    pb.clearContents;
+    if(!pb.writeObjects($.NSArray.arrayWithObject(url)))throw Error('cannot write file url');
+    return JSON.stringify({count:Number(pb.changeCount)});
+  }
   if(request.action==='restore') {
     if(request.count!==undefined&&Number(pb.changeCount)!==request.count)return JSON.stringify({restored:false});
     const items=$.NSMutableArray.array;

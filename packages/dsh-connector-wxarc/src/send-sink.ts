@@ -29,6 +29,7 @@ export interface WechatSendSinkConfig {
   requireApprovalByDefault?: boolean;
   controllerId?: string;
   resolveTargetCircle?: (chatId: string) => VaultVisibility | null | undefined;
+  resolveSticker?: (stickerId: string) => { id: string; caption?: string } | null | undefined;
 }
 
 export type DbHandle = WatcherDb | DatabaseSync | null | undefined;
@@ -105,17 +106,40 @@ function resolveSqlite(db: DbHandle): DatabaseSync | null {
   return null;
 }
 
+function normalizeStickerId(
+  raw: unknown,
+): { ok: true; stickerId?: string } | { ok: false; error: string } {
+  if (raw === undefined || raw === null || raw === '') {
+    return { ok: true };
+  }
+  if (typeof raw !== 'string') {
+    return { ok: false, error: 'stickerId must be a string' };
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { ok: true };
+  }
+  if (!/^[a-zA-Z0-9_-]{4,64}$/.test(trimmed)) {
+    return { ok: false, error: 'Invalid stickerId format' };
+  }
+  return { ok: true, stickerId: trimmed };
+}
+
 function normalizeSegments(
   payload: Record<string, unknown>,
+  allowEmpty = false,
 ): { ok: true; segments: string[] } | { ok: false; error: string } {
   const raw = payload.segments ?? payload.messages ?? payload.text;
+  if (allowEmpty && (raw === undefined || raw === null || raw === '' || (Array.isArray(raw) && raw.length === 0))) {
+    return { ok: true, segments: [] };
+  }
   if (typeof raw !== 'string' && !Array.isArray(raw)) {
     return {
       ok: false,
       error: `WeChat message must contain between 1 and ${MAX_PROACTIVE_SEGMENTS} non-empty segments`,
     };
   }
-  const normalized = normalizeProactiveParts(raw as string | string[], false);
+  const normalized = normalizeProactiveParts(raw as string | string[], allowEmpty);
   if (!normalized.ok) {
     return normalized;
   }
@@ -140,12 +164,23 @@ function getDraftStatusInDb(sqlite: DatabaseSync | null, idempotencyKey: string)
   }
 }
 
-function formatWechatPreviewText(chatId: string, body: string, mentions: string[]): string {
+function formatWechatPreviewText(
+  chatId: string,
+  body: string,
+  mentions: string[],
+  stickerId?: string,
+): string {
   const mentionTag =
     mentions.length > 0
       ? ` ${mentions.map((m) => `@${m.replace(/^@+/, '')}`).join(' ')}`
       : '';
-  return `[WeChat -> ${chatId}${mentionTag}] ${body.slice(0, 120)}`;
+  const stickerTag = stickerId ? `[表情包: ${stickerId}]` : '';
+  const trimmedBody = body.trim().slice(0, 120);
+  const content =
+    trimmedBody && stickerTag
+      ? `${trimmedBody} ${stickerTag}`
+      : trimmedBody || stickerTag;
+  return `[WeChat -> ${chatId}${mentionTag}] ${content}`;
 }
 
 function persistWechatDraft(
@@ -156,15 +191,16 @@ function persistWechatDraft(
     chatId: string;
     segments: string[];
     mentions: string[];
+    stickerId?: string;
   },
 ): { draftId: string; previewText: string } {
-  const { sinkId, input, chatId, segments, mentions } = params;
+  const { sinkId, input, chatId, segments, mentions, stickerId } = params;
   const draftId = `drf_${randomUUID()}`;
   const idempotencyKey =
     input.idempotencyKey || `wxarc-draft:${chatId}:${draftId}`;
   const previewText =
     input.previewText ||
-    formatWechatPreviewText(chatId, segments.join(' / '), mentions);
+    formatWechatPreviewText(chatId, segments.join(' / '), mentions, stickerId);
 
   if (!sqlite) {
     return { draftId: idempotencyKey, previewText };
@@ -189,6 +225,7 @@ function persistWechatDraft(
         ...input.payload,
         text: segments,
         ...(mentions.length > 0 ? { mentions } : {}),
+        ...(stickerId ? { stickerId } : {}),
       }),
       previewText,
       idempotencyKey,
@@ -298,7 +335,22 @@ export function createWechatSendSink(options: CreateWechatSendSinkOptions): Acti
         };
       }
 
-      const normalized = normalizeSegments(input.payload ?? {});
+      const stickerCheck = normalizeStickerId(input.payload?.stickerId);
+      if (!stickerCheck.ok) {
+        return { status: 'failed', detail: stickerCheck.error };
+      }
+      const stickerId = stickerCheck.stickerId;
+      if (stickerId && config.resolveSticker) {
+        const resolvedSticker = config.resolveSticker(stickerId);
+        if (!resolvedSticker) {
+          return {
+            status: 'failed',
+            detail: `Sticker "${stickerId}" not found in sticker wardrobe`,
+          };
+        }
+      }
+
+      const normalized = normalizeSegments(input.payload ?? {}, Boolean(stickerId));
       if (!normalized.ok) {
         return { status: 'failed', detail: normalized.error };
       }
@@ -308,6 +360,9 @@ export function createWechatSendSink(options: CreateWechatSendSinkOptions): Acti
         return { status: 'failed', detail: mentionsCheck.error };
       }
       const mentions = mentionsCheck.mentions;
+      if (mentions.length > 0 && normalized.segments.length === 0) {
+        return { status: 'failed', detail: 'mentions requires at least one text segment' };
+      }
 
       const idempotencyKey = String(input.idempotencyKey || '').trim();
       if (!idempotencyKey) {
@@ -346,11 +401,16 @@ export function createWechatSendSink(options: CreateWechatSendSinkOptions): Acti
           chatId,
           segments: normalized.segments,
           mentions,
+          stickerId,
         });
         return {
           status: 'staged',
           draftId,
-          detail: `Staged WeChat draft (${normalized.segments.length} segment(s)) for ${chatId}`,
+          detail: stickerId
+            ? normalized.segments.length > 0
+              ? `Staged WeChat draft (${normalized.segments.length} segment(s) + sticker ${stickerId}) for ${chatId}`
+              : `Staged WeChat sticker draft (${stickerId}) for ${chatId}`
+            : `Staged WeChat draft (${normalized.segments.length} segment(s)) for ${chatId}`,
         };
       }
 
@@ -399,6 +459,7 @@ export function createWechatSendSink(options: CreateWechatSendSinkOptions): Acti
               reason?: string;
               expectedOwnId?: string;
               mentions?: string[];
+              stickerId?: string;
             },
             sig?: AbortSignal,
           ) => Promise<WechatSendResult>;
@@ -407,12 +468,18 @@ export function createWechatSendSink(options: CreateWechatSendSinkOptions): Acti
             transport,
             {
               chatId,
-              text: normalized.segments.length === 1 ? normalized.segments[0] : normalized.segments,
+              text:
+                normalized.segments.length === 0
+                  ? ''
+                  : normalized.segments.length === 1
+                    ? normalized.segments[0]
+                    : normalized.segments,
               idempotencyKey,
               mode: 'send',
               reason,
               expectedOwnId: expectedOwnId || undefined,
               ...(mentions.length > 0 ? { mentions } : {}),
+              ...(stickerId ? { stickerId } : {}),
             },
             signal,
           );
@@ -467,7 +534,6 @@ export function registerWechatSendTool(
 
   const sendInputSchema: Record<string, unknown> = {
     type: 'object',
-    required: ['text'],
     properties: {
       chatId: {
         type: 'string',
@@ -483,7 +549,12 @@ export function registerWechatSendTool(
             maxItems: MAX_PROACTIVE_SEGMENTS,
           },
         ],
-        description: `Single message string or array of 1 to ${MAX_PROACTIVE_SEGMENTS} message segments`,
+        description: `Single message string or array of 1 to ${MAX_PROACTIVE_SEGMENTS} message segments (optional when stickerId is provided)`,
+      },
+      stickerId: {
+        type: 'string',
+        description:
+          'Optional wardrobe stickerId from wxarc_sticker_search or wxarc_sticker_wardrobe; send standalone or after text as a 2-bubble combo',
       },
       reason: {
         type: 'string',
@@ -575,13 +646,37 @@ export function registerWechatSendTool(
 
       const effectiveSessionId = principal?.rootSessionId || sessionId;
       const chatId = String(args.chatId || config.defaultNotifyTarget || '').trim();
-      const text = args.text as string | string[];
+      const stickerCheck = normalizeStickerId(args.stickerId);
+      if (!stickerCheck.ok) {
+        return { status: 'failed', detail: stickerCheck.error };
+      }
+      const stickerId = stickerCheck.stickerId;
+      if (stickerId && config.resolveSticker && !config.resolveSticker(stickerId)) {
+        return {
+          status: 'failed',
+          detail: `Sticker "${stickerId}" not found in sticker wardrobe`,
+        };
+      }
+      const rawText = args.text as string | string[] | undefined;
+      const textCheck = normalizeProactiveParts(rawText, Boolean(stickerId));
+      if (!textCheck.ok) {
+        return { status: 'failed', detail: textCheck.error };
+      }
+      const text: string | string[] =
+        textCheck.parts.length === 0
+          ? ''
+          : textCheck.parts.length === 1
+            ? textCheck.parts[0]
+            : textCheck.parts;
       const reason = typeof args.reason === 'string' ? args.reason : undefined;
       const mentionsCheck = normalizeProactiveMentions(args.mentions, chatId);
       if (!mentionsCheck.ok) {
         return { status: 'failed', detail: mentionsCheck.error };
       }
       const mentions = mentionsCheck.mentions;
+      if (mentions.length > 0 && textCheck.parts.length === 0) {
+        return { status: 'failed', detail: 'mentions requires at least one text segment' };
+      }
       let stageOnly: boolean | undefined = args.stageOnly === true ? true : undefined;
 
       const isTainted = Boolean(
@@ -600,6 +695,7 @@ export function registerWechatSendTool(
         text,
         reason,
         ...(mentions.length > 0 ? { mentions } : {}),
+        ...(stickerId ? { stickerId } : {}),
       };
 
       if (service.guard?.beforeSendOut) {
@@ -634,7 +730,7 @@ export function registerWechatSendTool(
         action: 'send',
         target: { chatId },
         payload,
-        previewText: formatWechatPreviewText(chatId, previewBody, mentions),
+        previewText: formatWechatPreviewText(chatId, previewBody, mentions, stickerId),
         idempotencyKey,
         sessionId: effectiveSessionId,
         ...(targetCircle ? { targetCircle } : {}),

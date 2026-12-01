@@ -19,6 +19,7 @@ export interface WxarcBridgeSendInput {
   session?: string;
   text: string | string[];
   imagePath?: string;
+  stickerId?: string;
   mentions?: string[];
   idempotencyKey: string;
   mode?: 'send' | 'draft';
@@ -170,6 +171,7 @@ export class WxarcBridge {
         session,
         text: input.text,
         imagePath: input.imagePath,
+        stickerId: input.stickerId,
         mentions: input.mentions,
         idempotencyKey: input.idempotencyKey,
         mode: input.mode,
@@ -278,6 +280,7 @@ export class WxarcBridge {
           chatId: String(body.chatId || body.session || ''),
           text: body.text as string | string[],
           imagePath: typeof body.imagePath === 'string' ? body.imagePath : undefined,
+          stickerId: typeof body.stickerId === 'string' ? body.stickerId : undefined,
           ...(body.mentions !== undefined ? { mentions: body.mentions as string[] } : {}),
           idempotencyKey: String(body.idempotencyKey || ''),
           mode: body.mode === 'draft' ? 'draft' : 'send',

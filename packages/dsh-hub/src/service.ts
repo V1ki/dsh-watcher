@@ -103,12 +103,24 @@ function previewOf(action: string, payload: Record<string, unknown>): string {
     Array.isArray(payload.mentions) && payload.mentions.length > 0
       ? `${payload.mentions.map((m) => `@${String(m).replace(/^@+/, '')}`).join(' ')} `
       : '';
+  const stickerTag =
+    typeof payload.stickerId === 'string' && payload.stickerId.trim()
+      ? `[表情包: ${payload.stickerId.trim()}]`
+      : '';
   const candidate = payload.text ?? payload.body ?? payload.summary ?? payload.message;
   if (typeof candidate === 'string' && candidate.trim()) {
-    return `${mentionsPrefix}${candidate}`.slice(0, 400);
+    const body = `${mentionsPrefix}${candidate}`;
+    return (stickerTag ? `${body}\n${stickerTag}` : body).slice(0, 400);
   }
   if (Array.isArray(candidate)) {
-    return `${mentionsPrefix}${candidate.map(String).join('\n')}`.slice(0, 400);
+    const joined = candidate.map(String).join('\n');
+    if (joined.trim() || !stickerTag) {
+      const body = `${mentionsPrefix}${joined}`;
+      return (stickerTag ? `${body}\n${stickerTag}` : body).slice(0, 400);
+    }
+  }
+  if (stickerTag) {
+    return `${mentionsPrefix}${stickerTag}`.slice(0, 400);
   }
   return `${action}: ${JSON.stringify(payload).slice(0, 320)}`;
 }

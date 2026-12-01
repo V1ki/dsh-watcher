@@ -34,6 +34,7 @@ const ADMIN_ONLY_WXARC_TOOLS = new Set([
   'wxarc_nas_search',
   'wxarc_read_media',
   'wxarc_targets',
+  'wxarc_sticker_wardrobe',
 ]);
 export const OWNER_GROUP_CROSS_READ_TOOLS = new Set([
   'vault_search',
@@ -1625,7 +1626,7 @@ export class AgentBridge {
       : '';
     const stickerGuidance = isSnsTurn
       ? ''
-      : '\n需要微信原生表情包时可调 wxarc_sticker_search，看到候选图后再返回 {"action":"sticker","sticker":{"ticket":"...","index":编号},"text":"兜底文字","reason":"..."}（最多一张，选好立即返回；失败则自然文字回复，不假装发了表情）。';
+      : '\n需要发表情包时先调 wxarc_sticker_search（优先查本地表情衣柜返回 stickerId；衣柜无命中再回退微信内置面板）。命中衣柜可单发 {"action":"sticker","stickerId":"...","text":"兜底文字","reason":"..."}，或文字后顺带接一张形成两连气泡 {"action":"reply","text":"...","stickerId":"...","reason":"..."}；使用面板候选图则返回 {"action":"sticker","sticker":{"ticket":"...","index":编号},"text":"兜底文字","reason":"..."}（最多一张，失败改自然文字，不假装发了表情）。';
     return (
       system +
       research +

@@ -22,6 +22,7 @@ export interface Decision {
   image?: string;
   memory?: DecisionMemoryItem[];
   sticker?: StickerSelection;
+  stickerId?: string;
   replyTo?: string;
   mentions?: string[];
 }
@@ -88,12 +89,17 @@ export function parseDecision(
     value &&
     typeof value === 'object' &&
     typeof value.action === 'string' &&
-    ['ignore', 'image'].includes(value.action) &&
+    (['ignore', 'image'].includes(value.action) ||
+      (value.action === 'sticker' && typeof value.stickerId === 'string' && value.stickerId.trim())) &&
     value.text === undefined
   ) {
     value.text = '';
   }
   const action = kind === 'sns' ? 'comment' : 'reply';
+  const hasWardrobeStickerId =
+    value?.action === 'sticker' &&
+    typeof value.stickerId === 'string' &&
+    value.stickerId.trim().length > 0;
   const pieces = Array.isArray(value?.text) ? (value.text as unknown[]) : null;
   const validText = pieces
     ? value?.action === 'reply' &&
@@ -104,7 +110,9 @@ export function parseDecision(
       (pieces as string[]).reduce((n, t) => n + t.length, 0) <= 1500
     : typeof value?.text === 'string' &&
       value.text.length <= 1500 &&
-      (['ignore', 'image'].includes(String(value.action)) || Boolean(value.text.trim()));
+      (['ignore', 'image'].includes(String(value.action)) ||
+        hasWardrobeStickerId ||
+        Boolean(value.text.trim()));
   const allowedActions = [action, 'ignore', ...(stickers && kind === 'text' ? ['sticker', 'image'] : [])];
   if (
     !value ||
@@ -121,8 +129,10 @@ export function parseDecision(
     'reason',
     ...(learning ? ['memory'] : []),
     ...(value.action === 'image' ? ['image', 'replyTo', ...(kind === 'text' ? ['mentions'] : [])] : []),
-    ...(value.action === 'sticker' ? ['sticker'] : []),
-    ...(value.action === 'reply' ? ['replyTo', ...(kind === 'text' ? ['mentions'] : [])] : []),
+    ...(value.action === 'sticker' ? ['sticker', 'stickerId'] : []),
+    ...(value.action === 'reply'
+      ? ['replyTo', ...(kind === 'text' ? ['mentions', ...(stickers ? ['stickerId'] : [])] : [])]
+      : []),
   ];
   if (Object.keys(value).some((k) => !allowedKeys.includes(k))) {
     throw new Error('模型返回了未允许的操作字段');
@@ -148,23 +158,40 @@ export function parseDecision(
     }
     parsedMentions = Array.from(new Set((value.mentions as string[]).map((x) => x.trim())));
   }
+  let parsedStickerId: string | undefined;
+  if (value.stickerId !== undefined) {
+    if (
+      typeof value.stickerId !== 'string' ||
+      !/^[a-zA-Z0-9_-]{4,64}$/.test(value.stickerId.trim())
+    ) {
+      throw new Error('表情衣柜 stickerId 格式无效');
+    }
+    parsedStickerId = value.stickerId.trim();
+  }
   if (value.action === 'image' && !validImageName(value.image)) {
     throw Error('图片名无效，只支持会话工作目录中的 PNG 或 JPEG');
   }
   if (value.action === 'sticker') {
-    const sticker = value.sticker as Record<string, unknown> | undefined;
-    if (
-      !sticker ||
-      typeof sticker !== 'object' ||
-      Object.keys(sticker).some((k) => !['ticket', 'index'].includes(k)) ||
-      typeof sticker.ticket !== 'string' ||
-      !/^[a-f0-9-]{36}$/.test(sticker.ticket) ||
-      typeof sticker.index !== 'number' ||
-      !Number.isInteger(sticker.index) ||
-      sticker.index < 1 ||
-      sticker.index > 10
-    ) {
+    const hasPanel = value.sticker !== undefined;
+    const hasWardrobe = parsedStickerId !== undefined;
+    if (hasPanel === hasWardrobe) {
       throw Error('表情选择格式无效');
+    }
+    if (hasPanel) {
+      const sticker = value.sticker as Record<string, unknown> | undefined;
+      if (
+        !sticker ||
+        typeof sticker !== 'object' ||
+        Object.keys(sticker).some((k) => !['ticket', 'index'].includes(k)) ||
+        typeof sticker.ticket !== 'string' ||
+        !/^[a-f0-9-]{36}$/.test(sticker.ticket) ||
+        typeof sticker.index !== 'number' ||
+        !Number.isInteger(sticker.index) ||
+        sticker.index < 1 ||
+        sticker.index > 10
+      ) {
+        throw Error('表情选择格式无效');
+      }
     }
   }
   if (value.reason !== undefined && (typeof value.reason !== 'string' || value.reason.length > 500)) {
@@ -197,7 +224,8 @@ export function parseDecision(
     reason: (value.reason as string | undefined) || '',
     ...(value.action === 'image' ? { image: value.image as string } : {}),
     ...(value.memory ? { memory: value.memory as DecisionMemoryItem[] } : {}),
-    ...(value.action === 'sticker' ? { sticker: value.sticker as StickerSelection } : {}),
+    ...(value.action === 'sticker' && value.sticker ? { sticker: value.sticker as StickerSelection } : {}),
+    ...(parsedStickerId ? { stickerId: parsedStickerId } : {}),
     ...(value.replyTo ? { replyTo: value.replyTo as string } : {}),
     ...(parsedMentions?.length ? { mentions: parsedMentions } : {}),
   };
@@ -302,7 +330,7 @@ function buildAgentModeSystemPrompt(
       '\n最终只返回一个 JSON 对象（不加代码块或多余解释）：{"action":"comment|ignore","text":"拟发送评论（≤1500字）","reason":"简短理由"}。';
   } else {
     system +=
-      '\n输出协议：完成全部工具调用后只返回一个 JSON 对象（不加代码块或解释），对白只放在 text（字符串，或 1–5 项短句数组成为独立气泡，合计≤1500字，仅首条承载真实 @ 与引用；ignore/sticker 的 text 必须是字符串）。允许字段仅限 action（reply|sticker|ignore，管理员发图可用 image）、text、reason，可选 replyTo、mentions、sticker/image，及开启学习时的 memory。' +
+      '\n输出协议：完成全部工具调用后只返回一个 JSON 对象（不加代码块或解释），对白只放在 text（字符串，或 1–5 项短句数组成为独立气泡，合计≤1500字，仅首条承载真实 @ 与引用；ignore/sticker 的 text 必须是字符串）。允许字段仅限 action（reply|sticker|ignore，管理员发图可用 image）、text、reason，可选 replyTo、mentions、stickerId、sticker/image，及开启学习时的 memory。' +
       '\n' +
       REPLY_TARGET_RULES +
       '\n受托直接点名群友转告示例：{"action":"reply","replyTo":"none","mentions":["目标微信ID"],"text":"下周一到周五晴到多云，周六有小雨记得带伞。","reason":"按要求直接@对方转达天气"}。' +

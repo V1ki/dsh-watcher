@@ -534,6 +534,19 @@ test('registerAdminWechatHandler and dispatchAdminWechatMessage support ordered 
       idempotencyKey: 'img-1',
       imagePath: '/tmp/shot.png',
     };
+    const sendStickerOnly: WechatSendInput = {
+      chatId: 'group@chatroom',
+      text: '',
+      idempotencyKey: 'stk-only-1',
+      stickerId: 'stk_thumbs_up',
+    };
+    const sendTextWithSticker: WechatSendInput = {
+      chatId: 'group@chatroom',
+      text: '收到！',
+      idempotencyKey: 'stk-combo-1',
+      stickerId: 'stk_thumbs_up',
+      mentions: ['Alice'],
+    };
     const statusWithController: WechatTransportStatus = {
       ok: true,
       mode: 'cordis',
@@ -542,6 +555,8 @@ test('registerAdminWechatHandler and dispatchAdminWechatMessage support ordered 
       controllerId: 'wxid_admin',
     };
     assert.equal(sendWithImage.imagePath, '/tmp/shot.png');
+    assert.equal(sendStickerOnly.stickerId, 'stk_thumbs_up');
+    assert.equal(sendTextWithSticker.stickerId, 'stk_thumbs_up');
     assert.equal(statusWithController.controllerId, 'wxid_admin');
   } finally {
     db.close();
@@ -872,6 +887,90 @@ test('SessionBridge allows dsh-router:* messages and non-workstream owner/intera
     assert.equal(blockedRes.detail, 'suppressed_takeover');
 
     bridge.dispose();
+  } finally {
+    db.close();
+  }
+});
+
+test('invokeSink renders stickerId in staged_drafts preview_text and preserves payload_json', async () => {
+  const db = openHubDb({ inMemory: true });
+  try {
+    const guard = createDoorGuard();
+    const executedPayloads: Array<Record<string, unknown>> = [];
+    const sink: ActionSink = {
+      id: 'wechat.send',
+      label: 'WeChat Send',
+      kind: 'staged-draft',
+      invoke: async (input) => {
+        executedPayloads.push(input.payload);
+        return { status: 'executed', detail: 'sent' };
+      },
+    };
+    const service = createHubService(undefined, { db, guard });
+    service.registerSink(sink);
+
+    const combo = await service.invokeSink('wechat.send', {
+      action: 'send',
+      target: { chatId: 'team@chatroom' },
+      payload: {
+        chatId: 'team@chatroom',
+        mentions: ['Alice'],
+        text: '辛苦啦',
+        stickerId: 'wardrobe_cat_nod',
+      },
+      idempotencyKey: 'k-sticker-combo',
+    });
+    assert.equal(combo.status, 'staged');
+    assert.ok(combo.draftId);
+
+    const stickerOnly = await service.invokeSink('wechat.send', {
+      action: 'send',
+      target: { chatId: 'team@chatroom' },
+      payload: {
+        chatId: 'team@chatroom',
+        text: '',
+        stickerId: 'wardrobe_doge_ok',
+      },
+      idempotencyKey: 'k-sticker-only',
+    });
+    assert.equal(stickerOnly.status, 'staged');
+    assert.ok(stickerOnly.draftId);
+
+    const mentionsStickerOnly = await service.invokeSink('wechat.send', {
+      action: 'send',
+      target: { chatId: 'team@chatroom' },
+      payload: {
+        chatId: 'team@chatroom',
+        mentions: ['@Bob'],
+        stickerId: 'wardrobe_wave',
+      },
+      idempotencyKey: 'k-sticker-mention-only',
+    });
+    assert.equal(mentionsStickerOnly.status, 'staged');
+    assert.ok(mentionsStickerOnly.draftId);
+
+    const drafts = service.listDrafts({ status: 'pending_approval' });
+    const comboDraft = drafts.find((d) => d.id === combo.draftId);
+    const stickerOnlyDraft = drafts.find((d) => d.id === stickerOnly.draftId);
+    const mentionStickerDraft = drafts.find((d) => d.id === mentionsStickerOnly.draftId);
+
+    assert.equal(comboDraft?.previewText, '@Alice 辛苦啦\n[表情包: wardrobe_cat_nod]');
+    assert.equal(comboDraft?.payload.stickerId, 'wardrobe_cat_nod');
+    assert.equal(stickerOnlyDraft?.previewText, '[表情包: wardrobe_doge_ok]');
+    assert.equal(stickerOnlyDraft?.payload.stickerId, 'wardrobe_doge_ok');
+    assert.equal(mentionStickerDraft?.previewText, '@Bob [表情包: wardrobe_wave]');
+    assert.equal(mentionStickerDraft?.payload.stickerId, 'wardrobe_wave');
+
+    const rawRow = db.db
+      .prepare('SELECT preview_text, payload_json FROM staged_drafts WHERE id = ?')
+      .get(combo.draftId) as { preview_text: string; payload_json: string };
+    assert.equal(rawRow.preview_text, '@Alice 辛苦啦\n[表情包: wardrobe_cat_nod]');
+    assert.equal((JSON.parse(rawRow.payload_json) as { stickerId?: string }).stickerId, 'wardrobe_cat_nod');
+
+    const approved = await service.approveDraft(combo.draftId);
+    assert.equal(approved.status, 'executed');
+    assert.equal(executedPayloads.length, 1);
+    assert.equal(executedPayloads[0]?.stickerId, 'wardrobe_cat_nod');
   } finally {
     db.close();
   }

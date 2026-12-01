@@ -1,0 +1,64 @@
+ObjC.import('Foundation');
+ObjC.import('ImageIO');
+ObjC.import('CoreGraphics');
+ObjC.import('AppKit');
+
+function readDelay(frameProps) {
+  const gifDict = frameProps && frameProps['{GIF}'] ? frameProps['{GIF}'] : null;
+  if (gifDict && typeof gifDict.UnclampedDelayTime === 'number' && gifDict.UnclampedDelayTime > 0) {
+    return gifDict.UnclampedDelayTime;
+  }
+  if (gifDict && typeof gifDict.DelayTime === 'number' && gifDict.DelayTime > 0) {
+    return gifDict.DelayTime;
+  }
+  return 0.1;
+}
+
+function run() {
+  const raw = $.NSFileHandle.fileHandleWithStandardInput.readDataToEndOfFile;
+  const req = JSON.parse(ObjC.unwrap($.NSString.alloc.initWithDataEncoding(raw, $.NSUTF8StringEncoding)));
+  if (typeof req.inputPath !== 'string' || typeof req.outputPath !== 'string') {
+    throw new Error('invalid gif encode paths');
+  }
+  const maxDim = typeof req.maxDim === 'number' && req.maxDim > 0 ? Math.floor(req.maxDim) : 1024;
+  const srcUrl = $.NSURL.fileURLWithPath($(req.inputPath));
+  const src = $.CGImageSourceCreateWithURL(srcUrl, null);
+  if (!src) throw new Error('cannot open image source');
+  const count = Number($.CGImageSourceGetCount(src));
+  if (!(count >= 1)) throw new Error('image has no frames');
+  const dstUrl = $.NSURL.fileURLWithPath($(req.outputPath));
+  const dst = $.CGImageDestinationCreateWithURL(dstUrl, $('com.compuserve.gif'), count, null);
+  if (!dst) throw new Error('cannot create gif destination');
+  const srcProps = ObjC.deepUnwrap($.CGImageSourceCopyProperties(src, null)) || {};
+  const srcGif = srcProps['{GIF}'] || {};
+  const loopCount = typeof srcGif.LoopCount === 'number' ? srcGif.LoopCount : 0;
+  if (count > 1) {
+    $.CGImageDestinationSetProperties(dst, $({ '{GIF}': { LoopCount: loopCount } }));
+  }
+  for (let i = 0; i < count; i++) {
+    const fProps = ObjC.deepUnwrap($.CGImageSourceCopyPropertiesAtIndex(src, i, null)) || {};
+    const origW = typeof fProps.PixelWidth === 'number' ? fProps.PixelWidth : 0;
+    const origH = typeof fProps.PixelHeight === 'number' ? fProps.PixelHeight : 0;
+    const orient = typeof fProps.Orientation === 'number' ? fProps.Orientation : 1;
+    let img;
+    if (origW > 0 && origH > 0 && origW <= maxDim && origH <= maxDim && orient === 1) {
+      img = $.CGImageSourceCreateImageAtIndex(src, i, null);
+    } else {
+      const targetMax = origW > 0 && origH > 0 ? Math.min(maxDim, Math.max(origW, origH)) : maxDim;
+      const thumbOpts = $({
+        kCGImageSourceCreateThumbnailFromImageAlways: true,
+        kCGImageSourceThumbnailMaxPixelSize: targetMax,
+        kCGImageSourceCreateThumbnailWithTransform: true,
+      });
+      img = $.CGImageSourceCreateThumbnailAtIndex(src, i, thumbOpts);
+    }
+    if (!img) throw new Error('cannot decode image frame');
+    const outProps = count > 1
+      ? $({ '{GIF}': { DelayTime: readDelay(fProps), UnclampedDelayTime: readDelay(fProps) } })
+      : null;
+    $.CGImageDestinationAddImage(dst, img, outProps);
+  }
+  const ok = Boolean($.CGImageDestinationFinalize(dst));
+  if (!ok) throw new Error('failed to finalize gif');
+  return JSON.stringify({ ok: true, frames: count });
+}

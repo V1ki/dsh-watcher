@@ -40,6 +40,7 @@ import {
   type TriageLlmLike,
   type WebServerRouteRegistration,
 } from '../src/index.js';
+import { taskReusable } from '../src/task-permissions.js';
 
 function makeEvent(overrides: Partial<NormalizedEvent> = {}): NormalizedEvent {
   const id = overrides.id ?? `evt-${Math.random().toString(36).slice(2, 10)}`;
@@ -2176,6 +2177,8 @@ describe('@local/dsh-router backend', () => {
         'wxarc_targets',
         'wxarc_nas_search',
         'wxarc_read_media',
+        'wxarc_sticker_search',
+        'wxarc_sticker_wardrobe',
         'vault_search',
         'watch_list',
       ]) {
@@ -2186,6 +2189,15 @@ describe('@local/dsh-router backend', () => {
         );
         assert.equal(res.kind, 'allow', `expected direct allow for ${safeTool}`);
       }
+
+      assert.equal(taskReusable({ name: 'wxarc_sticker_search' }), true);
+      assert.equal(taskReusable({ name: 'wxarc_sticker_wardrobe' }), true);
+      assert.equal(taskReusable({ name: 'wxarc_sticker_wardrobe', arguments: { action: 'search' } }), true);
+      assert.equal(taskReusable({ name: 'wxarc_sticker_wardrobe', arguments: { action: 'list' } }), true);
+      assert.equal(taskReusable({ name: 'wxarc_sticker_wardrobe', arguments: { action: 'stats' } }), true);
+      assert.equal(taskReusable({ name: 'wxarc_sticker_wardrobe', arguments: { action: 'remove' } }), false);
+      assert.equal(taskReusable({ name: 'wxarc_sticker_wardrobe', arguments: { action: 'import' } }), false);
+      assert.equal(taskReusable({ name: 'wxarc_sticker_wardrobe', arguments: { action: 'tag' } }), false);
 
       const ownerReadMediaDownload = await env.runMiddleware(
         'tools/pre-execute',
@@ -2555,6 +2567,10 @@ describe('@local/dsh-router backend', () => {
       assert.match(promptText, /originalAvailable/);
       assert.match(promptText, /worker_offline/);
       assert.match(promptText, /~\/\.dsh\/wxarc-listener\/images\//);
+      assert.match(promptText, /wxarc_sticker_wardrobe/);
+      assert.match(promptText, /wxarc_sticker_search/);
+      assert.match(promptText, /wxarc_proactive_send/);
+      assert.match(promptText, /stickerId/);
 
       await router.ownerSession.ensureSession();
       assert.equal(env.injected.length, 1);

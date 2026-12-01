@@ -716,6 +716,7 @@ export interface WechatSendInput {
   mode?: 'send' | 'draft';
   reason?: string;
   imagePath?: string;
+  stickerId?: string;
   mentions?: string[];
 }
 
