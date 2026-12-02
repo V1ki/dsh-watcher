@@ -276,37 +276,81 @@ function extractQueryTokens(text: string): string[] {
   return Array.from(tokens);
 }
 
-function rankFoundationMemories(rows: PersonaMemoryRecord[], queryText?: string): PersonaMemoryRecord[] {
-  if (rows.length === 0) return [];
-  const tokens = queryText ? extractQueryTokens(queryText) : [];
-  if (tokens.length > 0) {
-    const scored: Array<{ record: PersonaMemoryRecord; score: number }> = [];
-    for (const record of rows) {
-      const title = typeof record.metadata.title === 'string' ? record.metadata.title : '';
-      const tags = Array.isArray(record.metadata.tags)
-        ? record.metadata.tags.map((t) => String(t)).join(' ')
-        : '';
-      const titleAndTags = `${title} ${tags}`.toLowerCase();
-      const haystack = `${record.category} ${title} ${tags} ${record.note} ${record.quote}`.toLowerCase();
-      let score = 0;
-      for (const token of tokens) {
-        if (haystack.includes(token)) {
-          score += titleAndTags.includes(token) ? 2 : 1;
-        }
-      }
-      if (score > 0) {
-        scored.push({ record, score });
-      }
-    }
-    if (scored.length > 0) {
-      scored.sort((a, b) => b.score - a.score || a.record.id - b.record.id);
-      return scored.slice(0, FOUNDATION_MATCH_LIMIT).map((item) => item.record);
-    }
-  }
+function selectFoundationFallbackMemories(rows: PersonaMemoryRecord[]): PersonaMemoryRecord[] {
   return rows
     .filter((row) => row.category === FOUNDATION_FALLBACK_CATEGORY)
     .sort((a, b) => a.id - b.id)
     .slice(0, FOUNDATION_FALLBACK_LIMIT);
+}
+
+function matchFoundationMemoriesByQuery(
+  rows: PersonaMemoryRecord[],
+  queryText?: string,
+): PersonaMemoryRecord[] {
+  if (rows.length === 0) return [];
+  const tokens = queryText ? extractQueryTokens(queryText) : [];
+  if (tokens.length === 0) return [];
+  const scored: Array<{ record: PersonaMemoryRecord; score: number }> = [];
+  for (const record of rows) {
+    const title = typeof record.metadata.title === 'string' ? record.metadata.title : '';
+    const tags = Array.isArray(record.metadata.tags)
+      ? record.metadata.tags.map((t) => String(t)).join(' ')
+      : '';
+    const titleAndTags = `${title} ${tags}`.toLowerCase();
+    const haystack = `${record.category} ${title} ${tags} ${record.note} ${record.quote}`.toLowerCase();
+    let score = 0;
+    for (const token of tokens) {
+      if (haystack.includes(token)) {
+        score += titleAndTags.includes(token) ? 2 : 1;
+      }
+    }
+    if (score > 0) {
+      scored.push({ record, score });
+    }
+  }
+  if (scored.length === 0) return [];
+  scored.sort((a, b) => b.score - a.score || a.record.id - b.record.id);
+  return scored.slice(0, FOUNDATION_MATCH_LIMIT).map((item) => item.record);
+}
+
+function rankFoundationMemories(rows: PersonaMemoryRecord[], queryText?: string): PersonaMemoryRecord[] {
+  const matched = matchFoundationMemoriesByQuery(rows, queryText);
+  if (matched.length > 0) return matched;
+  return selectFoundationFallbackMemories(rows);
+}
+
+function dedupeQueryMatchedMemories(
+  matched: PersonaMemoryRecord[],
+  baseline: PersonaMemoryRecord[],
+): PersonaMemoryRecord[] {
+  if (matched.length === 0) return [];
+  const seenIds = new Set<number>();
+  const seenMetaIds = new Set<string>();
+  const seenNotes = new Set<string>();
+  for (const record of baseline) {
+    seenIds.add(record.id);
+    const metaId = typeof record.metadata.id === 'string' ? record.metadata.id.trim() : '';
+    if (metaId) seenMetaIds.add(metaId);
+    const note = record.note.trim();
+    if (note) seenNotes.add(note);
+  }
+  const out: PersonaMemoryRecord[] = [];
+  for (const record of matched) {
+    const metaId = typeof record.metadata.id === 'string' ? record.metadata.id.trim() : '';
+    const note = record.note.trim();
+    if (
+      seenIds.has(record.id) ||
+      (metaId && seenMetaIds.has(metaId)) ||
+      (note && seenNotes.has(note))
+    ) {
+      continue;
+    }
+    seenIds.add(record.id);
+    if (metaId) seenMetaIds.add(metaId);
+    if (note) seenNotes.add(note);
+    out.push(record);
+  }
+  return out;
 }
 
 function toDynamicMemoryItem(mem: PersonaMemoryRecord): DynamicPersonaMemoryItem {
@@ -560,7 +604,7 @@ export class PersonaWardrobeImpl implements PersonaWardrobe {
     const persona = rowToPersonaRecord(row);
     const limit = Math.max(0, Math.min(input.limit ?? this.cardMemoryLimit, this.cardMemoryLimit));
     const access = resolveCardAccess(this.store, input);
-    const { foundationMemories, recentMemories } = selectDrawerMemories(
+    const { foundationMemories, foundationCandidates, recentMemories } = selectDrawerMemories(
       this.store,
       persona.id,
       input,
@@ -568,6 +612,14 @@ export class PersonaWardrobeImpl implements PersonaWardrobe {
       limit,
       rankFoundationMemories,
     );
+
+    const baselineFoundationMemories = selectFoundationFallbackMemories(foundationCandidates);
+    const baselineRecords = [...baselineFoundationMemories, ...recentMemories];
+    const rawQueryMatchedRecords = matchFoundationMemoriesByQuery(
+      foundationCandidates,
+      input.queryText,
+    );
+    const queryMatchedRecords = dedupeQueryMatchedMemories(rawQueryMatchedRecords, baselineRecords);
 
     const combined = [...foundationMemories, ...recentMemories];
     const promptBlock = formatPromptBlock(persona, foundationMemories, recentMemories);
@@ -585,6 +637,8 @@ export class PersonaWardrobeImpl implements PersonaWardrobe {
       ownerMemoryIncluded: access.allowOwnerPrivate,
       cardMarkdown: promptBlock,
       memory: combined.map(toDynamicMemoryItem),
+      baselineMemories: baselineRecords.map(toDynamicMemoryItem),
+      queryMatchedMemories: queryMatchedRecords.map(toDynamicMemoryItem),
       promptBlock,
     };
   }

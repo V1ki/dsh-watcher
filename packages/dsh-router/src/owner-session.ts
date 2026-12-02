@@ -49,7 +49,13 @@ export interface OwnerSessionContextLike extends WorkerDispatcherContext {
       interpolate: boolean;
       text: (input: { agent?: OwnerSessionAgentLike }) => string;
     }) => (() => void) | void;
-    context?: (provider: (agent?: OwnerSessionAgentLike | null) => string) => (() => void) | void;
+    context?: (options: {
+      name: string;
+      order: number;
+      interpolate: boolean;
+      required?: boolean;
+      text: (input: { agent?: OwnerSessionAgentLike }) => string;
+    }) => (() => void) | void;
   };
   on?: (
     event: string,
@@ -227,7 +233,12 @@ export class OwnerSessionBridge {
       });
       if (typeof off === 'function') this.disposers.push(off);
     } else if (typeof systemPrompt?.context === 'function') {
-      const off = systemPrompt.context((agent) => this.buildSystemPrompt(agent?.id));
+      const off = systemPrompt.context({
+        name: 'router-owner-context',
+        order: 10200,
+        interpolate: false,
+        text: ({ agent }) => this.buildSystemPrompt(agent?.id),
+      });
       if (typeof off === 'function') this.disposers.push(off);
     }
 

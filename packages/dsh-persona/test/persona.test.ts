@@ -299,6 +299,169 @@ test('importFoundation and owner-private CJK 2-gram ranking in getDynamicCard', 
     assert.ok(fallbackCard);
     assert.equal(fallbackCard.memory.length, 4);
     assert.ok(fallbackCard.memory.every((m) => m.category === '基础事实'));
+    assert.equal(fallbackCard.baselineMemories.length, 4);
+    assert.deepEqual(fallbackCard.queryMatchedMemories, []);
+  } finally {
+    db.close();
+  }
+});
+
+test('getDynamicCard splits stable baselineMemories and deduped incremental queryMatchedMemories', () => {
+  const db = openPersonaDb({ inMemory: true });
+  let clock = 1_700_000_000_000;
+  try {
+    const wardrobe = createPersonaWardrobe(db, undefined, { now: () => (clock += 1000) });
+    const persona = wardrobe.create({ id: 'owner-split', kind: 'double', name: 'OwnerSplit', learning: true });
+
+    const bundle: FoundationBundle = {
+      default_persona_id: persona.id,
+      subject_id: 'owner',
+      source_snapshot: 'snap-split-2026',
+      records: [
+        ...Array.from({ length: 5 }, (_, idx) => ({
+          id: `fact-${idx + 1}`,
+          owner_persona_id: persona.id,
+          subject_id: 'owner',
+          visibility: 'owner_private',
+          category: '基础事实',
+          title: `基础档案${idx + 1}`,
+          statement: `基础档案内容${idx + 1}`,
+          tags:
+            idx === 0
+              ? ['咖啡']
+              : idx === 1
+                ? ['上海静安']
+                : idx === 4
+                  ? ['咖啡', '第五条']
+                  : [],
+          source_ids: ['src-fact'],
+          status: 'confirmed',
+        })),
+        ...Array.from({ length: 7 }, (_, idx) => ({
+          id: `drink-${idx + 1}`,
+          owner_persona_id: persona.id,
+          subject_id: 'owner',
+          visibility: 'owner_private',
+          category: '饮食习惯',
+          title: `手冲咖啡偏好${idx + 1}`,
+          statement: idx === 0 ? '喜欢简洁直接的咖啡推荐' : `平时喜欢喝手冲黑咖啡第${idx + 1}条`,
+          tags: ['咖啡', '手冲'],
+          source_ids: ['src-drink'],
+        })),
+      ],
+    };
+    wardrobe.importFoundation(bundle, [
+      { source_id: 'src-fact', text: '基础事实来源' },
+      { source_id: 'src-drink', text: '咖啡来源' },
+    ]);
+
+    wardrobe.recordTurnPreference({
+      personaId: persona.id,
+      scope: 'text:owner',
+      sourceText: '我喜欢简洁直接的咖啡推荐，平时不要太啰嗦',
+      memories: [
+        { note: '喜欢简洁直接的咖啡推荐', quote: '喜欢简洁直接的咖啡推荐' },
+        { note: '不喜欢回复太啰嗦', quote: '不要太啰嗦' },
+      ],
+    });
+
+    const noQueryCard = wardrobe.getDynamicCard({
+      personaId: persona.id,
+      scope: 'text:owner',
+      ownerId: 'owner',
+      includeOwnerMemory: true,
+    });
+    assert.ok(noQueryCard);
+    assert.equal(noQueryCard.baselineMemories.length, 6);
+    assert.deepEqual(
+      noQueryCard.baselineMemories.slice(0, 4).map((m) => m.note),
+      ['基础档案内容1', '基础档案内容2', '基础档案内容3', '基础档案内容4'],
+    );
+    assert.deepEqual(
+      noQueryCard.baselineMemories.slice(4).map((m) => m.note),
+      ['喜欢简洁直接的咖啡推荐', '不喜欢回复太啰嗦'],
+    );
+    assert.deepEqual(noQueryCard.queryMatchedMemories, []);
+    assert.deepEqual(noQueryCard.memory, noQueryCard.baselineMemories);
+
+    const matchedCard = wardrobe.getDynamicCard({
+      personaId: persona.id,
+      scope: 'text:owner',
+      ownerId: 'owner',
+      includeOwnerMemory: true,
+      queryText: '推荐一下手冲咖啡和第五条基础档案1',
+    });
+    assert.ok(matchedCard);
+    assert.deepEqual(matchedCard.baselineMemories, noQueryCard.baselineMemories);
+    assert.equal(matchedCard.memory.length, 8);
+    assert.ok(matchedCard.queryMatchedMemories.length > 0);
+    assert.ok(matchedCard.queryMatchedMemories.length <= 6);
+    const baselineNotes = new Set(matchedCard.baselineMemories.map((m) => m.note));
+    for (const item of matchedCard.queryMatchedMemories) {
+      assert.equal(baselineNotes.has(item.note), false);
+    }
+    assert.ok(matchedCard.queryMatchedMemories.some((m) => m.note === '基础档案内容5'));
+
+    const onlyBaselineMatchCard = wardrobe.getDynamicCard({
+      personaId: persona.id,
+      scope: 'text:owner',
+      ownerId: 'owner',
+      includeOwnerMemory: true,
+      queryText: '上海静安',
+    });
+    assert.ok(onlyBaselineMatchCard);
+    assert.deepEqual(onlyBaselineMatchCard.baselineMemories, noQueryCard.baselineMemories);
+    assert.deepEqual(onlyBaselineMatchCard.queryMatchedMemories, []);
+    assert.equal(onlyBaselineMatchCard.memory[0]?.note, '基础档案内容2');
+
+    const unrelatedQueryCard = wardrobe.getDynamicCard({
+      personaId: persona.id,
+      scope: 'text:owner',
+      ownerId: 'owner',
+      includeOwnerMemory: true,
+      queryText: '太空发射轨道',
+    });
+    assert.ok(unrelatedQueryCard);
+    assert.deepEqual(unrelatedQueryCard.baselineMemories, noQueryCard.baselineMemories);
+    assert.deepEqual(unrelatedQueryCard.queryMatchedMemories, []);
+    assert.deepEqual(unrelatedQueryCard.memory, noQueryCard.baselineMemories);
+
+    const previewNoQueryCard = wardrobe.getDynamicCard({
+      personaId: persona.id,
+      scope: 'text:preview-1',
+      ownerPreview: true,
+    });
+    assert.ok(previewNoQueryCard);
+    assert.equal(previewNoQueryCard.ownerMemoryIncluded, true);
+    assert.deepEqual(
+      previewNoQueryCard.baselineMemories.map((m) => m.note),
+      ['基础档案内容1', '基础档案内容2', '基础档案内容3', '基础档案内容4'],
+    );
+    assert.deepEqual(previewNoQueryCard.queryMatchedMemories, []);
+
+    wardrobe.recordTurnPreference({
+      personaId: persona.id,
+      scope: 'text:room1@chatroom',
+      sourceText: '群里大家喜欢短回复',
+      memories: [{ note: '群聊偏好短回复', quote: '喜欢短回复' }],
+    });
+    const groupCard = wardrobe.getDynamicCard({
+      personaId: persona.id,
+      scope: 'text:room1@chatroom',
+      chatId: 'room1@chatroom',
+      isGroup: true,
+      ownerId: 'owner',
+      includeOwnerMemory: true,
+      queryText: '手冲咖啡',
+    });
+    assert.ok(groupCard);
+    assert.equal(groupCard.ownerMemoryIncluded, false);
+    assert.deepEqual(
+      groupCard.baselineMemories.map((m) => m.note),
+      ['群聊偏好短回复'],
+    );
+    assert.deepEqual(groupCard.queryMatchedMemories, []);
+    assert.deepEqual(groupCard.memory, groupCard.baselineMemories);
   } finally {
     db.close();
   }

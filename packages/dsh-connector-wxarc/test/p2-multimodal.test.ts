@@ -450,13 +450,20 @@ test('P2 Redlines #8/#9: two-step photo recall attaches max 2 circle-scoped refe
   assert.match(familyContentImages[2].name, /红色小火车/);
 
   const familyPrompt = bridge.prompt(familyRun.session_id);
+  const familySessionContext = bridge.sessionContext(familyRun.session_id);
+  const familyTurnPayload = JSON.stringify(prompts[0].content);
   assert.match(familyPrompt, /四信号综合判断/);
   assert.match(familyPrompt, /质量一票封顶/);
   assert.match(familyPrompt, /三档防尴尬话术/);
   assert.match(familyPrompt, /严禁凭像素脑补典故/);
   assert.match(familyPrompt, /candidate 草稿记录/);
-  assert.match(familyPrompt, /NAS 视觉辅助服务当前不可用/);
-  assert.match(familyPrompt, /红色小火车是姑姑上周送给乐乐的/);
+  assert.doesNotMatch(familyPrompt, /NAS 视觉辅助服务当前不可用/);
+  assert.doesNotMatch(familyPrompt, /红色小火车是姑姑上周送给乐乐的/);
+  assert.match(familySessionContext, /当前会话圈层：family/);
+  assert.match(familyTurnPayload, /NAS 视觉辅助服务当前不可用/);
+  assert.match(familyTurnPayload, /红色小火车是姑姑上周送给乐乐的/);
+  assert.doesNotMatch(familyTurnPayload, /纯视觉猜测不应注入/);
+  assert.doesNotMatch(familyTurnPayload, /同事A/);
   assert.doesNotMatch(familyPrompt, /纯视觉猜测不应注入/);
   assert.doesNotMatch(familyPrompt, /同事A/);
 
@@ -481,9 +488,13 @@ test('P2 Redlines #8/#9: two-step photo recall attaches max 2 circle-scoped refe
   assert.equal(externalContentImages.length, 1);
 
   const externalPrompt = bridge.prompt(externalRun.session_id);
-  assert.match(externalPrompt, /外部群或未贴圈层标签/);
+  const externalSessionContext = bridge.sessionContext(externalRun.session_id);
+  const externalTurnPayload = JSON.stringify(prompts[1].content);
+  assert.match(externalSessionContext, /外部群或未贴圈层标签/);
   assert.doesNotMatch(externalPrompt, /乐乐/);
   assert.doesNotMatch(externalPrompt, /红色小火车是姑姑上周送给乐乐的/);
+  assert.doesNotMatch(externalTurnPayload, /乐乐/);
+  assert.doesNotMatch(externalTurnPayload, /红色小火车是姑姑上周送给乐乐的/);
 
   const guidanceOnly = buildMultimodalPromptGuidance({ hasMedia: false });
   assert.equal(guidanceOnly, '');

@@ -300,7 +300,8 @@ test('P0: dsh_conversations.context does not freeze stale persona memory and ref
   assert.equal(storedContext.personaName, '小岚');
 
   const prompt1 = f.bridge.prompt(run1.session_id);
-  assert.match(prompt1, /记忆版本-1/);
+  const sessionCtx1 = f.bridge.sessionContext(run1.session_id);
+  assert.match(sessionCtx1, /记忆版本-1/);
   assert.match(prompt1, /管理员总控模式/);
 
   f.bridge.update(run1.id, { status: 'done' });
@@ -329,10 +330,21 @@ test('P0: dsh_conversations.context does not freeze stale persona memory and ref
     signal(),
   );
   const prompt2 = f.bridge.prompt(run2.session_id);
-  assert.match(prompt2, /记忆版本-2/);
-  assert.doesNotMatch(prompt2, /记忆版本-1/);
-  assert.doesNotMatch(prompt2, /管理员总控模式/);
-  assert.equal(seenEvents.at(-1)?.memoTrigger?.memoId, 'memo-1');
+  const sessionCtx2 = f.bridge.sessionContext(run2.session_id);
+  assert.match(prompt2, /第2版设定/);
+  assert.match(prompt2, /管理员总控模式/);
+  assert.match(sessionCtx2, /记忆版本-2/);
+  assert.doesNotMatch(sessionCtx2, /记忆版本-1/);
+  assert.match(JSON.stringify(f.prompts[1].content), /本轮为系统定时便签触发/);
+  assert.equal(
+    f.bridge.verifiedAdminPrincipal(
+      f.agents.get(run2.session_id),
+      f.bridge.conversation(run2.session_id)!,
+      f.bridge.active(run2.session_id),
+    ),
+    null,
+  );
+  assert.ok(seenEvents.some((ev) => ev?.memoTrigger?.memoId === 'memo-1'));
 });
 
 test('P1: adminPrincipal, wxarcMemoPrincipal, wxarc_nas_search and wxarc_targets enforce strict unforgeable gating across DM, group, subagent, and memoTrigger', async (t) => {

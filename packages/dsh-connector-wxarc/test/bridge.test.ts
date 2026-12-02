@@ -640,6 +640,11 @@ test('queueMemoNudge routes reminder into original WeChat conversation with grou
   const promptsSent: Array<{ sessionId: string; content: Array<{ type: string; text?: string }> }> = [];
   const preparedJobs: Array<{ decision: any; mentions?: any[] }> = [];
   let promptProvider: ((input: { agent?: any }) => string) | null = null;
+  let contextRegistration: {
+    name: string;
+    required?: boolean;
+    text: (input: { agent?: any }) => string;
+  } | null = null;
 
   const ctx: any = {
     on: (type: string, fn: (...args: any[]) => any) => {
@@ -651,6 +656,14 @@ test('queueMemoNudge routes reminder into original WeChat conversation with grou
     systemPrompt: {
       section: (opts: { text: (input: { agent?: any }) => string }) => {
         promptProvider = opts.text;
+        return () => {};
+      },
+      context: (opts: {
+        name: string;
+        required?: boolean;
+        text: (input: { agent?: any }) => string;
+      }) => {
+        contextRegistration = opts;
         return () => {};
       },
     },
@@ -809,8 +822,16 @@ test('queueMemoNudge routes reminder into original WeChat conversation with grou
   assert.ok(promptsSent[0].content[0].text?.includes('mentions'));
 
   const systemText = promptProvider!({ agent: agents.get(firstRun.session_id) });
-  assert.ok(systemText.includes('wxid_zhou'));
-  assert.ok(systemText.includes('小周'));
+  assert.ok(systemText.includes('demo-family@chatroom'));
+  const reg = contextRegistration as {
+    name: string;
+    required?: boolean;
+    text: (input: { agent?: any }) => string;
+  } | null;
+  assert.equal(reg?.required, true);
+  const sessionContextText = reg!.text({ agent: agents.get(firstRun.session_id) });
+  assert.ok(sessionContextText.includes('wxid_zhou'));
+  assert.ok(sessionContextText.includes('小周'));
 
   const activeRun = agentBridge.active(firstRun.session_id)!;
   assert.ok(activeRun);

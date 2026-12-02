@@ -344,7 +344,11 @@ export function selectDrawerMemories(
   access: CardAccessContext,
   limit: number,
   rankFoundationFn: (rows: PersonaMemoryRecord[], queryText?: string) => PersonaMemoryRecord[],
-): { foundationMemories: PersonaMemoryRecord[]; recentMemories: PersonaMemoryRecord[] } {
+): {
+  foundationMemories: PersonaMemoryRecord[];
+  foundationCandidates: PersonaMemoryRecord[];
+  recentMemories: PersonaMemoryRecord[];
+} {
   const cols =
     'id, persona_id, scope, event_seq, note, quote, at, source_key, category, subject_wxid, speaker_wxid, visibility, audience_tag, edited_at, revoked_at, metadata';
 
@@ -412,6 +416,7 @@ export function selectDrawerMemories(
     recentMemories = allowed.reverse();
   }
 
+  let foundationCandidates: PersonaMemoryRecord[] = [];
   let foundationMemories: PersonaMemoryRecord[] = [];
   if (access.allowOwnerPrivate && !access.isGroup) {
     const ownerId = input.ownerId?.trim();
@@ -444,8 +449,9 @@ export function selectDrawerMemories(
         )
         .all(personaId, `${OWNER_SCOPE_PREFIX}${access.activeChatId}`) as unknown as PersonaMemoryFullRow[];
     }
-    foundationMemories = rankFoundationFn(fRows.map(rowToFullMemoryRecord), input.queryText);
+    foundationCandidates = fRows.map(rowToFullMemoryRecord);
+    foundationMemories = rankFoundationFn(foundationCandidates, input.queryText);
   }
 
-  return { foundationMemories, recentMemories };
+  return { foundationMemories, foundationCandidates, recentMemories };
 }

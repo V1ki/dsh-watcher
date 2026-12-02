@@ -681,11 +681,13 @@ test('native foundation context reaches the system prompt once, including authen
   const cfg = f.auto.settings();
   f.auto.save({ ...cfg.policy, controllerId: 'owner', personaId: 'double' }, cfg.revision);
   const run = await f.start({ ...f.event('owner'), senderId: 'owner', text: '我的项目' });
-  assert.equal(f.bridge.prompt(run.session_id).split('UNIQUE_OWNER_PROJECT').length - 1, 1);
+  assert.equal(f.bridge.sessionContext(run.session_id).split('UNIQUE_OWNER_PROJECT').length - 1, 1);
+  assert.ok(!f.bridge.prompt(run.session_id).includes('UNIQUE_OWNER_PROJECT'));
   assert.ok(!JSON.stringify(f.prompts[0].content).includes('UNIQUE_OWNER_PROJECT'));
   f.done(run);
   const group = await f.start({ ...f.event('group@chatroom'), senderId: 'owner' });
   assert.ok(!f.bridge.prompt(group.session_id).includes('UNIQUE_OWNER_PROJECT'));
+  assert.ok(!f.bridge.sessionContext(group.session_id).includes('UNIQUE_OWNER_PROJECT'));
   f.done(group);
   const preview = await f.bridge.start(
     {
@@ -696,7 +698,7 @@ test('native foundation context reaches the system prompt once, including authen
     },
     signal(),
   );
-  assert.match(f.bridge.prompt(preview.session_id), /UNIQUE_OWNER_PROJECT/);
+  assert.match(f.bridge.sessionContext(preview.session_id), /UNIQUE_OWNER_PROJECT/);
   assert.equal(f.sent.length, 0);
 });
 

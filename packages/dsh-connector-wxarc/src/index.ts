@@ -78,7 +78,10 @@ import {
   DEFAULT_AUDIO_HELPER_PATH,
   DEFAULT_FFMPEG_PATH,
   MediaPreprocessor,
+  buildCircleMultimodalRule,
   buildMultimodalPromptGuidance,
+  buildStaticMultimodalRules,
+  buildTurnMultimodalContext,
   isVideoEvent,
   isVoiceEvent,
   type EnrichedVideo,
@@ -960,6 +963,13 @@ export function resolvePersonas(ctx: Record<string, any>, store: Store): any {
             return null;
           }
           const p = shared.get(id);
+          const mergedMemory = card.memories || card.memory || [];
+          const baselineMemories = Array.isArray(card.baselineMemories)
+            ? card.baselineMemories
+            : mergedMemory;
+          const queryMatchedMemories = Array.isArray(card.queryMatchedMemories)
+            ? card.queryMatchedMemories
+            : [];
           return {
             id: p.id,
             name: p.name,
@@ -969,7 +979,9 @@ export function resolvePersonas(ctx: Record<string, any>, store: Store): any {
             character: p.character,
             style: p.style,
             learning: p.learning,
-            memory: card.memories || card.memory || [],
+            memory: mergedMemory,
+            baselineMemories,
+            queryMatchedMemories,
             ...(card.circle !== undefined ? { circle: card.circle } : {}),
             ...(card.version !== undefined ? { version: card.version } : {}),
             ...(card.ownerMemoryIncluded !== undefined
@@ -2552,7 +2564,10 @@ export {
   WxarcBridgeSecurityError,
   WxarcHostBridge,
   assertNasSearchAuthorized,
+  buildCircleMultimodalRule,
   buildMultimodalPromptGuidance,
+  buildStaticMultimodalRules,
+  buildTurnMultimodalContext,
   compactVaultSnippet,
   computeAtmosphere,
   createNasVaultProvider,

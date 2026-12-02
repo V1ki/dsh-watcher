@@ -3210,4 +3210,66 @@ describe('@local/dsh-router backend', () => {
       fs.rmSync(tmpHome, { recursive: true, force: true });
     }
   });
+
+  it('registers structured systemPrompt.context object when systemPrompt.section is unavailable', () => {
+    const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'router-owner-ctx-'));
+    const hubCleanups: Array<() => void> = [];
+    const hub = applyHub(
+      {
+        effect: (fn: () => (() => void) | void) => {
+          const off = fn();
+          if (typeof off === 'function') hubCleanups.push(off);
+        },
+      } as any,
+      { inMemory: true, tickIntervalMs: 0 },
+    );
+    const db = openRouterDb({ inMemory: true });
+    const contextCalls: Array<{
+      name: string;
+      order: number;
+      interpolate: boolean;
+      text: (input: { agent?: { id?: string } }) => string;
+    }> = [];
+    let disposedCount = 0;
+
+    try {
+      db.setMeta(OWNER_SESSION_META_KEY, 'owner-sess-ctx-1');
+      const router = createRouterRuntime({
+        hub,
+        db,
+        homeDir: tmpHome,
+        ctx: {
+          systemPrompt: {
+            context: (options) => {
+              contextCalls.push(options);
+              return () => {
+                disposedCount += 1;
+              };
+            },
+          },
+        },
+      });
+
+      assert.equal(contextCalls.length, 1);
+      const registered = contextCalls[0]!;
+      assert.equal(typeof registered, 'object');
+      assert.equal(registered.name, 'router-owner-context');
+      assert.equal(registered.order, 10200);
+      assert.equal(registered.interpolate, false);
+      assert.equal(typeof registered.text, 'function');
+
+      const ownerPrompt = registered.text({ agent: { id: 'owner-sess-ctx-1' } });
+      assert.match(ownerPrompt, /个人 DSH 助理/);
+      assert.ok(ownerPrompt.includes(router.ownerSession.workspacePath));
+      assert.equal(registered.text({ agent: { id: 'other-sess' } }), '');
+      assert.equal(registered.text({}), '');
+
+      router.dispose();
+      assert.equal(disposedCount, 1);
+    } finally {
+      db.close();
+      for (const off of hubCleanups) off();
+      fs.rmSync(tmpHome, { recursive: true, force: true });
+    }
+  });
 });

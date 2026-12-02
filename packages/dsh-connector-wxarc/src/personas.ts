@@ -53,6 +53,8 @@ export interface PersonaContext {
   style: string;
   learning: boolean;
   memory: PersonaMemoryContextItem[];
+  baselineMemories: PersonaMemoryContextItem[];
+  queryMatchedMemories: PersonaMemoryContextItem[];
 }
 
 export interface PersonaMemoryMetadata {
@@ -332,13 +334,16 @@ CREATE TABLE IF NOT EXISTS persona_memory(id INTEGER PRIMARY KEY,persona_id TEXT
   ): PersonaContext | null {
     if (!id) return null;
     const p = this.ready(id);
-    const memory = (
+    const recentMemories = (
       this.store.db
         .prepare(
           'SELECT note,quote FROM persona_memory WHERE persona_id=? AND scope=? AND source_key IS NULL ORDER BY id DESC LIMIT 16',
         )
         .all(id, scopeFor(event)) as unknown as PersonaMemoryContextItem[]
     ).reverse();
+    const memory: PersonaMemoryContextItem[] = [...recentMemories];
+    const baselineMemories: PersonaMemoryContextItem[] = [...recentMemories];
+    const queryMatchedMemories: PersonaMemoryContextItem[] = [];
     const owner = policy.controllerId;
     const isGroup = Boolean(event.session?.endsWith('@chatroom'));
     if (
@@ -349,19 +354,12 @@ CREATE TABLE IF NOT EXISTS persona_memory(id INTEGER PRIMARY KEY,persona_id TEXT
     ) {
       const rows = this.store.db
         .prepare(
-          'SELECT * FROM persona_memory WHERE persona_id=? AND scope=? AND source_key IS NOT NULL',
+          'SELECT * FROM persona_memory WHERE persona_id=? AND scope=? AND source_key IS NOT NULL ORDER BY id ASC',
         )
         .all(id, `owner:${owner}`) as unknown as PersonaMemoryDbRow[];
-      const ranked = rows
-        .map((row) => ({ row, score: relevance(row, event.text || '') }))
-        .filter((x) => x.score > 0)
-        .sort((a, b) => b.score - a.score || a.row.id - b.row.id);
-      const selected = ranked.length
-        ? ranked.slice(0, 6).map((x) => x.row)
-        : rows.filter((r) => r.category === '基础事实').slice(0, 4);
-      for (const row of selected) {
+      const toItem = (row: PersonaMemoryDbRow): PersonaMemoryContextItem => {
         const m = JSON.parse(row.metadata) as PersonaMemoryMetadata;
-        memory.push({
+        return {
           note: row.note,
           category: row.category,
           title: m.title,
@@ -369,7 +367,37 @@ CREATE TABLE IF NOT EXISTS persona_memory(id INTEGER PRIMARY KEY,persona_id TEXT
           period: [m.observed_from, m.observed_to],
           caveat: m.caveat,
           sourceIds: m.source_ids,
-        });
+        };
+      };
+      const baselineRows = rows.filter((r) => r.category === '基础事实').slice(0, 4);
+      const baselineIds = new Set<number>(baselineRows.map((r) => r.id));
+      const baselineNotes = new Set<string>(
+        [...recentMemories.map((m) => m.note.trim()), ...baselineRows.map((r) => r.note.trim())].filter(
+          Boolean,
+        ),
+      );
+      for (const row of baselineRows) {
+        baselineMemories.push(toItem(row));
+      }
+      const queryText = typeof event.text === 'string' ? event.text.trim() : '';
+      const ranked = queryText
+        ? rows
+            .map((row) => ({ row, score: relevance(row, queryText) }))
+            .filter((x) => x.score > 0)
+            .sort((a, b) => b.score - a.score || a.row.id - b.row.id)
+        : [];
+      const selected = ranked.length ? ranked.slice(0, 6).map((x) => x.row) : baselineRows;
+      for (const row of selected) {
+        memory.push(toItem(row));
+      }
+      if (ranked.length > 0) {
+        for (const { row } of ranked.slice(0, 6)) {
+          const cleanNote = row.note.trim();
+          if (baselineIds.has(row.id) || (cleanNote && baselineNotes.has(cleanNote))) {
+            continue;
+          }
+          queryMatchedMemories.push(toItem(row));
+        }
       }
     }
     return {
@@ -382,6 +410,8 @@ CREATE TABLE IF NOT EXISTS persona_memory(id INTEGER PRIMARY KEY,persona_id TEXT
       style: p.style,
       learning: p.learning,
       memory,
+      baselineMemories,
+      queryMatchedMemories,
     };
   }
 

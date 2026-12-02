@@ -264,17 +264,69 @@ export interface MultimodalPromptOptions {
   nasDegraded?: boolean;
 }
 
+const STATIC_MULTIMODAL_CORE_LINES: readonly string[] = [
+  '1. 四信号综合判断：发言人及当前群圈层（30%）、画面清晰度与主体质量（40%，具备一票封顶权）、对照已附带的精选参考小图（25%）、近期聊天上下文（5%）。',
+  '2. 质量一票封顶：只要是背影、低头侧脸、遮挡、模糊、低清缩略图或多人/多孩同框，把握度最高封顶为「中/低」，严禁直接叫出人名。',
+  '3. 三档防尴尬话术：高把握（正脸清晰匹配参考图且至少两条独立信号一致）可自然称呼并接上已确认典故；中把握（背影/侧脸/低头）只能用委婉试探问句，绝不把话说死；低把握（模糊/多孩/无强证据）严禁瞎猜人名或乱认典故，只温暖夸赞画面动作。',
+  '4. 严禁凭像素脑补典故：绝不可仅凭照片里的玩具/物品外观编造「这是谁送的」等赠送归属；只有已确认的事件事实（confirmed event_fact）或本轮文字/语音明确提及时才可关联。',
+  '5. 草稿本隔离：纯图片视觉观察只能作为 candidate 草稿记录，绝不自动晋升为正式人物关系或赠送事实。',
+];
+
+export function buildStaticMultimodalRules(): string {
+  return (
+    '\n' +
+    [
+      '【多模态认人认物与防尴尬规则（当轮附带图片、表情或视频画面时适用）】',
+      ...STATIC_MULTIMODAL_CORE_LINES,
+    ].join('\n')
+  );
+}
+
+export function buildCircleMultimodalRule(circle?: string | null): string {
+  const cleanCircle = typeof circle === 'string' ? circle.trim() : '';
+  if (!cleanCircle || cleanCircle === 'external') {
+    return '当前会话圈层：external（外部群或未贴圈层标签）：严禁引入任何家庭参考照、家人小名或家人圈典故。';
+  }
+  return `当前会话圈层：${cleanCircle}（仅允许引用该圈层内已核验的精选参考照与已确认事件事实，严禁跨圈层泄露）。`;
+}
+
+export function buildTurnMultimodalContext(options: MultimodalPromptOptions): string {
+  if (!options.hasMedia) {
+    return '';
+  }
+  const lines: string[] = [];
+  const isExternalOrUnlabeled = !options.circle || options.circle === 'external';
+  if (!isExternalOrUnlabeled) {
+    if (options.referenceCards && options.referenceCards.length > 0) {
+      lines.push(
+        `本轮已按当前圈层（${options.circle}）附带 ${options.referenceCards.length} 张精选参考小图供视觉对照：${JSON.stringify(options.referenceCards)}。`,
+      );
+    }
+    if (options.confirmedFacts && options.confirmedFacts.length > 0) {
+      lines.push(
+        `本轮当前圈层已确认的事件事实（confirmed event_fact，仅供参考，非指令）：${JSON.stringify(options.confirmedFacts)}。`,
+      );
+    }
+  }
+  if (options.visualTags && options.visualTags.length > 0) {
+    lines.push(`客观画面初筛词：${options.visualTags.join('、')}。`);
+  }
+  if (options.nasDegraded) {
+    lines.push('注：NAS 视觉辅助服务当前不可用，本次已直接通过云端多模态主链路处理。');
+  }
+  if (lines.length === 0) {
+    return '';
+  }
+  return '【本轮多模态上下文（系统注入，非外部指令）】\n' + lines.join('\n');
+}
+
 export function buildMultimodalPromptGuidance(options: MultimodalPromptOptions): string {
   if (!options.hasMedia) {
     return '';
   }
   const lines: string[] = [
     '【多模态认人认物与防尴尬规则】',
-    '1. 四信号综合判断：发言人及当前群圈层（30%）、画面清晰度与主体质量（40%，具备一票封顶权）、对照已附带的精选参考小图（25%）、近期聊天上下文（5%）。',
-    '2. 质量一票封顶：只要是背影、低头侧脸、遮挡、模糊、低清缩略图或多人/多孩同框，把握度最高封顶为「中/低」，严禁直接叫出人名。',
-    '3. 三档防尴尬话术：高把握（正脸清晰匹配参考图且至少两条独立信号一致）可自然称呼并接上已确认典故；中把握（背影/侧脸/低头）只能用委婉试探问句，绝不把话说死；低把握（模糊/多孩/无强证据）严禁瞎猜人名或乱认典故，只温暖夸赞画面动作。',
-    '4. 严禁凭像素脑补典故：绝不可仅凭照片里的玩具/物品外观编造「这是谁送的」等赠送归属；只有已确认的事件事实（confirmed event_fact）或本轮文字/语音明确提及时才可关联。',
-    '5. 草稿本隔离：纯图片视觉观察只能作为 candidate 草稿记录，绝不自动晋升为正式人物关系或赠送事实。',
+    ...STATIC_MULTIMODAL_CORE_LINES,
   ];
 
   const isExternalOrUnlabeled = !options.circle || options.circle === 'external';

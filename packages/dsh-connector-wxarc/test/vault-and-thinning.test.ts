@@ -916,6 +916,7 @@ test('Owner group @-mention grants single-turn read-only cross-group access, exe
   const emit = (id: string, type: string, data: Record<string, any>) =>
     hooks['session/event']?.({ id }, { type, data });
 
+  const promptsSent: Array<Record<string, any>> = [];
   const ctx: any = {
     on: (type: string, fn: (...args: any[]) => any) => {
       hooks[type] = fn;
@@ -948,6 +949,7 @@ test('Owner group @-mention grants single-turn read-only cross-group access, exe
         pendingInput: [],
       }),
       prompt: async (req: Record<string, any>) => {
+        promptsSent.push(req);
         agents.get(req.sessionId).busy = true;
         emit(req.sessionId, 'user/message', { source: { kind: 'user', rpcId: req.requestId } });
         emit(req.sessionId, 'turn/start', { turn: 1 });
@@ -1041,6 +1043,7 @@ test('Owner group @-mention grants single-turn read-only cross-group access, exe
   assert.match(ownerPrompt, /990002@chatroom/);
   assert.match(ownerPrompt, /只读跨群查询权限/);
   assert.match(ownerPrompt, /张冠李戴/);
+  assert.match(JSON.stringify(promptsSent[0].content), /工具栏已临时挂载只读查档工具/);
 
   const preWebBefore = await gate(
     { agent: groupAgent, name: 'web_fetch', arguments: { url: 'https://example.com' } },
@@ -1196,9 +1199,11 @@ test('Owner group @-mention grants single-turn read-only cross-group access, exe
     assert.equal(decision.kind, 'deny', `${toolName} must be denied for non-owner @ mention`);
   }
   const strangerPrompt = bridge.prompt(run2.session_id);
+  assert.equal(strangerPrompt, ownerPrompt);
   assert.match(strangerPrompt, /虚拟闲聊群/);
   assert.match(strangerPrompt, /无权查看其他微信群或私聊/);
   assert.match(strangerPrompt, /张冠李戴/);
+  assert.doesNotMatch(JSON.stringify(promptsSent[1].content), /工具栏已临时挂载只读查档工具/);
 
   bridge.cancel(run2.id, 'done-stranger');
   groupAgent.busy = false;
@@ -1213,6 +1218,8 @@ test('Owner group @-mention grants single-turn read-only cross-group access, exe
     { event: ownerNoAtEvent, rule: { title: '虚拟闲聊群' }, policy },
     signal(),
   );
+  assert.equal(bridge.prompt(run3.session_id), ownerPrompt);
+  assert.doesNotMatch(JSON.stringify(promptsSent[2].content), /工具栏已临时挂载只读查档工具/);
   assert.equal(bridge.isOwnerGroupCrossReadActive(run3.session_id), false);
   assert.equal(hub.resolveSessionPrincipal({ agent: groupAgent }).tier, 0);
   const preOwnerNoAt = await gate(
@@ -1383,7 +1390,7 @@ test('AgentBridge applies wxarc-chat preset to new conversations and migrates le
   const renderedGroupPrompt = registeredVariable?.({ agent: legacyAgent }) ?? '';
   assert.match(renderedGroupPrompt, /W集团/);
   assert.doesNotMatch(renderedGroupPrompt, /朋友圈/);
-  assert.doesNotMatch(renderedGroupPrompt, /分享文章正文/);
+  assert.match(renderedGroupPrompt, /若当轮附带分享文章正文/);
   assert.match(renderedGroupPrompt, /补充行为规则：自然说话/);
 
   policy.instructions =

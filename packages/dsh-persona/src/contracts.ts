@@ -160,6 +160,8 @@ export interface DynamicPersonaCard {
   ownerMemoryIncluded: boolean;
   cardMarkdown?: string;
   memory: DynamicPersonaMemoryItem[];
+  baselineMemories: DynamicPersonaMemoryItem[];
+  queryMatchedMemories: DynamicPersonaMemoryItem[];
   promptBlock: string;
 }
 
