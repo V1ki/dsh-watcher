@@ -272,7 +272,7 @@ async function runVisionTagCall(
   });
   signal?.throwIfAborted();
   const prepared = await llm.prepareCall(
-    { provider: model.provider, model: model.model, maxTokens: 320 },
+    { provider: model.provider, model: model.model, maxTokens: 2048 },
     signal,
   );
   let result = '';
@@ -317,7 +317,7 @@ async function runVisionTagCall(
     }
   }
   if (finish !== 'stop') {
-    throw new Error('模型识图调用未正常完成');
+    throw new Error(`模型识图调用未正常完成（${finish || 'unknown'}）`);
   }
   if (!result) {
     result = [...blocks.entries()]

@@ -36,13 +36,16 @@ function makeFakeLlm(opts: {
   reply?: string | ((req: Record<string, any>) => string);
   modalities?: string[];
   delayMs?: number;
+  finishKind?: string;
+  onPrepare?: (cfg: Record<string, any>) => void;
   onRequest?: (req: Record<string, any>) => void;
 }): StickerAutoTagLlm & { calls: number } {
   const state = {
     calls: 0,
     resolveModelInfo: async () => ({ inputModalities: opts.modalities ?? ['text', 'image'] }),
-    prepareCall: async () => {
+    prepareCall: async (cfg: Record<string, any>) => {
       state.calls += 1;
+      opts.onPrepare?.(cfg);
       return {
         config: {},
         stream: async function* (req: Record<string, any>) {
@@ -52,7 +55,7 @@ function makeFakeLlm(opts: {
           }
           const text = typeof opts.reply === 'function' ? opts.reply(req) : (opts.reply ?? '{}');
           yield { type: 'text-delta', text };
-          yield { type: 'finish', reason: { kind: 'stop' } };
+          yield { type: 'finish', reason: { kind: opts.finishKind ?? 'stop' } };
         },
       };
     },
@@ -118,6 +121,7 @@ test('StickerAutoTagger recognizes animated storyboard and static PNG, respects 
   });
 
   const seenRequests: Array<Record<string, any>> = [];
+  const seenPrepareConfigs: Array<Record<string, any>> = [];
   const llm = makeFakeLlm({
     reply: (req) => {
       const prompt = req.messages[0].content[0].text as string;
@@ -125,6 +129,7 @@ test('StickerAutoTagger recognizes animated storyboard and static PNG, respects 
         ? JSON.stringify({ caption: '小猫蹦出屏幕', tags: ['猫猫', '已有标签', '震惊', '可爱'] })
         : JSON.stringify({ caption: '静态笑脸猫', tags: ['微笑', '猫猫'] });
     },
+    onPrepare: (cfg) => seenPrepareConfigs.push(cfg),
     onRequest: (req) => seenRequests.push(req),
   });
   const attachments = makeFakeAttachments();
@@ -147,6 +152,8 @@ test('StickerAutoTagger recognizes animated storyboard and static PNG, respects 
 
   const r1 = await tagger.autoTagOne(animRes.item!.id, { overwrite: false });
   assert.equal(r1.ok, true);
+  assert.equal(seenPrepareConfigs[0].maxTokens, 2048);
+  assert.ok(seenPrepareConfigs[0].maxTokens >= 1536);
   assert.equal(r1.item?.caption, '小猫蹦出屏幕');
   assert.deepEqual(r1.item?.tags, ['已有标签', '猫猫', '震惊', '可爱']);
   assert.equal(attachments.saved[0].mediaType, 'image/png');
@@ -195,6 +202,18 @@ test('StickerAutoTagger converts real static GIF via JXA on macOS, skips non-vis
   assert.equal(skippedRes.ok, false);
   assert.equal(skippedRes.skipped, 'no_vision');
   assert.equal(nonVisionLlm.calls, 0);
+
+  const truncatedLlm = makeFakeLlm({ finishKind: 'length', reply: '{"caption":"未完成' });
+  const truncatedTagger = new StickerAutoTagger({
+    library,
+    llm: truncatedLlm,
+    attachments: makeFakeAttachments(),
+    getModel: () => ({ provider: 'deepseek-official', model: 'deepseek-flash' }),
+    staticPngConverter: async () => ({ bytes: PNG_4X4, mediaType: 'image/png' }),
+  });
+  const truncatedRes = await truncatedTagger.autoTagOne(s1.item!.id);
+  assert.equal(truncatedRes.ok, false);
+  assert.match(truncatedRes.error ?? '', /模型识图调用未正常完成（length）/);
 
   const rateLlm = makeFakeLlm({
     delayMs: 30,
