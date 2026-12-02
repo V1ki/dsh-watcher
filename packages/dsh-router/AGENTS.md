@@ -12,7 +12,7 @@ Follow the repository-root [`AGENTS.md`](../../AGENTS.md) plus these package-lev
 - Layer-3 Super-agent brain (`id: router`, `inject: ['hub']`), sidebar **「Router」** (order `10`, 4 tabs: 待处理与分诊 / 提醒队列 / 注意力与作息 / 效果统计与快车道); `src/client.ts` compiles via `tsconfig.client.json` as classic IIFE `lib/client.js`.
 - Dedicated SQLite database: `~/.dsh/storages/router/state.sqlite` (WAL, `STRICT` tables, `0600`).
 - **5 tables**: `router_meta`, `router_decisions`, `router_notifications`, `router_approvals`, `router_task_uses` (first boot read-only migrates legacy `wxarc` `wechat_approvals`, marking orphaned `pending` rows `cancelled`).
-- Subscribes ONLY to `hub.onUnclaimedEvent(...)`, `hub.onThreadLifecycle(...)`, `hub.registerAdminWechatHandler(...)`, and Worker `router_report_result`; already-subscribed threads bypass Router via Hub Fast Path.
+- Subscribes ONLY to `hub.onUnclaimedEvent(...)`, `hub.onThreadLifecycle(...)`, `hub.registerAdminWechatHandler(...)`, `hub.onAdminMediaPending(...)`, and Worker `router_report_result`; already-subscribed threads bypass Router via Hub Fast Path.
 
 ## `AgentPreset` Compositions & Legacy Session Migration (`cordis.patch.yml`, `src/worker-dispatcher.ts`, `src/owner-session.ts`, `src/service.ts`)
 
@@ -27,6 +27,7 @@ Follow the repository-root [`AGENTS.md`](../../AGENTS.md) plus these package-lev
 - Persists unique `router_meta['owner_session_id']` in isolated empty workspace `~/.dsh/workspaces/router-owner` with `router-owner` agent preset and `workspace-write` permission preset; startup pre-warms `owner_session` (`tier: 3`) and all historical Worker principals.
 - **One-time history seeding**: keyed by `router_meta['owner_session_history_seeded']`; on initial session creation/recovery silently injects up to **~25** recent chronological owner DM messages (filtering out `DSH 有一项操作需要你确认：` approval noise) and immediately clears `turnPrivateRead`.
 - Uses `unwrapResolvedAgent` for DSH agent compatibility, `AbortSignal` combining lifecycle abort + **30s** prompt timeout (`OWNER_PROMPT_TIMEOUT_MS = 30_000`), and **1500ms** burst-merge debounce (`DEFAULT_OWNER_DEBOUNCE_MS = 1500`).
+- **Pending media hold & chronological merge**: subscribes to `hub.onAdminMediaPending(id, pending)` -> `holdPendingMedia(id)` / `releasePendingMedia(id)` with per-hold `.unref()` safety auto-release timer (`pendingMediaHoldMaxMs`, default `130_000` ms). Active holds defer ordinary `OwnerSessionBridge` text flushes without blocking urgent 0-LLM commands (`approvals.consume`, `LIST_COMMANDS`, `#编号`, quoted task card); releasing the last hold re-schedules the debounce timer, and `flushPendingMessages` stably sorts merged messages by ascending finite numeric `seq`. When `imageThumbnailOnly === true`, `formatOwnerMessage` appends a low-res thumbnail degradation notice.
 - Every pushed notification or batch summary silently calls `agent.inject()` with a 1-line receipt (`[已推送给主人] [#<shortId>] ...`); turn completion replies via idempotent `router-owner-reply:<turnId>` and clears `turnPrivateRead`.
 
 ## 4-Level Triage & Hard Guardrails (`src/triage.ts`)

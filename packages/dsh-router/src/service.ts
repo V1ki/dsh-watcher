@@ -157,6 +157,7 @@ export interface RouterRuntimeOptions {
   now?: () => Date;
   homeDir?: string;
   ownerDebounceMs?: number;
+  pendingMediaHoldMaxMs?: number;
   approvalTtlMs?: number;
   initialPolicy?: Partial<AttentionPolicy>;
 }
@@ -221,6 +222,7 @@ export class RouterRuntime {
       ctx: this.ctx,
       homeDir: this.homeDir,
       debounceMs: options.ownerDebounceMs,
+      pendingMediaHoldMaxMs: options.pendingMediaHoldMaxMs,
       resolveOwnerTarget: () => this.resolveWechatTarget(),
       onTurnEnded: ({ runId }) => {
         this.approvals.revoke(runId);
@@ -294,6 +296,17 @@ export class RouterRuntime {
         this.handleAdminWechatMessage(msg),
       );
       this.disposers.push(offAdminWechat);
+    }
+
+    if (typeof this.hub.onAdminMediaPending === 'function') {
+      const offAdminMediaPending = this.hub.onAdminMediaPending((id, pending) => {
+        if (pending) {
+          this.ownerSession.holdPendingMedia(id);
+        } else {
+          this.ownerSession.releasePendingMedia(id);
+        }
+      });
+      this.disposers.push(offAdminMediaPending);
     }
   }
 

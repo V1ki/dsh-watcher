@@ -785,6 +785,7 @@ export interface AdminWechatMessage {
   sourceKey?: string;
   localType?: number;
   imagePath?: string;
+  imageThumbnailOnly?: boolean;
   voiceTranscript?: string;
   articleSummary?: string;
   mediaPaths?: string[];
@@ -1060,6 +1061,8 @@ export interface HubService {
   getWechatTransport(): WechatTransport | null;
   registerAdminWechatHandler?(handler: AdminWechatHandler): () => void;
   dispatchAdminWechatMessage?(message: AdminWechatMessage): Promise<AdminWechatHandleResult>;
+  notifyAdminMediaPending?(id: string, pending: boolean): void;
+  onAdminMediaPending?(listener: (id: string, pending: boolean) => void): () => void;
   registerGitHubAdmin?(admin: GitHubAdminAdapter): () => void;
   getGitHubAdmin?(): GitHubAdminAdapter | null;
 

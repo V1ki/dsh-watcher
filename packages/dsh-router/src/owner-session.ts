@@ -21,6 +21,7 @@ import {
 export const OWNER_SESSION_META_KEY = 'owner_session_id';
 export const OWNER_SESSION_HISTORY_SEEDED_META_KEY = 'owner_session_history_seeded';
 export const DEFAULT_OWNER_DEBOUNCE_MS = 1500;
+export const DEFAULT_PENDING_MEDIA_HOLD_MAX_MS = 130_000;
 const OWNER_PROMPT_TIMEOUT_MS = 30_000;
 const OWNER_HISTORY_SEED_LIMIT = 25;
 const APPROVAL_NOISE_PREFIX = 'DSH 有一项操作需要你确认：';
@@ -63,6 +64,7 @@ export interface OwnerSessionBridgeOptions {
   ctx?: OwnerSessionContextLike;
   homeDir?: string;
   debounceMs?: number;
+  pendingMediaHoldMaxMs?: number;
   resolveOwnerTarget: () => Promise<string>;
   onTurnEnded?: (info: { sessionId: string; runId: string }) => void;
 }
@@ -126,19 +128,46 @@ function compactSummary(text: string, maxLen = 120): string {
   return `${clean.slice(0, Math.max(1, maxLen - 1))}…`;
 }
 
-function formatOwnerMessage(msg: AdminWechatMessage): string {
+export function formatOwnerMessage(msg: AdminWechatMessage): string {
   const parts: string[] = [];
   const text = (msg.text ?? '').trim();
   if (text) parts.push(text);
   if (msg.quotedText?.trim()) parts.push(`[引用] ${msg.quotedText.trim()}`);
   if (msg.voiceTranscript?.trim()) parts.push(`[语音转写] ${msg.voiceTranscript.trim()}`);
   if (msg.articleSummary?.trim()) parts.push(`[文章摘要] ${msg.articleSummary.trim()}`);
-  if (msg.imagePath?.trim()) parts.push(`[图片路径] ${msg.imagePath.trim()}`);
+  if (msg.imagePath?.trim()) {
+    const trimmedPath = msg.imagePath.trim();
+    parts.push(
+      msg.imageThumbnailOnly === true
+        ? `[图片路径] ${trimmedPath}（已等待原图同步超时，当前仅获取到低清缩略图，细节可能不清；如看不清小字请如实说明，必要时可调用 wxarc_read_media 静默拉取原图）`
+        : `[图片路径] ${trimmedPath}`,
+    );
+  }
   if (Array.isArray(msg.mediaPaths) && msg.mediaPaths.length > 0) {
     const valid = msg.mediaPaths.map((p) => p.trim()).filter(Boolean);
     if (valid.length > 0) parts.push(`[媒体文件] ${valid.join(', ')}`);
   }
   return parts.join('\n');
+}
+
+function sortOwnerBatch(batch: AdminWechatMessage[]): AdminWechatMessage[] {
+  if (batch.length <= 1) return batch;
+  const seqIndices: number[] = [];
+  const seqItems: Array<{ msg: AdminWechatMessage; seq: number; idx: number }> = [];
+  for (let i = 0; i < batch.length; i += 1) {
+    const msg = batch[i]!;
+    if (typeof msg.seq === 'number' && Number.isFinite(msg.seq)) {
+      seqIndices.push(i);
+      seqItems.push({ msg, seq: msg.seq, idx: i });
+    }
+  }
+  if (seqItems.length <= 1) return batch;
+  seqItems.sort((a, b) => a.seq - b.seq || a.idx - b.idx);
+  const sorted = [...batch];
+  for (let i = 0; i < seqIndices.length; i += 1) {
+    sorted[seqIndices[i]!] = seqItems[i]!.msg;
+  }
+  return sorted;
 }
 
 function extractPromptReturnText(result: unknown): string {
@@ -156,10 +185,12 @@ export class OwnerSessionBridge {
   private readonly db: RouterDb;
   private readonly ctx?: OwnerSessionContextLike;
   private readonly debounceMs: number;
+  private readonly pendingMediaHoldMaxMs: number;
   private readonly resolveOwnerTarget: () => Promise<string>;
   private readonly onTurnEnded?: (info: { sessionId: string; runId: string }) => void;
   private readonly disposers: Array<() => void> = [];
   private readonly abortController = new AbortController();
+  private readonly pendingMediaHolds = new Map<string, ReturnType<typeof setTimeout>>();
   private ensurePromise: Promise<string | null> | null = null;
   private pendingMessages: AdminWechatMessage[] = [];
   private debounceTimer: ReturnType<typeof setTimeout> | null = null;
@@ -172,6 +203,11 @@ export class OwnerSessionBridge {
     this.db = options.db;
     this.ctx = options.ctx;
     this.debounceMs = Math.max(0, options.debounceMs ?? DEFAULT_OWNER_DEBOUNCE_MS);
+    this.pendingMediaHoldMaxMs =
+      typeof options.pendingMediaHoldMaxMs === 'number' &&
+      Number.isFinite(options.pendingMediaHoldMaxMs)
+        ? Math.max(0, options.pendingMediaHoldMaxMs)
+        : DEFAULT_PENDING_MEDIA_HOLD_MAX_MS;
     this.resolveOwnerTarget = options.resolveOwnerTarget;
     this.onTurnEnded = options.onTurnEnded;
     this.workspacePath = path.join(options.homeDir ?? os.homedir(), '.dsh', 'workspaces', 'router-owner');
@@ -481,9 +517,8 @@ export class OwnerSessionBridge {
     return this.injectReceiptLines([`[已推送给主人] [#${shortId}] ${compactSummary(decision.summary)}`]);
   }
 
-  enqueueMessage(msg: AdminWechatMessage): void {
+  private scheduleDebounce(): void {
     if (this.disposed) return;
-    this.pendingMessages.push(msg);
     if (this.debounceTimer) {
       clearTimeout(this.debounceTimer);
     }
@@ -494,12 +529,57 @@ export class OwnerSessionBridge {
     this.debounceTimer.unref?.();
   }
 
+  holdPendingMedia(id: string): void {
+    if (this.disposed) return;
+    const key = typeof id === 'string' ? id.trim() : '';
+    if (!key) return;
+    const existing = this.pendingMediaHolds.get(key);
+    if (existing) {
+      clearTimeout(existing);
+    }
+    const timer = setTimeout(() => {
+      this.releasePendingMedia(key);
+    }, this.pendingMediaHoldMaxMs);
+    timer.unref?.();
+    this.pendingMediaHolds.set(key, timer);
+  }
+
+  releasePendingMedia(id: string): void {
+    const key = typeof id === 'string' ? id.trim() : '';
+    if (!key) return;
+    const timer = this.pendingMediaHolds.get(key);
+    if (!timer) return;
+    clearTimeout(timer);
+    this.pendingMediaHolds.delete(key);
+    if (
+      this.pendingMediaHolds.size === 0 &&
+      this.pendingMessages.length > 0 &&
+      !this.activeTurn &&
+      !this.flushing &&
+      !this.disposed
+    ) {
+      this.scheduleDebounce();
+    }
+  }
+
+  enqueueMessage(msg: AdminWechatMessage): void {
+    if (this.disposed) return;
+    this.pendingMessages.push(msg);
+    this.scheduleDebounce();
+  }
+
   async flushPendingMessages(): Promise<void> {
-    if (this.disposed || this.flushing || this.activeTurn || this.pendingMessages.length === 0) {
+    if (
+      this.disposed ||
+      this.flushing ||
+      this.activeTurn ||
+      this.pendingMediaHolds.size > 0 ||
+      this.pendingMessages.length === 0
+    ) {
       return;
     }
     this.flushing = true;
-    const batch = this.pendingMessages.splice(0, this.pendingMessages.length);
+    const batch = sortOwnerBatch(this.pendingMessages.splice(0, this.pendingMessages.length));
     try {
       const textBlocks = batch.map(formatOwnerMessage).filter(Boolean);
       if (textBlocks.length === 0) return;
@@ -590,7 +670,12 @@ export class OwnerSessionBridge {
       }
     } finally {
       this.flushing = false;
-      if (!this.activeTurn && this.pendingMessages.length > 0 && !this.disposed) {
+      if (
+        !this.activeTurn &&
+        this.pendingMediaHolds.size === 0 &&
+        this.pendingMessages.length > 0 &&
+        !this.disposed
+      ) {
         void this.flushPendingMessages();
       }
     }
@@ -687,6 +772,10 @@ export class OwnerSessionBridge {
       clearTimeout(this.debounceTimer);
       this.debounceTimer = null;
     }
+    for (const timer of this.pendingMediaHolds.values()) {
+      clearTimeout(timer);
+    }
+    this.pendingMediaHolds.clear();
     this.pendingMessages = [];
     this.activeTurn = null;
     while (this.disposers.length > 0) {

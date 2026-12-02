@@ -7,7 +7,14 @@ import { join } from 'node:path';
 import { AgentBridge } from '../src/agent.js';
 import { batchContent } from '../src/batch.js';
 import { Store } from '../src/core.js';
-import { ImageReader, imageDimensions, imageType } from '../src/images.js';
+import {
+  DEFAULT_THUMB_GRACE_SECONDS,
+  ImageReader,
+  imageDimensions,
+  imageType,
+  isLikelyThumbnailImage,
+  parseVariant,
+} from '../src/images.js';
 import type { ImageReaderOptions } from '../src/images.js';
 
 const png = Buffer.from(
@@ -316,4 +323,92 @@ test('ImageReader falls back to thumbnailOnly after grace window expires and han
     .map((p: { text?: string }) => p.text)
     .join('\n');
   assert.ok(singleText.includes('当前仅获取到低清缩略图，细节可能不清'));
+});
+
+test('DEFAULT_THUMB_GRACE_SECONDS is 90, parseVariant normalizes aliases, and isLikelyThumbnailImage catches portrait/tall/landscape thumbs while sparing HD', async (t) => {
+  assert.equal(DEFAULT_THUMB_GRACE_SECONDS, 90);
+  const defaultReader = fixture(t);
+  assert.equal(defaultReader.thumbGraceSeconds, 90);
+
+  assert.equal(parseVariant('high'), 'high');
+  assert.equal(parseVariant('  HD '), 'high');
+  assert.equal(parseVariant('Original'), 'high');
+  assert.equal(parseVariant('origin'), 'high');
+  assert.equal(parseVariant('image'), 'image');
+  assert.equal(parseVariant('Medium'), 'image');
+  assert.equal(parseVariant('normal'), 'image');
+  assert.equal(parseVariant('thumb'), 'thumb');
+  assert.equal(parseVariant('thumbnail'), 'thumb');
+  assert.equal(parseVariant(' PREVIEW '), 'thumb');
+  assert.equal(parseVariant('small'), 'thumb');
+  assert.equal(parseVariant('low'), 'thumb');
+  assert.equal(parseVariant('unknown'), undefined);
+  assert.equal(parseVariant(null), undefined);
+
+  assert.equal(isLikelyThumbnailImage(18_000, { width: 180, height: 390 }), true);
+  assert.equal(isLikelyThumbnailImage(25_000, { width: 240, height: 320 }), true);
+  assert.equal(isLikelyThumbnailImage(52_000, { width: 180, height: 860 }), true);
+  assert.equal(isLikelyThumbnailImage(22_000, { width: 320, height: 180 }), true);
+
+  assert.equal(isLikelyThumbnailImage(30_000, { width: 961, height: 628 }), false);
+  assert.equal(isLikelyThumbnailImage(28_000, { width: 640, height: 480 }), false);
+  assert.equal(isLikelyThumbnailImage(40_000, { width: 590, height: 1280 }), false);
+  assert.equal(isLikelyThumbnailImage(10_000, null), false);
+
+  let clockMs = 1_700_000_050_000;
+  const freshEvent = {
+    id: 1920,
+    kind: 'text',
+    session: 'group@chatroom',
+    local_type: 3,
+    text: '[图片]',
+    ts: 1_700_000_000,
+  };
+  const portraitThumb = makeJpeg(180, 390, 18_000);
+  const portraitHd = makeJpeg(590, 1280, 45_000);
+  let variant: string | undefined = 'thumbnail';
+  let currentBytes = portraitThumb;
+
+  const reader = fixture(t, {
+    now: () => clockMs,
+    listener: {
+      base: 'http://127.0.0.1:28765',
+      get: async () => [
+        {
+          ...freshEvent,
+          media: {
+            kind: 'image',
+            status: 'available',
+            url: '/preview/700',
+            ...(variant ? { variant } : {}),
+          },
+        },
+      ],
+    },
+    fetcher: async () => new Response(currentBytes),
+  });
+
+  await assert.rejects(
+    reader.enrich(freshEvent, {}, new AbortController().signal),
+    (err: unknown) => (err as { code?: string })?.code === 'WXARC_IMAGE_PENDING',
+  );
+
+  variant = undefined;
+  await assert.rejects(
+    reader.enrich(freshEvent, {}, new AbortController().signal),
+    (err: unknown) => (err as { code?: string })?.code === 'WXARC_IMAGE_PENDING',
+  );
+
+  clockMs = 1_700_000_090_000;
+  const degraded = await reader.enrich(freshEvent, {}, new AbortController().signal);
+  assert.equal(degraded.image?.thumbnailOnly, true);
+  assert.equal(degraded.image?.width, 180);
+  assert.equal(degraded.image?.height, 390);
+
+  clockMs = 1_700_000_020_000;
+  currentBytes = portraitHd;
+  const hd = await reader.enrich(freshEvent, {}, new AbortController().signal);
+  assert.equal(hd.image?.thumbnailOnly, undefined);
+  assert.equal(hd.image?.width, 590);
+  assert.equal(hd.image?.height, 1280);
 });

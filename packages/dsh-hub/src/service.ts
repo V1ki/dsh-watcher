@@ -205,6 +205,7 @@ export class HubRuntime implements HubService {
   private readonly unclaimedHandlers = new Set<UnclaimedEventHandler>();
   private readonly threadLifecycleHandlers = new Set<ThreadLifecycleHandler>();
   private readonly adminWechatHandlers = new Set<AdminWechatHandler>();
+  private readonly adminMediaPendingListeners = new Set<(id: string, pending: boolean) => void>();
   private readonly sources = new Map<string, WatchSource>();
   private readonly resolvers = new Map<string, EntityResolver>();
   private readonly sinks = new Map<string, ActionSink>();
@@ -883,6 +884,23 @@ export class HubRuntime implements HubService {
       } catch {}
     }
     return { handled: false };
+  }
+
+  onAdminMediaPending(listener: (id: string, pending: boolean) => void): () => void {
+    this.adminMediaPendingListeners.add(listener);
+    return this.bindCleanup(() => {
+      this.adminMediaPendingListeners.delete(listener);
+    });
+  }
+
+  notifyAdminMediaPending(id: string, pending: boolean): void {
+    const key = typeof id === 'string' ? id.trim() : '';
+    if (!key) return;
+    for (const listener of [...this.adminMediaPendingListeners]) {
+      try {
+        listener(key, Boolean(pending));
+      } catch {}
+    }
   }
 
   registerMemoEngine(engine: MemoEngineLike): () => void {

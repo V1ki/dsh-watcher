@@ -975,3 +975,69 @@ test('invokeSink renders stickerId in staged_drafts preview_text and preserves p
     db.close();
   }
 });
+
+test('onAdminMediaPending and notifyAdminMediaPending isolate listener errors and clean up via disposer and effect', async () => {
+  const db = openHubDb({ inMemory: true });
+  try {
+    const guard = createDoorGuard();
+    const effectCleanups: Array<() => void> = [];
+    const service = createHubService(
+      {
+        effect: (cb) => {
+          const cleanup = cb();
+          if (typeof cleanup === 'function') effectCleanups.push(cleanup);
+        },
+      },
+      { db, guard },
+    );
+
+    const seenA: Array<{ id: string; pending: boolean }> = [];
+    const seenB: Array<{ id: string; pending: boolean }> = [];
+    const offThrow = service.onAdminMediaPending(() => {
+      throw new Error('listener boom');
+    });
+    const offA = service.onAdminMediaPending((id, pending) => {
+      seenA.push({ id, pending });
+    });
+    service.onAdminMediaPending((id, pending) => {
+      seenB.push({ id, pending });
+    });
+
+    service.notifyAdminMediaPending('   ', true);
+    assert.equal(seenA.length, 0);
+
+    service.notifyAdminMediaPending(' img-100 ', true);
+    assert.deepEqual(seenA, [{ id: 'img-100', pending: true }]);
+    assert.deepEqual(seenB, [{ id: 'img-100', pending: true }]);
+
+    offA();
+    offThrow();
+    service.notifyAdminMediaPending('img-100', false);
+    assert.equal(seenA.length, 1);
+    assert.deepEqual(seenB, [
+      { id: 'img-100', pending: true },
+      { id: 'img-100', pending: false },
+    ]);
+
+    for (const fn of effectCleanups) fn();
+    service.notifyAdminMediaPending('img-101', true);
+    assert.equal(seenB.length, 2);
+
+    let receivedThumbFlag: boolean | undefined;
+    service.registerAdminWechatHandler((msg) => {
+      receivedThumbFlag = msg.imageThumbnailOnly;
+      return { handled: true };
+    });
+    const res = await service.dispatchAdminWechatMessage({
+      session: 'wxid_owner',
+      senderId: 'wxid_owner',
+      text: '',
+      imagePath: '/tmp/thumb.jpg',
+      imageThumbnailOnly: true,
+    });
+    assert.equal(res.handled, true);
+    assert.equal(receivedThumbFlag, true);
+  } finally {
+    db.close();
+  }
+});

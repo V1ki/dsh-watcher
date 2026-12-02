@@ -18,9 +18,13 @@ import {
 export const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
 const MAX = MAX_IMAGE_BYTES;
 const PROVENANCE_KEYS = ['session', 'text', 'ts', 'local_type'] as const;
-const DEFAULT_THUMB_GRACE_SECONDS = 35;
-const THUMB_MAX_BYTES = 20_480;
-const THUMB_MAX_DIMENSION = 260;
+export const DEFAULT_THUMB_GRACE_SECONDS = 90;
+const THUMB_SHORT_EDGE_MAX = 260;
+const THUMB_LONG_EDGE_MAX = 640;
+const THUMB_COMPACT_MAX_BYTES = 49_152;
+const THUMB_TALL_SHORT_EDGE_MAX = 220;
+const THUMB_TALL_MAX_PIXELS = 200_000;
+const THUMB_TALL_MAX_BYTES = 65_536;
 
 export type ImageMediaType = 'image/png' | 'image/jpeg' | 'image/gif' | 'image/webp';
 export type ImageMediaVariant = 'high' | 'image' | 'thumb';
@@ -150,8 +154,32 @@ function pendingImageError(message: string): PendingImageError {
   return err;
 }
 
-function parseVariant(value: unknown): ImageMediaVariant | undefined {
-  return value === 'high' || value === 'image' || value === 'thumb' ? value : undefined;
+export function parseVariant(value: unknown): ImageMediaVariant | undefined {
+  if (typeof value !== 'string') {
+    return undefined;
+  }
+  const normalized = value.trim().toLowerCase();
+  if (
+    normalized === 'high' ||
+    normalized === 'hd' ||
+    normalized === 'original' ||
+    normalized === 'origin'
+  ) {
+    return 'high';
+  }
+  if (normalized === 'image' || normalized === 'medium' || normalized === 'normal') {
+    return 'image';
+  }
+  if (
+    normalized === 'thumb' ||
+    normalized === 'thumbnail' ||
+    normalized === 'preview' ||
+    normalized === 'small' ||
+    normalized === 'low'
+  ) {
+    return 'thumb';
+  }
+  return undefined;
 }
 
 export function imageType(bytes: Buffer): ImageMediaType {
@@ -303,11 +331,19 @@ export function isLikelyThumbnailImage(
   bytesLength: number,
   dimensions: ImageDimensions | null,
 ): boolean {
+  if (dimensions === null) {
+    return false;
+  }
+  const shortEdge = Math.min(dimensions.width, dimensions.height);
+  const longEdge = Math.max(dimensions.width, dimensions.height);
+  const pixels = dimensions.width * dimensions.height;
   return (
-    bytesLength < THUMB_MAX_BYTES &&
-    dimensions !== null &&
-    dimensions.width <= THUMB_MAX_DIMENSION &&
-    dimensions.height <= THUMB_MAX_DIMENSION
+    (shortEdge <= THUMB_SHORT_EDGE_MAX &&
+      longEdge <= THUMB_LONG_EDGE_MAX &&
+      bytesLength < THUMB_COMPACT_MAX_BYTES) ||
+    (shortEdge <= THUMB_TALL_SHORT_EDGE_MAX &&
+      pixels <= THUMB_TALL_MAX_PIXELS &&
+      bytesLength < THUMB_TALL_MAX_BYTES)
   );
 }
 

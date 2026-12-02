@@ -56,7 +56,7 @@ import {
   type HostBridgeSendResponse,
   type HostBridgeStatusResponse,
 } from './host-side-bridge.js';
-import { ImageReader, loadReferenceCardPart } from './images.js';
+import { DEFAULT_THUMB_GRACE_SECONDS, ImageReader, loadReferenceCardPart } from './images.js';
 import {
   LOCAL_PHOTO_URL_RE,
   LOCAL_STICKER_URL_RE,
@@ -385,6 +385,13 @@ export const Config = s.object({
     .step(1)
     .default(DEFAULT_LIBRARY_MAX_COUNT)
     .description('表情库最多保留的表情包数量（超出按 LRU 清理）'),
+  thumbGraceSeconds: s
+    .number()
+    .min(0)
+    .max(300)
+    .step(1)
+    .default(DEFAULT_THUMB_GRACE_SECONDS)
+    .description('收到普通图片时等待原图同步的最长秒数'),
 });
 
 export interface WechatBridgeConfig extends WechatTransportConfig, WechatSendSinkConfig {
@@ -459,6 +466,7 @@ export interface WxarcPluginConfig extends RawWechatBridgeConfig {
   stickerAutoHarvest?: boolean;
   stickerAutoTag?: boolean;
   stickerLibraryMaxCount?: number;
+  thumbGraceSeconds?: number;
 }
 
 export function normalizeConfig(raw: RawWechatBridgeConfig = {}): WechatBridgeConfig {
@@ -1081,7 +1089,11 @@ export function apply(
   const listener = new Listener(config as any, store);
   const personas = resolvePersonas(ctx, store);
   let automation: Automation;
-  const images = new ImageReader({ listener: listener as any, dir: join(config.stateDir, 'images') });
+  const images = new ImageReader({
+    listener: listener as any,
+    dir: join(config.stateDir, 'images'),
+    thumbGraceSeconds: config.thumbGraceSeconds,
+  });
   const media = new MediaPreprocessor({
     listener: listener as any,
     dir: join(config.stateDir, 'media'),
@@ -2387,6 +2399,7 @@ export function apply(
       hubBridgeAttached = false;
       attachedHub = null;
       automation.adminWechatHandler = undefined;
+      automation.setAdminMediaPendingNotifier(undefined);
       bridge.setHub(undefined);
       for (const dispose of extraDisposers.splice(0).reverse()) {
         try {
@@ -2399,6 +2412,9 @@ export function apply(
     if (typeof hub.dispatchAdminWechatMessage === 'function') {
       automation.adminWechatHandler = (msg) => hub.dispatchAdminWechatMessage!(msg);
     }
+    automation.setAdminMediaPendingNotifier((id, pending) =>
+      hub.notifyAdminMediaPending?.(id, pending),
+    );
     bridge.setHub(hub);
     bridge
       .refreshAdminWorkspaces()

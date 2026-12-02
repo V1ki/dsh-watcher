@@ -211,6 +211,9 @@ export interface AutomationOptions {
   stickerAutoHarvest?: boolean;
   maxStickerHarvestPerMinute?: number;
   resolveChatCircle?: (chatId: string) => string | null | undefined;
+  adminMediaPendingNotifier?: (id: string, pending: boolean) => void;
+  adminImagePendingPollMs?: number;
+  adminImagePendingMaxWaitMs?: number;
   logger?: { warn?: (...args: unknown[]) => void; info?: (...args: unknown[]) => void };
   now?: () => number;
   proactiveRetryDelaysMs?: readonly number[];
@@ -290,6 +293,9 @@ export function normalizeProactiveMentions(
 const DEFAULT_RECENT_LIMIT = 20;
 const MAX_RECENT_LIMIT = 200;
 const DEFAULT_PROACTIVE_RETRY_DELAYS_MS: readonly number[] = [2000, 5000];
+const DEFAULT_ADMIN_IMAGE_PENDING_POLL_MS = 3000;
+const DEFAULT_ADMIN_IMAGE_PENDING_MAX_WAIT_MS = 120_000;
+const GROUP_THUMB_TIMEOUT_DETAIL = '群聊图片等待原图超时（仅获取到低清缩略图），已忽略不回复';
 export const PROACTIVE_OWNER_RECOVERY_MAX_AGE_MS = 12 * 60 * 60_000;
 export const PROACTIVE_OWNER_RECOVERY_COOLDOWN_MS = 30_000;
 const PRE_SEND_PREPARE_FAILED_PREFIX = 'Pre-send prepare failed: ';
@@ -659,6 +665,22 @@ function normalizeTimestampMs(rawTs: unknown): number {
   return num < 10_000_000_000 ? Math.floor(num * 1000) : Math.floor(num);
 }
 
+function baseLocalTypeOf(event: Record<string, any>): number {
+  const raw = event?.local_type;
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) {
+    return 0;
+  }
+  return ((Math.trunc(raw) % 4294967296) + 4294967296) % 4294967296;
+}
+
+function isRegularImageEvent(event: Record<string, any>): boolean {
+  return event?.kind === 'text' && baseLocalTypeOf(event) === 3;
+}
+
+function isGroupChatEvent(event: Record<string, any>): boolean {
+  return typeof event?.session === 'string' && event.session.endsWith('@chatroom');
+}
+
 function isAdminMultimodalEvent(event: Record<string, any>): boolean {
   if (event.kind !== 'text') {
     return false;
@@ -738,6 +760,7 @@ function buildAdminWechatMessage(
     ...(sourceKey ? { sourceKey } : {}),
     ...(baseLocalType > 0 ? { localType: baseLocalType } : {}),
     ...(imagePath ? { imagePath } : {}),
+    ...(enriched.image?.thumbnailOnly ? { imageThumbnailOnly: true } : {}),
     ...(voiceTranscript ? { voiceTranscript } : {}),
     ...(articleSummary ? { articleSummary } : {}),
     ...(mediaPaths.length > 0 ? { mediaPaths } : {}),
@@ -894,6 +917,9 @@ export class Automation {
   maxStickerHarvestPerMinute: number;
   resolveChatCircle?: (chatId: string) => string | null | undefined;
   adminWechatHandler?: AdminWechatHandler;
+  adminMediaPendingNotifier?: (id: string, pending: boolean) => void;
+  adminImagePendingPollMs: number;
+  adminImagePendingMaxWaitMs: number;
   prepareOutgoingImage: typeof prepareImage;
   logger?: { warn?: (...args: unknown[]) => void; info?: (...args: unknown[]) => void };
   proactiveRetryDelaysMs: readonly number[];
@@ -931,6 +957,9 @@ export class Automation {
     stickerAutoHarvest = true,
     maxStickerHarvestPerMinute = DEFAULT_MAX_STICKER_HARVEST_PER_MINUTE,
     resolveChatCircle,
+    adminMediaPendingNotifier,
+    adminImagePendingPollMs = DEFAULT_ADMIN_IMAGE_PENDING_POLL_MS,
+    adminImagePendingMaxWaitMs = DEFAULT_ADMIN_IMAGE_PENDING_MAX_WAIT_MS,
     logger,
     now = Date.now,
     proactiveRetryDelaysMs = DEFAULT_PROACTIVE_RETRY_DELAYS_MS,
@@ -971,6 +1000,19 @@ export class Automation {
     this.stickerAutoHarvest = stickerAutoHarvest !== false;
     this.maxStickerHarvestPerMinute = Math.max(1, maxStickerHarvestPerMinute);
     this.resolveChatCircle = resolveChatCircle;
+    this.adminMediaPendingNotifier = adminMediaPendingNotifier;
+    this.adminImagePendingPollMs =
+      typeof adminImagePendingPollMs === 'number' &&
+      Number.isFinite(adminImagePendingPollMs) &&
+      adminImagePendingPollMs >= 0
+        ? adminImagePendingPollMs
+        : DEFAULT_ADMIN_IMAGE_PENDING_POLL_MS;
+    this.adminImagePendingMaxWaitMs =
+      typeof adminImagePendingMaxWaitMs === 'number' &&
+      Number.isFinite(adminImagePendingMaxWaitMs) &&
+      adminImagePendingMaxWaitMs >= 0
+        ? adminImagePendingMaxWaitMs
+        : DEFAULT_ADMIN_IMAGE_PENDING_MAX_WAIT_MS;
     this.logger = logger;
     this.now = now;
     this.proactiveRetryDelaysMs = proactiveRetryDelaysMs;
@@ -1197,6 +1239,10 @@ export class Automation {
     this.adminWechatHandler = handler;
   }
 
+  setAdminMediaPendingNotifier(fn?: (id: string, pending: boolean) => void): void {
+    this.adminMediaPendingNotifier = fn;
+  }
+
   private dispatchAdminReplyAsync(
     replySession: string,
     eventSeq: number,
@@ -1253,30 +1299,79 @@ export class Automation {
       return;
     }
     const { source, event, baseLocalType, ownerId, rule } = params;
+    const notify = this.adminMediaPendingNotifier;
+    const holdId = `owner-media:${event.seq ?? event.id}:${this.now()}`;
+    try {
+      notify?.(holdId, true);
+    } catch {
+      void 0;
+    }
     const task = (async () => {
-      let enriched = source;
-      const signal = AbortSignal.any([this.controller.signal, AbortSignal.timeout(120000)]);
       try {
-        enriched = (await this.enrich(source, rule, signal)) || source;
-      } catch (err) {
-        this.logger?.warn?.(
-          '主人微信多模态旁路预处理失败，已降级透传：' +
-            (err instanceof Error ? err.message : String(err)),
-        );
-      }
-      if (this.stopped || this.controller.signal.aborted) {
-        return;
-      }
-      const adminMsg = buildAdminWechatMessage(source, enriched, event, baseLocalType);
-      try {
-        const res = (await handler(adminMsg)) as AdminWechatHandleResult | void;
-        if (res?.handled === true && (res.replyText || res.imagePath)) {
-          this.dispatchAdminReplyAsync(ownerId, event.seq, res.replyText || '', res.imagePath);
+        let enriched = source;
+        const outerTimeoutMs = Math.max(150_000, this.adminImagePendingMaxWaitMs + 30_000);
+        const signal = AbortSignal.any([
+          this.controller.signal,
+          AbortSignal.timeout(outerTimeoutMs),
+        ]);
+        const startedAt = this.now();
+        while (!this.stopped && !signal.aborted) {
+          try {
+            enriched = (await this.enrich(source, rule, signal)) || source;
+            break;
+          } catch (err) {
+            const code = (err as { code?: string } | null)?.code;
+            const elapsedMs = this.now() - startedAt;
+            if (
+              code === 'WXARC_IMAGE_PENDING' &&
+              !this.stopped &&
+              !signal.aborted &&
+              elapsedMs < this.adminImagePendingMaxWaitMs
+            ) {
+              const waitMs = Math.min(
+                this.adminImagePendingPollMs,
+                Math.max(0, this.adminImagePendingMaxWaitMs - elapsedMs),
+              );
+              try {
+                await pause(waitMs, undefined, { signal });
+              } catch (sleepErr) {
+                if (!this.stopped && !this.controller.signal.aborted) {
+                  this.logger?.warn?.(
+                    '主人微信多模态旁路等待原图超时，已降级透传：' +
+                      (sleepErr instanceof Error ? sleepErr.message : String(sleepErr)),
+                  );
+                }
+                break;
+              }
+              continue;
+            }
+            this.logger?.warn?.(
+              '主人微信多模态旁路预处理失败，已降级透传：' +
+                (err instanceof Error ? err.message : String(err)),
+            );
+            break;
+          }
         }
-      } catch (err) {
-        this.logger?.warn?.(
-          '管理员微信多模态消息处理失败：' + (err instanceof Error ? err.message : String(err)),
-        );
+        if (this.stopped || this.controller.signal.aborted) {
+          return;
+        }
+        const adminMsg = buildAdminWechatMessage(source, enriched, event, baseLocalType);
+        try {
+          const res = (await handler(adminMsg)) as AdminWechatHandleResult | void;
+          if (res?.handled === true && (res.replyText || res.imagePath)) {
+            this.dispatchAdminReplyAsync(ownerId, event.seq, res.replyText || '', res.imagePath);
+          }
+        } catch (err) {
+          this.logger?.warn?.(
+            '管理员微信多模态消息处理失败：' + (err instanceof Error ? err.message : String(err)),
+          );
+        }
+      } finally {
+        try {
+          notify?.(holdId, false);
+        } catch {
+          void 0;
+        }
       }
     })().catch((err) => {
       this.logger?.warn?.(
@@ -2042,11 +2137,25 @@ export class Automation {
       try {
         job.event = await this.enrich(job.event, job.rule, signal);
       } catch (e) {
+        const err = e as Error & { code?: string };
+        if (err.code === 'WXARC_IMAGE_PENDING') {
+          this.state(job.id, 'queued', err.message);
+          return;
+        }
         this.state(
           job.id,
           'blocked',
           signal.aborted ? '读取文章已取消或超时' : e instanceof Error ? e.message : String(e),
         );
+        return;
+      }
+      if (
+        isRegularImageEvent(job.event) &&
+        job.event.image?.thumbnailOnly === true &&
+        isGroupChatEvent(job.event) &&
+        !job.event.manualRequestedAt
+      ) {
+        this.state(job.id, 'ignored', GROUP_THUMB_TIMEOUT_DETAIL);
         return;
       }
       this.assertCurrent(job, signal);
@@ -2300,6 +2409,10 @@ export class Automation {
           "SELECT MIN(id) id FROM automation_jobs WHERE status='queued' GROUP BY json_extract(event,'$.kind'),COALESCE(json_extract(event,'$.session'),json_extract(event,'$.user_name')) ORDER BY id LIMIT 30",
         )
         .all() as unknown as Array<{ id: number }>;
+      const preEnrichKey = (ev: Record<string, any>): string =>
+        ev.seq !== undefined && ev.seq !== null
+          ? `seq:${ev.seq}`
+          : `id:${ev.id ?? ''}:${ev.sourceKey ?? ''}`;
       for (const row of queuedRows) {
         if (openRuns() >= 3) {
           break;
@@ -2309,11 +2422,104 @@ export class Automation {
           continue;
         }
         try {
-          if (!this.batches.plan(job as any).ready) {
+          const plan = this.batches.plan(job as any);
+          if (!plan.ready) {
             continue;
           }
           if (await this.isSessionBusy(job.event, this.settings().policy, signal)) {
             continue;
+          }
+          const preEnrichedByKey = new Map<string, Record<string, any>>();
+          if (!job.event.batch) {
+            const planJobs = (plan.jobs.length ? plan.jobs : [job]) as AutomationJob[];
+            const timedOutJobIds = new Set<number>();
+            const timedOutSenders = new Set<string>();
+            const hdImageJobIds = new Set<number>();
+            let deferBatch = false;
+            for (const j of planJobs) {
+              if (!isRegularImageEvent(j.event)) {
+                continue;
+              }
+              if (j.event.image) {
+                if (
+                  j.event.image.thumbnailOnly === true &&
+                  isGroupChatEvent(j.event) &&
+                  !j.event.manualRequestedAt
+                ) {
+                  timedOutJobIds.add(j.id);
+                  if (typeof j.event.senderId === 'string' && j.event.senderId) {
+                    timedOutSenders.add(j.event.senderId);
+                  }
+                } else {
+                  hdImageJobIds.add(j.id);
+                }
+                continue;
+              }
+              this.assertCurrent(j, signal);
+              try {
+                const enriched = (await this.enrich(j.event, j.rule, signal)) || j.event;
+                if (
+                  enriched.image?.thumbnailOnly === true &&
+                  isGroupChatEvent(j.event) &&
+                  !j.event.manualRequestedAt
+                ) {
+                  timedOutJobIds.add(j.id);
+                  if (typeof j.event.senderId === 'string' && j.event.senderId) {
+                    timedOutSenders.add(j.event.senderId);
+                  }
+                } else {
+                  if (enriched.image && !enriched.image.thumbnailOnly) {
+                    hdImageJobIds.add(j.id);
+                  }
+                  preEnrichedByKey.set(preEnrichKey(j.event), enriched);
+                }
+              } catch (preErr) {
+                const err = preErr as Error & { code?: string };
+                if (err.code === 'WXARC_BUSY') {
+                  deferBatch = true;
+                  break;
+                }
+                if (err.code === 'WXARC_IMAGE_PENDING') {
+                  this.state(j.id, 'queued', err.message);
+                  deferBatch = true;
+                  break;
+                }
+                if (j.id !== job.id) {
+                  if (this.job(j.id).status !== 'cancelled') {
+                    this.state(j.id, 'failed', err.message);
+                  }
+                  deferBatch = true;
+                  break;
+                }
+                throw preErr;
+              }
+            }
+            if (deferBatch) {
+              continue;
+            }
+            if (timedOutJobIds.size > 0) {
+              for (const id of timedOutJobIds) {
+                this.state(id, 'ignored', GROUP_THUMB_TIMEOUT_DETAIL);
+              }
+              const remaining = planJobs.filter((j) => !timedOutJobIds.has(j.id));
+              const allRemainingCoupledToTimedOutSender =
+                remaining.length > 0 &&
+                timedOutSenders.size > 0 &&
+                hdImageJobIds.size === 0 &&
+                remaining.every(
+                  (j) =>
+                    typeof j.event.senderId === 'string' &&
+                    j.event.senderId.length > 0 &&
+                    timedOutSenders.has(j.event.senderId) &&
+                    !j.event.manualRequestedAt,
+                );
+              if (allRemainingCoupledToTimedOutSender) {
+                for (const j of remaining) {
+                  this.state(j.id, 'ignored', GROUP_THUMB_TIMEOUT_DETAIL);
+                }
+              }
+              continue;
+            }
           }
           const preparedJob = (await this.batches.prepare(job as any, signal)) as AutomationJob | null;
           if (!preparedJob) {
@@ -2324,18 +2530,49 @@ export class Automation {
           if (openRuns() >= 3) {
             break;
           }
-          await this.agentBridge.ensure(job.event, job.rule, policy, signal);
           this.state(job.id, 'processing');
           if (job.event.batch) {
             const messages: Array<Record<string, any>> = [];
             for (const e of job.event.batch.messages) {
-              messages.push(await this.enrich(e, job.rule, signal));
+              const pre = preEnrichedByKey.get(preEnrichKey(e));
+              messages.push(pre ? { ...e, ...pre } : await this.enrich(e, job.rule, signal));
             }
             job.event = { ...messages.at(-1), batch: { ...job.event.batch, messages } };
           } else {
-            job.event = await this.enrich(job.event, job.rule, signal);
+            const pre = preEnrichedByKey.get(preEnrichKey(job.event));
+            job.event = pre ? { ...job.event, ...pre } : await this.enrich(job.event, job.rule, signal);
+          }
+          if (isGroupChatEvent(job.event) && !job.event.manualRequestedAt) {
+            const allMessages = messagesOf(job.event as any) as Array<Record<string, any>>;
+            const timedOutGroupImages = allMessages.filter(
+              (m) => isRegularImageEvent(m) && m.image?.thumbnailOnly === true,
+            );
+            if (timedOutGroupImages.length > 0) {
+              const timedOutSenders = new Set(
+                timedOutGroupImages
+                  .map((m) => m.senderId)
+                  .filter((s): s is string => typeof s === 'string' && s.length > 0),
+              );
+              const keptMessages = allMessages.filter(
+                (m) => !(isRegularImageEvent(m) && m.image?.thumbnailOnly === true),
+              );
+              const hasOtherOrHd = keptMessages.some(
+                (m) =>
+                  (isRegularImageEvent(m) && Boolean(m.image) && !m.image.thumbnailOnly) ||
+                  !(typeof m.senderId === 'string' && timedOutSenders.has(m.senderId)),
+              );
+              if (!hasOtherOrHd || !job.event.batch) {
+                this.state(job.id, 'ignored', GROUP_THUMB_TIMEOUT_DETAIL);
+                continue;
+              }
+              job.event = {
+                ...keptMessages.at(-1),
+                batch: { ...job.event.batch, messages: keptMessages },
+              };
+            }
           }
           this.assertCurrent(job, signal);
+          await this.agentBridge.ensure(job.event, job.rule, policy, signal);
           if (policy.personaId && this.personas) {
             const p = this.personas.get(policy.personaId);
             job.event = {
