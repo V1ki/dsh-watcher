@@ -89,6 +89,10 @@
     search: string;
     wechatId: string;
     testPrefix?: string;
+    personaId?: string;
+    participationMode?: 'buddy' | 'quiet' | 'active';
+    interestTopics?: string[];
+    instructions?: string;
   }
 
   interface AutomationPolicy {
@@ -796,6 +800,14 @@
           window.addEventListener('wxarc-persona-changed', reset);
           return () => window.removeEventListener('wxarc-persona-changed', reset);
         }, []);
+        const [personas, setPersonas] = useState<PersonaItem[]>([]);
+        useEffect(() => {
+          const abort = new AbortController();
+          api<PersonasResponse>('/wxarc/personas', abort.signal)
+            .then((result) => setPersonas(result.personas))
+            .catch(() => {});
+          return () => abort.abort();
+        }, []);
         const [models, setModels] = useState<Array<{ id: string; name: string }>>([]);
         useEffect(() => {
           const abort = new AbortController();
@@ -1208,6 +1220,54 @@
                         h('input', {
                           value: r.search,
                           onChange: (e: ChangeEvent) => ruleEdit(i, 'search', e.target.value),
+                        }),
+                      ),
+                      r.kind === 'text' && h(
+                        'label',
+                        null,
+                        '聊天性格',
+                        h(
+                          'select',
+                          {
+                            value: r.personaId ?? '',
+                            onChange: (e: ChangeEvent) => ruleEdit(i, 'personaId', e.target.value || undefined),
+                          },
+                          h('option', { value: '' }, '沿用默认性格'),
+                          ...personas.map((p) => h('option', { key: p.id, value: p.id }, p.name)),
+                        ),
+                      ),
+                      r.sourceId.endsWith('@chatroom') && h(
+                        'label',
+                        null,
+                        '群聊接话方式',
+                        h(
+                          'select',
+                          {
+                            value: r.participationMode ?? 'buddy',
+                            onChange: (e: ChangeEvent) => ruleEdit(i, 'participationMode', e.target.value as AutomationRule['participationMode']),
+                          },
+                          h('option', { value: 'buddy' }, '自然接话'),
+                          h('option', { value: 'quiet' }, '只在被点名或引用时回复'),
+                          h('option', { value: 'active' }, '积极参与感兴趣的话题'),
+                        ),
+                      ),
+                      r.sourceId.endsWith('@chatroom') && h(
+                        'label',
+                        null,
+                        '群内感兴趣的话题（每行一个）',
+                        h('textarea', {
+                          value: (r.interestTopics ?? []).join('\n'),
+                          onChange: (e: ChangeEvent) => ruleEdit(i, 'interestTopics', e.target.value.split('\n')),
+                        }),
+                      ),
+                      r.kind === 'text' && h(
+                        'label',
+                        null,
+                        '这段聊天的回复要求',
+                        h('textarea', {
+                          value: r.instructions ?? '',
+                          placeholder: '留空沿用默认要求',
+                          onChange: (e: ChangeEvent) => ruleEdit(i, 'instructions', e.target.value || undefined),
                         }),
                       ),
                       r.sourceId !== 'filehelper' &&

@@ -1,14 +1,18 @@
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
-import { resolveOwnerId } from './admin.js';
-import { replyMessages, replyTargetContext } from './reply-target.js';
-import { messageBody, isQuote } from './core.js';
+import { resolveEffectiveChatPolicy, resolveOwnerId } from './admin.js';
+import type { AdminPolicyLike } from './admin.js';
+import { isNativeMention, replyMessages, replyTargetContext } from './reply-target.js';
+import { clipCodePoints, messageBody, isQuote } from './core.js';
 import type { WxarcEvent } from './core.js';
 import { formatGifStoryboardPromptNote } from './gif-storyboard.js';
 import { speakerLabel } from './sender.js';
 import { validateAccount } from './source.js';
 import type { SourceMessage } from './source.js';
 
-export interface BatchPolicy {
+export interface BatchPolicy extends AdminPolicyLike {
+  maxWaitMs?: number;
+  dmDebounceMs?: number;
+  addressedDebounceMs?: number;
   ownId?: string;
   personaId?: string;
   controllerId?: string;
@@ -76,7 +80,7 @@ const normalized = (e: WxarcEvent): string => body(e).replace(/[\s。！!，,~�
 export const isClosing = (e: WxarcEvent): boolean =>
   typeof e.local_type === 'number' &&
   e.local_type % 4294967296 === 1 &&
-  /^(?:哈+|呵呵|嗯+|哦+|好[的啊呀]?|收到|明白了?|知道了|谢谢[你啦]?|多谢|OK|ok|[👍👌]+|(?:\[(?:微笑|捂脸|破涕为笑|强|抱拳)\])+)$/.test(
+  /^(?:哈+|呵呵|嗯+|哦+|好[的啊呀]?|收到|明白了?|知道了|谢谢[你啦]?|多谢|ok|(?:\p{Extended_Pictographic}|\uFE0F|\u200D)+|(?:\[[^\]\r\n]{1,20}\])+)$/iu.test(
     normalized(e),
   );
 
@@ -85,8 +89,9 @@ const escapeRegExp = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, '\\
 export function explicitAddress(e: WxarcEvent, policy: { ownId?: string }): boolean {
   const names = [policy.ownId, ...(e.botNames || [])].filter((n): n is string => Boolean(n));
   return (
+    isNativeMention(e, policy.ownId || '') ||
     names.some((n) =>
-      new RegExp(`(?:^|[\\s，,])@?${escapeRegExp(n)}(?=$|[\\s\\u2005，,:：。！？!?])`, 'u').test(
+      new RegExp(`(?:^|[\\s，,])@${escapeRegExp(n)}(?=$|[\\s\\u2005，,:：。！？!?])`, 'u').test(
         body(e),
       ),
     ) || Boolean(isQuote(e) && e.quote?.sender && names.includes(e.quote.sender))
@@ -153,7 +158,7 @@ export class ChatBatches {
   }
 
   scope(e: WxarcEvent): string {
-    const p = this.auto.settings().policy;
+    const p = resolveEffectiveChatPolicy(this.auto.settings().policy, e);
     return JSON.stringify([p.ownId, p.personaId, e.session]);
   }
 
@@ -176,7 +181,7 @@ export class ChatBatches {
   queued(e: WxarcEvent): BatchJob[] {
     const rows = this.db
       .prepare(
-        "SELECT id FROM automation_jobs WHERE status='queued' AND revision=? AND json_extract(event,'$.kind')='text' AND json_extract(event,'$.session')=? ORDER BY event_seq LIMIT 100",
+        "SELECT id FROM automation_jobs WHERE status='queued' AND revision=? AND json_extract(event,'$.memoTrigger') IS NULL AND json_extract(event,'$.kind')='text' AND json_extract(event,'$.session')=? ORDER BY event_seq LIMIT 100",
       )
       .all(this.auto.settings().revision, e.session ?? null) as unknown as Array<{ id: number }>;
     return rows.map((r) => this.auto.job(r.id));
@@ -193,7 +198,15 @@ export class ChatBatches {
       if (row.event.manualRequestedAt || jobs.length >= p.debounceMaxMessages) break;
       jobs.push(row);
     }
-    const deadline = jobs.at(-1)!.created_at + p.debounceMs;
+    const group = Boolean(job.event.session?.endsWith('@chatroom'));
+    const addressed = jobs.some((row) => explicitAddress(row.event, p));
+    const preferred = group
+      ? addressed ? p.addressedDebounceMs ?? 1500 : p.debounceMs
+      : p.dmDebounceMs ?? 2000;
+    const deadline = Math.min(
+      jobs.at(-1)!.created_at + Math.min(p.debounceMs, preferred),
+      first.created_at + (p.maxWaitMs ?? 15000),
+    );
     return {
       jobs,
       ready: this.auto.now() >= deadline || jobs.length >= p.debounceMaxMessages,
@@ -237,8 +250,10 @@ export class ChatBatches {
         : '发起人取消了尚未发送的回复';
     const run = this.auto.agentBridge!.run(job.event.dshRunId);
     if (run?.manual) return false;
-    this.auto.agentBridge!.cancel(run!.id, reason);
-    this.auto.agentBridge!.update(run!.id, { status: 'cancelled', detail: reason });
+    if (run) {
+      this.auto.agentBridge!.cancel(run.id, reason);
+      this.auto.agentBridge!.update(run.id, { status: 'cancelled', detail: reason });
+    }
     const delivered = this.auto.deliveryParts(job.id).filter((part) => part.status === 'sent');
     this.auto.state(
       job.id,
@@ -271,7 +286,7 @@ export class ChatBatches {
         ? `收到新补充，已发送 ${delivered.length} 条，其余停止，等待合并后继续`
         : '收到本会话的新补充，旧回复未发送，等待合并后继续',
     );
-    this.auto.agentBridge!.update(job.event.dshRunId, {
+    if (job.event.dshRunId) this.auto.agentBridge!.update(job.event.dshRunId, {
       status: 'superseded',
       detail: delivered.length
         ? '部分回复已发送；由本会话后续消息继续'
@@ -291,7 +306,10 @@ export class ChatBatches {
   }
 
   async prepare(job: BatchJob, signal?: AbortSignal): Promise<BatchJob | null> {
-    if (!this.enabled(job.event)) return job;
+    const batched = this.enabled(job.event);
+    const singleGroupMessage = job.event.kind === 'text' && job.event.session?.endsWith('@chatroom') &&
+      !job.event.manualRequestedAt;
+    if (job.event.memoTrigger || (!batched && !singleGroupMessage)) return job;
     const plan = this.plan(job);
     if (!plan.ready || !plan.jobs.length) return null;
     if (job.event.batch) return job;
@@ -307,8 +325,11 @@ export class ChatBatches {
       }
       messages.push(await this.auto.identify(row.event, signal));
     }
-    const anchor = rows.at(-1)!;
-    const event: WxarcEvent = { ...messages.at(-1)! };
+    const primaryIndex = messages.findLastIndex((e) => explicitAddress(e, p));
+    const substantiveIndex = messages.findLastIndex((e) => !isClosing(e));
+    const index = primaryIndex >= 0 ? primaryIndex : substantiveIndex >= 0 ? substantiveIndex : rows.length - 1;
+    const anchor = rows[index];
+    const event: WxarcEvent = { ...messages[index] };
     const state = this.state(event);
     const group = Boolean(event.session?.endsWith('@chatroom'));
     this.auto.assertCurrent(anchor, signal);
@@ -325,26 +346,29 @@ export class ChatBatches {
     if (control) {
       if (command(control) === 'pause') {
         this.set(event, { paused: 1 });
-        skip = '本会话暂停主动接话，重新点名或明确提问后恢复';
+        skip = group ? '本群暂停主动接话，重新点名或引用后恢复' : '本会话暂停主动接话，重新点名或明确提问后恢复';
       } else if (messages.every((e) => command(e) || isClosing(e))) {
         skip = '已取消，不再追加回复';
       }
     }
     if (!skip && state.paused) {
-      if (addressed || messages.some(directQuestion)) this.set(event, { paused: 0 });
+      if (addressed || (!group && messages.some(directQuestion))) this.set(event, { paused: 0 });
       else skip = '本会话已静默；消息保留为后续背景';
     }
-    if (!skip && group && !state.pending_reply && messages.every(isClosing)) {
+    if (!skip && group && !addressed && resolveEffectiveChatPolicy(p, event).participationMode === 'quiet') {
+      skip = '本群仅在点名或引用时回复';
+    }
+    if (!skip && group && !state.pending_reply && !addressed && messages.every(isClosing)) {
       skip = '本段仅为收尾或表情，无需接话';
     }
-    if (
-      !skip &&
-      group &&
-      !state.pending_reply &&
-      !addressed &&
-      messages.every((e) => isClosing(e) || /^\s*@[^\s]+/.test(body(e)))
-    ) {
-      skip = '本段在点名其他成员，不插话';
+    if (!skip && group && !addressed) {
+      const otherMention = (e: WxarcEvent): boolean =>
+        Boolean(e.mentions?.recipients?.length) || /(?:^|\s)@[^\s@]+/u.test(body(e));
+      const singleSpeaker = new Set(messages.map((e) => e.senderId || e.sender)).size === 1;
+      if (messages.some(otherMention) &&
+          (singleSpeaker || messages.every((e) => otherMention(e) || isClosing(e)))) {
+        skip = '本段在点名其他成员，不插话';
+      }
     }
     if (skip) {
       for (const [i, row] of rows.entries()) {
@@ -355,28 +379,18 @@ export class ChatBatches {
       }
       return null;
     }
-    const bgRows = this.db
-      .prepare(
-        "SELECT event FROM automation_jobs WHERE revision=? AND status='ignored' AND json_extract(event,'$.dshRunId') IS NULL AND event_seq>? AND event_seq<? AND json_extract(event,'$.session')=? ORDER BY event_seq DESC LIMIT 16",
-      )
-      .all(
-        anchor.revision,
-        state.context_seq,
-        rows[0].event.seq ?? 0,
-        event.session ?? null,
-      ) as unknown as Array<{ event: string }>;
-    const background = bgRows.reverse().map((r) => JSON.parse(r.event) as WxarcEvent);
+    const background = this.background(event, rows[0].event.seq ?? 0);
+    const replyContext: WxarcEvent[] = state.pending_reply ? JSON.parse(state.reply_context || '[]') : [];
+    if (!batched && !background.length && !state.notice && !replyContext.length) return { ...job, event };
     event.batch = {
       messages,
       background,
       notice: state.notice,
-      replyContext: state.pending_reply
-        ? (JSON.parse(state.reply_context || '[]') as WxarcEvent[])
-        : [],
+      replyContext,
     };
     this.db.exec('BEGIN IMMEDIATE');
     try {
-      for (const row of rows.slice(0, -1)) {
+      for (const row of rows.filter((r) => r.id !== anchor.id)) {
         this.db
           .prepare(
             "UPDATE automation_jobs SET status='batched',batch_parent=?,detail=?,updated_at=? WHERE id=? AND status='queued'",
@@ -394,10 +408,88 @@ export class ChatBatches {
     return this.auto.job(anchor.id);
   }
 
+  background(event: WxarcEvent, beforeSeq: number): WxarcEvent[] {
+    const contextSeq = this.state(event).context_seq;
+    const rows = this.db.prepare(
+      `SELECT event, status, decision FROM automation_jobs
+       WHERE status IN ('ignored','sent') AND json_extract(event,'$.dshRunId') IS NULL
+       AND event_seq>? AND event_seq<? AND json_extract(event,'$.session')=?
+       AND json_extract(event,'$.automationOwnId')=?
+       AND COALESCE(json_extract(event,'$.personaId'),'')=?
+       ORDER BY event_seq DESC LIMIT 16`,
+    ).all(
+      contextSeq, beforeSeq, event.session ?? null, this.auto.settings().policy.ownId ?? null,
+      resolveEffectiveChatPolicy(this.auto.settings().policy, event).personaId || '',
+    ) as unknown as Array<{
+      event: string;
+      status: string;
+      decision: string | null;
+    }>;
+    const flattened: WxarcEvent[] = [];
+    const seenSeq = new Set<number>();
+    for (const row of rows.reverse()) {
+      const source = JSON.parse(row.event) as WxarcEvent;
+      for (const item of messagesOf(source)) {
+        if (typeof item.seq === 'number') {
+          if (item.seq <= contextSeq || item.seq >= beforeSeq || seenSeq.has(item.seq)) continue;
+          seenSeq.add(item.seq);
+        }
+        flattened.push(item);
+      }
+      if (row.status === 'sent' && row.decision) {
+        const { text } = JSON.parse(row.decision) as { text?: string | string[] };
+        if (text) {
+          flattened.push({
+            id: source.id,
+            kind: 'text',
+            sender: '本群 AI',
+            senderId: this.auto.settings().policy.ownId,
+            local_type: 1,
+            text: Array.isArray(text) ? text.join(' ') : text,
+          });
+        }
+      }
+    }
+    return flattened.slice(-16).map((message) => ({
+      id: message.id,
+      kind: message.kind,
+      sender: message.sender,
+      senderId: message.senderId,
+      senderIdentity: message.senderIdentity && {
+        id: message.senderIdentity.id,
+        nickname: message.senderIdentity.nickname,
+        groupNickname: message.senderIdentity.groupNickname,
+      },
+      seq: message.seq,
+      text: clipCodePoints(messageBody(message) || '', 320),
+    }));
+  }
+
+  ignoreAmbient(job: BatchJob, reason: string): void {
+    const messages = messagesOf(job.event);
+    const rows = this.db.prepare(
+      'SELECT id, event_seq FROM automation_jobs WHERE id=? OR batch_parent=? ORDER BY event_seq',
+    ).all(job.id, job.id) as unknown as Array<{ id: number; event_seq: number }>;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const row of rows) {
+        const original = messages.find((message) => message.seq === row.event_seq);
+        if (original) this.db.prepare('UPDATE automation_jobs SET event=? WHERE id=?').run(
+          JSON.stringify(original), row.id,
+        );
+        this.auto.state(row.id, 'ignored', reason);
+      }
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
   admitted(event: WxarcEvent): void {
-    if (event.batch) {
+    if (event.batch || (event.session?.endsWith('@chatroom') && !event.memoTrigger)) {
       this.set(event, {
-        context_seq: event.seq ?? 0,
+        context_seq: event.batch?.messages.at(-1)?.seq ?? event.seq ?? 0,
         notice: '',
         pending_reply: 0,
         reply_context: '[]',

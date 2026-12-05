@@ -882,6 +882,35 @@ test('HTTP routes normalize /local-hub/* and /local-watcher/*, serve connectors 
     const persona503 = await sendRawRequest(port, 'GET', '/local-hub/personas');
     assert.equal(persona503.status, 503);
     assert.equal(persona503.json.error, 'persona_service_unavailable');
+
+    const explicitMemo = await sendRawRequest(port, 'POST', '/local-hub/memos', {}, {
+      kind: 'time_nudge',
+      basis: '提醒下午交材料',
+      roomKey: 'wechat:wxid_demo',
+    });
+    assert.equal(explicitMemo.status, 201);
+    assert.equal((explicitMemo.json.memo as { intent?: string }).intent, 'explicit');
+
+    const ambientMemo = await sendRawRequest(port, 'POST', '/local-hub/memos', {}, {
+      kind: 'news_followup',
+      basis: '关注官方动态',
+      roomKey: 'wechat:wxid_demo',
+    });
+    assert.equal(ambientMemo.status, 201);
+    assert.equal((ambientMemo.json.memo as { intent?: string }).intent, 'ambient');
+
+    const overrideMemo = await sendRawRequest(port, 'POST', '/local-hub/memos', {}, {
+      kind: 'time_nudge',
+      intent: 'ambient',
+      basis: '随缘聊聊',
+      roomKey: 'wechat:wxid_demo',
+    });
+    assert.equal(overrideMemo.status, 201);
+    assert.equal((overrideMemo.json.memo as { intent?: string }).intent, 'ambient');
+
+    const listedMemos = await sendRawRequest(port, 'GET', '/local-hub/memos?roomKey=' + encodeURIComponent('wechat:wxid_demo'));
+    assert.equal(listedMemos.status, 200);
+    assert.equal((listedMemos.json.memos as Array<{ intent?: string }>).every((m) => m.intent === 'explicit' || m.intent === 'ambient'), true);
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     db.close();

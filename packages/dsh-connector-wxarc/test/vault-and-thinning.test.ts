@@ -1041,7 +1041,8 @@ test('Owner group @-mention grants single-turn read-only cross-group access, exe
   const ownerPrompt = bridge.prompt(run1.session_id);
   assert.match(ownerPrompt, /虚拟闲聊群/);
   assert.match(ownerPrompt, /990002@chatroom/);
-  assert.match(ownerPrompt, /只读跨群查询权限/);
+  assert.doesNotMatch(ownerPrompt, /wxarc_nas_search/);
+  assert.match(JSON.stringify(promptsSent[0].content), /wxarc_nas_search/);
   assert.match(ownerPrompt, /张冠李戴/);
   assert.match(JSON.stringify(promptsSent[0].content), /工具栏已临时挂载只读查档工具/);
 
@@ -1390,7 +1391,7 @@ test('AgentBridge applies wxarc-chat preset to new conversations and migrates le
   const renderedGroupPrompt = registeredVariable?.({ agent: legacyAgent }) ?? '';
   assert.match(renderedGroupPrompt, /W集团/);
   assert.doesNotMatch(renderedGroupPrompt, /朋友圈/);
-  assert.match(renderedGroupPrompt, /若当轮附带分享文章正文/);
+  assert.doesNotMatch(renderedGroupPrompt, /若当轮附带分享文章正文/);
   assert.match(renderedGroupPrompt, /补充行为规则：自然说话/);
 
   policy.instructions =

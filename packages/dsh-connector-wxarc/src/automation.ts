@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { randomUUID } from 'node:crypto';
 import { chmodSync, readFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
@@ -7,9 +8,15 @@ import type {
   AdminWechatHandleResult,
   AdminWechatHandler,
   AdminWechatMessage,
+  OwnerWechatHooks,
+  WechatMemoNudgeInput,
+  WechatMemoNudgeResult,
 } from '@local/dsh-hub/contracts';
-import { resolveOwnerId, workspaceKey } from './admin.js';
+import type { AdminEventLike, ChatOverrides } from './admin.js';
+import { resolveEffectiveChatPolicy, resolveOwnerId, workspaceKey } from './admin.js';
 import { decide } from './ai.js';
+import { decideAmbientTurn, needsAmbientDecision } from './silence-gate.js';
+import { outboundReceiptText } from './transport.js';
 import type { WechatApprovals } from './approvals.js';
 import type { AgentBridge } from './agent.js';
 import { ChatBatches, messagesOf } from './batch.js';
@@ -31,7 +38,7 @@ import { sourceMessage, validateAccount } from './source.js';
 import type { StickerAutoTagger } from './sticker-autotag.js';
 import type { StickerLibrary, StickerLibraryItem } from './sticker-library.js';
 
-export interface PolicyRule {
+export interface PolicyRule extends ChatOverrides {
   kind: 'text' | 'sns';
   sourceId: string;
   title: string;
@@ -57,6 +64,9 @@ export interface AutomationPolicy {
   momentsNotBefore: number;
   rules: PolicyRule[];
   maxAgeSeconds: number;
+  maxWaitMs?: number;
+  dmDebounceMs?: number;
+  addressedDebounceMs?: number;
   debounceMs: number;
   debounceMaxMessages: number;
 }
@@ -164,22 +174,8 @@ export interface RecentSessionMessagesResult {
   ownSpokeSince: boolean;
 }
 
-export interface MemoNudgeQueueInput {
-  memoId: string;
-  chatId: string;
-  targetSessionId?: string | null;
-  title?: string;
-  basis: string;
-  windowStart?: string | null;
-  windowEnd?: string | null;
-}
-
-export interface MemoNudgeQueueResult {
-  status: 'queued' | 'skipped' | 'failed';
-  jobId?: number;
-  sessionId?: string;
-  detail?: string;
-}
+export type MemoNudgeQueueInput = WechatMemoNudgeInput;
+export type MemoNudgeQueueResult = WechatMemoNudgeResult;
 
 export interface AutomationOptions {
   store: { dir: string; db: DatabaseSync };
@@ -234,6 +230,9 @@ const DEFAULT: AutomationPolicy = {
   momentsNotBefore: 0,
   rules: [],
   maxAgeSeconds: 300,
+  maxWaitMs: 15000,
+  dmDebounceMs: 2000,
+  addressedDebounceMs: 1500,
   debounceMs: 10000,
   debounceMaxMessages: 10,
 };
@@ -440,6 +439,20 @@ function extractStickerMetadata(
 function policyDefaults(input: Record<string, any>): AutomationPolicy {
   const { debounceMaxMs: _removed, maxPerHour: _removedHourlyCap, ...current } = input;
   return { ...DEFAULT, ...current };
+}
+
+function policyScope(policy: AutomationPolicy, event: AdminEventLike): unknown {
+  const effective = resolveEffectiveChatPolicy(policy, event);
+  const { rules, moments, momentsNotBefore, allChats, ...shared } = effective;
+  const target = event.kind === 'sns' ? event.user_name : event.session;
+  const rule = rules.find((r) => r.kind === event.kind && r.sourceId === target);
+  return event.kind === 'sns'
+    ? [shared, rule, moments, momentsNotBefore]
+    : [shared, rule, rule ? true : allChats];
+}
+
+function chatPolicyChanged(previous: AutomationPolicy, next: AutomationPolicy, event: AdminEventLike): boolean {
+  return !isDeepStrictEqual(policyScope(previous, event), policyScope(next, event));
 }
 
 function isHighSurrogate(code: number): boolean {
@@ -808,6 +821,10 @@ export function validatePolicy(input: unknown): AutomationPolicy {
     throw new Error('消息时效设置无效');
   }
   if (
+    [p.dmDebounceMs, p.addressedDebounceMs, p.maxWaitMs].some((value) =>
+      !Number.isSafeInteger(value) || value! < 0 || value! > 120000,
+    ) ||
+    !p.maxWaitMs ||
     !Number.isInteger(p.debounceMs) ||
     p.debounceMs < 0 ||
     p.debounceMs > 60000 ||
@@ -843,10 +860,20 @@ export function validatePolicy(input: unknown): AutomationPolicy {
     }
     if (
       Object.keys(r).some(
-        (k) => !['kind', 'sourceId', 'title', 'search', 'wechatId', 'testPrefix'].includes(k),
+        (k) => !['kind', 'sourceId', 'title', 'search', 'wechatId', 'testPrefix', 'personaId', 'instructions', 'participationMode', 'interestTopics'].includes(k),
       )
     ) {
       throw new Error('联系人规则含有未支持字段');
+    }
+    if (
+      (r.personaId !== undefined && (typeof r.personaId !== 'string' || r.personaId.length > 200)) ||
+      (r.instructions !== undefined && (typeof r.instructions !== 'string' || r.instructions.length > 6000)) ||
+      (r.participationMode !== undefined && !['buddy', 'quiet', 'active'].includes(r.participationMode)) ||
+      (r.interestTopics !== undefined &&
+        (!Array.isArray(r.interestTopics) || r.interestTopics.length > 20 ||
+          r.interestTopics.some((topic: unknown) => typeof topic !== 'string' || !topic.trim() || topic.length > 80)))
+    ) {
+      throw new Error('聊天个性设置无效');
     }
     if (r.kind === 'text' && r.sourceId !== 'filehelper' && !r.wechatId) {
       throw new Error('聊天收件人需要配置微信号，用于发送前核对');
@@ -872,7 +899,6 @@ export function validatePolicy(input: unknown): AutomationPolicy {
     (!p.provider ||
       !p.model ||
       !p.ownId ||
-      !p.instructions.trim() ||
       (!p.rules.length && !p.allChats && p.moments === 'off'))
   ) {
     throw new Error('开启前请配置模型、本人微信 ID、回复规则和处理对象');
@@ -900,6 +926,7 @@ export class Automation {
   lease: DatabaseSync | null;
   stopped: boolean;
   active: AbortController | null;
+  private activeEvent?: AdminEventLike;
   lastError: string | null;
   controller: AbortController;
   archiveHistory: typeof archiveHistory;
@@ -917,6 +944,8 @@ export class Automation {
   maxStickerHarvestPerMinute: number;
   resolveChatCircle?: (chatId: string) => string | null | undefined;
   adminWechatHandler?: AdminWechatHandler;
+  ownerMemoHandler?: OwnerWechatHooks['memo'];
+  ownerReceiptSink?: OwnerWechatHooks['receipt'];
   adminMediaPendingNotifier?: (id: string, pending: boolean) => void;
   adminImagePendingPollMs: number;
   adminImagePendingMaxWaitMs: number;
@@ -1151,19 +1180,46 @@ export class Automation {
     if (revision !== current.revision) {
       throw new Error('设置已更新，请刷新后重试');
     }
-    const changed = this.store.db
-      .prepare('UPDATE automation_config SET revision=revision+1,policy=?,cursor=? WHERE id=1 AND revision=?')
-      .run(JSON.stringify(next), this.tail(), revision);
-    if (!changed.changes) {
-      throw new Error('设置已更新，请刷新后重试');
+    for (const rule of next.rules) {
+      if (rule.personaId) this.personas?.ready(rule.personaId);
     }
-    this.active?.abort();
-    this.agentBridge?.cancelAll('设置已改变，请在 DSH 查看已执行的操作');
-    this.store.db
-      .prepare(
-        "UPDATE automation_jobs SET status='cancelled',detail='设置已改变',updated_at=? WHERE status IN ('queued','draft','agent_running','agent_waiting','retry_wait')",
-      )
-      .run(this.now());
+    const db = this.store.db;
+    const changed = (event: AdminEventLike): boolean =>
+      chatPolicyChanged(current.policy, next, event);
+    const nextRevision = revision + 1;
+    const cursor = !next.enabled || !current.policy.enabled ? this.tail() : current.cursor;
+    const cancelledRuns: string[] = [];
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const update = db.prepare(
+        'UPDATE automation_config SET revision=?,policy=?,cursor=? WHERE id=1 AND revision=?',
+      ).run(nextRevision, JSON.stringify(next), cursor, revision);
+      if (!update.changes) throw new Error('设置已更新，请刷新后重试');
+      const jobs = db.prepare(
+        "SELECT id,event,status FROM automation_jobs WHERE revision=? AND status IN ('queued','draft','processing','preparing','sending','agent_running','agent_waiting','retry_wait')",
+      ).all(revision) as unknown as Array<{ id: number; event: string; status: string }>;
+      const carry = db.prepare('UPDATE automation_jobs SET revision=? WHERE id=?');
+      const cancel = db.prepare("UPDATE automation_jobs SET status='cancelled',detail='设置已改变',updated_at=? WHERE id=?");
+      for (const job of jobs) {
+        if (!changed(JSON.parse(job.event))) {
+          carry.run(nextRevision, job.id);
+        } else if (!['preparing', 'sending', 'processing'].includes(job.status)) {
+          cancel.run(this.now(), job.id);
+        }
+      }
+      if (this.agentBridge && db.prepare("SELECT 1 FROM sqlite_master WHERE name='dsh_runs'").get()) {
+        const runs = db.prepare("SELECT id,event FROM dsh_runs WHERE status IN ('admitting','running','waiting')").all() as unknown as Array<{ id: string; event: string }>;
+        for (const run of runs) {
+          if (changed(JSON.parse(run.event))) cancelledRuns.push(run.id);
+        }
+      }
+      db.exec('COMMIT');
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
+    }
+    if (this.activeEvent && changed(this.activeEvent)) this.active?.abort();
+    for (const id of cancelledRuns) this.agentBridge?.cancel(id, '本会话设置已改变');
     this.agentBridge?.refreshLoadedAdmins?.();
     return this.settings();
   }
@@ -1757,11 +1813,13 @@ export class Automation {
           }
           if (
             source &&
-            this.store.db
-              .prepare(
-                "SELECT 1 FROM automation_jobs WHERE json_extract(event,'$.session')=? AND json_extract(decision,'$.text')=? AND status IN ('sending','sent','uncertain') LIMIT 1",
-              )
-              .get(event.session || '', event.text)
+            (!source.senderId || source.senderId === policy.ownId) &&
+            this.store.db.prepare(
+              `SELECT 1 FROM automation_jobs j WHERE json_extract(j.event,'$.session')=?
+               AND ((j.status='sent' AND j.updated_at>=? AND json_extract(j.decision,'$.text')=?)
+                 OR EXISTS (SELECT 1 FROM automation_deliveries d WHERE d.job_id=j.id
+                   AND d.status='sent' AND d.updated_at>=? AND d.text=?)) LIMIT 1`,
+            ).get(source.session || '', this.now() - 120000, event.text, this.now() - 120000, event.text)
           ) {
             source = null;
           }
@@ -1821,11 +1879,12 @@ export class Automation {
           if (!inPolicyScope) {
             source = null;
           }
+          if (source?.session?.endsWith('@chatroom') && (source.text?.includes('@') || isQuote(source))) {
+            const identified = await this.identify(source, this.controller.signal);
+            source = { ...source, mentions: identified.mentions, botNames: identified.botNames };
+          }
           if (source && !rule && this.resolveTarget) {
             rule = await this.resolveTarget(event, this.listener.wechatRoot, this.controller.signal);
-          }
-          if (this.stopped || this.settings().revision !== revision) {
-            return;
           }
         } catch {
           if (inPolicyScope) {
@@ -1833,14 +1892,16 @@ export class Automation {
           }
           source = null;
         }
-        if (this.stopped || this.settings().revision !== revision) {
-          return;
-        }
         rule ||= {
           kind: event.kind,
           sourceId: event.session || event.user_name,
           title: event.session_name || event.user_name || event.session,
         };
+      }
+      const latest = this.settings();
+      if (this.stopped || (latest.revision !== revision &&
+        chatPolicyChanged(policy, latest.policy, event))) {
+        return;
       }
       this.store.db.exec('BEGIN IMMEDIATE');
       try {
@@ -1852,12 +1913,13 @@ export class Automation {
             .run(
               event.seq,
               source?.sourceKey || `${event.kind}:${event.id}`,
-              revision,
+              latest.revision,
               JSON.stringify(
                 source
                   ? {
                       ...source,
-                      personaId: policy.personaId,
+                      automationOwnId: policy.ownId,
+                      personaId: resolveEffectiveChatPolicy(policy, event).personaId,
                       ...(manualAt ? { manualRequestedAt: manualAt } : {}),
                     }
                   : event,
@@ -1871,7 +1933,7 @@ export class Automation {
         }
         this.store.db
           .prepare('UPDATE automation_config SET cursor=MAX(cursor,?) WHERE id=1 AND revision=?')
-          .run(event.seq, revision);
+          .run(event.seq, latest.revision);
         this.store.db.exec('COMMIT');
       } catch (e) {
         this.store.db.exec('ROLLBACK');
@@ -2020,6 +2082,7 @@ export class Automation {
       throw new Error('跳过本人发送的消息');
     }
     delete source.account;
+    this.activeEvent = selected;
     const abort = (this.active = new AbortController());
     const signal = AbortSignal.any([
       abort.signal,
@@ -2032,7 +2095,7 @@ export class Automation {
       }
       const event = await this.enrich(source, rule, signal);
       signal.throwIfAborted();
-      if (this.settings().revision !== revision) {
+      if (chatPolicyChanged(policy, this.settings().policy, selected)) {
         throw new Error('设置已改变');
       }
       if (event.article?.status !== 'read') {
@@ -2054,7 +2117,7 @@ export class Automation {
         this.personas?.context(policy.personaId, event, policy),
       );
       signal.throwIfAborted();
-      if (this.settings().revision !== revision) {
+      if (chatPolicyChanged(policy, this.settings().policy, selected)) {
         throw new Error('设置已改变');
       }
       return {
@@ -2068,6 +2131,7 @@ export class Automation {
         sent: false,
       };
     } finally {
+      this.activeEvent = undefined;
       this.active = null;
     }
   }
@@ -2090,7 +2154,8 @@ export class Automation {
   assertCurrent(job: AutomationJob, signal: AbortSignal): AutomationPolicy {
     signal.throwIfAborted();
     const current = this.settings();
-    if (current.revision !== job.revision) {
+    if (current.revision !== job.revision &&
+      this.store.db.prepare('SELECT revision FROM automation_jobs WHERE id=?').get(job.id)?.revision !== current.revision) {
       throw new Error('设置已改变');
     }
     if (!this.listener.status().healthy) {
@@ -2107,7 +2172,7 @@ export class Automation {
         throw new Error('用户已在 DSH 接管，停止自动发送');
       }
     }
-    return current.policy;
+    return resolveEffectiveChatPolicy(current.policy, job.event);
   }
 
   async process(): Promise<void> {
@@ -2124,7 +2189,8 @@ export class Automation {
       return;
     }
     const job = this.job(raw.id);
-    const { policy } = this.settings();
+    const policy = resolveEffectiveChatPolicy(this.settings().policy, job.event);
+    this.activeEvent = job.event;
     const abort = (this.active = new AbortController());
     const signal = AbortSignal.any([
       abort.signal,
@@ -2132,6 +2198,10 @@ export class Automation {
       AbortSignal.timeout(120000),
     ]);
     try {
+      this.assertCurrent(job, signal);
+      const prepared = await this.batches.prepare(job as any, signal);
+      if (!prepared) return;
+      job.event = prepared.event;
       this.assertCurrent(job, signal);
       this.state(job.id, 'processing');
       try {
@@ -2228,6 +2298,7 @@ export class Automation {
       }
       this.lastError = '有处理记录需要检查';
     } finally {
+      this.activeEvent = undefined;
       this.active = null;
     }
   }
@@ -2252,7 +2323,7 @@ export class Automation {
       policy.ownId,
       event.kind,
       event.session || event.user_name,
-      policy.personaId,
+      resolveEffectiveChatPolicy(policy, event).personaId,
     ]);
     if (this.agentBridge.starting?.has(startKey)) {
       return true;
@@ -2311,11 +2382,13 @@ export class Automation {
         .all() as unknown as Array<{ id: number }>;
       for (const row of activeJobs) {
         const job = this.job(row.id);
+        this.activeEvent = job.event;
         try {
           if (await this.batches.cancelRequested(job as any)) {
             continue;
           }
           const run = await this.agentBridge.poll(job.event.dshRunId, signal);
+          if (this.job(job.id).status === 'cancelled') continue;
           if (!run) {
             throw new Error('DSH 任务记录不存在');
           }
@@ -2406,7 +2479,7 @@ export class Automation {
       }
       const queuedRows = this.store.db
         .prepare(
-          "SELECT MIN(id) id FROM automation_jobs WHERE status='queued' GROUP BY json_extract(event,'$.kind'),COALESCE(json_extract(event,'$.session'),json_extract(event,'$.user_name')) ORDER BY id LIMIT 30",
+          "SELECT MIN(id) id FROM automation_jobs WHERE status='queued' GROUP BY json_extract(event,'$.kind'),COALESCE(json_extract(event,'$.session'),json_extract(event,'$.user_name')) ORDER BY id",
         )
         .all() as unknown as Array<{ id: number }>;
       const preEnrichKey = (ev: Record<string, any>): string =>
@@ -2418,6 +2491,7 @@ export class Automation {
           break;
         }
         let job = this.job(row.id);
+        this.activeEvent = job.event;
         if (job.status !== 'queued') {
           continue;
         }
@@ -2537,7 +2611,8 @@ export class Automation {
               const pre = preEnrichedByKey.get(preEnrichKey(e));
               messages.push(pre ? { ...e, ...pre } : await this.enrich(e, job.rule, signal));
             }
-            job.event = { ...messages.at(-1), batch: { ...job.event.batch, messages } };
+            const primary = messages.find((e) => e.sourceKey === job.event.sourceKey) ?? messages.at(-1);
+            job.event = { ...primary, batch: { ...job.event.batch, messages } };
           } else {
             const pre = preEnrichedByKey.get(preEnrichKey(job.event));
             job.event = pre ? { ...job.event, ...pre } : await this.enrich(job.event, job.rule, signal);
@@ -2566,12 +2641,42 @@ export class Automation {
                 continue;
               }
               job.event = {
-                ...keptMessages.at(-1),
+                ...(keptMessages.find((e) => e.sourceKey === job.event.sourceKey) ?? keptMessages.at(-1)),
                 batch: { ...job.event.batch, messages: keptMessages },
               };
             }
           }
           this.assertCurrent(job, signal);
+          if (needsAmbientDecision(job.event as any, policy, this.batches.state(job.event as any))) {
+            const nowMs = this.now();
+            const recent = this.store.db.prepare(
+              `SELECT decision,updated_at FROM automation_jobs WHERE status='sent'
+               AND json_extract(event,'$.session')=? AND json_extract(event,'$.automationOwnId')=?
+               AND COALESCE(json_extract(event,'$.personaId'),'')=? AND decision IS NOT NULL
+               ORDER BY updated_at DESC LIMIT 20`,
+            ).all(job.event.session, policy.ownId, policy.personaId || '') as unknown as Array<{ decision: string; updated_at: number }>;
+            const yourRepliesLast30Min = recent.filter((row) => row.updated_at >= nowMs - 30 * 60_000).length;
+            const minutesSinceLastReply = recent.length
+              ? Math.max(0, Math.round((nowMs - recent[0].updated_at) / 60_000))
+              : null;
+            const recentReplies = recent.slice(0, 3).reverse().map((row) => {
+              const { text } = JSON.parse(row.decision) as { text?: string | string[] };
+              return `AI（${Math.max(0, Math.round((nowMs - row.updated_at) / 1000))}秒前）：${String(text ?? '')}`;
+            });
+            const persona = this.personas?.context(policy.personaId, job.event, policy);
+            const gate = await decideAmbientTurn(
+              this.llm,
+              { ...policy, style: persona?.style },
+              job.event as any,
+              { yourRepliesLast30Min, minutesSinceLastReply, recentReplies },
+              signal,
+            );
+            this.assertCurrent(job, signal);
+            if (!gate.speak) {
+              this.batches.ignoreAmbient(job as any, gate.reason);
+              continue;
+            }
+          }
           await this.agentBridge.ensure(job.event, job.rule, policy, signal);
           if (policy.personaId && this.personas) {
             const p = this.personas.get(policy.personaId);
@@ -2586,6 +2691,12 @@ export class Automation {
             { jobId: job.id, event: job.event, rule: job.rule, policy },
             signal,
           );
+          try {
+            this.assertCurrent(job, signal);
+          } catch (error) {
+            this.agentBridge.cancel(run.id, '任务接收期间设置或状态已改变');
+            throw error;
+          }
           job.event = {
             ...job.event,
             dshRunId: run.id,
@@ -2601,6 +2712,9 @@ export class Automation {
         } catch (e) {
           const err = e as Error & { code?: string };
           if (err.code === 'WXARC_BUSY') {
+            if (this.job(job.id).status === 'processing') {
+              this.state(job.id, 'queued', err.message);
+            }
             continue;
           }
           if (err.code === 'WXARC_IMAGE_PENDING') {
@@ -2614,6 +2728,7 @@ export class Automation {
         }
       }
     } finally {
+      this.activeEvent = undefined;
       this.active = null;
     }
   }
@@ -2650,6 +2765,7 @@ export class Automation {
     ) {
       throw new Error('任务来源或当前处理范围已改变，不能继续');
     }
+    this.activeEvent = job.event;
     const abort = (this.active = new AbortController());
     const signal = AbortSignal.any([
       abort.signal,
@@ -2683,6 +2799,7 @@ export class Automation {
       this.state(id, 'agent_running', '已从原 DSH 会话继续，先核对已有执行结果');
       return this.job(id);
     } finally {
+      this.activeEvent = undefined;
       this.active = null;
     }
   }
@@ -2729,7 +2846,10 @@ export class Automation {
           { event: source, rule, decision: { action: 'reply', text } },
           signal,
         );
-        if (current.revision !== this.settings().revision || !this.approvals!.live.has(notice.code)) {
+        const latestPolicy = this.settings().policy;
+        if (!this.approvals!.live.has(notice.code) ||
+          chatPolicyChanged(current.policy, latestPolicy, origin.event) ||
+          chatPolicyChanged(current.policy, latestPolicy, source)) {
           if (commit.discard && !this.stopped) {
             try {
               await commit.discard(AbortSignal.timeout(10000));
@@ -2743,6 +2863,7 @@ export class Automation {
           throw new Error('微信通知发送结果未确认');
         }
         this.approvals!.notice(notice.code, 'sent', '确认请求已发到本人微信');
+        await this.ownerReceiptSink?.(notice.owner_id, '已发送操作确认请求。', `wxarc-approval:${notice.code}`).catch(() => false);
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);
         const row = this.store.db
@@ -3765,6 +3886,7 @@ export class Automation {
     if (job.event.kind === 'sns' && this.now() < this.settings().policy.momentsNotBefore) {
       throw new Error('尚未到朋友圈自动评论的生效时间');
     }
+    this.activeEvent = job.event;
     const abort = (this.active = new AbortController());
     try {
       const s = AbortSignal.any([
@@ -3789,6 +3911,7 @@ export class Automation {
         sending ? '未能确认发送，请核对微信；不会自动重发' : `${msg}。请检查微信中是否留下未发送草稿。`,
       );
     } finally {
+      this.activeEvent = undefined;
       this.active = null;
     }
     return this.job(id);
@@ -3817,7 +3940,7 @@ export class Automation {
     }
     const { policy } = this.settings();
     const ownId = (policy.ownId || '').trim();
-    const personaId = (policy.personaId || '').trim();
+    const personaId = resolveEffectiveChatPolicy(policy, { kind: 'text', session }).personaId;
     if (ownId) {
       const exactScope = JSON.stringify([ownId, personaId, session]);
       const exactRow = this.store.db
@@ -3989,34 +4112,7 @@ export class Automation {
     return run;
   }
 
-  async queueMemoNudge(
-    input: MemoNudgeQueueInput,
-    signal?: AbortSignal,
-  ): Promise<MemoNudgeQueueResult> {
-    const memoId = typeof input?.memoId === 'string' ? input.memoId.trim() : '';
-    const chatId = typeof input?.chatId === 'string' ? input.chatId.trim() : '';
-    const basis = typeof input?.basis === 'string' ? input.basis.trim() : '';
-    const title = typeof input?.title === 'string' ? input.title.trim() : '';
-    const targetSessionId =
-      typeof input?.targetSessionId === 'string' && input.targetSessionId.trim()
-        ? input.targetSessionId.trim()
-        : null;
-
-    if (!memoId || !chatId || !basis) {
-      return { status: 'failed', detail: 'memoId, chatId, and basis are required' };
-    }
-    if (this.stopped || !this.agentBridge) {
-      return { status: 'failed', detail: 'wxarc native agent bridge unavailable' };
-    }
-    if (!this.listener.status().healthy) {
-      return { status: 'failed', detail: 'wxarc listener unhealthy' };
-    }
-    const { revision, policy } = this.settings();
-    if (!policy.enabled || !policy.provider || !policy.model) {
-      return { status: 'failed', detail: 'wxarc automation disabled or model unconfigured' };
-    }
-
-    const sourceKey = `memo:${memoId}`;
+  private existingMemoJob(sourceKey: string, targetSessionId: string | null): MemoNudgeQueueResult | null {
     const existingJob = this.store.db
       .prepare('SELECT id, event FROM automation_jobs WHERE source_key = ?')
       .get(sourceKey) as { id: number; event: string } | undefined;
@@ -4036,6 +4132,47 @@ export class Automation {
         detail: 'already_queued',
       };
     }
+    return null;
+  }
+
+  async queueMemoNudge(
+    input: MemoNudgeQueueInput,
+    signal?: AbortSignal,
+  ): Promise<MemoNudgeQueueResult> {
+    const memoId = typeof input?.memoId === 'string' ? input.memoId.trim() : '';
+    const chatId = typeof input?.chatId === 'string' ? input.chatId.trim() : '';
+    const basis = typeof input?.basis === 'string' ? input.basis.trim() : '';
+    const title = typeof input?.title === 'string' ? input.title.trim() : '';
+    const targetSessionId =
+      typeof input?.targetSessionId === 'string' && input.targetSessionId.trim()
+        ? input.targetSessionId.trim()
+        : null;
+
+    if (!memoId || !chatId || !basis) {
+      return { status: 'failed', detail: 'memoId, chatId, and basis are required' };
+    }
+    if (this.stopped || signal?.aborted) {
+      return { status: 'failed', detail: 'wxarc automation stopped' };
+    }
+    if (!this.listener.status().healthy) {
+      return { status: 'failed', detail: 'wxarc listener unhealthy' };
+    }
+    const { policy } = this.settings();
+    if (!policy.enabled || !policy.provider || !policy.model) {
+      return { status: 'failed', detail: 'wxarc automation disabled or model unconfigured' };
+    }
+
+    if (this.ownerMemoHandler) {
+      const handled = await this.ownerMemoHandler({ ...input, memoId, chatId, targetSessionId }, resolveOwnerId(policy));
+      if (handled) return handled;
+    }
+    if (!this.agentBridge) {
+      return { status: 'failed', detail: 'wxarc native agent bridge unavailable' };
+    }
+
+    const sourceKey = `memo:${memoId}`;
+    const existing = this.existingMemoJob(sourceKey, targetSessionId);
+    if (existing) return existing;
 
     const nowMs = this.now();
     const probeEvent = {
@@ -4062,6 +4199,13 @@ export class Automation {
       return { status: 'failed', detail: `Target verification failed: unknown session "${chatId}"` };
     }
 
+    const concurrent = this.existingMemoJob(sourceKey, targetSessionId);
+    if (concurrent) return concurrent;
+    const current = this.settings();
+    if (chatPolicyChanged(policy, current.policy, probeEvent)) {
+      return { status: 'failed', detail: 'Target policy changed during verification' };
+    }
+
     const minSeqRow = this.store.db
       .prepare('SELECT COALESCE(MIN(event_seq), 0) AS minSeq FROM automation_jobs')
       .get() as { minSeq?: number } | undefined;
@@ -4076,13 +4220,20 @@ export class Automation {
       sender: '待惦记便签',
       senderId: (policy.ownId || '').trim() || 'system:memo',
       sourceId: chatId,
+      automationOwnId: policy.ownId,
       sourceKey,
       text: title ? `${title}\n${basis}` : basis,
       ts: Math.floor(nowMs / 1000),
       local_type: 1,
-      personaId: policy.personaId,
+      personaId: resolveEffectiveChatPolicy(policy, probeEvent).personaId,
       manualRequestedAt: nowMs,
       memoTrigger: {
+        kind: input.kind,
+        intent: input.intent,
+        matchedTitle: input.matchedTitle,
+        matchedUrl: input.matchedUrl,
+        matchedSnippet: input.matchedSnippet,
+        recentMessages: input.recentMessages,
         memoId,
         targetSessionId,
         title,
@@ -4105,7 +4256,7 @@ export class Automation {
       .run(
         syntheticSeq,
         sourceKey,
-        revision,
+        current.revision,
         JSON.stringify(syntheticEvent),
         JSON.stringify(rule),
         nowMs,
@@ -4121,6 +4272,18 @@ export class Automation {
   }
 
   async sendProactive(
+    input: ProactiveSendInput,
+    signal?: AbortSignal,
+  ): Promise<ProactiveSendResult> {
+    const result = await this.deliverProactive(input, signal);
+    if (result.status === 'sent' && this.ownerReceiptSink && input.session === resolveOwnerId(this.settings().policy)) {
+      const receipt = outboundReceiptText(input);
+      if (receipt) await this.ownerReceiptSink(input.session, receipt, input.idempotencyKey).catch(() => false);
+    }
+    return result;
+  }
+
+  private async deliverProactive(
     input: ProactiveSendInput,
     signal?: AbortSignal,
   ): Promise<ProactiveSendResult> {
@@ -4335,6 +4498,7 @@ export class Automation {
           this.updateProactiveStatus(deliveryId, 'failed', detail);
           return warnOutcome('failed', detail, deliveryId);
         }
+        this.activeEvent = { kind: 'text', session };
         abort = this.active = new AbortController();
         const combinedSignal = AbortSignal.any([
           abort.signal,
@@ -4687,6 +4851,7 @@ export class Automation {
         return { status: 'sent', deliveryId, detail };
       } finally {
         if (abort && this.active === abort) {
+          this.activeEvent = undefined;
           this.active = null;
         }
         this.activeProactiveId = null;

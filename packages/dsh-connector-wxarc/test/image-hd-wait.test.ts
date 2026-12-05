@@ -30,6 +30,7 @@ function createFixture(
     CREATE TABLE IF NOT EXISTS dsh_runs (
       id TEXT PRIMARY KEY,
       job_id INTEGER,
+      event TEXT NOT NULL DEFAULT '{}',
       session_id TEXT NOT NULL,
       status TEXT NOT NULL,
       preview INTEGER NOT NULL DEFAULT 0,
@@ -387,7 +388,7 @@ test('group chat processNative keeps batch unfrozen during WXARC_IMAGE_PENDING s
     session: groupId,
     session_name: '测试群',
     sender: 'wxid_alice',
-    text: '帮我看看这张图里的价格是多少',
+    text: '@小助手 帮我看看这张图里的价格是多少',
     local_type: 1,
   });
   await f.auto.collect();
@@ -406,7 +407,7 @@ test('group chat processNative keeps batch unfrozen during WXARC_IMAGE_PENDING s
   assert.equal(startedBatch.messages[0].id, 601);
   assert.equal(startedBatch.messages[0].image?.path, '/tmp/group-hd.jpg');
   assert.equal(startedBatch.messages[1].id, 602);
-  assert.equal(startedBatch.messages[1].text, '帮我看看这张图里的价格是多少');
+  assert.equal(startedBatch.messages[1].text, '@小助手 帮我看看这张图里的价格是多少');
 });
 
 test('group chat processNative ignores standalone timed-out thumbnailOnly image with zero LLM calls', async (t) => {
@@ -540,7 +541,7 @@ test('group chat processNative ignores timed-out image without swallowing anothe
     session: groupId,
     session_name: '测试群4',
     sender: 'wxid_bob',
-    text: '小助手，明天几点开会？',
+    text: '@小助手 明天几点开会？',
     local_type: 1,
   });
   await f.auto.collect();
@@ -561,7 +562,7 @@ test('group chat processNative ignores timed-out image without swallowing anothe
   assert.equal(f.startedRuns.length, 1);
   assert.equal(f.startedRuns[0].event.id, 722);
   assert.equal(f.startedRuns[0].event.senderId, 'wxid_bob');
-  assert.equal(f.startedRuns[0].event.text, '小助手，明天几点开会？');
+  assert.equal(f.startedRuns[0].event.text, '@小助手 明天几点开会？');
 });
 
 test('1:1 DM thumbnailOnly image is not ignored and proceeds to agentBridge.start', async (t) => {

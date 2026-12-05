@@ -87,7 +87,7 @@ function createStabilityHarness(t: test.TestContext, options?: { circle?: string
     ownId: 'wxid_bot',
     controllerId: 'wxid_owner',
     personaId: persona.id,
-    instructions: '自然简短回复',
+    instructions: '',
     provider: 'deepseek-official',
     model: 'deepseek-flash',
     enabled: true,
@@ -251,6 +251,7 @@ test('group chat 100-turn chaos alternation keeps L1 System Prompt and L2 Sessio
   let baselineL1 = '';
   let baselineL2 = '';
   let sessionId = '';
+  const groupSessionIds = new Set<string>();
   let seenVisualTags = 0;
   let seenOwnerCrossRead = 0;
   let seenStrangerNoCrossRead = 0;
@@ -335,12 +336,14 @@ test('group chat 100-turn chaos alternation keeps L1 System Prompt and L2 Sessio
 
     const run = await bridge.start({ event: baseEvent, rule, policy, preview }, signal);
     sessionId = run.session_id;
+    groupSessionIds.add(sessionId);
     const l1 = bridge.prompt(sessionId);
     const l2 = bridge.sessionContext(sessionId);
     const turnPayload = JSON.stringify(prompts.at(-1)!.content);
 
     if (i === 0) {
       baselineL1 = l1;
+      assert.ok(l1.length <= 1800, String(l1.length));
       baselineL2 = l2;
       const reg = getContextReg();
       assert.ok(reg);
@@ -376,6 +379,8 @@ test('group chat 100-turn chaos alternation keeps L1 System Prompt and L2 Sessio
     bridge.update(run.id, { status: 'done' });
   }
 
+  assert.ok(groupSessionIds.size >= 3);
+  assert.equal(bridge.store.db.prepare('SELECT COUNT(*) AS n FROM dsh_conversations').get()?.n, 1);
   assert.ok(seenVisualTags >= 10);
   assert.ok(seenOwnerCrossRead >= 10);
   assert.ok(seenStrangerNoCrossRead >= 10);
@@ -446,6 +451,7 @@ test('owner DM 100-turn chaos alternation keeps L1 and L2 byte-identical while r
 
     if (i === 0) {
       baselineL1 = l1;
+      assert.ok(l1.length <= 1800, String(l1.length));
       baselineL2 = l2;
       assert.match(baselineL1, /管理员总控模式/);
       assert.doesNotMatch(baselineL1, /BASELINE_CITY_SHANGHAI/);
@@ -553,4 +559,48 @@ test('multimodal prompt helpers preserve backward compatibility and sanitize ext
     sanitizeExternalSystemReminderTags('a <system-reminder>x</SYSTEM-REMINDER> b'),
     'a <\\system-reminder>x<\\/SYSTEM-REMINDER> b',
   );
+});
+
+test('a large historical turn rotates before the follow-up and carries bounded recent context', async (t) => {
+  const { bridge, prompts, policy } = createStabilityHarness(t);
+  const signal = new AbortController().signal;
+  const event = { kind: 'text', session: 'friend', sender: '朋友', senderId: 'friend', text: '阶段讨论'.repeat(20000) };
+  const first = await bridge.start({ event, rule: {}, policy }, signal);
+  bridge.update(first.id, { status: 'done' });
+  const next = await bridge.start({ event: { ...event, text: '具体呢' }, rule: {}, policy }, signal);
+  assert.notEqual(first.session_id, next.session_id);
+  assert.equal(bridge.conversation(first.session_id), undefined);
+  const content = JSON.stringify(prompts.at(-1)?.content);
+  assert.match(content, /本会话近期记录/);
+  assert.match(content, /阶段讨论/);
+  assert.ok(content.length < 1800);
+});
+
+test('native turns see only the last three confirmed emoji tokens from their own room and account', async (t) => {
+  const { bridge, prompts, policy } = createStabilityHarness(t);
+  const session = 'replay@chatroom';
+  bridge.store.db.exec('CREATE TABLE automation_jobs (id INTEGER PRIMARY KEY, event TEXT, decision TEXT, status TEXT, updated_at INTEGER)');
+  const put = bridge.store.db.prepare('INSERT INTO automation_jobs VALUES(?,?,?,?,?)');
+  const stamp = { kind: 'text', session, personaId: policy.personaId, automationOwnId: policy.ownId };
+  const history = [
+    [stamp, 'sent', '[older]'],
+    [stamp, 'sent', '[first]'],
+    [stamp, 'sent', '[second]'],
+    [stamp, 'sent', '[third]'],
+    [{ ...stamp, automationOwnId: 'other' }, 'sent', '[wrong-account]'],
+    [{ ...stamp, session: 'other@chatroom' }, 'sent', '[wrong-chat]'],
+    [{ ...stamp, personaId: 'other' }, 'sent', '[wrong-persona]'],
+    [stamp, 'draft', '[unsent]'],
+  ] as const;
+  history.forEach(([event, status, text], index) => {
+    put.run(index + 1, JSON.stringify(event), JSON.stringify({ text }), status, index);
+  });
+  const run = await bridge.start({
+    event: { kind: 'text', session, senderId: 'member', text: '帮忙看看', atMe: true },
+    rule: {}, policy,
+  }, new AbortController().signal);
+  const content = JSON.stringify(prompts.at(-1)?.content);
+  assert.match(content, /\[first\].*\[second\].*\[third\]/);
+  assert.doesNotMatch(content, /older|wrong-account|wrong-chat|wrong-persona|unsent/);
+  assert.doesNotMatch(bridge.prompt(run.session_id) + bridge.sessionContext(run.session_id), /\[third\]/);
 });

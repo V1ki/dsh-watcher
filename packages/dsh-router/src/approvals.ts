@@ -452,6 +452,9 @@ export class RouterApprovals {
         mode: 'send',
         reason: 'router_approval_request',
       });
+      if (res.status === 'sent') {
+        await this.hub.injectOwnerReceipt?.(row.owner_id, '已发送操作确认请求。', `router-approval:${row.code}`).catch(() => false);
+      }
       if (res.status === 'sent' || res.status === 'staged') {
         this.updateNoticeStatus(row.code, 'sent', '');
       } else {

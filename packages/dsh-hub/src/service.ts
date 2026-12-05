@@ -14,6 +14,7 @@ import type {
   InboxItem,
   IngestResult,
   NormalizedEvent,
+  OwnerWechatHooks,
   PersonaWardrobe,
   RegisterSubscriptionInput,
   ResolvedSessionPrincipal,
@@ -204,6 +205,7 @@ export class HubRuntime implements HubService {
   private readonly connectors = new Map<string, ConnectorDescriptor>();
   private readonly unclaimedHandlers = new Set<UnclaimedEventHandler>();
   private readonly threadLifecycleHandlers = new Set<ThreadLifecycleHandler>();
+  private ownerWechatHooks?: OwnerWechatHooks;
   private readonly adminWechatHandlers = new Set<AdminWechatHandler>();
   private readonly adminMediaPendingListeners = new Set<(id: string, pending: boolean) => void>();
   private readonly sources = new Map<string, WatchSource>();
@@ -865,6 +867,21 @@ export class HubRuntime implements HubService {
 
   getWechatTransport(): WechatTransport | null {
     return this.wechatTransport;
+  }
+
+  registerOwnerWechatHooks(hooks: OwnerWechatHooks): () => void {
+    this.ownerWechatHooks = hooks;
+    return this.bindCleanup(() => {
+      if (this.ownerWechatHooks === hooks) this.ownerWechatHooks = undefined;
+    });
+  }
+
+  async dispatchOwnerMemoNudge(...args: Parameters<OwnerWechatHooks['memo']>) {
+    return this.ownerWechatHooks?.memo(...args) ?? null;
+  }
+
+  async injectOwnerReceipt(...args: Parameters<OwnerWechatHooks['receipt']>) {
+    return this.ownerWechatHooks?.receipt(...args) ?? false;
   }
 
   registerAdminWechatHandler(handler: AdminWechatHandler): () => void {

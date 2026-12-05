@@ -13,13 +13,40 @@ export interface AdminEventLike {
   sourceKey?: string;
   user_name?: string;
   batch?: AdminBatchLike;
+  seq?: number;
+  memoTrigger?: { memoId?: string };
 }
 
-export interface AdminPolicyLike {
-  ownId?: string;
+export interface ChatOverrides {
   personaId?: string;
+  instructions?: string;
+  participationMode?: 'buddy' | 'quiet' | 'active';
+  interestTopics?: string[];
+}
+
+export interface AdminPolicyLike extends ChatOverrides {
+  rules?: Array<ChatOverrides & { kind: string; sourceId: string }>;
+  ownId?: string;
   controllerId?: string;
   adminIds?: string[];
+}
+
+export function resolveEffectiveChatPolicy<P extends AdminPolicyLike>(
+  policy: P,
+  event: AdminEventLike,
+): P & ChatOverrides {
+  const rule = policy.rules?.find((candidate) =>
+    candidate.kind === (event.kind ?? 'text') &&
+    candidate.sourceId === (event.kind === 'sns' ? event.user_name : event.session),
+  );
+  if (!rule) return policy;
+  return {
+    ...policy,
+    ...(rule.personaId !== undefined && { personaId: rule.personaId }),
+    ...(rule.instructions !== undefined && { instructions: rule.instructions }),
+    ...(rule.participationMode !== undefined && { participationMode: rule.participationMode }),
+    ...(rule.interestTopics !== undefined && { interestTopics: rule.interestTopics }),
+  };
 }
 
 export function resolveOwnerId(policy: AdminPolicyLike | null | undefined): string {
@@ -82,7 +109,7 @@ export function workspaceKey(event: AdminEventLike, policy: AdminPolicyLike): st
     policy.ownId,
     event.kind,
     event.kind === 'sns' ? event.user_name : event.session,
-    policy.personaId,
+    resolveEffectiveChatPolicy(policy, event).personaId,
   ];
   const ownerId = resolveOwnerId(policy);
   if (
@@ -91,6 +118,7 @@ export function workspaceKey(event: AdminEventLike, policy: AdminPolicyLike): st
     event.session &&
     ownerId &&
     event.session === ownerId &&
+    !(Number(event.seq) < 0 && event.memoTrigger?.memoId && event.sourceKey === `memo:${event.memoTrigger.memoId}`) &&
     !adminPrincipal(event, policy)
   ) {
     parts.push('unverified');

@@ -1,4 +1,5 @@
 import type {
+  HubService,
   WechatAtmosphere,
   WechatMemoNudgeInput,
   WechatMemoNudgeResult,
@@ -126,6 +127,7 @@ export interface WechatTransportConfig {
 }
 
 export interface CreateWechatTransportOptions {
+  hub?: HubService;
   ctx?: TransportContextLike;
   config?: WechatTransportConfig;
   localBridge?: CordisWxarcBridgeLike | null;
@@ -240,6 +242,14 @@ function normalizeMessage(raw: unknown, fallbackChatId: string): WechatMessage {
     text: typeof rec.text === 'string' ? rec.text : '',
     timestamp: normalizeTimestampMs(rec.timestamp ?? rec.ts),
   };
+}
+
+export function outboundReceiptText(input: Pick<WechatSendInput, 'text' | 'idempotencyKey' | 'reason'>): string {
+  if (input.reason === 'owner_session_reply' || input.idempotencyKey.startsWith('router-notify:') ||
+    input.idempotencyKey.startsWith('router-batch:')) return '';
+  if (input.reason === 'router_approval_request') return '已发送操作确认请求。';
+  const body = Array.isArray(input.text) ? input.text.join(' ') : input.text;
+  return body || '已发送微信附件。';
 }
 
 function formatRecentLine(msg: WechatMessage): string {
@@ -376,6 +386,7 @@ function isAbortSignal(value: unknown): value is AbortSignal {
 
 export class DualModeWechatTransport implements WechatTransport {
   private readonly ctx?: TransportContextLike;
+  private readonly hub?: HubService;
   private readonly mode: WechatTransportMode;
   private readonly remoteBaseUrlRaw: string;
   private readonly allowLanHost: boolean;
@@ -392,6 +403,7 @@ export class DualModeWechatTransport implements WechatTransport {
   constructor(options: CreateWechatTransportOptions = {}) {
     const cfg = options.config ?? {};
     this.ctx = options.ctx;
+    this.hub = options.hub;
     this.mode = cfg.mode ?? 'auto';
     this.remoteBaseUrlRaw =
       cfg.remoteBaseUrl !== undefined ? cfg.remoteBaseUrl : DEFAULT_REMOTE_BASE_URL;
@@ -618,6 +630,16 @@ export class DualModeWechatTransport implements WechatTransport {
     input: WechatSendInput & { expectedOwnId?: string },
     signal?: AbortSignal,
   ): Promise<WechatSendResult> {
+    const result = await this.sendToBridge(input, signal);
+    const text = result.status === 'sent' ? outboundReceiptText(input) : '';
+    if (text) await this.hub?.injectOwnerReceipt?.(input.chatId, text, input.idempotencyKey).catch(() => false);
+    return result;
+  }
+
+  private async sendToBridge(
+    input: WechatSendInput & { expectedOwnId?: string },
+    signal?: AbortSignal,
+  ): Promise<WechatSendResult> {
     const activeMode = this.getActiveMode();
     const expectedOwnId = input.expectedOwnId || this.expectedOwnId || undefined;
     const imagePath =
@@ -696,8 +718,7 @@ export class DualModeWechatTransport implements WechatTransport {
   ): Promise<WechatMemoNudgeResult> {
     const activeMode = this.getActiveMode();
     const payload: WechatMemoNudgeInput = {
-      memoId: input.memoId,
-      chatId: input.chatId,
+      ...input,
       targetSessionId: input.targetSessionId ?? null,
       title: input.title,
       basis: input.basis,
@@ -724,6 +745,12 @@ export class DualModeWechatTransport implements WechatTransport {
       }
 
       try {
+        if (this.hub?.dispatchOwnerMemoNudge) {
+          const host = await this.status(signal);
+          if (!host.healthy) return { status: 'failed', detail: 'wxarc listener unavailable' };
+          const owner = await this.hub.dispatchOwnerMemoNudge(payload, host.controllerId || '');
+          if (owner) return owner;
+        }
         const data = await this.httpJsonRequest(
           'POST',
           '/wxarc/bridge/memo-nudge',

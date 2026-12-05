@@ -1,7 +1,11 @@
 import { randomUUID, timingSafeEqual } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { DatabaseSync } from 'node:sqlite';
+import { resolveEffectiveChatPolicy } from './admin.js';
+import type { AdminPolicyLike } from './admin.js';
 import { normalizeProactiveMentions, normalizeProactiveParts } from './automation.js';
+import type { MemoNudgeQueueInput, MemoNudgeQueueResult } from './automation.js';
+import { parseMemoNudgeBody } from './bridge.js';
 import { loadLocalImage } from './outgoing-image.js';
 
 const DEFAULT_FALLBACK_ORIGIN = 'http://localhost';
@@ -73,8 +77,9 @@ export interface HostBridgeListenerLike {
 }
 
 export interface HostBridgeAutomationLike {
+  queueMemoNudge?(input: MemoNudgeQueueInput): Promise<MemoNudgeQueueResult>;
   active?: unknown;
-  settings?: () => { policy?: { ownId?: string; personaId?: string; controllerId?: string } };
+  settings?: () => { policy?: AdminPolicyLike };
   stickers?: { lease?: unknown; hasActiveLease?: () => boolean };
 }
 
@@ -300,11 +305,12 @@ export class WxarcHostBridge {
     return typeof raw === 'string' ? raw.trim() : '';
   }
 
-  private getPersonaId(): string {
+  private getPersonaId(session: string): string {
+    const policy = this.automation?.settings?.().policy ?? {};
     const raw =
       typeof this.personaIdProvider === 'function'
         ? this.personaIdProvider()
-        : this.personaIdProvider ?? this.automation?.settings?.().policy?.personaId;
+        : this.personaIdProvider ?? resolveEffectiveChatPolicy(policy, { kind: 'text', session }).personaId;
     return typeof raw === 'string' ? raw.trim() : '';
   }
 
@@ -320,7 +326,7 @@ export class WxarcHostBridge {
   private isChatPaused(session: string): boolean {
     if (!tableExists(this.db, 'wxarc_chat_state')) return false;
     const ownId = this.getOwnId();
-    const personaId = this.getPersonaId();
+    const personaId = this.getPersonaId(session);
     if (ownId) {
       const exactScope = JSON.stringify([ownId, personaId, session]);
       const exactRow = this.db
@@ -855,6 +861,13 @@ export class WxarcHostBridge {
         }
         const result = await this.recentMessages({ chatId, limit, sinceTs });
         sendJson(res, 200, result);
+        return true;
+      }
+
+      if (pathname === '/wxarc/bridge/memo-nudge' && req.method === 'POST') {
+        const input = parseMemoNudgeBody(await readJsonBody(req));
+        const result = await this.automation?.queueMemoNudge?.(input);
+        sendJson(res, 200, result ?? { status: 'failed', detail: 'wxarc native agent bridge unavailable' });
         return true;
       }
 

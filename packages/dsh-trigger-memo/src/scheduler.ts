@@ -2,11 +2,12 @@ import { randomUUID } from 'node:crypto';
 import type {
   HubService,
   MemoKind,
+  MemoIntent,
   MemoRecord,
   MemoStatus,
   NormalizedEvent,
   WatchSource,
-  WechatAtmosphere,
+  WechatMemoNudgeInput,
 } from '@local/dsh-hub/contracts';
 import {
   MemoStore,
@@ -76,12 +77,6 @@ export interface MemoEngineOptions {
   logger?: MemoLogger;
   now?: () => Date;
   rng?: () => number;
-}
-
-interface AtmosphereDecision {
-  allow: boolean;
-  tear: boolean;
-  reason: string;
 }
 
 export function normalizeMemoConfig(raw: RawMemoEngineConfig = {}): MemoEngineConfig {
@@ -161,78 +156,20 @@ export function pickRandomFireAt(
   return fallback.toISOString();
 }
 
-function extractTopicHints(memo: MemoRecord): string[] {
-  const hints = new Set<string>();
-  for (const kw of memo.keywords) {
-    const trimmed = kw.trim().toLowerCase();
-    if (trimmed.length >= 2) hints.add(trimmed);
-  }
-  const titleTerms = memo.title
-    .toLowerCase()
-    .match(/[a-z0-9][a-z0-9._-]{2,}|[\u4e00-\u9fff]{2,4}/g);
-  if (titleTerms) {
-    for (const term of titleTerms) {
-      hints.add(term);
-    }
-  }
-  return [...hints];
+function memoIntent(memo: MemoRecord): MemoIntent {
+  const intent = memo.metadata?.intent;
+  if (intent === 'ambient' || intent === 'explicit') return intent;
+  return memo.kind === 'news_followup' ? 'ambient' : 'explicit';
 }
 
-function isTopicAlreadyDiscussed(
-  memo: MemoRecord,
-  atmosphere: WechatAtmosphere,
-  candidateUrl?: string,
-): boolean {
-  const messages = Array.isArray(atmosphere.recentMessages) ? atmosphere.recentMessages : [];
-  if (messages.length === 0) return false;
-
-  const hints = extractTopicHints(memo);
-  const normalizedUrl = candidateUrl ? candidateUrl.toLowerCase() : '';
-
-  for (const msg of messages) {
-    const text = String(msg.text || '').toLowerCase();
-    if (!text) continue;
-    if (normalizedUrl && text.includes(normalizedUrl)) {
-      return true;
-    }
-    for (const hint of hints) {
-      if (text.includes(hint)) {
-        return true;
-      }
-    }
-  }
-  return false;
-}
-
-function evaluateWechatAtmosphere(
-  memo: MemoRecord,
-  atmosphere: WechatAtmosphere,
-  quietThresholdSeconds: number,
-  candidateUrl?: string,
-): AtmosphereDecision {
-  if (!atmosphere.healthy) {
-    return { allow: false, tear: false, reason: 'wechat_transport_unhealthy' };
-  }
-  if (atmosphere.paused) {
-    return { allow: false, tear: true, reason: 'chat_paused' };
-  }
-  if (atmosphere.ownSpokeSince) {
-    return { allow: false, tear: true, reason: 'owner_already_spoke' };
-  }
-  if (isTopicAlreadyDiscussed(memo, atmosphere, candidateUrl)) {
-    return { allow: false, tear: true, reason: 'topic_already_discussed' };
-  }
-  const tooRecent =
-    atmosphere.secondsSinceLastMessage !== null &&
-    atmosphere.secondsSinceLastMessage < quietThresholdSeconds;
-  if (!atmosphere.quiet || tooRecent) {
-    return {
-      allow: false,
-      tear: memo.kind === 'time_nudge',
-      reason: 'active_conversation',
-    };
-  }
-  return { allow: true, tear: false, reason: 'quiet_and_clear' };
+function quietHoursEnd(at: Date, jitter: number): Date | null {
+  const shanghaiOffset = 8 * 3_600_000;
+  const local = new Date(at.getTime() + shanghaiOffset);
+  const minutes = local.getUTCHours() * 60 + local.getUTCMinutes();
+  if (minutes >= 510 && minutes < 1380) return null;
+  if (minutes >= 1380) local.setUTCDate(local.getUTCDate() + 1);
+  local.setUTCHours(8, 30 + jitter, 0, 0);
+  return new Date(local.getTime() - shanghaiOffset);
 }
 
 function isBareWechatRoomKey(roomKey: string): boolean {
@@ -276,6 +213,7 @@ export class MemoEngine {
   private readonly rng: () => number;
   private timer: ReturnType<typeof setInterval> | null;
   private inFlight: boolean;
+  private readonly roomChecks = new Map<string, Promise<void>>();
   private consecutiveErrors: number;
   private lastError: string | undefined;
   private nextTickAt: string | undefined;
@@ -325,7 +263,7 @@ export class MemoEngine {
     const prepared: CreateMemoInput = { ...input };
 
     if (input.kind === 'time_nudge') {
-      const explicitDirect = Boolean(prepared.notifyWechatChatId?.trim());
+      const explicitDirect = input.intent !== 'ambient' && (Boolean(input.targetChatId) || isWechatRoomKey(input.roomKey));
       if (!prepared.randomFireAt) {
         if (!prepared.windowStart) {
           throw new TypeError('time_nudge memo requires windowStart and windowEnd');
@@ -464,7 +402,41 @@ export class MemoEngine {
     return this.evaluateMemo(memo, { force: true, signal });
   }
 
+  private async inRoom<T>(roomKey: string, action: () => Promise<T>): Promise<T> {
+    const pending = (this.roomChecks.get(roomKey) ?? Promise.resolve()).then(action);
+    const settled = pending.then(() => undefined, () => undefined);
+    this.roomChecks.set(roomKey, settled);
+    try {
+      return await pending;
+    } finally {
+      if (this.roomChecks.get(roomKey) === settled) this.roomChecks.delete(roomKey);
+    }
+  }
+
   private async evaluateMemo(
+    memo: MemoRecord,
+    opts: { force: boolean; signal?: AbortSignal },
+  ): Promise<MemoCheckResult> {
+    return this.inRoom(memo.roomKey, async () => {
+      const latest = this.store.getMemo(memo.id);
+      if (!latest || latest.status !== 'active') {
+        return {
+          memoId: memo.id, kind: memo.kind, action: 'skipped' as const,
+          status: latest?.status ?? memo.status, reason: 'memo_not_active',
+        };
+      }
+      if (!opts.force && latest.nextCheckAt && Date.parse(latest.nextCheckAt) > this.now().getTime()
+          && (!latest.expiresAt || Date.parse(latest.expiresAt) > this.now().getTime())) {
+        return {
+          memoId: memo.id, kind: memo.kind, action: 'deferred' as const,
+          status: latest.status, reason: 'before_next_check',
+        };
+      }
+      return this.evaluateCurrentMemo(latest, opts);
+    });
+  }
+
+  private async evaluateCurrentMemo(
     memo: MemoRecord,
     opts: { force: boolean; signal?: AbortSignal },
   ): Promise<MemoCheckResult> {
@@ -476,7 +448,8 @@ export class MemoEngine {
       memo.expiresAt ?? (memo.kind === 'time_nudge' ? memo.windowEnd : null);
     if (expiryIso) {
       const expiryMs = Date.parse(expiryIso);
-      if (Number.isFinite(expiryMs) && nowMs >= expiryMs) {
+      const explicitDeadline = memo.kind === 'time_nudge' && memoIntent(memo) === 'explicit' && nowMs === expiryMs;
+      if (Number.isFinite(expiryMs) && nowMs >= expiryMs && !explicitDeadline) {
         const reason =
           memo.kind === 'time_nudge'
             ? 'missed_time_window_no_backfill'
@@ -498,315 +471,190 @@ export class MemoEngine {
     }
 
     if (memo.kind === 'time_nudge') {
-      return this.evaluateTimeNudge(memo, current, opts);
+      return this.deliver(memo, current, opts.signal);
     }
     return this.evaluateWebMemo(memo, current, opts);
   }
 
-  private async evaluateTimeNudge(
+  private defer(
     memo: MemoRecord,
     current: Date,
-    opts: { force: boolean; signal?: AbortSignal },
+    reason: string,
+    next: Date,
+    metadata?: Record<string, unknown>,
+  ): MemoCheckResult {
+    const expires = memo.expiresAt ?? memo.windowEnd;
+    const expiry = expires ? Date.parse(expires) : NaN;
+    const clampToExpiry = Number.isFinite(expiry) && reason !== 'quiet_hours' && reason !== 'proactive_budget_exhausted';
+    const retry = clampToExpiry ? Math.min(next.getTime(), expiry) : next.getTime();
+    const retryIso = new Date(retry).toISOString();
+    this.store.updateMemoSchedule(memo.id, {
+      nextCheckAt: retryIso,
+      lastCheckedAt: current.toISOString(),
+      resultSummary: `deferred:${reason}`,
+      ...(metadata ? { metadata } : {}),
+      now: current,
+    });
+    return { memoId: memo.id, kind: memo.kind, action: 'deferred', status: 'active', reason };
+  }
+
+  private async deliver(
+    memo: MemoRecord,
+    current: Date,
+    signal?: AbortSignal,
+    outcome?: ScoutOutcome,
   ): Promise<MemoCheckResult> {
     const nowMs = current.getTime();
     const nowIso = current.toISOString();
-
-    if (!opts.force && memo.randomFireAt) {
-      const fireMs = Date.parse(memo.randomFireAt);
-      if (Number.isFinite(fireMs) && nowMs < fireMs) {
-        return {
-          memoId: memo.id,
-          kind: memo.kind,
-          action: 'deferred',
-          status: 'active',
-          reason: 'before_random_fire_at',
-        };
-      }
-    }
-
-    const budgetOpts = {
+    const chatId = resolveWechatChatId(memo);
+    const intent = memoIntent(memo);
+    const top = outcome?.topCandidate;
+    const pendingMeta = top ? { pendingCandidate: top } : undefined;
+    const defer = (reason: string, next: Date) => this.defer(memo, current, reason, next, pendingMeta);
+    const transport = this.watcher.getWechatTransport();
+    const retryAt = new Date(nowMs + 120_000);
+    const jitter = 1 + Math.floor(clampNumber(this.rng(), 0, 0.999999) * 15);
+    const budget = {
       mode: this.config.proactiveBudgetMode,
       windowHours: this.config.proactiveBudgetHours,
       maxPerRoom: this.config.proactiveBudgetMaxPerRoom,
       now: current,
     };
-    const hasBudget = this.store.hasProactiveBudget(memo.roomKey, budgetOpts);
-    if (!hasBudget) {
-      const reason = 'proactive_budget_exhausted';
-      const nextBudgetAt = this.store.getNextProactiveBudgetAt(memo.roomKey, budgetOpts);
-      const expiryIso = memo.expiresAt ?? memo.windowEnd;
-      const expiryMs = expiryIso ? Date.parse(expiryIso) : NaN;
-      if (nextBudgetAt) {
-        const retryMs = Math.max(nowMs + 1_000, nextBudgetAt.getTime());
-        if (!Number.isFinite(expiryMs) || retryMs < expiryMs) {
-          const retryIso = new Date(retryMs).toISOString();
-          this.store.updateMemoSchedule(memo.id, {
-            lastCheckedAt: nowIso,
-            nextCheckAt: retryIso,
-            randomFireAt: retryIso,
-            resultSummary: `deferred:${reason}`,
-            now: current,
-          });
-          return {
-            memoId: memo.id,
-            kind: memo.kind,
-            action: 'deferred',
-            status: 'active',
-            reason,
-          };
-        }
-      }
-      this.store.updateMemoStatus(memo.id, 'torn', {
-        resultSummary: reason,
-        lastCheckedAt: nowIso,
-        nextCheckAt: null,
-        now: current,
-      });
-      return {
-        memoId: memo.id,
-        kind: memo.kind,
-        action: 'torn',
-        status: 'torn',
-        reason,
-      };
-    }
-
-    const chatId = resolveWechatChatId(memo);
-    const directWechatId =
-      memo.notifyWechatChatId?.trim() || (isBareWechatRoomKey(memo.roomKey) ? chatId : null);
-    const wechatTargetId = directWechatId || chatId;
-    const requiresWechatTransport = Boolean(directWechatId) || isWechatRoomKey(memo.roomKey);
-    const transport = this.watcher.getWechatTransport();
-
-    if (requiresWechatTransport && !wechatTargetId) {
-      const reason = 'missing_wechat_target';
-      this.store.updateMemoStatus(memo.id, 'torn', {
-        resultSummary: `torn:${reason}`,
-        lastCheckedAt: nowIso,
-        nextCheckAt: null,
-        now: current,
-      });
-      return {
-        memoId: memo.id,
-        kind: memo.kind,
-        action: 'torn',
-        status: 'torn',
-        reason,
-      };
-    }
-
-    if (requiresWechatTransport && !transport) {
-      return {
-        memoId: memo.id,
-        kind: memo.kind,
-        action: 'deferred',
-        status: 'active',
-        reason: 'wechat_transport_unavailable',
-      };
-    }
-
-    if (directWechatId && transport) {
+    const quietEnd = chatId ? quietHoursEnd(current, jitter) : null;
+    let ownerSchedule = false;
+    if (quietEnd && !chatId?.endsWith('@chatroom') && intent === 'explicit' && transport) {
       try {
-        const st = await transport.status();
-        if (!st.healthy) {
-          return {
-            memoId: memo.id,
-            kind: memo.kind,
-            action: 'deferred',
-            status: 'active',
-            reason: 'wechat_transport_unhealthy',
-          };
-        }
+        const status = await transport.status(signal);
+        ownerSchedule = chatId === status.controllerId;
       } catch {
-        return {
-          memoId: memo.id,
-          kind: memo.kind,
-          action: 'deferred',
-          status: 'active',
-          reason: 'wechat_transport_unhealthy',
-        };
+        return defer('wechat_transport_unavailable', retryAt);
       }
-    } else if (chatId && transport) {
-      const atmosphere = await transport.getAtmosphere(
-        {
+    }
+    if (quietEnd && !ownerSchedule) {
+      return defer('quiet_hours', quietEnd);
+    }
+    if (intent === 'ambient') {
+      const recovery = this.store.getNextProactiveBudgetAt(memo.roomKey, budget);
+      if (recovery) {
+        const next = chatId ? quietHoursEnd(recovery, jitter) ?? recovery : recovery;
+        return defer('proactive_budget_exhausted', next);
+      }
+    }
+
+    let sessionId = memo.targetSessionId;
+    if (chatId) {
+      if (!transport?.triggerMemoNudge) {
+        return defer('wechat_transport_unavailable', retryAt);
+      }
+      try {
+        const atmosphere = await transport.getAtmosphere({
           chatId,
           sinceMinutes: this.config.atmosphereWindowMinutes,
           limit: 30,
           quietThresholdSeconds: this.config.activeChatQuietSeconds,
-        },
-        opts.signal,
-      );
-      const decision = evaluateWechatAtmosphere(
-        memo,
-        atmosphere,
-        this.config.activeChatQuietSeconds,
-      );
-      if (!decision.allow) {
-        if (decision.tear) {
-          this.store.updateMemoStatus(memo.id, 'torn', {
-            resultSummary: `torn:${decision.reason}`,
-            lastCheckedAt: nowIso,
-            nextCheckAt: null,
+        }, signal);
+        if (!atmosphere.healthy || atmosphere.paused) {
+          return defer(atmosphere.paused ? 'chat_paused' : 'wechat_transport_unhealthy', retryAt);
+        }
+        const deadline = Date.parse(memo.windowEnd ?? memo.expiresAt ?? '');
+        const lastTick = deadline - this.config.tickIntervalMs;
+        const dueAtDeadline = intent === 'explicit' && memo.kind === 'time_nudge' && nowMs >= lastTick;
+        const busy = !atmosphere.quiet || (atmosphere.secondsSinceLastMessage !== null
+          && atmosphere.secondsSinceLastMessage < this.config.activeChatQuietSeconds);
+        if (chatId.endsWith('@chatroom') && busy && !dueAtDeadline) {
+          const next = Number.isFinite(lastTick) && lastTick > nowMs
+            ? new Date(Math.min(lastTick, retryAt.getTime()))
+            : retryAt;
+          return defer('active_conversation', next);
+        }
+        const input: WechatMemoNudgeInput = {
+          memoId: memo.id,
+          kind: memo.kind,
+          intent,
+          chatId,
+          targetSessionId: sessionId,
+          title: memo.title,
+          basis: memo.basis,
+          windowStart: memo.windowStart,
+          windowEnd: memo.windowEnd,
+          ...(top ? { matchedTitle: top.title, matchedUrl: top.url, matchedSnippet: top.snippet } : {}),
+          recentMessages: atmosphere.recentMessages.slice(-30).map((line) => ({
+            sender: line.sender ?? line.senderId ?? '',
+            text: line.text.slice(0, 500),
+            ts: line.timestamp,
+          })),
+        };
+        const result = await transport.triggerMemoNudge(input, signal);
+        if (result.status === 'skipped' && result.detail === 'already_addressed') {
+          this.store.updateMemoStatus(memo.id, 'completed', {
+            resultSummary: result.detail,
             now: current,
+            metadata: top ? { pendingCandidate: null } : undefined,
           });
-          return {
-            memoId: memo.id,
-            kind: memo.kind,
-            action: 'torn',
-            status: 'torn',
-            reason: decision.reason,
-          };
+          return { memoId: memo.id, kind: memo.kind, action: 'completed', status: 'completed', reason: result.detail };
         }
-        return {
-          memoId: memo.id,
-          kind: memo.kind,
-          action: 'deferred',
-          status: 'active',
-          reason: decision.reason,
-        };
-      }
-    }
-
-    let wechatPingSent = false;
-    let wechatSessionQueued = false;
-    let handledSessionId: string | null = memo.targetSessionId ?? null;
-
-    if (wechatTargetId && transport && typeof transport.triggerMemoNudge === 'function') {
-      try {
-        const res = await transport.triggerMemoNudge(
-          {
-            memoId: memo.id,
-            chatId: wechatTargetId,
-            targetSessionId: memo.targetSessionId,
-            title: memo.title,
-            basis: memo.basis,
-            windowStart: memo.windowStart,
-            windowEnd: memo.windowEnd,
-          },
-          opts.signal,
-        );
-        if (res.status === 'queued') {
-          wechatSessionQueued = true;
-          wechatPingSent = true;
-          if (typeof res.sessionId === 'string' && res.sessionId.trim()) {
-            handledSessionId = res.sessionId.trim();
-          }
-        }
+        if (result.status !== 'queued') return defer('wechat_delivery_failed', retryAt);
+        sessionId = result.sessionId ?? sessionId;
       } catch {
-        wechatSessionQueued = false;
+        return defer('wechat_delivery_failed', retryAt);
       }
-    }
-
-    if (!wechatSessionQueued && directWechatId && transport) {
-      const text = memo.title
-        ? `⏰ 提醒：${memo.title}\n${memo.basis}`
-        : `⏰ 提醒：${memo.basis}`;
-      try {
-        const res = await transport.send(
-          {
-            chatId: directWechatId,
-            text,
-            idempotencyKey: `memo-nudge:${memo.id}`,
-            mode: 'send',
-            reason: `memo_time_nudge:${memo.id}`,
-          },
-          opts.signal,
-        );
-        wechatPingSent = res.status === 'sent' || res.status === 'staged';
-      } catch {
-        wechatPingSent = false;
-      }
-    }
-
-    if (directWechatId && !wechatSessionQueued && !wechatPingSent) {
-      const reason = 'wechat_delivery_failed';
-      const expiryIso = memo.expiresAt ?? memo.windowEnd;
-      const expiryMs = expiryIso ? Date.parse(expiryIso) : NaN;
-      const retryMs = nowMs + 60_000;
-      if (!Number.isFinite(expiryMs) || retryMs < expiryMs) {
-        const retryIso = new Date(retryMs).toISOString();
-        this.store.updateMemoSchedule(memo.id, {
-          lastCheckedAt: nowIso,
-          nextCheckAt: retryIso,
-          randomFireAt: retryIso,
-          resultSummary: `deferred:${reason}`,
-          now: current,
-        });
-        return {
-          memoId: memo.id,
-          kind: memo.kind,
-          action: 'deferred',
-          status: 'active',
-          reason,
-        };
-      }
-      this.store.updateMemoStatus(memo.id, 'torn', {
-        resultSummary: `torn:${reason}`,
-        lastCheckedAt: nowIso,
-        nextCheckAt: null,
-        now: current,
-      });
-      return {
-        memoId: memo.id,
-        kind: memo.kind,
-        action: 'torn',
-        status: 'torn',
-        reason,
-      };
     }
 
     const event = this.buildMemoEvent(memo, {
-      eventType: 'memo.time_nudge.due',
-      summary: memo.title
-        ? `[待惦记] ${memo.title} — ${memo.basis}`
-        : `[待惦记] ${memo.basis}`,
+      eventType: top ? `memo.${memo.kind}.matched` : 'memo.time_nudge.due',
       nowIso,
+      summary: top ? `${memo.title}: ${top.title} (${top.url})` : memo.title || memo.basis,
+      rawUrl: top?.url,
       extraPayload: {
         randomFireAt: memo.randomFireAt,
         windowStart: memo.windowStart,
         windowEnd: memo.windowEnd,
-        wechatPingSent,
-        wechatSessionQueued,
-        ...(wechatSessionQueued || wechatPingSent
-          ? {
-              handledByWechatSession: true,
-              ...(handledSessionId ? { handledSessionId } : {}),
-            }
-          : {}),
+        wechatPingSent: Boolean(chatId),
+        wechatSessionQueued: Boolean(chatId),
+        ...(chatId ? { handledByWechatSession: true, ...(sessionId ? { handledSessionId: sessionId } : {}) } : {}),
+        ...(top ? {
+          query: outcome?.query,
+          matchedTitle: top.title,
+          matchedUrl: top.url,
+          matchedSnippet: top.snippet,
+          matchedDomain: top.domain,
+          publishedAt: top.publishedAt,
+          reasons: top.reasons,
+          acceptCriteria: memo.acceptCriteria,
+        } : {}),
       },
     });
-
-    await this.watcher.ingest(event);
-    this.store.recordProactiveSend({
-      roomKey: memo.roomKey,
-      channel: directWechatId || chatId ? 'wechat' : 'room',
-      memoId: memo.id,
+    const ingested = await this.watcher.ingest(event).catch(() => null);
+    if (!ingested?.accepted && !ingested?.deduped) {
+      return defer('room_delivery_failed', retryAt);
+    }
+    const notify = memo.notifyWechatChatId || (memo.kind === 'long_watch' ? this.config.defaultNotifyWechatChatId : '');
+    let secondarySent = false;
+    if (!chatId && notify && top) {
+      secondarySent = await this.inRoom(`wechat:${notify}`, () =>
+        this.sendCrossChannelWechatPing(memo, notify, top.title, top.url, current, signal),
+      ).catch(() => false);
+    }
+    const status = top ? 'completed' : 'fired';
+    this.store.confirmDelivery(memo, {
+      current,
+      status,
+      ambient: intent === 'ambient',
+      channel: chatId ? 'wechat' : 'room',
       summary: event.summary,
-      sentAt: nowIso,
+      resultSummary: outcome?.summary ?? `${chatId ? 'fired_wechat_session' : 'fired'}:${nowIso}`,
+      candidate: top ?? undefined,
+      wechatPingSent: secondarySent,
     });
-    this.store.updateMemoStatus(memo.id, 'fired', {
-      resultSummary: wechatSessionQueued
-        ? `fired_wechat_session:${nowIso}`
-        : wechatPingSent
-          ? `fired_wechat:${nowIso}`
-          : `fired:${nowIso}`,
-      lastCheckedAt: nowIso,
-      nextCheckAt: null,
-      now: current,
-    });
-
     return {
       memoId: memo.id,
       kind: memo.kind,
-      action: 'fired',
-      status: 'fired',
-      reason: wechatSessionQueued
-        ? 'queued_to_wechat_session'
-        : wechatPingSent
-          ? 'delivered_to_wechat_and_room'
-          : 'delivered_to_room',
+      action: status,
+      status,
+      reason: top ? 'matched_and_delivered' : chatId ? 'queued_to_wechat_session' : 'delivered_to_room',
       eventIngested: true,
-      wechatPingSent,
+      wechatPingSent: Boolean(chatId) || secondarySent,
+      scoutOutcome: outcome,
     };
   }
 
@@ -833,7 +681,24 @@ export class MemoEngine {
         : this.config.longWatchDefaultIntervalHours);
     const nextCheckAt = addHoursIso(current, intervalHours);
 
-    const outcome = await this.scout.scout(memo, opts.signal);
+    const rawPending = memo.metadata?.pendingCandidate as Partial<ScoutOutcome['topCandidate'] & object> | null | undefined;
+    const cachedCandidate = rawPending && typeof rawPending.url === 'string' && rawPending.url && typeof rawPending.title === 'string' && rawPending.title
+      ? (rawPending as NonNullable<ScoutOutcome['topCandidate']>)
+      : null;
+    const outcome: ScoutOutcome | null = cachedCandidate
+      ? {
+          matched: true,
+          query: '',
+          accepted: [cachedCandidate],
+          rejected: [],
+          totalResults: 1,
+          summary: cachedCandidate.title,
+          topCandidate: cachedCandidate,
+        }
+      : await this.scout.scout(memo, opts.signal).catch(() => null);
+    if (!outcome) {
+      return this.defer(memo, current, 'web_search_failed', new Date(current.getTime() + 120_000));
+    }
     if (!outcome.matched || !outcome.topCandidate) {
       this.store.updateMemoSchedule(memo.id, {
         lastCheckedAt: nowIso,
@@ -851,163 +716,7 @@ export class MemoEngine {
       };
     }
 
-    const top = outcome.topCandidate;
-    const chatId = resolveWechatChatId(memo);
-    const transport = this.watcher.getWechatTransport();
-
-    if (chatId && transport) {
-      const atmosphere = await transport.getAtmosphere(
-        {
-          chatId,
-          sinceMinutes: this.config.atmosphereWindowMinutes,
-          limit: 30,
-          quietThresholdSeconds: this.config.activeChatQuietSeconds,
-        },
-        opts.signal,
-      );
-      const decision = evaluateWechatAtmosphere(
-        memo,
-        atmosphere,
-        this.config.activeChatQuietSeconds,
-        top.url,
-      );
-      if (!decision.allow) {
-        if (decision.tear) {
-          this.store.updateMemoStatus(memo.id, 'torn', {
-            resultSummary: `torn:${decision.reason}`,
-            lastCheckedAt: nowIso,
-            nextCheckAt: null,
-            now: current,
-          });
-          return {
-            memoId: memo.id,
-            kind: memo.kind,
-            action: 'torn',
-            status: 'torn',
-            reason: decision.reason,
-            scoutOutcome: outcome,
-          };
-        }
-        this.store.updateMemoSchedule(memo.id, {
-          lastCheckedAt: nowIso,
-          nextCheckAt: addHoursIso(current, 1),
-          resultSummary: `deferred:${decision.reason}`,
-          now: current,
-        });
-        return {
-          memoId: memo.id,
-          kind: memo.kind,
-          action: 'deferred',
-          status: 'active',
-          reason: decision.reason,
-          scoutOutcome: outcome,
-        };
-      }
-
-      const budgetOpts = {
-        mode: this.config.proactiveBudgetMode,
-        windowHours: this.config.proactiveBudgetHours,
-        maxPerRoom: this.config.proactiveBudgetMaxPerRoom,
-        now: current,
-      };
-      const hasBudget = this.store.hasProactiveBudget(memo.roomKey, budgetOpts);
-      if (!hasBudget) {
-        const nextBudgetAt = this.store.getNextProactiveBudgetAt(memo.roomKey, budgetOpts);
-        const fallbackIso = addHoursIso(current, 4);
-        const retryIso =
-          nextBudgetAt && nextBudgetAt.getTime() > current.getTime()
-            ? new Date(Math.min(nextBudgetAt.getTime(), Date.parse(fallbackIso))).toISOString()
-            : fallbackIso;
-        this.store.updateMemoSchedule(memo.id, {
-          lastCheckedAt: nowIso,
-          nextCheckAt: retryIso,
-          resultSummary: 'deferred:proactive_budget_exhausted',
-          now: current,
-        });
-        return {
-          memoId: memo.id,
-          kind: memo.kind,
-          action: 'deferred',
-          status: 'active',
-          reason: 'proactive_budget_exhausted',
-          scoutOutcome: outcome,
-        };
-      }
-    }
-
-    const eventType =
-      memo.kind === 'long_watch' ? 'memo.long_watch.matched' : 'memo.news_followup.matched';
-    const summary =
-      memo.kind === 'long_watch'
-        ? `[官宣命中] ${memo.title || memo.basis}: ${top.title} (${top.url})`
-        : `[新闻后续] ${memo.title || memo.basis}: ${top.title} (${top.url})`;
-
-    const event = this.buildMemoEvent(memo, {
-      eventType,
-      summary,
-      nowIso,
-      rawUrl: top.url,
-      extraPayload: {
-        query: outcome.query,
-        matchedTitle: top.title,
-        matchedUrl: top.url,
-        matchedSnippet: top.snippet,
-        matchedDomain: top.domain,
-        publishedAt: top.publishedAt,
-        reasons: top.reasons,
-        acceptCriteria: memo.acceptCriteria,
-      },
-    });
-
-    await this.watcher.ingest(event);
-
-    if (chatId) {
-      this.store.recordProactiveSend({
-        roomKey: memo.roomKey,
-        channel: 'wechat',
-        memoId: memo.id,
-        summary,
-        sentAt: nowIso,
-      });
-    }
-
-    let wechatPingSent = false;
-    const notifyChatId =
-      memo.notifyWechatChatId ||
-      (memo.kind === 'long_watch' ? this.config.defaultNotifyWechatChatId : '');
-    if (notifyChatId && notifyChatId !== chatId) {
-      wechatPingSent = await this.sendCrossChannelWechatPing(
-        memo,
-        notifyChatId,
-        top.title,
-        top.url,
-        nowIso,
-        opts.signal,
-      );
-    }
-
-    this.store.updateMemoStatus(memo.id, 'completed', {
-      resultSummary: `${top.title} | ${top.url}`,
-      lastCheckedAt: nowIso,
-      nextCheckAt: null,
-      now: current,
-      metadata: {
-        matchedUrl: top.url,
-        matchedTitle: top.title,
-        wechatPingSent,
-      },
-    });
-
-    return {
-      memoId: memo.id,
-      kind: memo.kind,
-      action: 'completed',
-      status: 'completed',
-      reason: 'matched_and_delivered',
-      eventIngested: true,
-      wechatPingSent,
-      scoutOutcome: outcome,
-    };
+    return this.deliver(memo, current, opts.signal, outcome);
   }
 
   private async sendCrossChannelWechatPing(
@@ -1015,61 +724,53 @@ export class MemoEngine {
     notifyChatId: string,
     matchedTitle: string,
     matchedUrl: string,
-    nowIso: string,
+    current: Date,
     signal?: AbortSignal,
   ): Promise<boolean> {
+    if (notifyChatId.endsWith('@chatroom') || quietHoursEnd(current, 1)) return false;
+    const transport = this.watcher.getWechatTransport();
+    const status = await transport?.status(signal);
+    if (!status?.healthy || notifyChatId !== status.controllerId?.trim()) return false;
+    const ambient = memoIntent(memo) === 'ambient';
+    const roomKey = `wechat:${notifyChatId}`;
+    if (ambient && !this.store.hasProactiveBudget(roomKey, {
+      mode: this.config.proactiveBudgetMode,
+      windowHours: this.config.proactiveBudgetHours,
+      maxPerRoom: this.config.proactiveBudgetMaxPerRoom,
+      now: current,
+    })) return false;
     const label = memo.title || memo.roomKey;
     const text = `你挂着的「${label}」有官方动静了：${matchedTitle}\n链接：${matchedUrl}`;
     const idempotencyKey = `memo-ping:${memo.id}:${notifyChatId}`;
 
-    let delivered = false;
-    try {
-      const sinkRes = await this.watcher.invokeSink(
-        'wxarc.send',
-        {
-          action: 'send',
-          target: { chatId: notifyChatId },
-          payload: {
-            text,
-            memoId: memo.id,
-            roomKey: memo.roomKey,
-            url: matchedUrl,
-          },
-          idempotencyKey,
-          sessionId: memo.targetSessionId ?? undefined,
-        },
-        signal,
-      );
-      if (sinkRes.status === 'executed' || sinkRes.status === 'staged') {
-        delivered = true;
-      }
-    } catch {
-      delivered = false;
+    const sink = await this.watcher.invokeSink('wxarc.send', {
+      action: 'send',
+      target: { chatId: notifyChatId },
+      payload: { text, memoId: memo.id, roomKey: memo.roomKey, url: matchedUrl },
+      idempotencyKey,
+      sessionId: memo.targetSessionId ?? undefined,
+    }, signal);
+    let delivered = sink.status === 'executed';
+    if (sink.status === 'failed' && sink.detail === 'sink_not_found:wxarc.send') {
+      const sent = await this.watcher.getWechatTransport()?.send({
+        chatId: notifyChatId,
+        text,
+        idempotencyKey,
+        reason: `memo.${memo.kind}.notify`,
+      }, signal);
+      delivered = sent?.status === 'sent';
     }
-
-    if (!delivered) {
-      const transport = this.watcher.getWechatTransport();
-      if (transport) {
-        const res = await transport.send(
-          {
-            chatId: notifyChatId,
-            text,
-            idempotencyKey,
-            reason: `memo.${memo.kind}.notify`,
-          },
-          signal,
-        );
-        delivered = res.status === 'sent' || res.status === 'staged';
-      }
-    }
-
     if (delivered) {
+      await this.watcher.injectOwnerReceipt?.(notifyChatId, text, idempotencyKey).catch(() => false);
+    }
+
+    if (delivered && ambient) {
       this.store.recordProactiveSend({
-        roomKey: `wechat:${notifyChatId}`,
+        roomKey,
         channel: 'wechat',
         memoId: memo.id,
         summary: text,
-        sentAt: nowIso,
+        sentAt: current.toISOString(),
       });
     }
     return delivered;
@@ -1085,7 +786,7 @@ export class MemoEngine {
       extraPayload?: Record<string, unknown>;
     },
   ): NormalizedEvent {
-    const dedupeSuffix = params.rawUrl ? params.rawUrl : params.nowIso;
+    const dedupeSuffix = params.rawUrl ?? memo.id;
     return {
       id: `evt_memo_${randomUUID()}`,
       source: 'memo',

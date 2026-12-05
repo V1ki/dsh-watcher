@@ -558,6 +558,7 @@ export function attachWatcherBridge(
 ): WatcherBridgeHandle {
   const config = normalizeConfig(rawConfig);
   const transport = createWechatTransport({
+    hub,
     ctx: targetCtx,
     config,
     localBridge,
@@ -2411,6 +2412,8 @@ export function apply(
       hubBridgeAttached = false;
       attachedHub = null;
       automation.adminWechatHandler = undefined;
+      automation.ownerMemoHandler = undefined;
+      automation.ownerReceiptSink = undefined;
       automation.setAdminMediaPendingNotifier(undefined);
       bridge.setHub(undefined);
       for (const dispose of extraDisposers.splice(0).reverse()) {
@@ -2421,6 +2424,8 @@ export function apply(
         }
       }
     };
+    automation.ownerMemoHandler = hub.dispatchOwnerMemoNudge?.bind(hub);
+    automation.ownerReceiptSink = hub.injectOwnerReceipt?.bind(hub);
     if (typeof hub.dispatchAdminWechatMessage === 'function') {
       automation.adminWechatHandler = (msg) => hub.dispatchAdminWechatMessage!(msg);
     }

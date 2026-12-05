@@ -347,7 +347,7 @@ describe('Memo Tool Authorization Hardening & Hub Principal Integration', () => 
       )) as { ok: true; memo: MemoRecord };
       assert.equal(added.memo.roomKey, 'wechat:family@chatroom');
       assert.equal(added.memo.targetChatId, 'family@chatroom');
-      assert.equal(added.memo.notifyWechatChatId, 'family@chatroom');
+      assert.equal(added.memo.notifyWechatChatId, null);
       assert.equal(added.memo.targetSessionId, 'sess-family');
 
       const interactiveList = (await fixture.tools.list.execute(
@@ -577,7 +577,7 @@ describe('Memo Tool Authorization Hardening & Hub Principal Integration', () => 
       )) as { ok: true; memo: MemoRecord };
       assert.equal(created.memo.roomKey, 'wechat:group-1@chatroom');
       assert.equal(created.memo.targetChatId, 'group-1@chatroom');
-      assert.equal(created.memo.notifyWechatChatId, 'group-1@chatroom');
+      assert.equal(created.memo.notifyWechatChatId, null);
 
       await assert.rejects(
         () =>
@@ -642,7 +642,7 @@ describe('Memo Tool Authorization Hardening & Hub Principal Integration', () => 
       )) as { ok: true; memo: MemoRecord };
       assert.equal(bareGroupCreated.memo.roomKey, 'wechat:2585512030@chatroom');
       assert.equal(bareGroupCreated.memo.targetChatId, '2585512030@chatroom');
-      assert.equal(bareGroupCreated.memo.notifyWechatChatId, '2585512030@chatroom');
+      assert.equal(bareGroupCreated.memo.notifyWechatChatId, null);
 
       const bareGroupListedPrefixed = (await fixture.tools.list.execute(
         { roomKey: 'wechat:2585512030@chatroom' },

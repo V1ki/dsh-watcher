@@ -3,6 +3,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import type {
   HubDb,
   MemoKind,
+  MemoIntent,
   MemoRecord,
   MemoStatus,
 } from '@local/dsh-hub/contracts';
@@ -13,6 +14,7 @@ export interface CreateMemoInput {
   id?: string;
   idempotencyKey?: string | null;
   kind: MemoKind;
+  intent?: MemoIntent;
   roomKey: string;
   targetSessionId?: string | null;
   targetChatId?: string | null;
@@ -236,10 +238,18 @@ function normalizeStringList(items?: string[]): string[] {
   return out;
 }
 
+function resolveMemoIntent(kind: MemoKind, metadata: Record<string, unknown>): MemoIntent {
+  const intent = metadata.intent;
+  if (intent === 'explicit' || intent === 'ambient') return intent;
+  return kind === 'news_followup' ? 'ambient' : 'explicit';
+}
+
 function mapMemoRow(row: RawMemoRow): MemoRecord {
+  const metadata = safeParseRecord(row.metadata_json);
   return {
     id: row.id,
     kind: row.kind,
+    intent: resolveMemoIntent(row.kind, metadata),
     roomKey: row.room_key,
     targetSessionId: row.target_session_id,
     targetChatId: row.target_chat_id,
@@ -260,7 +270,7 @@ function mapMemoRow(row: RawMemoRow): MemoRecord {
     nextCheckAt: row.next_check_at,
     notifyWechatChatId: row.notify_wechat_chat_id,
     resultSummary: row.result_summary,
-    metadata: safeParseRecord(row.metadata_json),
+    metadata,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -423,10 +433,6 @@ export class MemoStore {
         .prepare(
           `UPDATE memos
            SET target_chat_id = COALESCE(NULLIF(TRIM(target_chat_id), ''), room_key),
-               notify_wechat_chat_id = CASE
-                 WHEN kind = 'time_nudge' THEN COALESCE(NULLIF(TRIM(notify_wechat_chat_id), ''), room_key)
-                 ELSE notify_wechat_chat_id
-               END,
                room_key = 'wechat:' || room_key
            WHERE (room_key LIKE '%@chatroom' OR room_key LIKE 'wxid_%')
              AND room_key NOT LIKE '%:%'`,
@@ -509,6 +515,7 @@ export class MemoStore {
     const nowIso = (options.now ?? new Date()).toISOString();
     const id = input.id?.trim() || `memo_${randomUUID()}`;
     const metadata: Record<string, unknown> = { ...(input.metadata ?? {}) };
+    if (input.intent) metadata.intent = input.intent;
     if (idempotencyKey) {
       metadata.idempotencyKey = idempotencyKey;
     }
@@ -664,14 +671,12 @@ export class MemoStore {
          WHERE status = 'active'
            AND (
              (expires_at IS NOT NULL AND expires_at <= ?)
-             OR (next_check_at IS NULL)
-             OR (next_check_at <= ?)
-             OR (kind = 'time_nudge' AND random_fire_at IS NOT NULL AND random_fire_at <= ?)
+             OR COALESCE(next_check_at, random_fire_at, created_at) <= ?
            )
          ORDER BY COALESCE(next_check_at, random_fire_at, created_at) ASC
          LIMIT ?`,
       )
-      .all(nowIso, nowIso, nowIso, maxRows) as unknown as RawMemoRow[];
+      .all(nowIso, nowIso, maxRows) as unknown as RawMemoRow[];
     return rows.map(mapMemoRow);
   }
 
@@ -936,7 +941,7 @@ export class MemoStore {
     windowHours: number,
   ): Date {
     if (mode === 'calendar_day') {
-      return new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
+      return new Date(Math.floor((now.getTime() + 28_800_000) / 86_400_000) * 86_400_000 - 28_800_000);
     }
     return new Date(now.getTime() - windowHours * 3_600_000);
   }
@@ -1023,7 +1028,7 @@ export class MemoStore {
     }
 
     if (mode === 'calendar_day') {
-      return new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 0, 0, 0, 0);
+      return new Date(Date.parse(sinceIso) + 86_400_000);
     }
 
     const blockingRow = rows[limit - 1];
@@ -1032,6 +1037,46 @@ export class MemoStore {
       return new Date(now.getTime() + windowHours * 3_600_000);
     }
     return new Date(blockingMs + windowHours * 3_600_000 + 1_000);
+  }
+
+  confirmDelivery(memo: MemoRecord, delivery: {
+    current: Date;
+    status: 'fired' | 'completed';
+    ambient: boolean;
+    channel: string;
+    summary: string;
+    resultSummary: string;
+    candidate?: { url: string; title: string; publishedAt: string | null };
+    wechatPingSent: boolean;
+  }): void {
+    const { current, candidate } = delivery;
+    const sentAt = current.toISOString();
+    this.runInTransaction(() => {
+      if (this.getMemo(memo.id)?.status !== 'active') return;
+      if (delivery.ambient) {
+        this.recordProactiveSend({ roomKey: memo.roomKey, channel: delivery.channel, memoId: memo.id, summary: delivery.summary, sentAt });
+      }
+      if (candidate) {
+        this.recordSeenUrl(memo.id, {
+          url: candidate.url,
+          title: candidate.title,
+          publishedAt: candidate.publishedAt,
+          verdict: 'accepted',
+          seenAt: sentAt,
+        });
+      }
+      this.updateMemoStatus(memo.id, delivery.status, {
+        resultSummary: delivery.resultSummary,
+        lastCheckedAt: sentAt,
+        now: current,
+        metadata: candidate ? {
+          matchedUrl: candidate.url,
+          matchedTitle: candidate.title,
+          wechatPingSent: delivery.wechatPingSent,
+          pendingCandidate: null,
+        } : { pendingCandidate: null },
+      });
+    });
   }
 
   recordProactiveSend(entry: {

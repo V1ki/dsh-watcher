@@ -360,6 +360,8 @@ function containsAnyPattern(text: string, patterns: readonly string[]): string |
   return null;
 }
 
+const chineseWords = new Intl.Segmenter('zh-CN', { granularity: 'word' });
+
 function tokenizeText(text: string): Set<string> {
   const tokens = new Set<string>();
   const lower = String(text || '').toLowerCase();
@@ -371,16 +373,9 @@ function tokenizeText(text: string): Set<string> {
     }
   }
 
-  const cjkSegments = lower.match(/[\u4e00-\u9fff]{2,}/g) ?? [];
-  for (const seg of cjkSegments) {
-    if (seg.length <= 4 && !CJK_STOPWORDS.has(seg)) {
-      tokens.add(seg);
-    }
-    for (let i = 0; i <= seg.length - 2; i += 1) {
-      const gram = seg.slice(i, i + 2);
-      if (!CJK_STOPWORDS.has(gram)) {
-        tokens.add(gram);
-      }
+  for (const part of chineseWords.segment(lower)) {
+    if (part.isWordLike && /\p{Script=Han}/u.test(part.segment) && !CJK_STOPWORDS.has(part.segment)) {
+      tokens.add(part.segment);
     }
   }
   return tokens;
@@ -639,13 +634,11 @@ export class WebScout {
   private readonly web: WebSearchClient;
   private readonly store?: MemoStore;
   private readonly maxResults: number;
-  private readonly now: () => Date;
 
   constructor(options: WebScoutOptions) {
     this.web = options.web;
     this.store = options.store;
     this.maxResults = Math.max(1, Math.min(20, Number(options.maxResults) || 8));
-    this.now = options.now ?? (() => new Date());
   }
 
   async scout(memo: MemoRecord, signal?: AbortSignal): Promise<ScoutOutcome> {
@@ -655,7 +648,6 @@ export class WebScout {
 
     const seenUrls = this.store ? this.store.getSeenUrlSet(memo.id) : new Set<string>();
     const cutoffMs = getKnownFactsCutoffMs(memo);
-    const seenAtIso = this.now().toISOString();
 
     const accepted: ScoutCandidate[] = [];
     const rejected: ScoutRejectedItem[] = [];
@@ -678,13 +670,6 @@ export class WebScout {
           verdict: 'stale',
           reason: `publishedAt ${item.publishedAt} is older than knownFactsUpdatedAt`,
         });
-        this.store?.recordSeenUrl(memo.id, {
-          url: item.url,
-          title: item.title,
-          publishedAt: item.publishedAt,
-          verdict: 'stale',
-          seenAt: seenAtIso,
-        });
         continue;
       }
 
@@ -693,13 +678,6 @@ export class WebScout {
           ? evaluateLongWatchItem(item, memo)
           : evaluateNewsItem(item, memo);
 
-      this.store?.recordSeenUrl(memo.id, {
-        url: item.url,
-        title: item.title,
-        publishedAt: item.publishedAt,
-        verdict: evaluation.verdict,
-        seenAt: seenAtIso,
-      });
 
       if (evaluation.verdict === 'accepted') {
         accepted.push({

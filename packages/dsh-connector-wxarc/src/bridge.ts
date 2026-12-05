@@ -14,6 +14,26 @@ const DEFAULT_FALLBACK_ORIGIN = 'http://localhost';
 const MAX_BODY_BYTES = 65_536;
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
 
+export function parseMemoNudgeBody(body: Record<string, unknown>): MemoNudgeQueueInput {
+  return {
+    memoId: String(body.memoId || ''),
+    chatId: String(body.chatId || body.session || ''),
+    targetSessionId: typeof body.targetSessionId === 'string' ? body.targetSessionId : null,
+    kind: body.kind === 'time_nudge' || body.kind === 'news_followup' || body.kind === 'long_watch' ? body.kind : undefined,
+    intent: body.intent === 'ambient' || body.intent === 'explicit' ? body.intent : undefined,
+    matchedTitle: typeof body.matchedTitle === 'string' ? body.matchedTitle : undefined,
+    matchedUrl: typeof body.matchedUrl === 'string' ? body.matchedUrl : undefined,
+    matchedSnippet: typeof body.matchedSnippet === 'string' ? body.matchedSnippet : undefined,
+    recentMessages: Array.isArray(body.recentMessages) ? body.recentMessages.filter((line) =>
+      line && typeof line.text === 'string' && typeof line.sender === 'string' && Number.isFinite(line.ts),
+    ).slice(-30) : undefined,
+    title: typeof body.title === 'string' ? body.title : undefined,
+    basis: String(body.basis || ''),
+    windowStart: typeof body.windowStart === 'string' ? body.windowStart : null,
+    windowEnd: typeof body.windowEnd === 'string' ? body.windowEnd : null,
+  };
+}
+
 export interface WxarcBridgeSendInput {
   chatId?: string;
   session?: string;
@@ -293,16 +313,7 @@ export class WxarcBridge {
 
       if (pathname === '/wxarc/bridge/memo-nudge' && req.method === 'POST') {
         const body = await readJsonBody(req);
-        const result = await this.triggerMemoNudge({
-          memoId: String(body.memoId || ''),
-          chatId: String(body.chatId || body.session || ''),
-          targetSessionId:
-            typeof body.targetSessionId === 'string' ? body.targetSessionId : null,
-          title: typeof body.title === 'string' ? body.title : undefined,
-          basis: String(body.basis || ''),
-          windowStart: typeof body.windowStart === 'string' ? body.windowStart : null,
-          windowEnd: typeof body.windowEnd === 'string' ? body.windowEnd : null,
-        });
+        const result = await this.triggerMemoNudge(parseMemoNudgeBody(body));
         sendJson(res, 200, result);
         return true;
       }

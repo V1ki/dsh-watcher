@@ -5,6 +5,7 @@ import type {
   GitHubAdminConfigUpdate,
   HubService,
   InboxItem,
+  MemoIntent,
   MemoKind,
   MemoRecord,
   MemoStatus,
@@ -263,10 +264,18 @@ function optionalString(value: unknown): string | null {
   return trimmed ? trimmed : null;
 }
 
+function resolveMemoIntent(kind: MemoKind, metadata: Record<string, unknown>): MemoIntent {
+  const intent = metadata.intent;
+  if (intent === 'explicit' || intent === 'ambient') return intent;
+  return kind === 'news_followup' ? 'ambient' : 'explicit';
+}
+
 function mapMemoRow(row: MemoSqlRow): MemoRecord {
+  const metadata = parseJsonObject(row.metadata_json);
   return {
     id: row.id,
     kind: row.kind,
+    intent: resolveMemoIntent(row.kind, metadata),
     roomKey: row.room_key,
     targetSessionId: row.target_session_id,
     targetChatId: row.target_chat_id,
@@ -287,7 +296,7 @@ function mapMemoRow(row: MemoSqlRow): MemoRecord {
     nextCheckAt: row.next_check_at,
     notifyWechatChatId: row.notify_wechat_chat_id,
     resultSummary: row.result_summary,
-    metadata: parseJsonObject(row.metadata_json),
+    metadata,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -346,8 +355,14 @@ function insertMemoIntoDb(store: WatcherDb, body: Record<string, unknown>): Memo
   const title = typeof body.title === 'string' && body.title.trim() ? body.title.trim() : basis.slice(0, 60);
   const intervalHours =
     typeof body.intervalHours === 'number' && Number.isFinite(body.intervalHours) ? body.intervalHours : null;
+  const rawMetadata =
+    body.metadata && typeof body.metadata === 'object' && !Array.isArray(body.metadata)
+      ? { ...(body.metadata as Record<string, unknown>) }
+      : {};
   const metadata =
-    body.metadata && typeof body.metadata === 'object' && !Array.isArray(body.metadata) ? body.metadata : {};
+    body.intent === 'explicit' || body.intent === 'ambient'
+      ? { ...rawMetadata, intent: body.intent }
+      : rawMetadata;
 
   store.db
     .prepare(

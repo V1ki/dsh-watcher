@@ -632,6 +632,22 @@ test('watcher_memo_* whitelist binds current chat session and blocks cross-chat 
   assert.equal(subDenied.kind, 'ask');
 });
 
+test('mounted owner bridge consumes a memo before allocating a local conversation or job', async (t) => {
+  const { auto, store } = createAutomationFixture(t);
+  const owner = 'wxid_owner';
+  const settings = auto.settings();
+  auto.save({ ...settings.policy, controllerId: owner }, settings.revision);
+  auto.ownerMemoHandler = async (input, controllerId) => {
+    assert.equal(input.chatId, controllerId);
+    assert.equal(controllerId, owner);
+    return { status: 'queued', sessionId: 'canonical' };
+  };
+  const result = await auto.queueMemoNudge({ memoId: 'scheduled', chatId: owner, title: 'check', basis: 'due' });
+  assert.equal(result.sessionId, 'canonical');
+  assert.equal(store.db.prepare('SELECT COUNT(*) AS n FROM automation_jobs').get()?.n, 0);
+  assert.equal(store.db.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE name='dsh_conversations'").get()?.n, 0);
+});
+
 test('queueMemoNudge routes reminder into original WeChat conversation with group members and native @ mention', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'wxarc-memo-nudge-'));
   const store = new Store(dir);
@@ -790,7 +806,6 @@ test('queueMemoNudge routes reminder into original WeChat conversation with grou
     },
     new AbortController().signal,
   );
-  agentBridge.update(firstRun.id, { status: 'completed' });
 
   const queued = await automation.queueMemoNudge({
     memoId: 'memo-baduanjin-1',
@@ -815,6 +830,17 @@ test('queueMemoNudge routes reminder into original WeChat conversation with grou
   assert.equal(dup.detail, 'already_queued');
 
   promptsSent.length = 0;
+  await automation.processNative();
+  assert.equal(promptsSent.length, 0);
+  assert.equal(automation.job(queued.jobId!).status, 'queued');
+  agentBridge.update(firstRun.id, { status: 'completed' });
+  const ensure = agentBridge.ensure.bind(agentBridge);
+  agentBridge.ensure = async (...args) => {
+    agentBridge.ensure = ensure;
+    throw Object.assign(new Error('Session became busy during admission'), { code: 'WXARC_BUSY' });
+  };
+  await automation.processNative();
+  assert.equal(automation.job(queued.jobId!).status, 'queued');
   await automation.processNative();
   assert.equal(promptsSent.length, 1);
   assert.equal(promptsSent[0].sessionId, firstRun.session_id);

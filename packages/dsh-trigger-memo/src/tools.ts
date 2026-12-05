@@ -704,7 +704,6 @@ async function resolveAddTarget(
   hub: HubService,
   engine: MemoEngine,
   access: ResolvedCallerAccess,
-  rawKind: MemoKind,
   args: Record<string, unknown>,
 ): Promise<ResolvedAddTarget> {
   const reqRoomKey = canonicalizeRoomKey(asOptionalString(args.roomKey));
@@ -785,12 +784,7 @@ async function resolveAddTarget(
     return {
       roomKey: access.currentRoomKey,
       targetChatId: access.boundChatId,
-      notifyWechatChatId:
-        reqNotifyChatId !== null
-          ? access.boundChatId
-          : rawKind === 'time_nudge'
-            ? access.boundChatId
-            : null,
+      notifyWechatChatId: null,
       targetSessionId: access.sessionId,
     };
   }
@@ -813,22 +807,31 @@ async function resolveAddTarget(
     return {
       roomKey: fallbackRoom,
       targetChatId: access.boundChatId,
-      notifyWechatChatId:
-        reqNotifyChatId ?? (rawKind === 'time_nudge' ? access.boundChatId : null),
+      notifyWechatChatId: null,
       targetSessionId: access.sessionId,
     };
   }
 
+  if (reqNotifyChatId && !reqRoomKey && !reqTargetChatId && !reqTargetName) {
+    throw new MemoTargetError('MEMO_TARGET_INVALID', 'Specify the primary room for a secondary notification.');
+  }
+  const secondary = reqRoomKey && !extractChatIdFromRoomKey(reqRoomKey) && !reqTargetChatId ? reqNotifyChatId : null;
+  if (secondary && (secondary.endsWith('@chatroom') || secondary !== await resolveOwnerControllerId(ctx, hub, engine))) {
+    throw new MemoAuthorizationError('Secondary WeChat notification requires the verified owner DM.');
+  }
   const lookup = await resolveDirectoryTarget(ctx, hub, {
     roomKey: reqRoomKey,
     targetChatId: reqTargetChatId,
-    notifyWechatChatId: reqNotifyChatId,
+    notifyWechatChatId: null,
     targetSessionId: reqTargetSessionId,
     targetName: reqTargetName,
   });
 
   if (lookup.status === 'matched' && lookup.target) {
     const resolved = lookup.target;
+    if (reqNotifyChatId && !secondary && reqNotifyChatId !== resolved.targetChatId) {
+      throw new MemoTargetError('MEMO_TARGET_MISMATCH', 'Secondary notification cannot change the primary target.');
+    }
     const boundSessionId = resolved.targetSessionId ?? reqTargetSessionId ?? null;
     if (
       resolved.roomKey !== access.currentRoomKey &&
@@ -843,7 +846,7 @@ async function resolveAddTarget(
     return {
       roomKey: resolved.roomKey,
       targetChatId: resolved.targetChatId,
-      notifyWechatChatId: resolved.notifyWechatChatId,
+      notifyWechatChatId: secondary,
       targetSessionId: boundSessionId,
     };
   }
@@ -865,24 +868,6 @@ async function resolveAddTarget(
         'MEMO_TARGET_MISMATCH',
         'Cross-room memo targetSessionId cannot reuse admin DM session.',
       );
-    }
-    if (reqNotifyChatId !== null) {
-      const controllerId = await resolveOwnerControllerId(ctx, hub, engine);
-      if (!controllerId || reqNotifyChatId !== controllerId) {
-        const notifyCheck = await resolveDirectoryTarget(ctx, hub, {
-          roomKey: null,
-          targetChatId: null,
-          notifyWechatChatId: reqNotifyChatId,
-          targetSessionId: null,
-          targetName: null,
-        });
-        if (notifyCheck.status !== 'matched') {
-          throw new MemoTargetError(
-            'MEMO_TARGET_NOT_FOUND',
-            'Requested notifyWechatChatId not found in target directory.',
-          );
-        }
-      }
     }
     return {
       roomKey: reqRoomKey,
@@ -913,16 +898,10 @@ async function resolveAddTarget(
 
   const roomChatId = extractChatIdFromRoomKey(reqRoomKey);
   if (roomChatId) {
-    if (!reqNotifyChatId) {
-      throw new MemoTargetError(
-        'MEMO_TARGET_INVALID',
-        'Cross-room WeChat memo requires an explicit notifyWechatChatId matching roomKey.',
-      );
-    }
     return {
       roomKey: reqRoomKey,
       targetChatId: reqTargetChatId ?? roomChatId,
-      notifyWechatChatId: reqNotifyChatId,
+      notifyWechatChatId: null,
       targetSessionId: reqTargetSessionId ?? null,
     };
   }
@@ -954,6 +933,11 @@ export function registerMemoTools(
         type: 'string',
         enum: ['time_nudge', 'news_followup', 'long_watch'],
         description: 'Memo mode: time_nudge (scheduled reminder), news_followup, or long_watch',
+      },
+      intent: {
+        type: 'string',
+        enum: ['explicit', 'ambient'],
+        description: 'Explicit for user-requested reminders or watches, ambient for unsolicited follow-ups',
       },
       roomKey: {
         type: 'string',
@@ -1024,7 +1008,7 @@ export function registerMemoTools(
       },
       notifyWechatChatId: {
         type: 'string',
-        description: 'WeChat chatId to send a direct reminder message to when due or matched',
+        description: 'Optional secondary owner DM for a cross-channel watch',
       },
     },
   };
@@ -1052,7 +1036,7 @@ export function registerMemoTools(
   const addTool = registerMemo({
     name: 'watcher_memo_add',
     description:
-      'Create a proactive reminder/memo (time_nudge, news_followup, or long_watch) in Hub Memo Book. For WeChat reminders, set kind="time_nudge" with windowStart/windowEnd and notifyWechatChatId so it delivers directly to WeChat when due.',
+      'Create a proactive reminder/memo (time_nudge, news_followup, or long_watch) in Hub Memo Book. For WeChat reminders, set kind="time_nudge" with windowStart/windowEnd in the target room.',
     inputSchema: addSchema,
     parameters: addSchema,
     output: jsonOutput,
@@ -1065,16 +1049,21 @@ export function registerMemoTools(
       if (!VALID_KINDS.has(rawKind)) {
         throw new TypeError(`Unsupported memo kind: ${String(args.kind)}`);
       }
+      const intent = args.intent;
+      if (intent !== undefined && intent !== 'ambient' && intent !== 'explicit') {
+        throw new TypeError('Unsupported memo intent');
+      }
       const basis = asOptionalString(args.basis);
       if (!basis) {
         throw new TypeError('watcher_memo_add requires a non-empty basis');
       }
 
-      const resolvedTarget = await resolveAddTarget(ctx, hub, engine, access, rawKind, args);
+      const resolvedTarget = await resolveAddTarget(ctx, hub, engine, access, args);
       const idempotencyKey = asOptionalString(args.idempotencyKey);
 
       const { memo, deduplicated } = engine.createMemoWithIdempotency({
         kind: rawKind,
+        intent,
         idempotencyKey,
         roomKey: resolvedTarget.roomKey,
         targetSessionId: resolvedTarget.targetSessionId,

@@ -37,7 +37,7 @@ export function replyTarget(
     if (selected && !native.includes(selected)) throw Error('本批次必须选择实际 @ 机器人的消息');
     selected ||= native.at(-1);
   } else if (!selected && decision.replyTo === 'current') {
-    selected = event.batch?.messages?.at(-1) || event;
+    selected = (event.sourceKey && all.find((item) => item.sourceKey === event.sourceKey)) || all.at(-1);
   }
   if (!selected) return null;
   if (selected.session !== event.session || !selected.sourceKey || !selected.senderId) {

@@ -174,11 +174,12 @@ describe('dsh-watcher-bundle cross-package E2E flows', () => {
   });
 
   it('Flow 3 & 4: time_nudge atmosphere/budget and long_watch rumor-filter -> #223 wakeup + WeChat ping via WxarcHostBridge', async (t) => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-11-25T06:00:00Z') });
     const { ctx, watcher, delivered } = createHarness();
     const wxDb = new DatabaseSync(':memory:');
     wxDb.exec('CREATE TABLE events (seq INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, payload TEXT NOT NULL); CREATE TABLE wxarc_chat_state (scope TEXT PRIMARY KEY, paused INTEGER NOT NULL DEFAULT 0);');
     const sent: HostBridgeDeliverContext[] = [];
-    const hostBridge = new WxarcHostBridge({ db: wxDb, token: 'e2e-secret', ownId: 'wxid_bot_demo', deliverParts: async (c) => { sent.push(c); } });
+    const hostBridge = new WxarcHostBridge({ db: wxDb, token: 'e2e-secret', ownId: 'wxid_bot_demo', controllerId: 'filehelper', deliverParts: async (c) => { sent.push(c); } });
     const { server, baseUrl } = await listen((req, res) => void hostBridge.handleHttpRequest(req, res));
     let searchResults: WebSearchResultItem[] = [];
     const { engine } = applyMemo(
@@ -192,7 +193,7 @@ describe('dsh-watcher-bundle cross-package E2E flows', () => {
     );
     applyWxarc(
       { watcher, tools: ctx.tools, on: ctx.on },
-      { mode: 'http', remoteBaseUrl: baseUrl, bridgeToken: 'e2e-secret', ownId: 'wxid_bot_demo', defaultNotifyTarget: 'filehelper', allowedTargets: ['filehelper', 'chat_friday'], requireApprovalByDefault: false },
+      { mode: 'http', remoteBaseUrl: baseUrl, bridgeToken: 'e2e-secret', ownId: 'wxid_bot_demo', defaultNotifyTarget: 'filehelper', allowedTargets: ['filehelper', 'friday@chatroom'], requireApprovalByDefault: false },
     );
     t.after(() => {
       server.close();
@@ -203,29 +204,33 @@ describe('dsh-watcher-bundle cross-package E2E flows', () => {
     const nowMs = Date.now();
     const nudgeInput = {
       kind: 'time_nudge' as const,
-      roomKey: 'wechat:chat_friday',
-      targetChatId: 'chat_friday',
+      intent: 'ambient' as const,
+      roomKey: 'wechat:friday@chatroom',
+      targetChatId: 'friday@chatroom',
       title: 'Friday demo',
       basis: 'Check how Friday demo went',
       windowStart: new Date(nowMs - 3_600_000).toISOString(),
       windowEnd: new Date(nowMs + 3_600_000).toISOString(),
       randomFireAt: new Date(nowMs - 60_000).toISOString(),
     };
-    wxDb.prepare("INSERT INTO events (kind, payload) VALUES ('text', ?)").run(JSON.stringify({ session: 'chat_friday', sender: 'friend', text: 'still chatting', ts: nowMs - 20_000 }));
-    assert.equal((await engine.checkNow(engine.createMemo(nudgeInput).id)).action, 'torn');
+    wxDb.prepare("INSERT INTO events (kind, payload) VALUES ('text', ?)").run(JSON.stringify({ session: 'friday@chatroom', sender: 'friend', text: 'still chatting', ts: nowMs - 20_000 }));
+    assert.equal((await engine.checkNow(engine.createMemo(nudgeInput).id)).reason, 'active_conversation');
 
-    wxDb.prepare('INSERT OR REPLACE INTO wxarc_chat_state (scope, paused) VALUES (?, 1)').run(JSON.stringify(['wxid_bot_demo', '', 'chat_friday']));
+    wxDb.prepare('INSERT OR REPLACE INTO wxarc_chat_state (scope, paused) VALUES (?, 1)').run(JSON.stringify(['wxid_bot_demo', '', 'friday@chatroom']));
     assert.equal((await engine.checkNow(engine.createMemo(nudgeInput).id)).reason, 'chat_paused');
 
     wxDb.prepare('UPDATE wxarc_chat_state SET paused = 0').run();
     wxDb.prepare('DELETE FROM events').run();
-    wxDb.prepare("INSERT INTO events (kind, payload) VALUES ('text', ?)").run(JSON.stringify({ session: 'chat_friday', sender: 'friend', text: 'morning coffee', ts: nowMs - 7_200_000 }));
+    wxDb.prepare("INSERT INTO events (kind, payload) VALUES ('text', ?)").run(JSON.stringify({ session: 'friday@chatroom', sender: 'friend', text: 'morning coffee', ts: nowMs - 7_200_000 }));
     const mQuiet = engine.createMemo(nudgeInput);
-    assert.equal((await engine.tick()).results.find((r) => r.memoId === mQuiet.id)?.action, 'fired');
+    assert.equal((await engine.tick()).results.find((r) => r.memoId === mQuiet.id)?.reason, 'wechat_delivery_failed');
+    assert.equal(engine.store.listProactiveBudget(nudgeInput.roomKey).length, 0);
+    engine.store.recordProactiveSend({ roomKey: nudgeInput.roomKey, sentAt: new Date(nowMs).toISOString() });
 
     const budgetRes = await engine.checkNow(engine.createMemo({ ...nudgeInput, title: 'Second nudge' }).id);
-    assert.equal(budgetRes.action, 'torn');
+    assert.equal(budgetRes.action, 'deferred');
     assert.equal(budgetRes.reason, 'proactive_budget_exhausted');
+    assert.equal(sent.length, 0);
 
     const { sessionId: session223 } = await ctx.sessionController!.create!({ workspaceId: 'ws:/repo/dsh-demo' });
     watcher.registerResolver({ id: 'memo-room', sources: ['memo'], resolve: async (ev) => ({ workspacePath: '/repo/dsh-demo', workstreamKey: ev.threadKey, targetSessionId: String(ev.payload.targetSessionId || '') }) });

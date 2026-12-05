@@ -654,7 +654,7 @@ describe('Redline #3: P1 admin cross-room add binding, idempotency, rejection on
       assert.equal(first.activeInRoom, 1);
       assert.equal(first.memo.roomKey, 'wechat:w-group@chatroom');
       assert.equal(first.memo.targetChatId, 'w-group@chatroom');
-      assert.equal(first.memo.notifyWechatChatId, 'w-group@chatroom');
+      assert.equal(first.memo.notifyWechatChatId, null);
       assert.equal(first.memo.targetSessionId, 'sess-w-group');
 
       const retry = (await tools.add.execute(
@@ -754,7 +754,7 @@ describe('Redline #3: P1 admin cross-room add binding, idempotency, rejection on
     }
   });
 
-  it('rejects missing notifyWechatChatId or admin session reuse on cross-room add without target directory', async () => {
+  it('accepts a primary room without a secondary ping and rejects cross-room admin session reuse', async () => {
     const harness = createHarness();
     try {
       const engine = new MemoEngine({
@@ -774,20 +774,15 @@ describe('Redline #3: P1 admin cross-room add binding, idempotency, rejection on
       };
       const tools = mountTools(engine, principals);
 
-      await assert.rejects(
-        () =>
-          tools.add.execute(
-            {
-              kind: 'time_nudge',
-              roomKey: 'wechat:w-group@chatroom',
-              basis: 'Missing notifyWechatChatId must not fall back to admin DM',
-              windowStart: '2026-11-26T09:00:00.000Z',
-              windowEnd: '2026-11-26T09:30:00.000Z',
-            },
-            makeExec('sess-admin-dm'),
-          ),
-        (err: unknown) => err instanceof MemoTargetError && err.code === 'MEMO_TARGET_INVALID',
-      );
+      const primary = await tools.add.execute({
+        kind: 'time_nudge',
+        roomKey: 'wechat:w-group@chatroom',
+        basis: 'Use the specified group without a secondary DM',
+        windowStart: '2026-11-26T09:00:00.000Z',
+        windowEnd: '2026-11-26T09:30:00.000Z',
+      }, makeExec('sess-admin-dm')) as { memo: MemoRecord };
+      assert.equal(primary.memo.targetChatId, 'w-group@chatroom');
+      assert.equal(primary.memo.notifyWechatChatId, null);
 
       await assert.rejects(
         () =>
@@ -819,7 +814,7 @@ describe('Redline #3: P1 admin cross-room add binding, idempotency, rejection on
       )) as { ok: true; memo: MemoRecord };
       assert.equal(explicitOk.memo.roomKey, 'wechat:w-group@chatroom');
       assert.equal(explicitOk.memo.targetChatId, 'w-group@chatroom');
-      assert.equal(explicitOk.memo.notifyWechatChatId, 'w-group@chatroom');
+      assert.equal(explicitOk.memo.notifyWechatChatId, null);
       assert.equal(explicitOk.memo.targetSessionId, null);
       assert.equal(engine.store.listMemos({ roomKey: 'wechat:wxid_owner' }).length, 0);
     } finally {

@@ -726,7 +726,15 @@ export interface WechatSendResult {
   detail?: string;
 }
 
+export type MemoIntent = 'explicit' | 'ambient';
+
 export interface WechatMemoNudgeInput {
+  kind?: MemoKind;
+  intent?: MemoIntent;
+  matchedTitle?: string;
+  matchedUrl?: string;
+  matchedSnippet?: string;
+  recentMessages?: Array<{ sender: string; text: string; ts: number }>;
   memoId: string;
   chatId: string;
   targetSessionId?: string | null;
@@ -741,6 +749,11 @@ export interface WechatMemoNudgeResult {
   jobId?: number;
   sessionId?: string;
   detail?: string;
+}
+
+export interface OwnerWechatHooks {
+  memo(input: WechatMemoNudgeInput, controllerId: string): Promise<WechatMemoNudgeResult | null>;
+  receipt(chatId: string, text: string, key: string): Promise<boolean>;
 }
 
 export interface WechatMessage {
@@ -822,6 +835,7 @@ export type MemoStatus = 'active' | 'fired' | 'torn' | 'completed' | 'expired';
 export interface MemoRecord {
   id: string;
   kind: MemoKind;
+  intent?: MemoIntent;
   roomKey: string;
   targetSessionId: string | null;
   targetChatId: string | null;
@@ -1059,6 +1073,9 @@ export interface HubService {
   registerRule(rule: RoutingRule): () => void;
   registerWechatTransport(transport: WechatTransport): () => void;
   getWechatTransport(): WechatTransport | null;
+  registerOwnerWechatHooks?(hooks: OwnerWechatHooks): () => void;
+  dispatchOwnerMemoNudge?: OwnerWechatHooks['memo'];
+  injectOwnerReceipt?: OwnerWechatHooks['receipt'];
   registerAdminWechatHandler?(handler: AdminWechatHandler): () => void;
   dispatchAdminWechatMessage?(message: AdminWechatMessage): Promise<AdminWechatHandleResult>;
   notifyAdminMediaPending?(id: string, pending: boolean): void;

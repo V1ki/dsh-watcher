@@ -30,6 +30,8 @@ Follow the repository-root [`AGENTS.md`](../../AGENTS.md) plus these package-lev
 4. **Unclaimed cold start (`onUnclaimedEvent`)**: dispatches unclaimed events to registered Layer-3 consumers (`@local/dsh-router`).
 5. **Room fallback & serialization**: falls back to thread/room mapping with per-room serial queueing; provides `registerAdminWechatHandler` / `dispatchAdminWechatMessage` (forwarding multimodal fields `sourceKey`, `localType`, `imagePath`, `imageThumbnailOnly`, `voiceTranscript`, `articleSummary`, `mediaPaths`) and error-isolated 0-LLM media-hold signaling via `notifyAdminMediaPending(id, pending)` / `onAdminMediaPending(listener)` (listener Set with `bindCleanup`).
 
+The optional `registerOwnerWechatHooks` installs one owner receiver. `dispatchOwnerMemoNudge(input, controllerId)` returns null when the room is unmanaged. `injectOwnerReceipt(chatId, text, key)` delivers confirmed outbound context to the verified controller. Hooks are removed on disposal. `WechatMemoNudgeInput` carries kind, intent, match evidence, and bounded recent messages across transports.
+
 ## `HubVault` & Sticky Taint (`src/vault.ts`, `src/service.ts`)
 
 - Exposes `ctx.provide('vault', service.vault)` and global read-only tools:
@@ -63,7 +65,7 @@ Follow the repository-root [`AGENTS.md`](../../AGENTS.md) plus these package-lev
   - `vault_search`, `vault_context`: `when` admits only sessions whose `resolveSessionPrincipal(exec).tier > 0` (hidden from ordinary `tier === 0` external chats, dynamically exposed during verified owner `@` single-turn override).
   - `watch_list`, `watch_update`, `watch_cancel`: `when` admits only top-level `owner_session` / `interactive` (`delegationDepth === 0`).
   - `watch_stage_draft`: `when` admits only top-level `owner_session` / `interactive` / `worker` (`delegationDepth === 0`).
-- **Routes** (mounted under both `/local-hub/*` and legacy `/local-watcher/*`): `/status`, `/connectors`, `/subscriptions` (`GET|POST|DELETE`), `/inbox`, `/workstreams`, `/workstreams/:id/cancel`, `/drafts`, `/drafts/:id/(approve|discard)`, `/memos` (`GET|POST`), `/memos/:id/(cancel|check)`, `/personas/*` proxy, `/sources/:id/poll`.
+- **Routes** (mounted under both `/local-hub/*` and legacy `/local-watcher/*`): `/status`, `/connectors`, `/subscriptions` (`GET|POST|DELETE`), `/inbox`, `/workstreams`, `/workstreams/:id/cancel`, `/drafts`, `/drafts/:id/(approve|discard)`, `/memos` (`GET|POST`, exposing resolved `MemoRecord.intent`: `explicit` | `ambient`), `/memos/:id/(cancel|check)`, `/personas/*` proxy, `/sources/:id/poll`.
 
 ## Standards & Commands
 

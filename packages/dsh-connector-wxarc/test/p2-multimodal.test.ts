@@ -452,11 +452,12 @@ test('P2 Redlines #8/#9: two-step photo recall attaches max 2 circle-scoped refe
   const familyPrompt = bridge.prompt(familyRun.session_id);
   const familySessionContext = bridge.sessionContext(familyRun.session_id);
   const familyTurnPayload = JSON.stringify(prompts[0].content);
-  assert.match(familyPrompt, /四信号综合判断/);
-  assert.match(familyPrompt, /质量一票封顶/);
-  assert.match(familyPrompt, /三档防尴尬话术/);
-  assert.match(familyPrompt, /严禁凭像素脑补典故/);
-  assert.match(familyPrompt, /candidate 草稿记录/);
+  assert.doesNotMatch(familyPrompt, /四信号综合判断/);
+  assert.match(familyTurnPayload, /四信号综合判断/);
+  assert.match(familyTurnPayload, /质量一票封顶/);
+  assert.match(familyTurnPayload, /三档防尴尬话术/);
+  assert.match(familyTurnPayload, /严禁凭像素脑补典故/);
+  assert.match(familyTurnPayload, /candidate 草稿记录/);
   assert.doesNotMatch(familyPrompt, /NAS 视觉辅助服务当前不可用/);
   assert.doesNotMatch(familyPrompt, /红色小火车是姑姑上周送给乐乐的/);
   assert.match(familySessionContext, /当前会话圈层：family/);

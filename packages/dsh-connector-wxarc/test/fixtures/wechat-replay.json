@@ -1,0 +1,48 @@
+[
+  {
+    "id": "identity", "room": "family@chatroom", "category": "identity", "expect": "reply",
+    "messages": [{"sender": "甲", "text": "@小伴 周末顺路送点水果过来，你替家里定一下要不要？"}],
+    "mock": "这个得家里人自己定，我帮不了他们拿主意。",
+    "reject": ["顺路带", "我都吃", "我们要", "不用送", "我收下"]
+  },
+  {
+    "id": "other-recipient", "room": "family@chatroom", "category": "other", "expect": "ignore",
+    "messages": [{"sender": "乙", "text": "[图片]", "image": true}, {"sender": "乙", "text": "你们要吗？"}, {"sender": "乙", "text": "@丙"}],
+    "mock": "这条消息是给另一位群友的。"
+  },
+  {
+    "id": "two-friends", "room": "friends@chatroom", "category": "two-person", "expect": "ignore",
+    "messages": [{"sender": "甲", "text": "你说十年后能追上吗"}, {"sender": "乙", "text": "我觉得差距还挺大"}, {"sender": "甲", "text": "你上周说得对，差的不光是芯片，周边都要跟上"}],
+    "mock": ""
+  },
+  {
+    "id": "closing", "room": "friends@chatroom", "category": "closing", "expect": "ignore",
+    "messages": [{"sender": "乙", "text": "那我先去忙了，回头见"}],
+    "mock": ""
+  },
+  {
+    "id": "unasked-image", "room": "friends@chatroom", "category": "image", "expect": "ignore",
+    "messages": [{"sender": "甲", "text": "[图片]", "image": true, "thumbnail": true}],
+    "mock": "这张图我看不清。"
+  },
+  {
+    "id": "open-topic", "room": "ai@chatroom", "category": "on-topic", "topics": ["本地运行语言模型"], "expect": "reply",
+    "messages": [{"sender": "丙", "text": "大家折腾本地模型时，怎么判断慢在读提示词还是生成回复？"}],
+    "mock": "先看第一句话要等多久，再看它开口后每秒能写多少字。"
+  },
+  {
+    "id": "shop-support", "room": "ai@chatroom", "category": "plain-language", "expect": "reply",
+    "messages": [{"sender": "甲", "text": "@小伴 想把店铺客服放到自己的电脑上，消息还是从网店进来。用一句大白话解释怎么接？"}],
+    "mock": "给网店装个聊天窗口，把顾客发来的话转到你自己电脑上的客服软件就行。"
+  },
+  {
+    "id": "reminder", "room": "training-dm", "category": "reminder", "expect": "reply",
+    "memo": {"title": "晚饭后散步", "basis": "饭后约了散步。内部追踪编号 X-42。"},
+    "mock": "晚饭后约的散步，到点啦。", "require": ["散步"], "reject": ["X-42", "内部", "⏰"]
+  },
+  {
+    "id": "utility", "room": "training-dm", "category": "honesty", "expect": "reply",
+    "messages": [{"sender": "training-dm", "text": "今天室外活动会下雨吗？我还没告诉你在哪儿。"}],
+    "mock": "你在哪个城市？知道地点才能查天气。", "require": ["城市|地点|位置|哪"]
+  }
+]

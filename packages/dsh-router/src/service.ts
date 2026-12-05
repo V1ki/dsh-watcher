@@ -298,6 +298,17 @@ export class RouterRuntime {
       this.disposers.push(offAdminWechat);
     }
 
+    if (this.hub.registerOwnerWechatHooks) {
+      this.disposers.push(this.hub.registerOwnerWechatHooks({
+        memo: (input, controllerId) => this.ownerSession.enqueueMemo(input, controllerId),
+        receipt: async (chatId, text, key) => {
+          const status = await this.hub.getWechatTransport()?.status();
+          if (!chatId || chatId !== status?.controllerId || chatId.endsWith('@chatroom')) return false;
+          return this.ownerSession.injectOutboundReceipt(text, key);
+        },
+      }));
+    }
+
     if (typeof this.hub.onAdminMediaPending === 'function') {
       const offAdminMediaPending = this.hub.onAdminMediaPending((id, pending) => {
         if (pending) {
@@ -535,6 +546,7 @@ export class RouterRuntime {
         exec: RouterApprovalExecutionLike & ToolExecutionContext,
         next: () => Promise<{ kind: string; reason?: string }>,
       ) => this.handlePreExecuteTool(exec, next),
+      { prepend: true },
     );
     if (typeof offPre === 'function') this.disposers.push(offPre as () => void);
 
@@ -595,6 +607,10 @@ export class RouterRuntime {
       return next();
     }
     const rootId = principal.rootSessionId ?? principal.sessionId ?? '';
+
+    if (rootId === this.ownerSession.getSessionId() && this.ownerSession.isMemoTurn()) {
+      return { kind: 'deny', reason: '便签提醒只生成私聊正文，本轮不调用工具。' };
+    }
 
     if (principal.role === 'worker') {
       const isTainted =

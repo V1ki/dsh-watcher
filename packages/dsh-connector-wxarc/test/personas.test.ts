@@ -152,7 +152,7 @@ test('role identity and observations are supplied separately; learning prompt in
   );
   assert.match(captured!.system, /小岚/);
   assert.match(captured!.system, /逐字引用/);
-  assert.match(captured!.system, /不要默认写文章摘要/);
+  assert.doesNotMatch(captured!.system, /不要默认写文章摘要/);
   assert.equal(
     (JSON.parse(captured!.messages[0].content[0].text) as { chatType: string }).chatType,
     '群聊',

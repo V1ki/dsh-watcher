@@ -286,6 +286,12 @@ export function quoteData(row: Record<string, unknown>): QuoteData | null {
   return out;
 }
 
+export function clipCodePoints(text: string, maxChars: number): string {
+  if (maxChars <= 0 || !text) return '';
+  if (text.length <= maxChars) return text;
+  return Array.from(text).slice(0, maxChars).join('');
+}
+
 export function messageBody(event: {
   kind?: string;
   local_type?: number;

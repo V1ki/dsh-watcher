@@ -153,6 +153,32 @@ describe('OwnerSessionBridge pending media hold and formatting', () => {
     }
   });
 
+  it('holds a memo and inbound question as separate FIFO turns while media is pending', async () => {
+    const h = createHarness({ ownerDebounceMs: 5 });
+    try {
+      h.hub.notifyAdminMediaPending?.('photo', true);
+      const owner = 'wxid_owner';
+      const delivery = h.hub.dispatchOwnerMemoNudge!({
+        chatId: owner,
+        memoId: 'schedule',
+        title: '清单',
+        basis: '核对',
+      }, owner);
+      h.router.ownerSession.enqueueMessage({ session: owner, senderId: owner, text: '哪份？' });
+      await delay(15);
+      assert.equal(h.prompts.length, 0);
+      h.hub.notifyAdminMediaPending?.('photo', false);
+      await delay(20);
+      assert.equal((await delivery)?.status, 'queued');
+      assert.equal(h.prompts.length, 2);
+      assert.equal(h.prompts[0].sessionId, h.prompts[1].sessionId);
+      assert.ok(h.prompts[0].text.includes('清单'));
+      assert.equal(h.prompts[1].text, '哪份？');
+    } finally {
+      h.cleanup();
+    }
+  });
+
   it('keeps text held when multiple media holds exist until all holds release and preserves non-seq arrival order', async () => {
     const h = createHarness({ ownerDebounceMs: 25, pendingMediaHoldMaxMs: 5000 });
     try {

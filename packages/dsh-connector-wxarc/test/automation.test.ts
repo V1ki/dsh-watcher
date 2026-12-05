@@ -797,7 +797,7 @@ function nativeDebounced(t: TestContext) {
     store.commit(
       'text',
       store.cursor('text').id,
-      [{ id, kind: 'text', session, sender, text, local_type: 1, ts: Math.floor(clock / 1000) }],
+      [{ id, kind: 'text', session, sender, text: '@小助手 ' + text, local_type: 1, ts: Math.floor(clock / 1000) }],
       1000,
     );
   const done = (run: { id: string }, text = '{"action":"reply","text":"好的收到"}') => {
@@ -1417,4 +1417,43 @@ test('deliver supports replyTo:"none" delegated third-party @ mentions and uniqu
     f.deliveries[1].mentions.map((m: { id: string; name: string }) => ({ id: m.id, name: m.name })),
     [{ id: 'wxid_5jq9o5c2xnq922', name: '王东' }],
   );
+});
+
+test('verified human echoes are admitted while recent unattributed echoes are suppressed', async (t) => {
+  const f = fixture(t);
+  f.auto.save(policy({ mode: 'send' }), 0);
+  f.append(1);
+  await f.auto.collect();
+  await f.auto.process();
+  const text = f.auto.job(1).decision!.text;
+  f.append(2, { text, sender: 'another-person' });
+  f.append(3, { text, sender: 'wxid_me' });
+  f.append(4, { text, sender: '' });
+  await f.auto.collect();
+  assert.deepEqual(f.auto.jobs().map((job) => job.event.id), [2, 1]);
+  f.auto.now = () => 1120001;
+  f.append(5, { text, sender: '', ts: 1120 });
+  await f.auto.collect();
+  assert.deepEqual(f.auto.jobs().map((job) => job.event.id), [5, 2, 1]);
+});
+
+test('per-chat quiet mode gates indirect questions before model use even with debounce disabled', async (t) => {
+  const f = fixture(t);
+  const session = 'notes@chatroom';
+  const rule = {
+    kind: 'text', sourceId: session, title: 'Notes', search: 'Notes', wechatId: 'notes',
+    participationMode: 'quiet', instructions: '请使用口语', interestTopics: ['摄影'],
+  };
+  f.auto.save(policy({ rules: [rule], debounceMs: 0 }), 0);
+  f.append(1, { session, text: '你们想查哪款相机？' });
+  await f.auto.collect();
+  await f.auto.process();
+  assert.equal(f.calls.length, 0);
+  assert.equal(f.auto.job(1).status, 'ignored');
+  f.append(2, { session, text: '@wxid_me 现在看哪一款？' });
+  await f.auto.collect();
+  await f.auto.process();
+  assert.equal(f.auto.job(2).status, 'draft');
+  assert.equal(f.calls.length, 1);
+  assert.match(JSON.stringify(f.calls[0]), /请使用口语/);
 });

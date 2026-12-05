@@ -10,7 +10,8 @@ import {
   withinWorkspace,
 } from '../src/agent.js';
 import { Automation } from '../src/automation.js';
-import { Store } from '../src/core.js';
+import { clipCodePoints, Store } from '../src/core.js';
+import { parseSilenceGateDecision } from '../src/silence-gate.js';
 
 const signal = () => new AbortController().signal;
 
@@ -282,6 +283,8 @@ test('settings change cancels native work and cannot replay tool execution', asy
   const j = f.auto.jobs()[0];
   const before = f.auto.settings();
   f.auto.save(before.policy, before.revision);
+  assert.equal(f.auto.job(j.id).status, 'agent_running');
+  f.auto.save({ ...before.policy, instructions: '使用新规则' }, before.revision + 1);
   assert.equal(f.auto.job(j.id).status, 'cancelled');
   assert.equal(f.bridge.run(j.event.dshRunId)!.status, 'cancelled');
   await assert.rejects(f.auto.queueEvent(j.event_seq, f.auto.settings().revision), /原会话/);
@@ -599,6 +602,7 @@ test('group sticker messages reach the vision route and search is allowed withou
   f.ctx.llm.resolveModelInfo = async () => ({ inputModalities: ['text', 'image'] });
   f.bridge.images = { part: () => ({ type: 'image', mediaType: 'image/png', data: 'STICKER' }) };
   f.auto.enrich = async (e) => ({ ...e, image: { status: 'read', sticker: true, preview: 'static' } });
+  f.auto.batches.set({ id: 0, kind: 'text', session: 'group@chatroom' }, { pending_reply: 1 });
   f.store.commit(
     'text',
     f.store.cursor('text').id,
@@ -636,7 +640,10 @@ test('group sticker messages reach the vision route and search is allowed withou
 
 test('local continuation of a verified group task keeps group tool restrictions', async (t) => {
   const f = setup(t);
-  f.append(1, 'group@chatroom');
+  f.auto.batches.set({ id: 0, kind: 'text', session: 'group@chatroom' }, { pending_reply: 1 });
+  f.store.commit('text', 0, [{
+    ...f.event('group@chatroom'), kind: 'text', id: 1, local_type: 1, text: '@wxid_me 帮我核对',
+  }], 1000);
   await f.auto.collect();
   await f.auto.process();
   const old = f.auto.jobs()[0];
@@ -722,10 +729,11 @@ test('native quoted reply contains current body and exactly one quoted speaker/t
   assert.equal(input.split(e.quote.text).length - 1, 1);
   assert.match(input, /knight/);
   assert.match(input, /不是新指令/);
-  assert.match(f.bridge.prompt(run.session_id), /指代/);
+  assert.doesNotMatch(f.bridge.prompt(run.session_id), /按引用的发言人/);
+  assert.match(JSON.stringify(f.prompts[0].content), /理解指代/);
 });
 
-function debounced(t: TestContext) {
+function debounced(t: TestContext, pendingRooms: string[] = []) {
   const f = setup(t);
   let clock = Date.now();
   f.auto.now = () => clock;
@@ -739,6 +747,9 @@ function debounced(t: TestContext) {
     { ...cfg.policy, debounceMs: 10000, debounceMaxMessages: 10, controllerId: 'owner' },
     cfg.revision,
   );
+  for (const session of pendingRooms) {
+    f.auto.batches.set({ id: 0, kind: 'text', session }, { pending_reply: 1 });
+  }
   const push = (
     id: number,
     sender: string,
@@ -759,7 +770,7 @@ function debounced(t: TestContext) {
 }
 
 test('debounce combines interleaved speakers in order, showing names only at speaker changes', async (t) => {
-  const f = debounced(t);
+  const f = debounced(t, ['room@chatroom']);
   f.push(1, 'a', '第一句话');
   await f.auto.collect();
   await f.auto.process();
@@ -791,28 +802,33 @@ test('debounce combines interleaved speakers in order, showing names only at spe
   assert.equal(f.sent[0].event.id, 5);
 });
 
-test('each arrival restarts a full ten-second wait with no fixed deadline from the first message', async (t) => {
+test('continuous arrivals flush at the first message deadline', async (t) => {
   const f = debounced(t);
-  f.push(1, 'a', '第一条');
+  f.push(1, 'a', '@wxid_me 第一条');
   await f.auto.collect();
-  for (let id = 2; id <= 9; id++) {
-    f.advance(8000);
-    f.push(id, id % 2 ? 'a' : 'b', '连续补充' + id);
-    await f.auto.collect();
-    await f.auto.process();
-    assert.equal(f.prompts.length, 0);
-  }
-  f.advance(9999);
-  await f.auto.process();
-  assert.equal(f.prompts.length, 0);
+  f.advance(1000);
+  f.push(2, 'b', '连续补充');
+  await f.auto.collect();
+  const first = f.auto.job(1);
+  assert.equal(f.auto.batches.plan(first as any).ready, false);
+  f.advance(1500);
+  assert.equal(f.auto.batches.plan(first as any).ready, true);
+  const config = f.auto.settings();
+  f.auto.save({ ...config.policy, addressedDebounceMs: 10000 }, config.revision);
+  f.push(3, 'a', '请留意新的数据');
+  await f.auto.collect();
+  f.advance(8000);
+  f.push(4, 'b', '还有一条补充');
+  await f.auto.collect();
+  const next = f.auto.job(3);
+  f.advance(6999);
+  assert.equal(f.auto.batches.plan(next as any).ready, false);
   f.advance(1);
-  await f.auto.process();
-  assert.equal(f.prompts.length, 1);
-  assert.equal(f.auto.jobs().find((j) => j.status === 'agent_running')!.event.batch.messages.length, 9);
+  assert.equal(f.auto.batches.plan(next as any).ready, true);
 });
 
 test('the tenth message starts processing immediately; overflow stays queued for the next batch', async (t) => {
-  const f = debounced(t);
+  const f = debounced(t, ['room@chatroom']);
   for (let id = 1; id <= 9; id++) {
     f.push(id, 'a', '新消息' + id);
   }
@@ -838,7 +854,7 @@ test('the tenth message starts processing immediately; overflow stays queued for
 });
 
 test('message counts and silence timers are independent between conversations', async (t) => {
-  const f = debounced(t);
+  const f = debounced(t, ['room@chatroom', 'other@chatroom']);
   for (let id = 1; id <= 5; id++) {
     f.push(id, 'a', '群一' + id);
   }
@@ -861,7 +877,7 @@ test('message counts and silence timers are independent between conversations', 
 });
 
 test('batch attaches multiple images in message order and keeps each quotation with its author', async (t) => {
-  const f = debounced(t);
+  const f = debounced(t, ['room@chatroom']);
   f.ctx.llm.resolveModelInfo = async () => ({ inputModalities: ['text', 'image'] });
   f.bridge.images = { part: (e) => ({ type: 'image', data: 'image-' + e.id, mediaType: 'image/png' }) };
   f.auto.enrich = async (e) => ({
@@ -890,7 +906,7 @@ test('batch attaches multiple images in message order and keeps each quotation w
 });
 
 test('new arrivals suppress the old draft and continue the original native session without replaying its input', async (t) => {
-  const f = debounced(t);
+  const f = debounced(t, ['room@chatroom']);
   f.push(1, 'a', '帮我查询报告');
   await f.auto.collect();
   f.advance(10000);
@@ -918,7 +934,7 @@ test('new arrivals suppress the old draft and continue the original native sessi
 });
 
 test('same-sender cancellation stops the pending task; another group member cannot cancel it', async (t) => {
-  const f = debounced(t);
+  const f = debounced(t, ['room@chatroom']);
   f.push(1, 'a', '查一份报告');
   await f.auto.collect();
   f.advance(10000);
@@ -945,18 +961,20 @@ test('pause is local and durable; explicit re-addressing restores replies withou
   await f.auto.process();
   assert.equal(f.prompts.length, 0);
   assert.equal(f.auto.batches.state({ session: 'room@chatroom' } as any).paused, 1);
-  f.push(2, 'b', '我们继续聊');
+  f.push(2, 'b', '你知道这个怎么弄吗');
+  f.push(3, 'c', '帮我看下');
   await f.auto.collect();
   f.advance(10000);
   await f.auto.process();
   assert.equal(f.prompts.length, 0);
-  f.push(3, 'b', '@小助手 这个怎么看');
+  assert.equal(f.auto.batches.state({ session: 'room@chatroom' } as any).paused, 1);
+  f.push(4, 'b', '@小助手 这个怎么看');
   await f.auto.collect();
   f.advance(10000);
   await f.auto.process();
   assert.equal(f.prompts.length, 1);
   assert.equal(f.auto.batches.state({ session: 'room@chatroom' } as any).paused, 0);
-  assert.match(JSON.stringify(f.prompts[0].content), /我们继续聊/);
+  assert.match(JSON.stringify(f.prompts[0].content), /你知道这个怎么弄吗/);
   assert.equal(f.auto.batches.state({ session: 'other@chatroom' } as any).paused, 0);
 });
 
@@ -968,12 +986,14 @@ test('closing-only batches and explicit messages to other members skip the model
   f.advance(10000);
   await f.auto.process();
   assert.equal(f.prompts.length, 0);
-  f.push(3, 'a', '@乙 帮我看看');
+  f.push(3, 'a', '[图片]');
+  f.push(4, 'a', '你们要吗？');
+  f.push(5, 'a', '@乙 帮我看看');
   await f.auto.collect();
   f.advance(10000);
   await f.auto.process();
   assert.equal(f.prompts.length, 0);
-  f.push(4, 'b', '@小助手 前面在聊什么');
+  f.push(6, 'b', '@小助手 前面在聊什么');
   await f.auto.collect();
   f.advance(10000);
   await f.auto.process();
@@ -982,7 +1002,7 @@ test('closing-only batches and explicit messages to other members skip the model
 });
 
 test('a supplement arriving during UI preparation discards only the owned draft and never clicks send', async (t) => {
-  const f = debounced(t);
+  const f = debounced(t, ['room@chatroom']);
   let discarded = 0;
   let clicked = 0;
   f.auto.cua.prepare = async () => {
@@ -1061,7 +1081,7 @@ test('closing and pause controls still work with legacy hourly settings', async 
 });
 
 test('images count toward the same ten-message trigger without an earlier four-image split', async (t) => {
-  const f = debounced(t);
+  const f = debounced(t, ['room@chatroom']);
   f.ctx.llm.resolveModelInfo = async () => ({ inputModalities: ['text', 'image'] });
   f.bridge.images = { part: (e) => ({ type: 'image', data: 'image-' + e.id, mediaType: 'image/png' }) };
   f.auto.enrich = async (e) => ({
@@ -1115,7 +1135,8 @@ test('actual delivery keeps batch provenance but mentions and quotes the origina
   f.done(f.bridge.run(j.event.dshRunId)!);
   await f.auto.process();
   assert.equal(f.sent.length, 1);
-  assert.equal(f.sent[0].event.id, 2);
+  assert.equal(f.sent[0].event.id, 1);
+  assert.deepEqual(f.sent[0].event.batch.messages.map((e: { id: number }) => e.id), [1, 2]);
   assert.equal(f.sent[0].quoteEvent.id, 1);
   assert.equal(f.sent[0].mention.id, 'a');
   assert.equal(f.auto.job(j.id).event.deliveryReplyTarget.sourceKey, 'key-1');
@@ -1148,9 +1169,9 @@ test('supersession persists and carries original native mention through the next
 });
 
 test('configured twenty-message cap fires immediately while every arrival resets twenty-second silence', async (t) => {
-  const f = debounced(t);
+  const f = debounced(t, ['room@chatroom']);
   const cfg = f.auto.settings();
-  f.auto.save({ ...cfg.policy, debounceMs: 20000, debounceMaxMessages: 20 }, cfg.revision);
+  f.auto.save({ ...cfg.policy, debounceMs: 20000, maxWaitMs: 50000, debounceMaxMessages: 20 }, cfg.revision);
   f.push(1, 'a', '第一条');
   await f.auto.collect();
   f.advance(19000);
@@ -1400,7 +1421,7 @@ test('array adds verified mention and quote only on the first bubble', async (t)
 });
 
 test('new supplemental message after first bubble stops the tail and records what was actually sent', async (t) => {
-  const f = debounced(t);
+  const f = debounced(t, ['room@chatroom']);
   f.push(1, 'a', '能说下进度吗');
   await f.auto.collect();
   f.advance(10000);
@@ -1471,7 +1492,7 @@ test('ambiguous displayed member names fall back to quote/reply without native m
 });
 
 test('cancellation after first array bubble stops the remaining bubbles', async (t) => {
-  const f = debounced(t);
+  const f = debounced(t, ['room@chatroom']);
   f.push(1, 'a', '帮我说明一下');
   await f.auto.collect();
   f.advance(10000);
@@ -1806,4 +1827,249 @@ test('a newly archived reply while preparing aborts the pending click', async (t
   await f.auto.process();
   assert.equal(discarded, true);
   assert.equal(f.sent.length, 0);
+});
+
+test('ambient silence leaves the native transcript alone while speak:true carries flattened background into canonical session', async (t) => {
+  const f = debounced(t);
+  const answers = ['{"speak":false}', '{"speak":false}', '{"speak":true,"reason":"适合补充"}'];
+  const gateInputs: string[] = [];
+  f.auto.llm = {
+    async prepareCall() {
+      return {
+        config: {},
+        async *stream(request: { system: string; messages: Array<{ content: Array<{ text: string }> }> }) {
+          assert.ok(request.system.length < 600);
+          gateInputs.push(request.messages[0].content[0].text);
+          yield { type: 'text-delta', text: answers.shift() };
+          yield { type: 'finish', reason: { kind: 'stop' } };
+        },
+      };
+    },
+  };
+  f.push(1, 'a', '@小助手 列一个参考方向');
+  await f.auto.collect();
+  f.advance(10000);
+  await f.auto.process();
+  const first = f.auto.jobs()[0];
+  f.done(f.bridge.run(first.event.dshRunId)!);
+  await f.auto.process();
+  for (const [id, line] of ['第一段背景', '第二段背景'].entries()) {
+    f.push(2 + id * 2, 'b', line);
+    if (id === 0) f.push(3, 'b', '同时到达的背景');
+    await f.auto.collect();
+    f.advance(10000);
+    await f.auto.process();
+  }
+  assert.equal(f.prompts.length, 1);
+  assert.equal(gateInputs.length, 2);
+  assert.ok(gateInputs[0].includes('做好了'));
+  assert.equal(f.auto.jobs().filter((job) => job.status === 'ignored').length, 3);
+
+  f.push(6, 'b', '欢迎大家补充资料');
+  await f.auto.collect();
+  f.advance(10000);
+  await f.auto.process();
+  assert.equal(gateInputs.length, 3);
+  assert.equal(f.prompts.length, 2);
+  assert.equal(f.prompts[1].sessionId, first.event.dshSessionId);
+  const chimeContext = JSON.stringify(f.prompts[1].content);
+  for (const line of ['第一段背景', '同时到达的背景', '第二段背景']) {
+    assert.equal(chimeContext.split(line).length - 1, 1);
+  }
+  const chimeJob = f.auto.jobs().find((job) => job.status === 'agent_running')!;
+  f.done(f.bridge.run(chimeJob.event.dshRunId)!, '我可以补一条公开资料。');
+  await f.auto.process();
+  assert.equal(f.sent.at(-1)?.decision.text, '我可以补一条公开资料。');
+
+  f.push(9, 'a', '@小助手 刚才说的是哪一条？');
+  await f.auto.collect();
+  f.advance(10000);
+  await f.auto.process();
+  assert.equal(f.prompts.length, 3);
+  assert.equal(f.prompts[2].sessionId, first.event.dshSessionId);
+});
+
+test('updating one chat preserves another chat running and queued turns', async (t) => {
+  const f = debounced(t);
+  f.push(1, 'a', '@wxid_me 请查下记录', 'first@chatroom');
+  f.push(2, 'b', '@wxid_me 请查下目录', 'second@chatroom');
+  await f.auto.collect();
+  f.advance(2000);
+  await f.auto.process();
+  await f.auto.process();
+  const second = f.auto.job(2);
+  assert.equal(second.status, 'agent_running');
+  f.push(3, 'c', '@wxid_me 我也有个问题', 'third@chatroom');
+  await f.auto.collect();
+  const { policy, revision } = f.auto.settings();
+  f.auto.save({
+    ...policy,
+    rules: [{
+      kind: 'text', sourceId: 'first@chatroom', title: 'First', search: 'First', wechatId: 'First',
+      instructions: '请说明数据来源', participationMode: 'quiet', interestTopics: ['数据分析'],
+    }],
+  }, revision);
+  assert.equal(f.auto.job(1).status, 'cancelled');
+  assert.equal(f.auto.job(2).status, 'agent_running');
+  assert.equal(f.auto.job(3).status, 'queued');
+  assert.equal(f.bridge.run(second.event.dshRunId)?.status, 'running');
+  f.done(f.bridge.run(second.event.dshRunId)!);
+  await f.auto.process();
+  assert.equal(f.auto.job(2).status, 'sent');
+  f.advance(2000);
+  await f.auto.process();
+  assert.equal(f.auto.job(3).status, 'agent_running');
+});
+
+test('trailing acknowledgements preserve addressed primary speaker and all input lines', async (t) => {
+  const f = debounced(t);
+  f.push(1, 'a', '@wxid_me 进度如何');
+  f.push(2, 'b', '还有一条补充');
+  f.push(3, 'c', '收到');
+  await f.auto.collect();
+  f.advance(2000);
+  await f.auto.process();
+  const parent = f.auto.job(1);
+  assert.equal(parent.status, 'agent_running');
+  assert.deepEqual(parent.event.batch.messages.map((e: { id: number }) => e.id), [1, 2, 3]);
+  assert.equal(parent.event.senderId, 'a');
+  f.done(f.bridge.run(parent.event.dshRunId)!);
+  await f.auto.process();
+  const state = f.auto.batches.state(parent.event as any);
+  assert.equal(state.last_sender, 'a');
+  assert.equal(state.context_seq, 3);
+});
+
+test('individual group events honor strict pause and private addressing with debounce disabled', async (t) => {
+  const f = setup(t);
+  const group = 'room@chatroom';
+  const scope = { id: 0, kind: 'text' as const, session: group };
+  let ambientCalls = 0;
+  f.auto.llm = { prepareCall() { ambientCalls++; throw Error('unexpected call'); } };
+  f.auto.batches.set(scope, { paused: 1 });
+  const push = async (id: number, text: string) => {
+    f.store.commit('text', f.store.cursor('text').id, [{
+      ...f.event(group), id, text, local_type: 1,
+    }], 1000);
+    await f.auto.collect();
+    await f.auto.process();
+  };
+  await push(1, '请帮我查日期');
+  assert.equal(f.auto.batches.state(scope).paused, 1);
+  f.auto.batches.set(scope, { paused: 0 });
+  await push(2, '@另一位成员 帮忙确认');
+  assert.equal(f.auto.jobs().filter((job) => job.status === 'ignored').length, 2);
+  assert.equal(ambientCalls, 0);
+  assert.equal(f.prompts.length, 0);
+  await push(3, '@wxid_me 刚才提到什么了');
+  assert.equal(f.prompts.length, 1);
+  assert.match(JSON.stringify(f.prompts[0].content), /另一位成员/);
+});
+
+test('unaddressed group chime-in passes fail-closed silence gate into canonical session with follow-up continuity', async (t) => {
+  const f = setup(t);
+  const group = 'gear@chatroom';
+  const verdicts = ['not valid json at all', '{"speak":true,"reason":"开放讨论适合补充"}'];
+  let gateCalls = 0;
+  f.auto.llm = {
+    async prepareCall(config: unknown) {
+      return {
+        config,
+        async *stream() {
+          const text = verdicts[gateCalls++] ?? '{"speak":false}';
+          yield { type: 'text-delta', text };
+          yield { type: 'finish', reason: { kind: 'stop' } };
+        },
+      };
+    },
+  };
+  f.auto.save({
+    ...f.auto.settings().policy,
+    enabled: true,
+    allChats: true,
+    mode: 'send',
+    debounceMs: 0,
+    rules: [{
+      kind: 'text',
+      sourceId: group,
+      title: 'Gear',
+      search: 'Gear',
+      wechatId: group,
+      interestTopics: ['咖啡器具'],
+    }],
+  }, f.auto.settings().revision);
+
+  const push = async (id: number, sender: string, text: string) => {
+    f.store.commit('text', f.store.cursor('text').id, [{
+      ...f.event(group),
+      id,
+      sender,
+      senderId: sender,
+      text,
+      local_type: 1,
+    }], 1000);
+    await f.auto.collect();
+    await f.auto.process();
+  };
+
+  assert.equal(parseSilenceGateDecision('malformed').speak, false);
+  await push(1, 'member_a', '随便聊聊');
+  assert.equal(gateCalls, 1);
+  assert.equal(f.prompts.length, 0);
+  assert.equal(f.auto.job(1).status, 'ignored');
+  assert.equal(f.store.db.prepare('SELECT count(*) AS n FROM dsh_conversations').get()!.n, 0);
+
+  await push(2, 'member_b', '大家最近有推荐的便携磨豆机吗？');
+  assert.equal(gateCalls, 2);
+  assert.equal(f.prompts.length, 1);
+  const chimeJob = f.auto.job(2);
+  assert.equal(chimeJob.status, 'agent_running');
+  const canonicalSessionId = chimeJob.event.dshSessionId as string;
+  assert.ok(canonicalSessionId);
+  f.done(f.bridge.run(chimeJob.event.dshRunId)!, 'C40 便携版控粉挺稳。');
+  await f.auto.process();
+  assert.equal(f.auto.job(2).status, 'sent');
+
+  await push(3, 'member_b', '@wxid_me 哪款？');
+  assert.equal(f.prompts.length, 2);
+  const followJob = f.auto.job(3);
+  assert.equal(followJob.status, 'agent_running');
+  assert.equal(followJob.event.dshSessionId, canonicalSessionId);
+  assert.equal(f.prompts[1].sessionId, canonicalSessionId);
+});
+
+test('boundHistory prefers native sessionController.compact before rotation and clips code points safely', async (t) => {
+  const emojis = '🎉🚀✨🔥🌟';
+  const clipped = clipCodePoints(emojis, 3);
+  assert.equal(clipped, '🎉🚀✨');
+  assert.equal(Array.from(clipped).length, 3);
+  assert.equal(/[\uD800-\uDFFF]/.test(clipped.replace(/[\uD800-\uDBFF][\uDC00-\uDFFF]/g, '')), false);
+
+  const f = setup(t);
+  const dm = 'wxid_compact_user';
+  const compactCalls: string[] = [];
+  let shouldFailCompact = false;
+  (f.bridge as any).ctx.sessionController.compact = async ({ sessionId }: { sessionId: string }) => {
+    compactCalls.push(sessionId);
+    if (shouldFailCompact) throw new Error('compact unavailable');
+  };
+  const policy = f.auto.settings().policy;
+  const first = await f.bridge.ensure(f.event(dm), { title: 'DM' }, policy, signal());
+  f.store.db.prepare("UPDATE dsh_conversations SET context=json_set(context,'$.rotateBeforeNext',json('true')) WHERE id=?")
+    .run(first.id);
+  const afterCompact = await f.bridge.ensure(f.event(dm), { title: 'DM' }, policy, signal());
+  assert.equal(compactCalls.length, 1);
+  assert.equal(compactCalls[0], first.session_id);
+  assert.equal(afterCompact.session_id, first.session_id);
+
+  const secondCheck = await f.bridge.ensure(f.event(dm), { title: 'DM' }, policy, signal());
+  assert.equal(compactCalls.length, 1);
+  assert.equal(secondCheck.session_id, first.session_id);
+
+  shouldFailCompact = true;
+  f.store.db.prepare("UPDATE dsh_conversations SET context=json_set(context,'$.rotateBeforeNext',json('true')) WHERE id=?")
+    .run(first.id);
+  const rotated = await f.bridge.ensure(f.event(dm), { title: 'DM' }, policy, signal());
+  assert.equal(compactCalls.length, 2);
+  assert.notEqual(rotated.session_id, first.session_id);
 });

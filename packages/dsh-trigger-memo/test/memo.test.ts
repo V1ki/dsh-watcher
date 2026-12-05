@@ -10,6 +10,7 @@ import type {
   WatchSource,
   WechatAtmosphere,
   WechatSendInput,
+  WechatMemoNudgeInput,
   WechatSendResult,
   WechatTransport,
 } from '@local/dsh-hub/contracts';
@@ -40,6 +41,7 @@ interface MockHarness {
   ingested: NormalizedEvent[];
   sinkCalls: Array<{ sinkId: string; input: SinkInvokeInput }>;
   wechatSent: WechatSendInput[];
+  nudges: WechatMemoNudgeInput[];
   registeredSources: WatchSource[];
   registeredConnectors: ConnectorDescriptor[];
   setAtmosphere: (next: Partial<WechatAtmosphere>) => void;
@@ -51,6 +53,7 @@ function createMockHarness(initialAtmosphere: Partial<WechatAtmosphere> = {}): M
   const db = openHubDb({ inMemory: true });
   const ingested: NormalizedEvent[] = [];
   const sinkCalls: Array<{ sinkId: string; input: SinkInvokeInput }> = [];
+  const nudges: WechatMemoNudgeInput[] = [];
   const wechatSent: WechatSendInput[] = [];
   const registeredSources: WatchSource[] = [];
   const registeredConnectors: ConnectorDescriptor[] = [];
@@ -74,6 +77,10 @@ function createMockHarness(initialAtmosphere: Partial<WechatAtmosphere> = {}): M
       wechatSent.push(input);
       return { status: 'sent', deliveryId: 'wx-del-1' };
     },
+    async triggerMemoNudge(input) {
+      nudges.push(input);
+      return { status: 'queued', sessionId: input.targetSessionId ?? undefined };
+    },
     async recentMessages() {
       return atmosphereState.recentMessages;
     },
@@ -81,7 +88,7 @@ function createMockHarness(initialAtmosphere: Partial<WechatAtmosphere> = {}): M
       return { ...atmosphereState, chatId: params.chatId };
     },
     async status() {
-      return { ok: true, mode: 'cordis', healthy: true };
+      return { ok: true, mode: 'cordis', healthy: true, controllerId: 'wxid_owner' };
     },
   };
 
@@ -141,7 +148,7 @@ function createMockHarness(initialAtmosphere: Partial<WechatAtmosphere> = {}): M
     async invokeSink(sinkId: string, input: SinkInvokeInput): Promise<SinkInvokeResult> {
       sinkCalls.push({ sinkId, input });
       if (sinkMode === 'unavailable') {
-        return { status: 'failed', detail: 'sink unavailable' };
+        return { status: 'failed', detail: 'sink_not_found:wxarc.send' };
       }
       return { status: 'executed', receiptId: `rcpt_${sinkCalls.length}` };
     },
@@ -170,6 +177,7 @@ function createMockHarness(initialAtmosphere: Partial<WechatAtmosphere> = {}): M
     ingested,
     sinkCalls,
     wechatSent,
+    nudges,
     registeredSources,
     registeredConnectors,
     setAtmosphere(next) {
@@ -185,6 +193,65 @@ function createMockHarness(initialAtmosphere: Partial<WechatAtmosphere> = {}): M
 }
 
 describe('Mode 1: time_nudge (randomized odd-minute window, no backfill, atmosphere & 24h budget)', () => {
+  it('waits until morning for the primary group but honors explicit owner reminders overnight', async () => {
+    const harness = createMockHarness();
+    try {
+      let now = new Date('2026-11-20T15:30:00Z');
+      const engine = new MemoEngine({ hub: harness.hub, now: () => now, rng: () => 0 });
+      const base = {
+        kind: 'time_nudge' as const,
+        title: 'Review request',
+        basis: 'Private planning details',
+        windowStart: now.toISOString(),
+        windowEnd: '2026-11-21T02:30:00Z',
+        randomFireAt: now.toISOString(),
+      };
+      const group = engine.createMemo({ ...base, roomKey: 'team@chatroom', notifyWechatChatId: 'wxid_owner' });
+      const owner = engine.createMemo({ ...base, roomKey: 'wechat:wxid_owner' });
+      engine.store.recordProactiveSend({ roomKey: owner.roomKey, sentAt: now.toISOString() });
+      assert.equal((await engine.checkNow(group.id)).reason, 'quiet_hours');
+      assert.equal(engine.store.getMemo(group.id)?.nextCheckAt, '2026-11-21T00:31:00.000Z');
+      assert.equal((await engine.checkNow(owner.id)).action, 'fired');
+      assert.equal(engine.store.listProactiveBudget(owner.roomKey).length, 1);
+      now = new Date('2026-11-21T00:31:00Z');
+      harness.setAtmosphere({ secondsSinceLastMessage: 40 });
+      assert.equal((await engine.tick()).results[0].reason, 'active_conversation');
+      assert.equal(engine.store.getMemo(group.id)?.nextCheckAt, '2026-11-21T00:33:00.000Z');
+      now = new Date('2026-11-21T02:30:00Z');
+      assert.equal((await engine.tick()).results[0].action, 'fired');
+      assert.deepEqual(harness.nudges.map((n) => n.chatId), ['wxid_owner', 'team@chatroom']);
+    } finally {
+      harness.close();
+    }
+  });
+
+  it('serializes competing same-room ambient checks and retries an exhausted day after group quiet hours', async () => {
+    const harness = createMockHarness();
+    try {
+      const now = new Date('2026-11-20T14:30:00Z');
+      const engine = new MemoEngine({ hub: harness.hub, now: () => now, rng: () => 0 });
+      const base = {
+        kind: 'time_nudge' as const,
+        intent: 'ambient' as const,
+        basis: 'Follow up',
+        roomKey: 'wechat:team@chatroom',
+        windowStart: now.toISOString(),
+        randomFireAt: now.toISOString(),
+        windowEnd: '2026-11-21T06:00:00Z',
+      };
+      const first = engine.createMemo(base);
+      const second = engine.createMemo(base);
+      const results = await Promise.all([engine.checkNow(first.id), engine.checkNow(second.id)]);
+      assert.deepEqual(results.map((result) => result.reason), ['queued_to_wechat_session', 'proactive_budget_exhausted']);
+      assert.equal(harness.nudges.length, 1);
+      assert.equal(engine.store.listProactiveBudget(first.roomKey).length, 1);
+      assert.equal(engine.store.getMemo(second.id)?.nextCheckAt, '2026-11-21T00:31:00.000Z');
+      assert.equal((await engine.tick()).polled, 0);
+    } finally {
+      harness.close();
+    }
+  });
+
   it('picks randomized odd-minute fire time inside window and never lands on :00', () => {
     const start = '2026-11-20T10:30:00.000Z';
     const end = '2026-11-20T12:30:00.000Z';
@@ -237,7 +304,7 @@ describe('Mode 1: time_nudge (randomized odd-minute window, no backfill, atmosph
     }
   });
 
-  it('tears memo when chat is paused, active, owner spoke, or topic already discussed', async () => {
+  it('defers paused or active group chats and leaves topic completion to the session', async () => {
     const cases: Array<{ label: string; atm: Partial<WechatAtmosphere>; expectedReason: string }> = [
       {
         label: 'chat paused',
@@ -247,7 +314,7 @@ describe('Mode 1: time_nudge (randomized odd-minute window, no backfill, atmosph
       {
         label: 'owner already spoke',
         atm: { ownSpokeSince: true, quiet: true },
-        expectedReason: 'owner_already_spoke',
+        expectedReason: 'queued_to_wechat_session',
       },
       {
         label: 'active conversation right now',
@@ -261,14 +328,14 @@ describe('Mode 1: time_nudge (randomized odd-minute window, no backfill, atmosph
           secondsSinceLastMessage: 2400,
           recentMessages: [
             {
-              chatId: 'chat-moyu',
+              chatId: 'moyu@chatroom',
               sender: '小李',
               text: '今天的演示超顺利，老板很满意！',
               timestamp: Date.parse('2026-11-20T10:45:00.000Z'),
             },
           ],
         },
-        expectedReason: 'topic_already_discussed',
+        expectedReason: 'queued_to_wechat_session',
       },
     ];
 
@@ -284,8 +351,8 @@ describe('Mode 1: time_nudge (randomized odd-minute window, no backfill, atmosph
 
         const memo = engine.createMemo({
           kind: 'time_nudge',
-          roomKey: 'wechat:chat-moyu',
-          targetChatId: 'chat-moyu',
+          roomKey: 'wechat:moyu@chatroom',
+          targetChatId: 'moyu@chatroom',
           title: '周五演示问候',
           basis: '周五问小李产品演示是否顺利',
           windowStart: '2026-11-20T10:30:00.000Z',
@@ -296,10 +363,12 @@ describe('Mode 1: time_nudge (randomized odd-minute window, no backfill, atmosph
         currentTime = new Date(Date.parse(memo.randomFireAt as string) + 5_000);
         const tickRes = await engine.tick();
 
-        assert.equal(tickRes.results[0].action, 'torn', tc.label);
+        const queued = tc.expectedReason === 'queued_to_wechat_session';
+        assert.equal(tickRes.results[0].action, queued ? 'fired' : 'deferred', tc.label);
         assert.equal(tickRes.results[0].reason, tc.expectedReason, tc.label);
-        assert.equal(harness.ingested.length, 0, tc.label);
-        assert.equal(engine.store.getMemo(memo.id)?.status, 'torn', tc.label);
+        assert.equal(harness.ingested.length, queued ? 1 : 0, tc.label);
+        assert.equal(engine.store.getMemo(memo.id)?.status, queued ? 'fired' : 'active', tc.label);
+        if (tc.atm.recentMessages?.length) assert.equal(harness.nudges[0].recentMessages?.[0].text, tc.atm.recentMessages[0].text);
       } finally {
         harness.close();
       }
@@ -318,6 +387,7 @@ describe('Mode 1: time_nudge (randomized odd-minute window, no backfill, atmosph
 
       const first = engine.createMemo({
         kind: 'time_nudge',
+        intent: 'ambient',
         roomKey: 'wechat:chat-moyu',
         targetChatId: 'chat-moyu',
         title: '周五演示问候',
@@ -329,6 +399,7 @@ describe('Mode 1: time_nudge (randomized odd-minute window, no backfill, atmosph
 
       const second = engine.createMemo({
         kind: 'time_nudge',
+        intent: 'ambient',
         roomKey: 'wechat:chat-moyu',
         targetChatId: 'chat-moyu',
         title: '周末聚餐提醒',
@@ -349,9 +420,9 @@ describe('Mode 1: time_nudge (randomized odd-minute window, no backfill, atmosph
       currentTime = new Date(Date.parse(second.randomFireAt as string) + 5_000);
       const res2 = await engine.tick();
       assert.equal(res2.events, 0);
-      assert.equal(res2.results[0].action, 'torn');
+      assert.equal(res2.results[0].action, 'deferred');
       assert.equal(res2.results[0].reason, 'proactive_budget_exhausted');
-      assert.equal(engine.store.getMemo(second.id)?.status, 'torn');
+      assert.equal(engine.store.getMemo(second.id)?.status, 'active');
       assert.equal(harness.ingested.length, 1);
     } finally {
       harness.close();
@@ -370,6 +441,7 @@ describe('Mode 1: time_nudge (randomized odd-minute window, no backfill, atmosph
 
       const day1 = engine.createMemo({
         kind: 'time_nudge',
+        intent: 'ambient',
         roomKey: 'wechat:chat-baduanjin',
         targetChatId: 'chat-baduanjin',
         notifyWechatChatId: 'chat-baduanjin',
@@ -386,6 +458,7 @@ describe('Mode 1: time_nudge (randomized odd-minute window, no backfill, atmosph
 
       const day2 = engine.createMemo({
         kind: 'time_nudge',
+        intent: 'ambient',
         roomKey: 'wechat:chat-baduanjin',
         targetChatId: 'chat-baduanjin',
         notifyWechatChatId: 'chat-baduanjin',
@@ -401,7 +474,7 @@ describe('Mode 1: time_nudge (randomized odd-minute window, no backfill, atmosph
       assert.equal(res2.events, 1);
       assert.equal(res2.results[0].action, 'fired');
       assert.equal(engine.store.getMemo(day2.id)?.status, 'fired');
-      assert.equal(harness.wechatSent.length, 2);
+      assert.equal(harness.nudges.length, 2);
     } finally {
       harness.close();
     }
@@ -431,6 +504,7 @@ describe('Mode 1: time_nudge (randomized odd-minute window, no backfill, atmosph
 
       const memo = engine.createMemo({
         kind: 'time_nudge',
+        intent: 'ambient',
         roomKey: 'wechat:chat-baduanjin',
         targetChatId: 'chat-baduanjin',
         notifyWechatChatId: 'chat-baduanjin',
@@ -456,7 +530,7 @@ describe('Mode 1: time_nudge (randomized odd-minute window, no backfill, atmosph
       assert.equal(fired.events, 1);
       assert.equal(fired.results[0].action, 'fired');
       assert.equal(engine.store.getMemo(memo.id)?.status, 'fired');
-      assert.equal(harness.wechatSent.length, 1);
+      assert.equal(harness.nudges.length, 1);
     } finally {
       harness.close();
     }
@@ -518,7 +592,7 @@ describe('Mode 2: news_followup (dedupe seen URLs, filter clickbait/stale, fire 
       assert.equal(firstRun.events, 0);
       assert.equal(firstRun.results[0].action, 'deferred');
       assert.equal(engine.store.getMemo(memo.id)?.status, 'active');
-      assert.equal(engine.store.listSeenUrls(memo.id).length, 3);
+      assert.equal(engine.store.listSeenUrls(memo.id).length, 0);
 
       searchItems = [
         {
@@ -536,13 +610,19 @@ describe('Mode 2: news_followup (dedupe seen URLs, filter clickbait/stale, fire 
       ];
 
       currentTime = new Date('2026-11-21T01:30:00.000Z');
+      harness.setAtmosphere({ paused: true });
+      const waiting = await engine.tick();
+      assert.equal(waiting.results[0].reason, 'chat_paused');
+      assert.equal(engine.store.listSeenUrls(memo.id).length, 0);
+      assert.equal(engine.store.listProactiveBudget(memo.roomKey).length, 0);
+      harness.setAtmosphere({ paused: false });
+      currentTime = new Date(currentTime.getTime() + 120_000);
       const secondRun = await engine.tick();
       assert.equal(secondRun.events, 1);
       assert.equal(secondRun.results[0].action, 'completed');
-      assert.equal(
-        secondRun.results[0].scoutOutcome?.rejected.some((r) => r.verdict === 'already_seen'),
-        true,
-      );
+      assert.equal(engine.store.listSeenUrls(memo.id).length, 1);
+      assert.equal(harness.nudges[0].matchedUrl, EV_OFFICIAL_URL);
+      assert.equal(engine.store.listProactiveBudget(memo.roomKey).length, 1);
       assert.equal(engine.store.getMemo(memo.id)?.status, 'completed');
       assert.equal(harness.ingested.length, 1);
       assert.equal(harness.ingested[0].type, 'memo.news_followup.matched');
@@ -591,6 +671,38 @@ describe('Mode 2: news_followup (dedupe seen URLs, filter clickbait/stale, fire 
 });
 
 describe('Mode 3: long_watch (Issue #223 official ACP release watch + cross-channel WeChat ping)', () => {
+  it('sends secondary notices only to the current owner during the day with available ambient budget', async () => {
+    const harness = createMockHarness();
+    try {
+      let now = new Date('2026-11-20T06:00:00Z');
+      const engine = new MemoEngine({
+        hub: harness.hub,
+        now: () => now,
+        web: { search: async () => [{ title: 'Release official announcement', url: 'https://example.org/update' }] },
+        config: { defaultNotifyWechatChatId: 'old@chatroom' },
+      });
+      const watch = (roomKey: string, notifyWechatChatId?: string) => engine.createMemo({
+        kind: 'long_watch', roomKey, notifyWechatChatId, intent: 'ambient', basis: 'Release',
+        keywords: ['release'], officialDomains: ['example.org'],
+      });
+      const checks = await Promise.all([
+        engine.checkNow(watch('github:group-target').id),
+        engine.checkNow(watch('github:stale-owner', 'old-owner').id),
+        engine.checkNow(watch('github:first', 'wxid_owner').id),
+        engine.checkNow(watch('github:second', 'wxid_owner').id),
+      ]);
+      assert.equal(checks.filter((r) => r.wechatPingSent).length, 1);
+      assert.equal(harness.sinkCalls.length, 1);
+      assert.deepEqual(harness.sinkCalls[0].input.target, { chatId: 'wxid_owner' });
+      now = new Date('2026-11-21T16:30:00Z');
+      assert.equal((await engine.checkNow(watch('github:night', 'wxid_owner').id)).wechatPingSent, false);
+      assert.equal(harness.sinkCalls.length, 1);
+      assert.equal(harness.ingested.length, 5);
+    } finally {
+      harness.close();
+    }
+  });
+
   it('ignores rumors/workarounds and wakes #223 room + pings WeChat on official ACP announcement', async () => {
     const harness = createMockHarness();
     try {
@@ -638,7 +750,7 @@ describe('Mode 3: long_watch (Issue #223 official ACP release watch + cross-chan
         acceptCriteria: 'Official Google Gemini announcement or docs supporting ACP or third-party harness',
         officialDomains: ['ai.google.dev', 'blog.google', 'github.com/google-gemini'],
         intervalHours: 96,
-        notifyWechatChatId: 'owner-dm',
+        notifyWechatChatId: 'wxid_owner',
       });
 
       assert.equal(memo.expiresAt, null);
@@ -677,7 +789,7 @@ describe('Mode 3: long_watch (Issue #223 official ACP release watch + cross-chan
 
       assert.equal(harness.sinkCalls.length, 1);
       assert.equal(harness.sinkCalls[0].sinkId, 'wxarc.send');
-      assert.equal(harness.sinkCalls[0].input.target.chatId, 'owner-dm');
+      assert.equal(harness.sinkCalls[0].input.target.chatId, 'wxid_owner');
 
       const repeatCheck = await engine.checkNow(memo.id);
       assert.equal(repeatCheck.action, 'skipped');
@@ -720,14 +832,14 @@ describe('Mode 3: long_watch (Issue #223 official ACP release watch + cross-chan
         keywords: ['Gemini', 'ACP'],
         knownFactsUpdatedAt: '2026-11-20T00:00:00.000Z',
         officialDomains: ['ai.google.dev'],
-        notifyWechatChatId: 'owner-dm',
+        notifyWechatChatId: 'wxid_owner',
       });
 
       const result = await engine.checkNow(memo.id);
       assert.equal(result.action, 'completed');
       assert.equal(result.wechatPingSent, true);
       assert.equal(harness.wechatSent.length, 1);
-      assert.equal(harness.wechatSent[0].chatId, 'owner-dm');
+      assert.equal(harness.wechatSent[0].chatId, 'wxid_owner');
     } finally {
       harness.close();
     }
@@ -884,7 +996,7 @@ describe('Room tools & Cordis apply() integration', () => {
     }
   });
 
-  it('registers DSH 0.2.2 parameters/output via ctx.inject and sends direct WeChat reminder for explicit time_nudge', async () => {
+  it('registers DSH tool parameters and queues an explicit reminder to its WeChat session', async () => {
     const harness = createMockHarness({ ownSpokeSince: true, quiet: false, secondsSinceLastMessage: 10 });
     const registeredDefs: Array<{ name: string; parameters?: Record<string, unknown>; output?: unknown }> = [];
     try {
@@ -940,9 +1052,9 @@ describe('Room tools & Cordis apply() integration', () => {
       assert.equal(tickRes.results.length, 1);
       assert.equal(tickRes.results[0].action, 'fired');
       assert.equal(tickRes.results[0].wechatPingSent, true);
-      assert.equal(harness.wechatSent.length, 1);
-      assert.equal(harness.wechatSent[0].chatId, 'wxid_owner');
-      assert.match(String(harness.wechatSent[0].text), /203\.0\.113\.11/);
+      assert.equal(harness.nudges.length, 1);
+      assert.equal(harness.nudges[0].chatId, 'wxid_owner');
+      assert.match(String(harness.nudges[0].title), /203\.0\.113\.11/);
       assert.equal(engine.store.getMemo(memo.id)?.status, 'fired');
       result.engine.stop();
     } finally {
@@ -1007,7 +1119,7 @@ describe('Room tools & Cordis apply() integration', () => {
     }
   });
 
-  it('never marks WeChat time_nudge as fired when both session queue and direct send fail, and heals legacy bare roomKey memos on boot', async () => {
+  it('never exposes raw memo text on queue failure, and heals legacy bare roomKey memos on boot', async () => {
     const harness = createMockHarness({ quiet: true, secondsSinceLastMessage: 5400 });
     const baseTransport = harness.hub.getWechatTransport()!;
     harness.hub.registerWechatTransport({
@@ -1015,8 +1127,9 @@ describe('Room tools & Cordis apply() integration', () => {
       async triggerMemoNudge() {
         return { status: 'failed', detail: 'queue unavailable' };
       },
-      async send() {
-        return { status: 'failed', detail: 'send failed' };
+      async send(input) {
+        harness.wechatSent.push(input);
+        return { status: 'failed' };
       },
     });
 
@@ -1049,11 +1162,12 @@ describe('Room tools & Cordis apply() integration', () => {
       currentTime = new Date('2026-11-29T09:49:30.000Z');
       const finalAttempt = await engine.tick();
       assert.equal(finalAttempt.results.length, 1);
-      assert.equal(finalAttempt.results[0].action, 'torn');
+      assert.equal(finalAttempt.results[0].action, 'deferred');
       assert.equal(finalAttempt.results[0].reason, 'wechat_delivery_failed');
-      assert.equal(engine.store.getMemo(memo.id)?.status, 'torn');
+      assert.equal(engine.store.getMemo(memo.id)?.status, 'active');
       assert.equal(harness.ingested.length, 0);
 
+      assert.equal(harness.wechatSent.length, 0);
       const rawSqlite = harness.hub.db.db;
       rawSqlite
         .prepare(
@@ -1097,14 +1211,14 @@ describe('Room tools & Cordis apply() integration', () => {
       const tomorrow = healedStore.getMemo('memo_legacy_tomorrow');
       assert.equal(tomorrow?.roomKey, 'wechat:2585512030@chatroom');
       assert.equal(tomorrow?.targetChatId, '2585512030@chatroom');
-      assert.equal(tomorrow?.notifyWechatChatId, '2585512030@chatroom');
+      assert.equal(tomorrow?.notifyWechatChatId, null);
       assert.equal(tomorrow?.status, 'active');
     } finally {
       harness.close();
     }
   });
 
-  it('sets handledByWechatSession on direct WeChat ping delivery and omits null handledSessionId', async () => {
+  it('records queued session ownership and omits a missing session ID', async () => {
     const harness = createMockHarness({ quiet: true, secondsSinceLastMessage: 5400 });
     try {
       let currentTime = new Date('2026-11-30T09:00:00.000Z');
@@ -1141,22 +1255,79 @@ describe('Room tools & Cordis apply() integration', () => {
       currentTime = new Date('2026-11-30T09:15:00.000Z');
       const tickRes = await engine.tick();
       assert.equal(tickRes.results.length, 2);
-      assert.equal(harness.wechatSent.length, 2);
+      assert.equal(harness.nudges.length, 2);
       assert.equal(harness.ingested.length, 2);
 
       const noSessionEvt = harness.ingested.find((e) => e.threadKey === 'wechat:2585512030@chatroom');
       assert.ok(noSessionEvt);
-      assert.equal(noSessionEvt.payload.wechatSessionQueued, false);
+      assert.equal(noSessionEvt.payload.wechatSessionQueued, true);
       assert.equal(noSessionEvt.payload.wechatPingSent, true);
       assert.equal(noSessionEvt.payload.handledByWechatSession, true);
       assert.equal('handledSessionId' in noSessionEvt.payload, false);
 
       const withSessionEvt = harness.ingested.find((e) => e.threadKey === 'wechat:wxid_direct_with_session');
       assert.ok(withSessionEvt);
-      assert.equal(withSessionEvt.payload.wechatSessionQueued, false);
+      assert.equal(withSessionEvt.payload.wechatSessionQueued, true);
       assert.equal(withSessionEvt.payload.wechatPingSent, true);
       assert.equal(withSessionEvt.payload.handledByWechatSession, true);
       assert.equal(withSessionEvt.payload.handledSessionId, 'sess-direct-1');
+    } finally {
+      harness.close();
+    }
+  });
+
+  it('caches pendingCandidate across quiet-hours deferral and delivers without re-scouting', async () => {
+    const harness = createMockHarness({ quiet: true, secondsSinceLastMessage: 3600 });
+    try {
+      let currentTime = new Date('2026-11-30T16:30:00.000Z');
+      let searchCalls = 0;
+      const engine = new MemoEngine({
+        watcher: harness.watcher,
+        now: () => currentTime,
+        rng: () => 0.1,
+        web: {
+          search: async () => {
+            searchCalls++;
+            return {
+              results: [
+                {
+                  title: 'Model X official release announcement',
+                  snippet: 'Official launch with public API availability',
+                  publishedAt: currentTime.toISOString(),
+                  url: 'https://example.org/releases/model-x',
+                },
+              ],
+            };
+          },
+        },
+      });
+
+      const memo = engine.createMemo({
+        kind: 'news_followup',
+        roomKey: 'wechat:wxid_demo_peer',
+        targetChatId: 'wxid_demo_peer',
+        title: 'Model X release',
+        basis: 'Follow up when official launch happens',
+        keywords: ['Model X', 'release'],
+        officialDomains: ['example.org'],
+        knownFactsUpdatedAt: '2026-11-29T00:00:00.000Z',
+      });
+
+      const deferred = await engine.checkNow(memo.id);
+      assert.equal(deferred.action, 'deferred');
+      assert.equal(deferred.reason, 'quiet_hours');
+      assert.equal(searchCalls, 1);
+      const storedDeferred = engine.store.getMemo(memo.id);
+      assert.ok(storedDeferred?.metadata.pendingCandidate);
+
+      currentTime = new Date('2026-12-01T01:00:00.000Z');
+      const delivered = await engine.checkNow(memo.id);
+      assert.equal(delivered.action, 'completed');
+      assert.equal(searchCalls, 1);
+      assert.equal(harness.nudges.length, 1);
+      assert.equal(harness.nudges[0]?.matchedUrl, 'https://example.org/releases/model-x');
+      const storedDone = engine.store.getMemo(memo.id);
+      assert.equal(storedDone?.metadata.pendingCandidate, null);
     } finally {
       harness.close();
     }

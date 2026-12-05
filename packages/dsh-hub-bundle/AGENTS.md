@@ -23,7 +23,8 @@ Follow the repository-root [`AGENTS.md`](../../AGENTS.md) plus these package-lev
 
 | Test File | Coverage Scope |
 |---|---|
-| `test/e2e.test.ts` | End-to-end 6-plugin lifecycle: WeChat/GitHub/Memo event ingestion, Hub `thread_subscriptions` fast path, Router 4-level triage & Worker dispatch, draft approval & anti-loop outbound flow, cross-package Cordis wiring. |
+| `test/e2e.test.ts` | End-to-end 6-plugin lifecycle: WeChat/GitHub/Memo event ingestion, Hub `thread_subscriptions` fast path, Router 4-level triage & Worker dispatch, draft approval & anti-loop outbound flow, cross-package Cordis wiring, ambient budget recovery and WeChat bridge failure deferral. |
+| `test/owner-memo.test.ts` | Owner DM reminders and cross-channel ping receipts enter the Router session across a remote HTTP transport. Follow-up prompts observe the delivered text and the memo tool guard. |
 | `test/vault-e2e.test.ts` | Unified `HubVault` (`vault_search`/`vault_context`, 4-tier visibility isolation, empty-`query` filtered browsing), Sticky Taint + `DoorGuard` forced `stageOnly` & public warning, `onThreadLifecycle` (`lifecycleOnly`) terminal auto-resolution, focus-lock-free owner DM routing & `RouterApprovals` guardrails. |
 
 ## Packaging & Deployment Contract
