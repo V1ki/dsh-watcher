@@ -1,6 +1,6 @@
 # dsh-watcher Engineering Rules (`AGENTS.md`)
 
-All contributors and agents working anywhere in `dsh-watcher` MUST follow these 4 non-negotiable standards:
+All contributors and agents working anywhere in `dsh-watcher` MUST follow these 5 non-negotiable standards:
 
 ## 1. 100% TypeScript (`.ts`)
 
@@ -71,3 +71,33 @@ Manual self-check before committing: (1) Can a non-coder understand every paragr
   pnpm test
   ```
 - Each package under `packages/*/` has its own `AGENTS.md` detailing package ownership, public exports, and package-scoped commands. Follow both this root `AGENTS.md` and the package's `AGENTS.md`.
+
+## 5. Anti-Rigidity Design Principles & Real-World Quality Gates
+
+Do not push core verification onto the user or live WeChat group members. Passing `pnpm run build` and mock unit tests alone **never** means a behavioral change is done.
+
+### 5.1 Engineering Invariants Over Prompt Band-Aids
+- **Solve structural bugs in code, not prompts**: Session ownership (one WeChat chat = one canonical session across inbound chat, proactive reminders, and memory lookup), bounded context window / compaction, non-polluting silence (`ignore` turns must not bloat or self-condition the persistent session), serialized queues, pause switches, and skipping unreadable unaddressed media MUST be enforced as deterministic engineering invariants — never patched by begging the LLM in prompts.
+- **Keep persistent system prompts short and universal**: State only foundational identity, general social sense, and clear communication principles. **Never hardcode individual past failure examples** (specific foods, specific phrases, specific emoji names, or brittle 2-char substring / keyword regexes) into code heuristics or persistent prompts. Before adding any new rule, check whether deleting or merging conflicting legacy rules solves the root cause (prefer subtraction).
+- **Inject low-frequency playbooks on demand**: Operational manuals used in a small fraction of turns (cross-group vault lookup playbooks, memo schemas, specialized multimodal instructions) MUST NOT live permanently in everyday chat L1 prompts; inject them into per-turn L3 context only when triggered.
+
+### 5.2 Design for the Real Runtime Model (`DeepSeek v4.1 flash`)
+- Production conversations run on a fast lightweight model (`DeepSeek v4.1 flash`), NOT the frontier reasoning model writing the code.
+- Never assume the runtime model can juggle thousands of characters of competing compliance rules or remain sharp under 100K+ token transcripts. Actively bound both persistent prompt size and per-session conversation growth.
+
+### 5.3 Mandatory Multi-Turn Cross-Package Closed-Loop Verification
+- For any change touching messaging, reminders, DM/group routing, memory, or pause/mute state, **never stop at one-way mock "send succeeded" tests**.
+- Cross-package integration tests MUST verify full real-user loops:
+  1. System sends a message or reminder to a target chat;
+  2. The user replies immediately with a short follow-up (e.g. `"哪份？"`) or natural closing;
+  3. The follow-up routes into the **exact same canonical session** with full visibility of what the system just sent;
+  4. Concurrency and interference checks pass (inbound question colliding with a scheduled reminder; updating Chat A config must not abort Chat B; identical text from a different sender must not be dropped as self-echo).
+
+### 5.4 Offline Real-Chat Replay Eval & No Teaching to the Test
+- Any change to chiming-in, silence judgment, persona tone, reminder phrasing, or context windowing MUST be validated offline against a fixed sanitized real-chat replay suite using the **real runtime model (`DeepSeek v4.1 flash`)** without sending to live WeChat, presenting before/after outputs (response rate, silence accuracy, identity boundary compliance, conversational naturalness).
+- **No teaching to the test**: Replay fixtures are a black-box benchmark for general engineering + general prompts. Never copy specific fixture lines, phrases, or edge cases into regexes or persistent prompts just to pass the suite.
+- For major outbound behavior changes, prefer shadow/draft observation on live chats before re-enabling auto-send.
+
+### 5.5 Swarm Verification & Plain-Language User Reporting
+- **Adversarial Verifiers**: Swarm verifiers MUST NOT rubber-stamp passing tests. Every verification pass MUST check: (a) 2–3 highest-risk regression scenarios across package boundaries; (b) whether new brittle special-cases or L1 prompt bloat were introduced; (c) whether closed-loop multi-turn routing (send -> follow-up -> shared context) holds end to end.
+- **Plain-language alignment with the user**: When proposing behavior changes or reporting completion to the user, explain in plain Chinese with concrete daily WeChat examples (before vs after) rather than code symbols or architecture jargon, and provide 2–3 quick real-WeChat checks plus an explicit note of what was left untouched.
