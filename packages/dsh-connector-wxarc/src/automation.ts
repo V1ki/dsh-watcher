@@ -1802,7 +1802,7 @@ export class Automation {
               source.session === ownerId &&
               source.senderId === ownerId,
           );
-          if (!isRouterOwnerDm && this.approvals?.consume(source)) {
+          if (this.approvals?.consume(source)) {
             source = null;
           }
           if (

@@ -2073,3 +2073,123 @@ test('boundHistory prefers native sessionController.compact before rotation and 
   assert.equal(compactCalls.length, 2);
   assert.notEqual(rotated.session_id, first.session_id);
 });
+
+test('non-admin chats deny working_directory and memoTrigger turns deny unlisted workspace tools without owner approval', async (t) => {
+  const f = setup(t);
+  const r = await f.start();
+  const agent = f.agents.get(r.session_id);
+  const gate = f.hooks['tools/pre-execute'];
+  const wdDecision = await gate(
+    { agent, name: 'working_directory', arguments: {} },
+    async () => ({ kind: 'allow' }),
+  );
+  assert.equal(wdDecision.kind, 'deny');
+
+  f.store.db
+    .prepare("UPDATE dsh_runs SET event=json_set(event,'$.memoTrigger',json('{\"memoId\":\"m1\",\"basis\":\"test\"}')) WHERE id=?")
+    .run(r.id);
+  for (const name of ['working_directory', 'bash', 'read']) {
+    const res = await gate(
+      { agent, name, arguments: name === 'read' ? { file_path: 'ok.txt' } : {} },
+      async () => ({ kind: 'allow' }),
+    );
+    assert.equal(res.kind, 'deny');
+  }
+});
+
+test('silence-gate passes reasoning-safe maxTokens >= 1500 and surfaces concise error detail on failure', async () => {
+  const { decideAmbientTurn } = await import('../src/silence-gate.js');
+  const seenMaxTokens: number[] = [];
+  const llm = {
+    async prepareCall(opts: { maxTokens?: number }) {
+      seenMaxTokens.push(opts.maxTokens ?? 0);
+      return {
+        config: {},
+        async *stream() {
+          yield { type: 'finish', reason: { kind: 'length' } };
+        },
+      };
+    },
+  };
+  const decision = await decideAmbientTurn(
+    llm as any,
+    { provider: 'deepseek', model: 'deepseek-flash', participationMode: 'buddy' },
+    {
+      id: 1,
+      kind: 'text',
+      session: '12345@chatroom',
+      session_name: '测试群',
+      sender: '群友',
+      text: '大家怎么看这个新工具',
+      ts: 1796540000,
+    },
+    { yourRepliesLast30Min: 0, minutesSinceLastReply: null, recentReplies: [] },
+  );
+  assert.ok(seenMaxTokens[0] >= 1500);
+  assert.equal(decision.speak, false);
+  assert.match(decision.reason, /预筛异常（.+），保持静默/);
+});
+
+test('WechatApprovals resolves pending wxarc approval even when Router admin handler is mounted, while passing unknown codes through', async (t) => {
+  const { WechatApprovals } = await import('../src/approvals.js');
+  const f = setup(t);
+  const owner = 'wxid_owner_router';
+  const cfg = f.auto.settings();
+  f.auto.save({ ...cfg.policy, controllerId: owner, adminIds: [owner] }, cfg.revision);
+  const broker = (f.bridge.approvals = f.auto.approvals = new WechatApprovals(
+    f.store,
+    () => f.auto.settings(),
+  ));
+  t.after(() => broker.close());
+
+  const routerReceived: string[] = [];
+  f.auto.setAdminWechatHandler(async (msg) => {
+    routerReceived.push(msg.text);
+    return { handled: true, replyText: 'router-ok' };
+  });
+
+  const groupRun = await f.start();
+  const groupAgent = f.agents.get(groupRun.session_id);
+  const abort = new AbortController();
+  const exec = { agent: groupAgent, callId: 'c-router-approve', name: 'bash', arguments: { command: 'echo 1' } };
+  broker.capture(exec);
+  const approvalPromise = f.hooks['approval/request'](
+    { agent: groupAgent, callId: exec.callId, toolName: 'bash', signal: abort.signal },
+    async () => 'unavailable',
+  );
+  const row = f.store.db.prepare('SELECT code, created_at FROM wechat_approvals').get() as {
+    code: string;
+    created_at: number;
+  };
+  broker.notice(row.code, 'sent', '确认请求已发到本人微信');
+
+  assert.equal(
+    broker.consume({
+      kind: 'text',
+      session: owner,
+      senderId: owner,
+      local_type: 1,
+      text: '确认 DEADBEEF',
+      ts: Math.floor(row.created_at / 1000) + 5,
+      sourceKey: 'unknown-code-key',
+    }),
+    false,
+  );
+
+  f.store.commit(
+    'text',
+    f.store.cursor('text').id,
+    [{ ...f.event(owner), id: 2, local_type: 1, text: '确认', ts: Math.floor(row.created_at / 1000) + 10 }],
+    1000,
+  );
+  f.auto.resolveSource = (_h, e) => ({
+    ...e,
+    senderId: owner,
+    sourceKey: 'b'.repeat(64),
+    account: '/data/wxid_me_abcd/db_storage',
+  });
+  await f.auto.collect();
+
+  assert.equal(await approvalPromise, 'allowed-once');
+  assert.deepEqual(routerReceived, []);
+});

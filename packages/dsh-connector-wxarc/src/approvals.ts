@@ -484,6 +484,9 @@ export class WechatApprovals {
     const row = this.store.db
       .prepare('SELECT * FROM wechat_approvals WHERE code=?')
       .get(code) as ApprovalRow | undefined;
+    if (!row) {
+      return false;
+    }
     const pending = this.live.get(code);
     if (
       row?.status === 'pending' &&

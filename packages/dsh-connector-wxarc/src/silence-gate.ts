@@ -101,10 +101,14 @@ export async function decideAmbientTurn(
     current: messagesOf(event).slice(-12).map(roomLine),
   });
   try {
-    const raw = await generateText(llm, policy, SILENCE_GATE_SYSTEM_PROMPT, input, signal, 160);
+    const raw = await generateText(llm, policy, SILENCE_GATE_SYSTEM_PROMPT, input, signal, 1500);
     return parseSilenceGateDecision(raw);
   } catch (error) {
     if (signal?.aborted) throw error;
-    return { speak: false, reason: '预筛异常，保持静默' };
+    const detail = error instanceof Error ? clipCodePoints(error.message.trim(), 48) : '';
+    return {
+      speak: false,
+      reason: detail ? `预筛异常（${detail}），保持静默` : '预筛异常，保持静默',
+    };
   }
 }

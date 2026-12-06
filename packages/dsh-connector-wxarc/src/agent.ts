@@ -890,6 +890,19 @@ export class AgentBridge {
               reason: `微信任务尝试跨会话调用 ${exec.name}；已拦截，请在 DSH 核对这次具体操作。`,
             };
           }
+          if (exec.name === 'working_directory') {
+            return {
+              kind: 'deny',
+              reason: '普通微信聊天无需查询或切换本地工作目录，请直接基于对话和已授权工具回复。',
+            };
+          }
+          const runEvent = run?.event ? (JSON.parse(run.event) as Record<string, any>) : null;
+          if (runEvent?.memoTrigger) {
+            return {
+              kind: 'deny',
+              reason: `定时便签提醒轮次不支持调用 ${exec.name}，请直接生成自然提醒正文或使用本群便签工具续排。`,
+            };
+          }
           if (
             ['read', 'write', 'edit', 'read_image'].includes(exec.name) &&
             withinWorkspace(row.cwd, exec.arguments?.file_path)
