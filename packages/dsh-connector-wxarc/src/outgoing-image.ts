@@ -196,6 +196,9 @@ export async function prepareImage(
   const title = job.rule.title;
   await pixelDigest(python, img.bytes, signal);
   let state = await c.openChat(job.rule, signal);
+  if (state.nativeUi) {
+    throw Error('微信当前处于无障碍降级模式，暂不支持自动发送图片');
+  }
   state = await c.focusInput(state, title, signal);
   const wid = state.info?.window?.id;
 

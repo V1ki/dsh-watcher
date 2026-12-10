@@ -1160,3 +1160,73 @@ test('openChat reports chrome-only AX diagnostic and does not switch to smaller 
   );
   assert.ok(!calls.some((c) => c.params.windowId === 1116));
 });
+
+test('normal AX path never invokes nativeUi even when configured', async () => {
+  const f = fixture();
+  let nativeUiCalls = 0;
+  f.cua.nativeUi = async () => {
+    nativeUiCalls += 1;
+    throw new Error('should not be called');
+  };
+  const commit = await f.cua.prepare(f.job, f.signal);
+  assert.deepEqual(await commit(f.signal), { confirmed: true });
+  assert.equal(nativeUiCalls, 0);
+});
+
+test('openChat automatically falls back to nativeUi when main window AX is chrome-only', async () => {
+  const mainBounds = { x: 520, y: 28, width: 880, height: 1024 };
+  const runner: CuaRunner = async () => ({
+    stdout: JSON.stringify({
+      state: {
+        info: {
+          frontmostApp: 'com.tencent.xinWeChat',
+          permissions: { accessibility: true },
+          window: { id: 1225, title: '微信', bounds: mainBounds },
+        },
+        windows: [{ id: 1225, title: '微信', isOnScreen: true, isFocused: true, layer: 0, bounds: mainBounds }],
+        accessibility: {
+          nodes: [
+            {
+              role: 'AXWindow',
+              subrole: 'AXStandardWindow',
+              title: '微信',
+              index: 0,
+              children: [
+                { role: 'AXButton', subrole: 'AXCloseButton', index: 1 },
+                { role: 'AXButton', subrole: 'AXFullScreenButton', index: 2 },
+                { role: 'AXButton', subrole: 'AXMinimizeButton', index: 3 },
+              ],
+            },
+          ],
+          tree: 'Window: "微信"; elements=4; truncated=false',
+        },
+      },
+    }),
+  });
+  const requests: unknown[] = [];
+  const cua = new SwiftCua('/test/cua', runner, async () => {}, undefined, undefined, async (req) => {
+    requests.push(req);
+    return {
+      ok: true,
+      code: 'ok',
+      windowBounds: mainBounds,
+      sessionWxid: 'wxid_peer',
+      chatTitle: 'Peer',
+      chatCount: '',
+      inputVisible: true,
+      inputFocused: true,
+      draftText: '',
+      hasRefer: false,
+      inputRect: { x: 840, y: 754, width: 540, height: 238 },
+      sendButtonRect: { x: 1320, y: 999, width: 56, height: 34 },
+      sendButtonEnabled: false,
+    };
+  });
+  const state = await cua.openChat(
+    { sourceId: 'wxid_peer', title: 'Peer', search: 'peer', wechatId: 'peer' },
+    new AbortController().signal,
+  );
+  assert.equal(requests.length, 1);
+  assert.equal(state.nativeUi?.session, 'wxid_peer');
+  assert.equal(cua.chat(state, 'Peer').input.value, '');
+});

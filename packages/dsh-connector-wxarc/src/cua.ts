@@ -12,6 +12,7 @@ import {
   shouldFallbackToOcr,
   type NativeComposeFn,
 } from './native-compose.js';
+import type { NativeUiFn, NativeUiResult, NativeUiState } from './native-ui.js';
 import { resolvePublicMentionName } from './sender.js';
 
 export interface CuaNode {
@@ -43,6 +44,10 @@ export interface CuaWindowEntry {
   isFocused?: boolean;
 }
 
+export interface CuaNativeUiContext extends NativeUiState {
+  session: string;
+}
+
 export interface CuaAppState {
   info?: {
     frontmostApp?: string;
@@ -57,6 +62,27 @@ export interface CuaAppState {
     nodes?: CuaNode[];
     tree?: string;
   };
+  nativeUi?: CuaNativeUiContext;
+}
+
+export type CuaBeforeClickSendHook = (ctx: {
+  job: CuaJob;
+  state: CuaAppState;
+  button: CuaNode;
+  nativeUi: boolean;
+}) =>
+  | Promise<{ allow?: boolean; reason?: string } | boolean | void>
+  | { allow?: boolean; reason?: string }
+  | boolean
+  | void;
+
+export interface CuaPrepareOptions {
+  beforeClickSend?: CuaBeforeClickSendHook;
+}
+
+export interface CuaPreparedReplyOptions {
+  nativeUiSession?: string;
+  beforeClickSend?: CuaBeforeClickSendHook;
 }
 
 export interface CuaOcrMatch {
@@ -508,6 +534,8 @@ export class SwiftCua {
   pause: CuaPause;
   pasteboard: ClipboardFn;
   nativeCompose?: NativeComposeFn;
+  nativeUi?: NativeUiFn;
+  beforeClickSend?: CuaBeforeClickSendHook;
 
   constructor(
     path: string,
@@ -515,16 +543,184 @@ export class SwiftCua {
     pause: CuaPause = delay,
     pasteboard: ClipboardFn = clipboard,
     nativeCompose?: NativeComposeFn,
+    nativeUi?: NativeUiFn,
+    beforeClickSend?: CuaBeforeClickSendHook,
   ) {
     this.path = path;
     this.runner = runner;
     this.pause = pause;
     this.pasteboard = pasteboard;
     this.nativeCompose = nativeCompose;
+    this.nativeUi = nativeUi;
+    this.beforeClickSend = beforeClickSend;
   }
 
   hasNativeCompose(): boolean {
     return typeof this.nativeCompose === 'function';
+  }
+
+  hasNativeUi(): boolean {
+    return typeof this.nativeUi === 'function';
+  }
+
+  private formatNativeUiError(actionLabel: string, res: NativeUiResult): Error {
+    if (res.code === 'unsent_draft') {
+      return new Error('微信中已有未发送草稿或引用，暂停自动操作');
+    }
+    if (res.code === 'session_mismatch') {
+      return new Error('当前微信会话与收件人不一致');
+    }
+    return new Error(
+      `${actionLabel}（${res.code}${res.detail ? `：${res.detail}` : ''}）`,
+    );
+  }
+
+  private synthesizeNativeUiState(
+    axState: CuaAppState,
+    res: NativeUiResult,
+    expectedSession: string,
+    title: string,
+  ): CuaAppState {
+    if (!res.ok) {
+      throw this.formatNativeUiError('微信原生界面读取失败', res);
+    }
+    if (res.sessionWxid !== expectedSession) {
+      throw new Error('当前微信会话与收件人不一致');
+    }
+    if (!res.inputVisible) {
+      throw new Error('微信原生界面会话输入框不可见');
+    }
+    const baseWin = axState.info?.window;
+    const windowBounds = res.windowBounds ?? baseWin?.bounds;
+    const winInfo: CuaWindowInfo | undefined = windowBounds
+      ? { id: baseWin?.id ?? 0, title: baseWin?.title || '微信', bounds: windowBounds }
+      : baseWin;
+    const nodes: CuaNode[] = [
+      ...(winInfo ? [{ role: 'AXWindow', title: winInfo.title || '微信', frame: winInfo.bounds }] : []),
+      { identifier: 'current_chat_name_label', value: title },
+      {
+        identifier: 'chat_input_field',
+        role: 'AXTextArea',
+        value: res.draftText,
+        ...(res.inputRect ? { frame: res.inputRect } : {}),
+        states: res.inputFocused ? ['focused'] : [],
+      },
+      ...(res.hasRefer ? [{ role: 'AXButton', title: '删除引用消息' }] : []),
+      ...(res.sendButtonRect
+        ? [
+            {
+              role: 'AXButton',
+              title: '发送',
+              frame: res.sendButtonRect,
+              states: res.sendButtonEnabled ? ['enabled'] : ['disabled'],
+            },
+          ]
+        : []),
+    ];
+    return {
+      ...axState,
+      info: {
+        ...axState.info,
+        frontmostApp: axState.info?.frontmostApp ?? APP,
+        permissions: axState.info?.permissions ?? { accessibility: true },
+        ...(winInfo ? { window: winInfo } : {}),
+      },
+      accessibility: {
+        ...axState.accessibility,
+        nodes,
+      },
+      nativeUi: {
+        session: expectedSession,
+        windowBounds: res.windowBounds,
+        sessionWxid: res.sessionWxid,
+        chatTitle: res.chatTitle,
+        chatCount: res.chatCount,
+        inputVisible: res.inputVisible,
+        inputFocused: res.inputFocused,
+        draftText: res.draftText,
+        hasRefer: res.hasRefer,
+        inputRect: res.inputRect,
+        sendButtonRect: res.sendButtonRect,
+        sendButtonEnabled: res.sendButtonEnabled,
+      },
+    };
+  }
+
+  private async readNativeUiState(
+    expectedSession: string,
+    title: string,
+    signal: AbortSignal,
+  ): Promise<CuaAppState> {
+    if (!this.nativeUi) {
+      throw new Error('微信原生界面辅助未配置');
+    }
+    const axState = await this.state(signal);
+    const res = await this.nativeUi(
+      { action: 'read_input', expectedSession },
+      signal,
+    );
+    if (!res.ok) {
+      throw this.formatNativeUiError('微信原生界面读取失败', res);
+    }
+    return this.synthesizeNativeUiState(axState, res, expectedSession, title);
+  }
+
+  private async openChatNativeUi(
+    state: CuaAppState,
+    rule: CuaRule,
+    signal: AbortSignal,
+  ): Promise<CuaAppState> {
+    const session = (rule.sourceId ?? '').trim();
+    if (!this.nativeUi || !session) {
+      throw new Error('微信原生界面辅助缺少会话标识');
+    }
+    if (state.info?.frontmostApp !== APP) {
+      await this.state(signal, {}, true);
+      await this.pause(200, signal);
+      state = await this.state(signal);
+    }
+    const winTitle = (state.info?.window?.title ?? '').trim();
+    if (!MAIN_WINDOW_TITLES.has(winTitle)) {
+      state = await this.focusMainWindow(
+        state,
+        () => false,
+        () => {},
+        signal,
+      );
+      const afterTitle = (state.info?.window?.title ?? '').trim();
+      if (!MAIN_WINDOW_TITLES.has(afterTitle)) {
+        throw new Error(
+          afterTitle
+            ? `找不到微信聊天入口（当前活动窗口为「${afterTitle}」，请切回微信主窗口）`
+            : '找不到微信聊天入口（无法切回微信主窗口）',
+        );
+      }
+    }
+    const res = await this.nativeUi(
+      {
+        action: 'open_chat',
+        session,
+        focus: true,
+        checkCurrentDraft: true,
+      },
+      signal,
+    );
+    if (!res.ok) {
+      throw this.formatNativeUiError('微信原生界面打开会话失败', res);
+    }
+    if (res.sessionWxid !== session) {
+      throw new Error('当前微信会话与收件人不一致');
+    }
+    if (!res.inputVisible) {
+      throw new Error('微信原生界面会话输入框不可见');
+    }
+    if (res.draftText || res.hasRefer) {
+      throw new Error('微信中已有未发送草稿或引用，暂停自动操作');
+    }
+    if (!res.inputRect) {
+      throw new Error('微信原生界面缺少输入框坐标');
+    }
+    return this.synthesizeNativeUiState(state, res, session, rule.title);
   }
 
   async call(
@@ -880,6 +1076,14 @@ export class SwiftCua {
     }
     if (!nodes.some((n) => n.title === '搜索' || n.identifier === 'chat_input_field')) {
       const winTitle = (state.info?.window?.title ?? '').trim();
+      if (
+        MAIN_WINDOW_TITLES.has(winTitle) &&
+        isWindowChromeOnlyNodes(nodes) &&
+        this.nativeUi &&
+        rule.sourceId?.trim()
+      ) {
+        return await this.openChatNativeUi(state, rule, signal);
+      }
       const missing =
         winTitle && !MAIN_WINDOW_TITLES.has(winTitle)
           ? `找不到微信聊天入口（当前活动窗口为「${winTitle}」，请切回微信主窗口）`
@@ -1645,10 +1849,16 @@ export class SwiftCua {
       allowInput: (value: string) => boolean;
       shouldEscape?: (value: string) => boolean;
       cleanupTimeoutMs?: number;
+      nativeUiSession?: string;
     },
   ): Promise<'cleaned' | 'already_clean'> {
     const cleanup = AbortSignal.timeout(options.cleanupTimeoutMs ?? 20000);
-    let current = await this.state(cleanup);
+    const nativeUiSession = options.nativeUiSession;
+    const readState = (): Promise<CuaAppState> =>
+      nativeUiSession
+        ? this.readNativeUiState(nativeUiSession, job.rule.title, cleanup)
+        : this.state(cleanup);
+    let current = await readState();
     let currentChat = this.chat(current, job.rule.title);
     const currentValue = currentChat.input.value ?? '';
     if (current.info?.frontmostApp !== APP || !options.allowInput(currentValue)) {
@@ -1660,7 +1870,7 @@ export class SwiftCua {
     }
     if (options.shouldEscape?.(currentValue)) {
       await this.call('pressKey', { key: 'Escape' }, cleanup, true);
-      current = await this.state(cleanup);
+      current = await readState();
       currentChat = this.chat(current, job.rule.title);
       const afterEscapeValue = currentChat.input.value ?? '';
       if (current.info?.frontmostApp !== APP || !options.allowInput(afterEscapeValue)) {
@@ -1682,7 +1892,7 @@ export class SwiftCua {
       }
       await this.call('pressKey', { key: 'Cmd+a' }, cleanup, true);
       await this.call('pressKey', { key: 'Backspace' }, cleanup, true);
-      after = await this.state(cleanup);
+      after = await readState();
       afterChat = this.chat(after, job.rule.title);
       if (afterChat.input.value) throw Error('草稿清理未确认');
     }
@@ -1692,7 +1902,7 @@ export class SwiftCua {
         one(afterChat.nodes, (n) => n.title === '删除引用消息', '无法核对旧草稿引用').frame,
         cleanup,
       );
-      after = await this.state(cleanup);
+      after = await readState();
       afterChat = this.chat(after, job.rule.title);
     }
     if (afterChat.input.value || afterChat.nodes.some((n) => n.title === '删除引用消息')) {
@@ -1702,6 +1912,39 @@ export class SwiftCua {
   }
 
   async focusInput(state: CuaAppState, title: string, signal: AbortSignal): Promise<CuaAppState> {
+    if (state.nativeUi && this.nativeUi) {
+      const expectedSession = state.nativeUi.session;
+      const expectedValue = this.chat(state, title).input.value ?? '';
+      if (state.info?.frontmostApp !== APP) {
+        await this.state(signal, {}, true);
+      }
+      const res = await this.nativeUi(
+        { action: 'focus_input', expectedSession },
+        signal,
+      );
+      if (!res.ok) {
+        throw this.formatNativeUiError('微信原生界面聚焦输入框失败', res);
+      }
+      if (res.sessionWxid !== expectedSession || !res.inputVisible) {
+        throw Error('输入框焦点或内容发生变化');
+      }
+      if (res.draftText !== expectedValue) {
+        throw Error('激活微信时输入内容已改变');
+      }
+      if (res.inputRect) {
+        await this.clickFrame(res.inputRect, signal);
+      }
+      const current = await this.readNativeUiState(expectedSession, title, signal);
+      const after = this.chat(current, title).input;
+      if (
+        current.info?.frontmostApp !== APP ||
+        (after.value ?? '') !== expectedValue ||
+        !after.states?.includes('focused')
+      ) {
+        throw Error('输入框焦点或内容发生变化');
+      }
+      return current;
+    }
     let input = this.chat(state, title).input;
     if (state.info?.frontmostApp !== APP) {
       const value = input.value;
@@ -2094,8 +2337,16 @@ export class SwiftCua {
     };
   }
 
-  async verifyInput(job: CuaJob, signal: AbortSignal): Promise<CuaAppState> {
-    let state = await this.state(signal);
+  async verifyInput(
+    job: CuaJob,
+    signal: AbortSignal,
+    nativeUiSession?: string,
+  ): Promise<CuaAppState> {
+    const readState = (): Promise<CuaAppState> =>
+      nativeUiSession
+        ? this.readNativeUiState(nativeUiSession, job.rule.title, signal)
+        : this.state(signal);
+    let state = await readState();
     const { input } = this.chat(state, job.rule.title);
     const text = job.inputText || job.decision.text;
     const hasMentions = jobMentions(job).length > 0;
@@ -2110,14 +2361,14 @@ export class SwiftCua {
     const saved = await this.pasteboard({ action: 'snapshot' }, signal);
     try {
       await this.focusInput(state, job.rule.title, signal);
-      const focused = this.chat(await this.state(signal), job.rule.title).input;
+      const focused = this.chat(await readState(), job.rule.title).input;
       if (focused.value !== input.value || !focused.states?.includes('focused')) {
         throw new Error('核对表情前输入框发生变化');
       }
       await this.call('pressKey', { key: 'Cmd+a' }, signal, true);
       await this.call('pressKey', { key: 'Cmd+c' }, signal, true);
       const copied = await this.pasteboard({ action: 'read' }, signal);
-      state = await this.state(signal);
+      state = await readState();
       const after = this.chat(state, job.rule.title).input;
       if (
         state.info?.frontmostApp !== APP ||
@@ -2130,7 +2381,7 @@ export class SwiftCua {
       if (copied.count === saved.count || copied.text !== text) {
         throw new Error('微信输入内容（含表情）与回复不一致，未点击发送');
       }
-      return await this.state(signal);
+      return await readState();
     } finally {
       await this.pasteboard({ action: 'restore', items: saved.items ?? [] });
     }
@@ -2222,12 +2473,58 @@ export class SwiftCua {
     return 'cleaned';
   }
 
-  async prepare(job: CuaJob, signal: AbortSignal): Promise<PreparedCommit> {
+  async prepare(
+    job: CuaJob,
+    signal: AbortSignal,
+    options?: CuaPrepareOptions,
+  ): Promise<PreparedCommit> {
     if (job.event.kind === 'sns') return this.prepareMoment(job, signal);
     let state = await this.openChat(job.rule, signal);
+    const nativeUiSession = state.nativeUi?.session;
     const { input } = this.chat(state, job.rule.title);
     if (input.value || flatten(state.accessibility?.nodes).some((n) => n.title === '删除引用消息')) {
       throw new Error('目标会话中已有草稿或引用，未覆盖');
+    }
+    if (nativeUiSession) {
+      if (job.decision.replyTo === 'current') {
+        job = dropReplyTo(job, '微信无障碍不可用，已取消引用并直接回复');
+      }
+      if (jobMentions(job).length > 0) {
+        job = {
+          ...appendDeliveryDetail(job, '微信无障碍不可用，已跳过原生 @ 并直接回复'),
+          mentions: [],
+          mention: null,
+        };
+      }
+      let typedBody = false;
+      try {
+        state = await this.focusInput(state, job.rule.title, signal);
+        const focused = this.chat(state, job.rule.title).input;
+        if (focused.value || !focused.states?.includes('focused')) {
+          throw new Error('目标输入框未取得焦点或已有内容');
+        }
+        typedBody = true;
+        await this.call('typeText', { text: job.decision.text }, signal, true);
+        return await this.preparedReply(job, signal, {
+          nativeUiSession,
+          beforeClickSend: options?.beforeClickSend,
+        });
+      } catch (error) {
+        if (isCleanupHandled(error)) throw error;
+        if (!typedBody) throw error;
+        const message = error instanceof Error ? error.message : String(error);
+        let outcome: 'cleaned' | 'already_clean';
+        try {
+          outcome = await this.cleanupOwnedDraft(job, {
+            allowInput: (value) => value === '' || matchesOwnedBody(value, '', job.decision.text),
+            nativeUiSession,
+          });
+        } catch {
+          throw new Error(message + '；半成品草稿无法安全清理，请核对微信输入框', { cause: error });
+        }
+        if (outcome === 'already_clean') throw error;
+        throw new Error(message + '；已清理本次未发送的草稿', { cause: error });
+      }
     }
     const qEvent = quoteEvent(job);
     const session = (qEvent.session || job.event.session || job.rule.sourceId || '').trim();
@@ -2511,7 +2808,9 @@ export class SwiftCua {
       }
       typedBody = true;
       await this.call('typeText', { text: job.decision.text }, signal, true);
-      return await this.preparedReply(job, signal);
+      return await this.preparedReply(job, signal, {
+        beforeClickSend: options?.beforeClickSend,
+      });
     } catch (error) {
       if (isCleanupHandled(error)) throw error;
       const axPrefix = job.mentionProof?.axPrefix ?? '';
@@ -2538,12 +2837,33 @@ export class SwiftCua {
     }
   }
 
-  async preparedReply(job: CuaJob, signal: AbortSignal): Promise<PreparedCommit> {
-    const prepared = await this.verifyInput(job, signal);
+  async preparedReply(
+    job: CuaJob,
+    signal: AbortSignal,
+    options?: CuaPreparedReplyOptions,
+  ): Promise<PreparedCommit> {
+    const nativeUiSession = options?.nativeUiSession;
+    const beforeClickHook = options?.beforeClickSend ?? this.beforeClickSend;
+    const prepared = await this.verifyInput(job, signal, nativeUiSession);
     this.verifyQuoteState(prepared, job);
+    if (nativeUiSession) {
+      one(
+        this.chat(prepared, job.rule.title).nodes,
+        (n) =>
+          n.role === 'AXButton' &&
+          n.title === '发送' &&
+          Boolean(n.states?.includes('enabled')) &&
+          !n.states?.includes('disabled'),
+        '找不到唯一可用的发送按钮',
+      );
+    }
     const hasMentions = jobMentions(job).length > 0;
+    let clicked = false;
     const commit: PreparedCommit = async (commitSignal: AbortSignal): Promise<CommitReceipt> => {
-      const before = await this.verifyInput(job, commitSignal);
+      if (clicked) {
+        throw new Error('消息已尝试发送，不自动重发');
+      }
+      const before = await this.verifyInput(job, commitSignal, nativeUiSession);
       const { nodes } = this.chat(before, job.rule.title);
       const quote = job.decision.replyTo ? (this.quotePreview(before, job).title ?? null) : null;
       if (!quote && nodes.some((n) => n.title === '删除引用消息')) {
@@ -2551,9 +2871,28 @@ export class SwiftCua {
       }
       const button = one(
         nodes,
-        (n) => n.role === 'AXButton' && n.title === '发送' && !n.states?.includes('disabled'),
+        (n) =>
+          n.role === 'AXButton' &&
+          n.title === '发送' &&
+          !n.states?.includes('disabled') &&
+          (!nativeUiSession || Boolean(n.states?.includes('enabled'))),
         '找不到唯一可用的发送按钮',
       );
+      if (beforeClickHook) {
+        const gate = await beforeClickHook({
+          job,
+          state: before,
+          button,
+          nativeUi: Boolean(nativeUiSession),
+        });
+        if (gate === false || (gate && typeof gate === 'object' && gate.allow === false)) {
+          const reason =
+            gate && typeof gate === 'object' && typeof gate.reason === 'string' && gate.reason.trim()
+              ? gate.reason.trim()
+              : '发送前校验拦截，未点击发送';
+          throw new Error(reason);
+        }
+      }
       const occurrences = (s: CuaAppState): number =>
         flatten(s.accessibility?.nodes).filter(
           (n) =>
@@ -2562,9 +2901,34 @@ export class SwiftCua {
               (v) => typeof v === 'string' && v.includes(job.decision.text),
             ),
         ).length;
-      const previous = occurrences(before);
+      const previous = nativeUiSession ? 0 : occurrences(before);
+      clicked = true;
       await this.clickFrame(button.frame, commitSignal);
       await this.pause(700, commitSignal);
+      if (nativeUiSession) {
+        let after = await this.nativeUi!(
+          { action: 'read_input', expectedSession: nativeUiSession },
+          commitSignal,
+        );
+        if (after.ok && after.draftText !== '') {
+          await this.pause(500, commitSignal);
+          after = await this.nativeUi!(
+            { action: 'read_input', expectedSession: nativeUiSession },
+            commitSignal,
+          );
+        }
+        const confirmed = Boolean(
+          after.ok &&
+            after.sessionWxid === nativeUiSession &&
+            after.inputVisible &&
+            after.draftText === '' &&
+            !after.hasRefer,
+        );
+        return {
+          confirmed,
+          ...(job.deliveryDetail ? { detail: job.deliveryDetail } : {}),
+        };
+      }
       const after = await this.state(commitSignal);
       const field = this.chat(after, job.rule.title).input;
       const expectedEcho = (job.inputText || job.decision.text) + (quote ? '\n' + quote : '');
@@ -2585,16 +2949,20 @@ export class SwiftCua {
     };
     commit.deliveryDetail = job.deliveryDetail;
     commit.discard = async (cleanupSignal: AbortSignal): Promise<void> => {
-      const state = await this.verifyInput(job, cleanupSignal);
+      const readAfter = (): Promise<CuaAppState> =>
+        nativeUiSession
+          ? this.readNativeUiState(nativeUiSession, job.rule.title, cleanupSignal)
+          : this.state(cleanupSignal);
+      const state = await this.verifyInput(job, cleanupSignal, nativeUiSession);
       this.verifyQuoteState(state, job);
       await this.focusInput(state, job.rule.title, cleanupSignal);
-      const checked = await this.verifyInput(job, cleanupSignal);
+      const checked = await this.verifyInput(job, cleanupSignal, nativeUiSession);
       if (!this.chat(checked, job.rule.title).input.states?.includes('focused')) {
         throw Error('旧草稿焦点无法确认，未清理');
       }
       await this.call('pressKey', { key: 'Cmd+a' }, cleanupSignal, true);
       await this.call('pressKey', { key: 'Backspace' }, cleanupSignal, true);
-      let after = await this.state(cleanupSignal);
+      let after = await readAfter();
       if (this.chat(after, job.rule.title).input.value) throw Error('旧草稿清理未确认');
       if (job.decision.replyTo) {
         this.quotePreview(after, job);
@@ -2606,7 +2974,7 @@ export class SwiftCua {
           ).frame,
           cleanupSignal,
         );
-        after = await this.state(cleanupSignal);
+        after = await readAfter();
       }
       const chat = this.chat(after, job.rule.title);
       if (chat.input.value || chat.nodes.some((n) => n.title === '删除引用消息')) {

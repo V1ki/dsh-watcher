@@ -143,6 +143,9 @@ export class OutgoingStickerSender {
     let pressKey: ((key: string, s: AbortSignal) => Promise<Record<string, unknown>>) | null = null;
     try {
       let state = await cua.openChat(job.rule, signal);
+      if (state.nativeUi) {
+        throw new Error('微信当前处于无障碍降级模式，暂不支持自动发送表情');
+      }
       state = await cua.focusInput(state, title, signal);
       const wid = state.info?.window?.id;
       assertInput = async (s: AbortSignal, expected: string): Promise<{ st: CuaAppState; nodes: CuaNode[] }> => {

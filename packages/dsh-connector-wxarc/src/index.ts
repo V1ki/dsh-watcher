@@ -130,6 +130,20 @@ import {
   type NativeComposeRequest,
   type NativeComposeResult,
 } from './native-compose.js';
+import {
+  DEFAULT_NATIVE_UI_TIMEOUT_MS,
+  NATIVE_UI_OUTER_GRACE_MS,
+  createNativeUiRunner,
+  defaultNativeUiHelperPath,
+  parseNativeUiOutput,
+  type NativeUiAction,
+  type NativeUiCode,
+  type NativeUiConfig,
+  type NativeUiFn,
+  type NativeUiRequest,
+  type NativeUiResult,
+  type NativeUiState,
+} from './native-ui.js';
 import { Personas } from './personas.js';
 import {
   WXARC_PROACTIVE_SEND_TOOL,
@@ -369,6 +383,21 @@ export const Config = s.object({
     .boolean()
     .default(true)
     .description('调用原生引用与 @ 辅助模块时是否使用 sudo -n'),
+  nativeUiEnabled: s
+    .boolean()
+    .default(true)
+    .description('微信主窗口无障碍不可用时是否自动启用原生 Qt 界面兜底通道（检测到 helper 时默认开启）'),
+  nativeUiPython: s
+    .string()
+    .default('')
+    .description('可选：原生界面兜底通道使用的 Python 路径（留空沿用 nativeComposePython 或 pythonPath）'),
+  nativeUiHelper: s
+    .string()
+    .default('')
+    .description('可选：native-ui-helper.py 路径（留空默认取插件内置 native-ui-helper.py）'),
+  nativeUiUseSudo: s
+    .boolean()
+    .description('可选：调用原生界面兜底通道时是否使用 sudo -n（留空沿用 nativeComposeUseSudo）'),
   stickerLibraryDir: s
     .string()
     .default('')
@@ -465,6 +494,10 @@ export interface WxarcPluginConfig extends RawWechatBridgeConfig {
   nativeComposePython?: string;
   nativeComposeHelper?: string;
   nativeComposeUseSudo?: boolean;
+  nativeUiEnabled?: boolean;
+  nativeUiPython?: string;
+  nativeUiHelper?: string;
+  nativeUiUseSudo?: boolean;
   stickerLibraryDir?: string;
   stickerAutoHarvest?: boolean;
   stickerAutoTag?: boolean;
@@ -1150,12 +1183,31 @@ export function apply(
           useSudo: config.nativeComposeUseSudo,
         })
       : undefined;
+    const nativeUiHelperPath = (
+      config.nativeUiHelper ||
+      process.env.WXARC_NATIVE_UI_HELPER ||
+      defaultNativeUiHelperPath()
+    ).trim();
+    const nativeUiEnabled =
+      config.nativeUiEnabled !== false &&
+      process.env.WXARC_NATIVE_UI !== '0' &&
+      Boolean(nativeUiHelperPath) &&
+      existsSync(nativeUiHelperPath);
+    const nativeUi = nativeUiEnabled
+      ? createNativeUiRunner({
+          enabled: true,
+          pythonPath: config.nativeUiPython || config.nativeComposePython || config.pythonPath,
+          helperPath: nativeUiHelperPath,
+          useSudo: config.nativeUiUseSudo ?? config.nativeComposeUseSudo ?? true,
+        })
+      : undefined;
     const cua = new SwiftCua(
       config.cuaPath as any,
       undefined,
       undefined,
       undefined,
       nativeCompose,
+      nativeUi,
     );
     const articles = new ArticleReader({
       store: store as any,
@@ -2589,6 +2641,11 @@ export {
   NATIVE_COMPOSE_OUTER_GRACE_MS,
   createGroupMembersResolver,
   createNativeCompose,
+  createNativeUiRunner,
+  defaultNativeUiHelperPath,
+  DEFAULT_NATIVE_UI_TIMEOUT_MS,
+  NATIVE_UI_OUTER_GRACE_MS,
+  parseNativeUiOutput,
   encodeMediaCursor,
   ensureHostBridgeTables,
   formatNasSearchToolOutput,
@@ -2679,6 +2736,13 @@ export {
   type NativeComposeMention,
   type NativeComposeRequest,
   type NativeComposeResult,
+  type NativeUiAction,
+  type NativeUiCode,
+  type NativeUiConfig,
+  type NativeUiFn,
+  type NativeUiRequest,
+  type NativeUiResult,
+  type NativeUiState,
   type AgentBridgeHubLike,
   type BridgeCredentialStoreLike,
   type CordisWxarcBridgeLike,
