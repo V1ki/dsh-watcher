@@ -2557,8 +2557,15 @@ export class SwiftCua {
         throw new Error('原生 @ 名称或成员对象不一致');
       }
       await this.finishCopy(refreshed, job, signal);
+      let finalState = await readState();
+      if (
+        activeNativeUiSession &&
+        !this.chat(finalState, job.rule.title).input.states?.includes('focused')
+      ) {
+        finalState = await this.focusInput(finalState, job.rule.title, signal);
+      }
       return {
-        state: activeNativeUiSession ? refreshed : await this.state(signal),
+        state: finalState,
         axPrefix,
         copiedText,
       };
@@ -2965,6 +2972,9 @@ export class SwiftCua {
     let typedBody = false;
     try {
       if (nativeMentionsApplied) {
+        if (nativeUiSession && !this.chat(state, job.rule.title).input.states?.includes('focused')) {
+          state = await this.focusInput(state, job.rule.title, signal);
+        }
         const expectedAxPrefix = job.mentionProof?.axPrefix ?? '';
         const focused = this.chat(state, job.rule.title).input;
         if (focused.value !== expectedAxPrefix || !focused.states?.includes('focused')) {

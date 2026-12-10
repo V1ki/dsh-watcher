@@ -62,6 +62,7 @@ interface ChromeOnlyHarnessOptions {
   nativeCompose?: NativeComposeFn | null;
   nativeComposeReferText?: string;
   clearReferSlotFails?: boolean;
+  blurOnRightKey?: boolean;
 }
 
 function createChromeOnlyHarness(opts: ChromeOnlyHarnessOptions = {}) {
@@ -200,9 +201,15 @@ function createChromeOnlyHarness(opts: ChromeOnlyHarnessOptions = {}) {
       }
     }
     if (method === 'typeText') {
+      if (opts.blurOnRightKey && !inputFocused) {
+        throw new Error('[1012] Paste command was dispatched, but clipboard data was not read within 1000ms');
+      }
       const raw = String(params.text ?? '');
       copiedText += raw;
       draftText += opts.inlineEmoji ? raw.replace(/\[旺柴\]/g, '\uFFFC') : raw;
+    }
+    if (method === 'pressKey' && params.key === 'Right' && opts.blurOnRightKey) {
+      inputFocused = false;
     }
     if (method === 'pressKey' && params.key === 'Cmd+v') {
       if (clipboardImageData) {
@@ -901,6 +908,42 @@ test('native quote and @mention work end-to-end in nativeUi mode, verify referTe
   assert.equal(h.getSendClickCount(), 1);
   assert.equal(h.getHasRefer(), false);
   assert.equal(h.getDraftText(), '');
+
+  const blurHarness = createChromeOnlyHarness({
+    elements: 4,
+    blurOnRightKey: true,
+    nativeComposeReferText: 'Alice: 晚上吃啥',
+    nativeCompose: async (req) => ({
+      ok: true,
+      code: 'ok',
+      quoteApplied: Boolean(req.quoteServerId),
+      mentionsApplied: req.mentions?.length ?? 0,
+    }),
+  });
+  blurHarness.job.event = { ...h.job.event };
+  blurHarness.job.rule = { ...h.job.rule };
+  blurHarness.job.decision = { action: 'reply', text: '吃火锅吧', replyTo: 'current' };
+  blurHarness.job.mentions = [
+    { id: 'wxid_alice', name: '绝密备注Alice', groupNickname: 'Alice', nickname: 'AliceNick', uniqueUiName: false },
+  ];
+  const blurCommit = await blurHarness.cua.prepare(blurHarness.job, blurHarness.signal);
+  assert.equal(blurHarness.getDraftText(), '\uFFFC吃火锅吧');
+  assert.equal(
+    blurHarness.nativeUiCalls.filter((c) => c.action === 'focus_input').length >= 1,
+    true,
+  );
+  const rightIdx = blurHarness.cuaCalls.findIndex(
+    (c) => c.method === 'pressKey' && c.params.key === 'Right',
+  );
+  const typeIdx = blurHarness.cuaCalls.findIndex((c) => c.method === 'typeText');
+  const refocusClickIdx = blurHarness.cuaCalls.findIndex(
+    (c, idx) => idx > rightIdx && c.method === 'click',
+  );
+  assert.ok(rightIdx >= 0 && refocusClickIdx > rightIdx && typeIdx > refocusClickIdx);
+  const blurReceipt = await blurCommit(blurHarness.signal);
+  assert.equal(blurReceipt.confirmed, true);
+  assert.equal(blurHarness.getSendClickCount(), 1);
+  assert.equal(blurHarness.getDraftText(), '');
 
   const discardHarness = createChromeOnlyHarness({
     elements: 4,
