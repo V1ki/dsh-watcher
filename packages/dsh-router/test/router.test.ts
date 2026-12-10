@@ -3272,4 +3272,175 @@ describe('@local/dsh-router backend', () => {
       fs.rmSync(tmpHome, { recursive: true, force: true });
     }
   });
+
+  it('mints single-use Hub tool-call approval on wxarc_proactive_send confirmation and prepends taint warning for non-owner targets', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-proactive-grant-'));
+    const sentWechat: WechatSendInput[] = [];
+    const { hub, router, env, cleanup } = createHarness({
+      homeDir: tmpDir,
+      controllerId: 'wxid_admin_demo',
+      wechatSend: async (input) => {
+        sentWechat.push(input);
+        return { status: 'sent' };
+      },
+    });
+
+    try {
+      const ownerSid = (await router.ownerSession.ensureSession())!;
+      hub.markSessionTainted(ownerSid, 'vault_private');
+
+      const dmArgs = { stickerId: 'ef5bcc53b4e93a5d', reason: 'send sticker to owner' };
+      const preDm = await env.runMiddleware(
+        'tools/pre-execute',
+        { agent: { id: ownerSid }, callId: 'p-1', name: 'wxarc_proactive_send', arguments: dmArgs },
+        async () => ({ kind: 'allow' }),
+      );
+      assert.equal(preDm.kind, 'ask');
+
+      const dmPromise = env.runMiddleware(
+        'approval/request',
+        { agent: { id: ownerSid }, callId: 'p-1', toolName: 'wxarc_proactive_send', arguments: dmArgs },
+        async () => 'unavailable',
+      );
+      await new Promise((resolve) => setTimeout(resolve, 20));
+
+      const dmNotice = sentWechat.find((m) => String(m.idempotencyKey ?? '').startsWith('router-approval:'));
+      assert.ok(dmNotice);
+      assert.doesNotMatch(String(dmNotice.text), /本会话查过内部\/私人记录/);
+
+      const confirmDm = await hub.dispatchAdminWechatMessage!({
+        session: 'wxid_admin_demo',
+        senderId: 'wxid_admin_demo',
+        text: '确认',
+      });
+      assert.equal(confirmDm.handled, true);
+      assert.equal(await dmPromise, 'allowed-once');
+
+      assert.equal(
+        hub.consumeToolCallApproval!({
+          sessionId: ownerSid,
+          callId: 'p-1',
+          toolName: 'wxarc_proactive_send',
+          args: { stickerId: 'ef5bcc53b4e93a5d', reason: 'tampered' },
+        }),
+        false,
+      );
+      assert.equal(
+        hub.consumeToolCallApproval!({
+          sessionId: ownerSid,
+          callId: 'p-1',
+          toolName: 'wxarc_proactive_send',
+          args: { reason: 'send sticker to owner', stickerId: 'ef5bcc53b4e93a5d' },
+        }),
+        true,
+      );
+      assert.equal(
+        hub.consumeToolCallApproval!({
+          sessionId: ownerSid,
+          callId: 'p-1',
+          toolName: 'wxarc_proactive_send',
+          args: dmArgs,
+        }),
+        false,
+      );
+
+      const reenteredDm = await env.runMiddleware(
+        'approval/request',
+        { agent: { id: ownerSid }, callId: 'p-1', toolName: 'wxarc_proactive_send', arguments: dmArgs },
+        async () => 'unavailable',
+      );
+      assert.equal(reenteredDm, 'allowed-once');
+      assert.equal(
+        hub.consumeToolCallApproval!({
+          sessionId: ownerSid,
+          callId: 'p-1',
+          toolName: 'wxarc_proactive_send',
+          args: dmArgs,
+        }),
+        false,
+      );
+
+      sentWechat.length = 0;
+      const taskArgs = { command: 'node -e "1"' };
+      const preTask = await env.runMiddleware(
+        'tools/pre-execute',
+        { agent: { id: ownerSid }, callId: 'p-task-1', name: 'bash', arguments: taskArgs },
+        async () => ({ kind: 'ask', reason: 'ordinary_bash' }),
+      );
+      assert.equal(preTask.kind, 'ask');
+      const taskPromise = env.runMiddleware(
+        'approval/request',
+        { agent: { id: ownerSid }, callId: 'p-task-1', toolName: 'bash', arguments: taskArgs },
+        async () => 'unavailable',
+      );
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      const confirmTask = await hub.dispatchAdminWechatMessage!({
+        session: 'wxid_admin_demo',
+        senderId: 'wxid_admin_demo',
+        text: '批准本轮任务',
+      });
+      assert.equal(confirmTask.handled, true);
+      assert.equal(await taskPromise, 'allowed-once');
+      assert.equal(
+        hub.consumeToolCallApproval!({
+          sessionId: ownerSid,
+          callId: 'p-task-1',
+          toolName: 'bash',
+          args: taskArgs,
+        }),
+        false,
+      );
+      const reenteredTask = await env.runMiddleware(
+        'approval/request',
+        { agent: { id: ownerSid }, callId: 'p-task-1', toolName: 'bash', arguments: taskArgs },
+        async () => 'unavailable',
+      );
+      assert.equal(reenteredTask, 'allowed-once');
+      assert.equal(
+        hub.consumeToolCallApproval!({
+          sessionId: ownerSid,
+          callId: 'p-task-1',
+          toolName: 'bash',
+          args: taskArgs,
+        }),
+        false,
+      );
+
+      sentWechat.length = 0;
+      const groupArgs = { chatId: 'team@chatroom', text: '群通知', reason: 'group_ping' };
+      await env.runMiddleware(
+        'tools/pre-execute',
+        { agent: { id: ownerSid }, callId: 'p-2', name: 'wxarc_proactive_send', arguments: groupArgs },
+        async () => ({ kind: 'allow' }),
+      );
+      const groupPromise = env.runMiddleware(
+        'approval/request',
+        { agent: { id: ownerSid }, callId: 'p-2', toolName: 'wxarc_proactive_send', arguments: groupArgs },
+        async () => 'unavailable',
+      );
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      const groupNotice = sentWechat.find((m) => String(m.idempotencyKey ?? '').startsWith('router-approval:'));
+      assert.ok(groupNotice);
+      assert.match(String(groupNotice.text), /本会话查过内部\/私人记录/);
+
+      await hub.dispatchAdminWechatMessage!({
+        session: 'wxid_admin_demo',
+        senderId: 'wxid_admin_demo',
+        text: '拒绝',
+      });
+      assert.equal(await groupPromise, 'rejected');
+      assert.equal(
+        hub.consumeToolCallApproval!({
+          sessionId: ownerSid,
+          callId: 'p-2',
+          toolName: 'wxarc_proactive_send',
+          args: groupArgs,
+        }),
+        false,
+      );
+    } finally {
+      cleanup();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

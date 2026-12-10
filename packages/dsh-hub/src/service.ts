@@ -1,4 +1,5 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import { basename } from 'node:path';
 import type {
   ActionSink,
   ActionTier,
@@ -99,29 +100,55 @@ function parseJson<T>(raw: unknown, fallback: T): T {
   }
 }
 
+function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== 'object') {
+    return JSON.stringify(value) ?? 'null';
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => (item === undefined ? 'null' : canonicalJson(item))).join(',')}]`;
+  }
+  const record = value as Record<string, unknown>;
+  const keys = Object.keys(record).sort();
+  const entries: string[] = [];
+  for (const key of keys) {
+    const val = record[key];
+    if (val === undefined) continue;
+    entries.push(`${JSON.stringify(key)}:${canonicalJson(val)}`);
+  }
+  return `{${entries.join(',')}}`;
+}
+
+function hashToolCallArgs(args: unknown): string {
+  return createHash('sha256').update(canonicalJson(args ?? {})).digest('hex');
+}
+
 function previewOf(action: string, payload: Record<string, unknown>): string {
   const mentionsPrefix =
     Array.isArray(payload.mentions) && payload.mentions.length > 0
       ? `${payload.mentions.map((m) => `@${String(m).replace(/^@+/, '')}`).join(' ')} `
       : '';
-  const stickerTag =
-    typeof payload.stickerId === 'string' && payload.stickerId.trim()
-      ? `[表情包: ${payload.stickerId.trim()}]`
-      : '';
+  const mediaTags: string[] = [];
+  if (typeof payload.imagePath === 'string' && payload.imagePath.trim()) {
+    mediaTags.push(`[图片: ${basename(payload.imagePath.trim())}]`);
+  }
+  if (typeof payload.stickerId === 'string' && payload.stickerId.trim()) {
+    mediaTags.push(`[表情包: ${payload.stickerId.trim()}]`);
+  }
+  const mediaTag = mediaTags.join(' ');
   const candidate = payload.text ?? payload.body ?? payload.summary ?? payload.message;
   if (typeof candidate === 'string' && candidate.trim()) {
     const body = `${mentionsPrefix}${candidate}`;
-    return (stickerTag ? `${body}\n${stickerTag}` : body).slice(0, 400);
+    return (mediaTag ? `${body}\n${mediaTag}` : body).slice(0, 400);
   }
   if (Array.isArray(candidate)) {
     const joined = candidate.map(String).join('\n');
-    if (joined.trim() || !stickerTag) {
+    if (joined.trim() || !mediaTag) {
       const body = `${mentionsPrefix}${joined}`;
-      return (stickerTag ? `${body}\n${stickerTag}` : body).slice(0, 400);
+      return (mediaTag ? `${body}\n${mediaTag}` : body).slice(0, 400);
     }
   }
-  if (stickerTag) {
-    return `${mentionsPrefix}${stickerTag}`.slice(0, 400);
+  if (mediaTag) {
+    return `${mentionsPrefix}${mediaTag}`.slice(0, 400);
   }
   return `${action}: ${JSON.stringify(payload).slice(0, 320)}`;
 }
@@ -217,6 +244,10 @@ export class HubRuntime implements HubService {
   private readonly taintReasons = new Map<string, string>();
   private readonly sessionTurnOverrides = new Map<string, { tier: SessionVaultTier; expiresAt?: number }>();
   private readonly turnPrivateRead = new Set<string>();
+  private readonly toolCallApprovals = new Map<
+    string,
+    { toolName: string; argsHash: string; expiresAt: number }
+  >();
   private readonly targetDirectories = new Map<string, TargetDirectoryProvider>();
   private targetDirectorySeq = 0;
   private wechatTransport: WechatTransport | null = null;
@@ -1394,6 +1425,58 @@ export class HubRuntime implements HubService {
     return created.sessionId;
   }
 
+  grantToolCallApproval(input: {
+    sessionId: string;
+    callId: string;
+    toolName: string;
+    args: unknown;
+    ttlMs?: number;
+  }): void {
+    const sessionId = typeof input.sessionId === 'string' ? input.sessionId.trim() : '';
+    const callId = typeof input.callId === 'string' ? input.callId.trim() : '';
+    const toolName = typeof input.toolName === 'string' ? input.toolName.trim() : '';
+    if (!sessionId || !callId || !toolName) return;
+    const now = Date.now();
+    for (const [key, entry] of this.toolCallApprovals) {
+      if (entry.expiresAt <= now) {
+        this.toolCallApprovals.delete(key);
+      }
+    }
+    const ttlMs =
+      typeof input.ttlMs === 'number' && Number.isFinite(input.ttlMs)
+        ? Math.max(1, Math.min(300_000, Math.floor(input.ttlMs)))
+        : 60_000;
+    this.toolCallApprovals.set(`${sessionId}:${callId}`, {
+      toolName,
+      argsHash: hashToolCallArgs(input.args),
+      expiresAt: now + ttlMs,
+    });
+  }
+
+  consumeToolCallApproval(input: {
+    sessionId: string;
+    callId: string;
+    toolName: string;
+    args: unknown;
+  }): boolean {
+    const sessionId = typeof input.sessionId === 'string' ? input.sessionId.trim() : '';
+    const callId = typeof input.callId === 'string' ? input.callId.trim() : '';
+    const toolName = typeof input.toolName === 'string' ? input.toolName.trim() : '';
+    if (!sessionId || !callId || !toolName) return false;
+    const key = `${sessionId}:${callId}`;
+    const entry = this.toolCallApprovals.get(key);
+    if (!entry) return false;
+    if (entry.expiresAt <= Date.now()) {
+      this.toolCallApprovals.delete(key);
+      return false;
+    }
+    if (entry.toolName !== toolName || entry.argsHash !== hashToolCallArgs(input.args)) {
+      return false;
+    }
+    this.toolCallApprovals.delete(key);
+    return true;
+  }
+
   async invokeSink(sinkId: string, input: SinkInvokeInput, signal?: AbortSignal): Promise<SinkInvokeResult> {
     const sink = this.sinks.get(sinkId);
     if (!sink) return { status: 'failed', detail: `sink_not_found:${sinkId}` };
@@ -1437,7 +1520,7 @@ export class HubRuntime implements HubService {
     const forceStageByTaint = gate.stageOnly === true && input.approved !== true;
     const shouldStage =
       sink.kind === 'staged-draft' ||
-      Boolean(sink.requiresApproval) ||
+      (Boolean(sink.requiresApproval) && input.approved !== true) ||
       Boolean(input.stageOnly) ||
       forceStageByTaint;
     const initialStatus: StagedDraft['status'] = shouldStage ? 'pending_approval' : 'executing';

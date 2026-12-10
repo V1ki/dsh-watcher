@@ -161,6 +161,7 @@ import {
   resolvePublicMentionName,
 } from './sender.js';
 import { contactTarget } from './source.js';
+import { loadLocalImage } from './outgoing-image.js';
 import {
   OutgoingStickerSender,
   validateStickerGifFile,
@@ -333,12 +334,12 @@ export const Config = s.object({
     .description('桥接 Bearer Token 凭据键名'),
   defaultNotifyTarget: s
     .string()
-    .default('filehelper')
-    .description('默认主动提醒目标会话'),
+    .default('')
+    .description('默认主动提醒目标会话（留空自动对齐管理员 controllerId，兜底 filehelper）'),
   allowedTargets: s
     .array(s.string())
-    .default(['filehelper'])
-    .description('允许主动发送的目标会话白名单'),
+    .default([])
+    .description('允许主动发送的目标会话白名单（留空时按自动化策略与管理员 controllerId 动态放行）'),
   requireApprovalByDefault: s
     .boolean()
     .default(true)
@@ -455,6 +456,9 @@ export interface RawWechatBridgeConfig {
   defaultQuietSeconds?: number;
   httpTimeoutMs?: number;
   controllerId?: string;
+  resolveControllerId?: () => string | undefined;
+  isTargetAllowed?: (chatId: string) => boolean;
+  validateImagePath?: (imagePath: string) => void;
   resolveTargetCircle?: (chatId: string) => VaultVisibility | null | undefined;
   resolveSticker?: (stickerId: string) => { id: string; caption?: string } | null | undefined;
 }
@@ -514,10 +518,14 @@ export function normalizeConfig(raw: RawWechatBridgeConfig = {}): WechatBridgeCo
       : typeof raw.expectedOwnId === 'string'
         ? raw.expectedOwnId.trim()
         : undefined;
+  const controllerId =
+    typeof raw.controllerId === 'string' ? raw.controllerId.trim() || undefined : undefined;
+  const rawDefaultTarget =
+    typeof raw.defaultNotifyTarget === 'string' ? raw.defaultNotifyTarget.trim() : '';
   const defaultNotifyTarget =
-    typeof raw.defaultNotifyTarget === 'string' && raw.defaultNotifyTarget.trim()
-      ? raw.defaultNotifyTarget.trim()
-      : 'filehelper';
+    rawDefaultTarget && rawDefaultTarget !== 'filehelper'
+      ? rawDefaultTarget
+      : controllerId || rawDefaultTarget || 'filehelper';
   const allowedTargets = Array.isArray(raw.allowedTargets)
     ? raw.allowedTargets.map((item) => String(item || '').trim()).filter(Boolean)
     : [defaultNotifyTarget];
@@ -544,7 +552,10 @@ export function normalizeConfig(raw: RawWechatBridgeConfig = {}): WechatBridgeCo
     enableGithubToWechatRule: raw.enableGithubToWechatRule !== false,
     defaultQuietSeconds: raw.defaultQuietSeconds,
     httpTimeoutMs: raw.httpTimeoutMs,
-    controllerId: typeof raw.controllerId === 'string' ? raw.controllerId.trim() || undefined : undefined,
+    controllerId,
+    resolveControllerId: raw.resolveControllerId,
+    isTargetAllowed: raw.isTargetAllowed,
+    validateImagePath: raw.validateImagePath,
     resolveTargetCircle: raw.resolveTargetCircle,
     resolveSticker: raw.resolveSticker,
   };
@@ -2528,9 +2539,37 @@ export function apply(
       targetCtx.on?.('dispose', resetFlag);
     }
     const rawBridge = rawConfig as RawWechatBridgeConfig;
+    const explicitAllowedTargets = Array.isArray(rawBridge.allowedTargets)
+      ? rawBridge.allowedTargets.map((item) => String(item || '').trim()).filter(Boolean)
+      : [];
+    const resolveDynamicControllerId = (): string | undefined =>
+      resolveOwnerId(automation.settings().policy) || undefined;
     const bridgeConfig: RawWechatBridgeConfig = {
       ...rawBridge,
-      controllerId: resolveOwnerId(automation.settings().policy) || undefined,
+      controllerId: resolveDynamicControllerId(),
+      resolveControllerId: rawBridge.resolveControllerId ?? resolveDynamicControllerId,
+      isTargetAllowed:
+        rawBridge.isTargetAllowed ??
+        (explicitAllowedTargets.length > 0
+          ? undefined
+          : (chatId: string): boolean => {
+              const policy = automation.settings().policy;
+              const ownerId = resolveOwnerId(policy);
+              if (chatId === 'filehelper' || (ownerId && chatId === ownerId)) {
+                return true;
+              }
+              if (policy.allChats) {
+                return true;
+              }
+              return policy.rules.some((r) => r.kind === 'text' && r.sourceId === chatId);
+            }),
+      validateImagePath:
+        rawBridge.validateImagePath ??
+        (rawBridge.mode !== 'http'
+          ? (imagePath: string) => {
+              loadLocalImage(imagePath);
+            }
+          : undefined),
       resolveTargetCircle: (chatId: string): VaultVisibility =>
         resolveWechatVaultCircle(chatId, getWardrobe()),
       resolveSticker:

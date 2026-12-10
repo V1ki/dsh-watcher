@@ -1041,3 +1041,127 @@ test('onAdminMediaPending and notifyAdminMediaPending isolate listener errors an
     db.close();
   }
 });
+
+test('grantToolCallApproval enforces single-use canonical args binding and invokeSink honors verified approved flag', async () => {
+  const db = openHubDb({ inMemory: true });
+  try {
+    const guard = createDoorGuard();
+    const service = createHubService({}, { db, guard });
+
+    service.grantToolCallApproval({
+      sessionId: 'owner-1',
+      callId: 'call-1',
+      toolName: 'wxarc_proactive_send',
+      args: { stickerId: 'ef5bcc53b4e93a5d', chatId: 'wxid_owner', nested: { b: 2, a: 1 } },
+    });
+
+    assert.equal(
+      service.consumeToolCallApproval({
+        sessionId: 'owner-1',
+        callId: 'call-1',
+        toolName: 'wxarc_proactive_send',
+        args: { stickerId: 'ef5bcc53b4e93a5d', chatId: 'other@chatroom', nested: { b: 2, a: 1 } },
+      }),
+      false,
+    );
+    assert.equal(
+      service.consumeToolCallApproval({
+        sessionId: 'owner-1',
+        callId: 'call-1',
+        toolName: 'wxarc_proactive_send',
+        args: { chatId: 'wxid_owner', nested: { a: 1, b: 2 }, stickerId: 'ef5bcc53b4e93a5d', extra: undefined },
+      }),
+      true,
+    );
+    assert.equal(
+      service.consumeToolCallApproval({
+        sessionId: 'owner-1',
+        callId: 'call-1',
+        toolName: 'wxarc_proactive_send',
+        args: { chatId: 'wxid_owner', nested: { a: 1, b: 2 }, stickerId: 'ef5bcc53b4e93a5d' },
+      }),
+      false,
+    );
+
+    service.grantToolCallApproval({
+      sessionId: 'owner-1',
+      callId: 'call-expiring',
+      toolName: 'wxarc_proactive_send',
+      args: { chatId: 'wxid_owner' },
+      ttlMs: 15,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 35));
+    assert.equal(
+      service.consumeToolCallApproval({
+        sessionId: 'owner-1',
+        callId: 'call-expiring',
+        toolName: 'wxarc_proactive_send',
+        args: { chatId: 'wxid_owner' },
+      }),
+      false,
+    );
+
+    const executed: Array<Record<string, unknown>> = [];
+    service.registerSink({
+      id: 'wxarc.send',
+      label: 'WeChat Send',
+      kind: 'irreversible-gui',
+      requiresApproval: true,
+      async invoke(input) {
+        executed.push(input.payload);
+        return { status: 'executed', receiptId: `rcpt_${executed.length}` };
+      },
+    });
+    service.registerSink({
+      id: 'github.draft',
+      label: 'GitHub Draft',
+      kind: 'staged-draft',
+      requiresApproval: true,
+      async invoke() {
+        return { status: 'executed', receiptId: 'gh_1' };
+      },
+    });
+
+    const stagedImage = await service.invokeSink('wxarc.send', {
+      action: 'send',
+      target: { chatId: 'wxid_owner' },
+      payload: { text: '', imagePath: '/tmp/chart.png' },
+      idempotencyKey: 'img-stage-1',
+    });
+    assert.equal(stagedImage.status, 'staged');
+    const draft = service.listDrafts({ status: 'pending_approval' }).find((d) => d.id === stagedImage.draftId);
+    assert.equal(draft?.previewText, '[图片: chart.png]');
+
+    const directApproved = await service.invokeSink('wxarc.send', {
+      action: 'send',
+      target: { chatId: 'wxid_owner' },
+      payload: { text: '', stickerId: 'ef5bcc53b4e93a5d' },
+      idempotencyKey: 'stk-approved-1',
+      approved: true,
+    });
+    assert.equal(directApproved.status, 'executed');
+    assert.equal(executed.length, 1);
+    assert.equal(executed[0]?.stickerId, 'ef5bcc53b4e93a5d');
+
+    const explicitStage = await service.invokeSink('wxarc.send', {
+      action: 'send',
+      target: { chatId: 'wxid_owner' },
+      payload: { text: 'hold' },
+      idempotencyKey: 'explicit-stage-1',
+      approved: true,
+      stageOnly: true,
+    });
+    assert.equal(explicitStage.status, 'staged');
+
+    const ghAlwaysStages = await service.invokeSink('github.draft', {
+      action: 'comment',
+      target: { repo: 'o/r', number: 1 },
+      payload: { body: 'draft' },
+      idempotencyKey: 'gh-stage-1',
+      approved: true,
+    });
+    assert.equal(ghAlwaysStages.status, 'staged');
+  } finally {
+    db.close();
+  }
+});

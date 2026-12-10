@@ -228,12 +228,35 @@ export class RouterApprovals {
     }
   }
 
+  private taintWarningForRow(row: RouterApprovalRow): string {
+    if (row.tool !== 'wxarc_proactive_send') {
+      return '';
+    }
+    if (this.hub.isSessionTainted?.(row.session_id) !== true) {
+      return '';
+    }
+    let chatId = '';
+    try {
+      const parsed = JSON.parse(row.args) as Record<string, unknown>;
+      if (typeof parsed?.chatId === 'string') {
+        chatId = parsed.chatId.trim();
+      }
+    } catch {
+    }
+    if (!chatId || chatId === row.owner_id || chatId === 'filehelper') {
+      return '';
+    }
+    return '⚠️ 本会话查过内部/私人记录，发送前请核对不含敏感信息';
+  }
+
   message(row: RouterApprovalRow): string {
     const { operation, reason } = formatOperationPreview(row.tool, row.args);
+    const taintWarning = this.taintWarningForRow(row);
     const task = row.task_eligible
       ? '\n也可回复“批准本轮任务”，本轮后续常规操作沿用授权；危险操作仍逐项确认。'
       : '';
     return [
+      ...(taintWarning ? [taintWarning] : []),
       'DSH 有一项操作需要你确认：',
       `工具：${row.tool}`,
       `具体操作：${operation}${reason}`,
@@ -374,6 +397,14 @@ export class RouterApprovals {
             approvedRun: run.id,
             approvedArgs: raw,
             approvedOwner: owner,
+          });
+        }
+        if (outcome === 'allowed-once') {
+          this.hub.grantToolCallApproval?.({
+            sessionId: agentId,
+            callId: req.callId,
+            toolName: operation!.name,
+            args: operation!.args ?? {},
           });
         }
         uiLifetime.abort();

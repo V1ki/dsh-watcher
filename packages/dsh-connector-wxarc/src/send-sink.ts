@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { basename, extname, isAbsolute } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import type {
   ActionSink,
@@ -28,6 +29,9 @@ export interface WechatSendSinkConfig {
   allowedTargets?: string[];
   requireApprovalByDefault?: boolean;
   controllerId?: string;
+  resolveControllerId?: () => string | undefined;
+  isTargetAllowed?: (chatId: string) => boolean;
+  validateImagePath?: (imagePath: string) => void;
   resolveTargetCircle?: (chatId: string) => VaultVisibility | null | undefined;
   resolveSticker?: (stickerId: string) => { id: string; caption?: string } | null | undefined;
 }
@@ -47,6 +51,7 @@ export interface ExtendedWechatSinkInput extends SinkInvokeInput {
 }
 
 export interface ToolExecutionContext {
+  callId?: string;
   agent?: {
     id?: string;
     session?: {
@@ -90,7 +95,12 @@ export interface ToolsRegistryLike {
 }
 
 export type WechatToolHubLike = Pick<HubService, 'invokeSink'> &
-  Partial<Pick<HubService, 'resolveSessionPrincipal' | 'isSessionTainted' | 'guard'>>;
+  Partial<
+    Pick<
+      HubService,
+      'resolveSessionPrincipal' | 'isSessionTainted' | 'guard' | 'consumeToolCallApproval'
+    >
+  >;
 
 export interface WechatToolContextLike {
   hub?: WechatToolHubLike;
@@ -104,6 +114,50 @@ function resolveSqlite(db: DbHandle): DatabaseSync | null {
   if ('prepare' in db && typeof db.prepare === 'function') return db;
   if ('db' in db && db.db && typeof db.db.prepare === 'function') return db.db;
   return null;
+}
+
+const ALLOWED_PROACTIVE_IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg']);
+
+function resolveEffectiveControllerId(config: WechatSendSinkConfig): string {
+  const dynamic = config.resolveControllerId?.()?.trim();
+  if (dynamic) return dynamic;
+  return typeof config.controllerId === 'string' ? config.controllerId.trim() : '';
+}
+
+function resolveDefaultTarget(config: WechatSendSinkConfig): string {
+  const configured =
+    typeof config.defaultNotifyTarget === 'string' ? config.defaultNotifyTarget.trim() : '';
+  if (configured && configured !== 'filehelper') {
+    return configured;
+  }
+  const controllerId = resolveEffectiveControllerId(config);
+  if (controllerId) {
+    return controllerId;
+  }
+  return configured || 'filehelper';
+}
+
+function normalizeImagePath(
+  raw: unknown,
+): { ok: true; imagePath?: string } | { ok: false; error: string } {
+  if (raw === undefined || raw === null || raw === '') {
+    return { ok: true };
+  }
+  if (typeof raw !== 'string') {
+    return { ok: false, error: 'imagePath must be a string' };
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { ok: true };
+  }
+  if (trimmed.includes('\0') || !isAbsolute(trimmed)) {
+    return { ok: false, error: 'imagePath must be an absolute local path' };
+  }
+  const ext = extname(trimmed).toLowerCase();
+  if (!ALLOWED_PROACTIVE_IMAGE_EXTS.has(ext)) {
+    return { ok: false, error: 'imagePath must end with .png, .jpg, or .jpeg' };
+  }
+  return { ok: true, imagePath: trimmed };
 }
 
 function normalizeStickerId(
@@ -152,6 +206,13 @@ function isTargetAllowed(chatId: string, allowedTargets?: string[]): boolean {
   return allowedTargets.includes(chatId);
 }
 
+function checkTargetAllowed(chatId: string, config: WechatSendSinkConfig): boolean {
+  if (typeof config.isTargetAllowed === 'function') {
+    return config.isTargetAllowed(chatId);
+  }
+  return isTargetAllowed(chatId, config.allowedTargets);
+}
+
 function getDraftStatusInDb(sqlite: DatabaseSync | null, idempotencyKey: string): string | null {
   if (!sqlite || !idempotencyKey) return null;
   try {
@@ -169,17 +230,25 @@ function formatWechatPreviewText(
   body: string,
   mentions: string[],
   stickerId?: string,
+  imagePath?: string,
 ): string {
   const mentionTag =
     mentions.length > 0
       ? ` ${mentions.map((m) => `@${m.replace(/^@+/, '')}`).join(' ')}`
       : '';
-  const stickerTag = stickerId ? `[表情包: ${stickerId}]` : '';
+  const mediaTags: string[] = [];
+  if (imagePath) {
+    mediaTags.push(`[图片: ${basename(imagePath)}]`);
+  }
+  if (stickerId) {
+    mediaTags.push(`[表情包: ${stickerId}]`);
+  }
+  const mediaTag = mediaTags.join(' ');
   const trimmedBody = body.trim().slice(0, 120);
   const content =
-    trimmedBody && stickerTag
-      ? `${trimmedBody} ${stickerTag}`
-      : trimmedBody || stickerTag;
+    trimmedBody && mediaTag
+      ? `${trimmedBody} ${mediaTag}`
+      : trimmedBody || mediaTag;
   return `[WeChat -> ${chatId}${mentionTag}] ${content}`;
 }
 
@@ -192,15 +261,16 @@ function persistWechatDraft(
     segments: string[];
     mentions: string[];
     stickerId?: string;
+    imagePath?: string;
   },
 ): { draftId: string; previewText: string } {
-  const { sinkId, input, chatId, segments, mentions, stickerId } = params;
+  const { sinkId, input, chatId, segments, mentions, stickerId, imagePath } = params;
   const draftId = `drf_${randomUUID()}`;
   const idempotencyKey =
     input.idempotencyKey || `wxarc-draft:${chatId}:${draftId}`;
   const previewText =
     input.previewText ||
-    formatWechatPreviewText(chatId, segments.join(' / '), mentions, stickerId);
+    formatWechatPreviewText(chatId, segments.join(' / '), mentions, stickerId, imagePath);
 
   if (!sqlite) {
     return { draftId: idempotencyKey, previewText };
@@ -225,6 +295,7 @@ function persistWechatDraft(
         ...input.payload,
         text: segments,
         ...(mentions.length > 0 ? { mentions } : {}),
+        ...(imagePath ? { imagePath } : {}),
         ...(stickerId ? { stickerId } : {}),
       }),
       previewText,
@@ -320,19 +391,36 @@ export function createWechatSendSink(options: CreateWechatSendSinkOptions): Acti
 
     async invoke(rawInput: SinkInvokeInput, signal?: AbortSignal): Promise<SinkInvokeResult> {
       const input = rawInput as ExtendedWechatSinkInput;
-      const chatId = String(
-        input?.target?.chatId || input?.target?.session || config.defaultNotifyTarget || '',
+      const explicitChatId = String(
+        input?.target?.chatId || input?.target?.session || '',
       ).trim();
+      const chatId = explicitChatId || resolveDefaultTarget(config);
 
       if (!chatId) {
         return { status: 'failed', detail: 'Missing target.chatId for wxarc.send' };
       }
 
-      if (!isTargetAllowed(chatId, config.allowedTargets)) {
+      if (!checkTargetAllowed(chatId, config)) {
         return {
           status: 'skipped',
           detail: `Target chat "${chatId}" is not in allowedTargets`,
         };
+      }
+
+      const imageCheck = normalizeImagePath(input.payload?.imagePath);
+      if (!imageCheck.ok) {
+        return { status: 'failed', detail: imageCheck.error };
+      }
+      const imagePath = imageCheck.imagePath;
+      if (imagePath && config.validateImagePath) {
+        try {
+          config.validateImagePath(imagePath);
+        } catch (err) {
+          return {
+            status: 'failed',
+            detail: err instanceof Error ? err.message : String(err),
+          };
+        }
       }
 
       const stickerCheck = normalizeStickerId(input.payload?.stickerId);
@@ -350,7 +438,7 @@ export function createWechatSendSink(options: CreateWechatSendSinkOptions): Acti
         }
       }
 
-      const normalized = normalizeSegments(input.payload ?? {}, Boolean(stickerId));
+      const normalized = normalizeSegments(input.payload ?? {}, Boolean(stickerId || imagePath));
       if (!normalized.ok) {
         return { status: 'failed', detail: normalized.error };
       }
@@ -402,15 +490,21 @@ export function createWechatSendSink(options: CreateWechatSendSinkOptions): Acti
           segments: normalized.segments,
           mentions,
           stickerId,
+          imagePath,
         });
+        const mediaParts = [
+          ...(imagePath ? [`image ${basename(imagePath)}`] : []),
+          ...(stickerId ? [`sticker ${stickerId}`] : []),
+        ];
         return {
           status: 'staged',
           draftId,
-          detail: stickerId
-            ? normalized.segments.length > 0
-              ? `Staged WeChat draft (${normalized.segments.length} segment(s) + sticker ${stickerId}) for ${chatId}`
-              : `Staged WeChat sticker draft (${stickerId}) for ${chatId}`
-            : `Staged WeChat draft (${normalized.segments.length} segment(s)) for ${chatId}`,
+          detail:
+            mediaParts.length > 0
+              ? normalized.segments.length > 0
+                ? `Staged WeChat draft (${normalized.segments.length} segment(s) + ${mediaParts.join(' + ')}) for ${chatId}`
+                : `Staged WeChat draft (${mediaParts.join(' + ')}) for ${chatId}`
+              : `Staged WeChat draft (${normalized.segments.length} segment(s)) for ${chatId}`,
         };
       }
 
@@ -459,6 +553,7 @@ export function createWechatSendSink(options: CreateWechatSendSinkOptions): Acti
               reason?: string;
               expectedOwnId?: string;
               mentions?: string[];
+              imagePath?: string;
               stickerId?: string;
             },
             sig?: AbortSignal,
@@ -479,6 +574,7 @@ export function createWechatSendSink(options: CreateWechatSendSinkOptions): Acti
               reason,
               expectedOwnId: expectedOwnId || undefined,
               ...(mentions.length > 0 ? { mentions } : {}),
+              ...(imagePath ? { imagePath } : {}),
               ...(stickerId ? { stickerId } : {}),
             },
             signal,
@@ -537,7 +633,8 @@ export function registerWechatSendTool(
     properties: {
       chatId: {
         type: 'string',
-        description: 'Target WeChat chat/session ID (defaults to configured defaultNotifyTarget)',
+        description:
+          'Target WeChat chat/session ID (defaults to owner controllerId when configured, else defaultNotifyTarget)',
       },
       text: {
         oneOf: [
@@ -549,7 +646,12 @@ export function registerWechatSendTool(
             maxItems: MAX_PROACTIVE_SEGMENTS,
           },
         ],
-        description: `Single message string or array of 1 to ${MAX_PROACTIVE_SEGMENTS} message segments (optional when stickerId is provided)`,
+        description: `Single message string or array of 1 to ${MAX_PROACTIVE_SEGMENTS} message segments (optional when imagePath or stickerId is provided)`,
+      },
+      imagePath: {
+        type: 'string',
+        description:
+          'Optional absolute local path to a .png, .jpg, or .jpeg image (<= 8 MiB); send standalone or after text',
       },
       stickerId: {
         type: 'string',
@@ -645,7 +747,23 @@ export function registerWechatSendTool(
       }
 
       const effectiveSessionId = principal?.rootSessionId || sessionId;
-      const chatId = String(args.chatId || config.defaultNotifyTarget || '').trim();
+      const explicitChatId = typeof args.chatId === 'string' ? args.chatId.trim() : '';
+      const chatId = explicitChatId || resolveDefaultTarget(config);
+      const imageCheck = normalizeImagePath(args.imagePath);
+      if (!imageCheck.ok) {
+        return { status: 'failed', detail: imageCheck.error };
+      }
+      const imagePath = imageCheck.imagePath;
+      if (imagePath && config.validateImagePath) {
+        try {
+          config.validateImagePath(imagePath);
+        } catch (err) {
+          return {
+            status: 'failed',
+            detail: err instanceof Error ? err.message : String(err),
+          };
+        }
+      }
       const stickerCheck = normalizeStickerId(args.stickerId);
       if (!stickerCheck.ok) {
         return { status: 'failed', detail: stickerCheck.error };
@@ -658,7 +776,7 @@ export function registerWechatSendTool(
         };
       }
       const rawText = args.text as string | string[] | undefined;
-      const textCheck = normalizeProactiveParts(rawText, Boolean(stickerId));
+      const textCheck = normalizeProactiveParts(rawText, Boolean(stickerId || imagePath));
       if (!textCheck.ok) {
         return { status: 'failed', detail: textCheck.error };
       }
@@ -678,6 +796,16 @@ export function registerWechatSendTool(
         return { status: 'failed', detail: 'mentions requires at least one text segment' };
       }
       let stageOnly: boolean | undefined = args.stageOnly === true ? true : undefined;
+      const callId = typeof exec?.callId === 'string' ? exec.callId.trim() : '';
+      const approvedByToolGrant =
+        Boolean(callId) &&
+        stageOnly !== true &&
+        service.consumeToolCallApproval?.({
+          sessionId,
+          callId,
+          toolName: WXARC_PROACTIVE_SEND_TOOL,
+          args,
+        }) === true;
 
       const isTainted = Boolean(
         principal?.tainted ||
@@ -695,6 +823,7 @@ export function registerWechatSendTool(
         text,
         reason,
         ...(mentions.length > 0 ? { mentions } : {}),
+        ...(imagePath ? { imagePath } : {}),
         ...(stickerId ? { stickerId } : {}),
       };
 
@@ -711,12 +840,12 @@ export function registerWechatSendTool(
         if (!gate.allow) {
           return { status: 'skipped', detail: gate.reason ?? 'blocked_by_guard' };
         }
-        if (gate.stageOnly === true) {
+        if (!approvedByToolGrant && gate.stageOnly === true) {
           stageOnly = true;
         }
       }
 
-      if (isTainted || isCrossRoom) {
+      if (!approvedByToolGrant && (isTainted || isCrossRoom)) {
         stageOnly = true;
       }
 
@@ -730,10 +859,11 @@ export function registerWechatSendTool(
         action: 'send',
         target: { chatId },
         payload,
-        previewText: formatWechatPreviewText(chatId, previewBody, mentions, stickerId),
+        previewText: formatWechatPreviewText(chatId, previewBody, mentions, stickerId, imagePath),
         idempotencyKey,
         sessionId: effectiveSessionId,
         ...(targetCircle ? { targetCircle } : {}),
+        ...(approvedByToolGrant ? { approved: true } : {}),
         stageOnly,
       };
         return service.invokeSink(sinkId, invokeInput);
