@@ -326,7 +326,19 @@ test('2-bubble [Text] -> [Sticker] reply combo and proactive stickerId DoorGuard
   const sendTool = regTools.get('wxarc_proactive_send');
   assert.equal((await sendTool.execute({ chatId: 'team@chatroom', stickerId: 'missing1234' }, { agent: { id: 'owner-root' } })).status, 'failed');
 
-  const staged = await sendTool.execute({ chatId: 'team@chatroom', text: '下午开会啦', stickerId, idempotencyKey: 'pro-stk-1' }, { agent: { id: 'owner-root' } });
+  const direct = await sendTool.execute(
+    { chatId: 'team@chatroom', text: '直接开会提醒', stickerId, idempotencyKey: 'pro-stk-direct' },
+    { agent: { id: 'owner-root' } },
+  );
+  assert.equal(direct.status, 'executed');
+  assert.deepEqual(sequence, ['text:直接开会提醒', 'sticker:收到表情']);
+  assert.equal(library.get(stickerId)?.useCount, 2);
+
+  sequence.length = 0;
+  const staged = await sendTool.execute(
+    { chatId: 'team@chatroom', text: '下午开会啦', stickerId, idempotencyKey: 'pro-stk-1', stageOnly: true },
+    { agent: { id: 'owner-root' } },
+  );
   assert.equal(staged.status, 'staged');
   const draft = hub.listDrafts({ status: 'pending_approval' }).find((d) => d.id === staged.draftId)!;
   assert.ok(draft.previewText.includes(`[表情包: ${stickerId}]`));
@@ -335,7 +347,7 @@ test('2-bubble [Text] -> [Sticker] reply combo and proactive stickerId DoorGuard
   const approved = await hub.approveDraft(draft.id);
   assert.equal(approved.status, 'executed');
   assert.deepEqual(sequence, ['text:下午开会啦', 'sticker:收到表情']);
-  assert.equal(library.get(stickerId)?.useCount, 2);
+  assert.equal(library.get(stickerId)?.useCount, 3);
 
   const liveListener: { status: () => { healthy: boolean }; wechatRoot?: string } = { status: () => ({ healthy: true }), wechatRoot: undefined };
   let failSticker = false;
@@ -370,7 +382,7 @@ test('2-bubble [Text] -> [Sticker] reply combo and proactive stickerId DoorGuard
     .run(sc.revision + 1, JSON.stringify(atEvent), JSON.stringify({ kind: 'text', sourceId: 'team@chatroom', title: '产品群' }), JSON.stringify(solo), Date.now(), Date.now());
   await soloAuto.deliver(soloAuto.job(1), AbortSignal.timeout(5000));
   assert.deepEqual(soloSeq, ['sticker:收到表情']);
-  assert.equal(library.get(stickerId)?.useCount, 3);
+  assert.equal(library.get(stickerId)?.useCount, 4);
 
   soloSeq.length = 0;
   failSticker = true;
@@ -417,7 +429,7 @@ test('2-bubble [Text] -> [Sticker] reply combo and proactive stickerId DoorGuard
   });
   const httpSend = httpTools.get('wxarc_proactive_send');
   const remoteStaged = await httpSend.execute(
-    { chatId: 'team@chatroom', stickerId: 'remote1234567890', idempotencyKey: 'http-stk-1' },
+    { chatId: 'team@chatroom', stickerId: 'remote1234567890', idempotencyKey: 'http-stk-1', stageOnly: true },
     { agent: { id: 'http-owner' } },
   );
   assert.equal(remoteStaged.status, 'staged');

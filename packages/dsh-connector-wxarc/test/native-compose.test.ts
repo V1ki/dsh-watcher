@@ -235,8 +235,20 @@ test('wxarc_proactive_send mentions rejects DM and notify@all, stages in DoorGua
     assert.equal(allRes.status, 'failed');
     assert.match(allRes.detail ?? '', /notify@all/);
 
+    const direct = await toolDef!.execute(
+      { chatId: 'room1@chatroom', text: ['第一段直发', '第二段补充'], mentions: ['wxid_alice'], reason: 'group_ping_direct' },
+      exec,
+    );
+    assert.equal(direct.status, 'executed');
+    assert.equal(prepareCalls.length, 2);
+    assert.equal(prepareCalls[0].mentions?.length, 1);
+    assert.equal(prepareCalls[0].mentions?.[0].id, 'wxid_alice');
+    assert.equal(prepareCalls[0].mentions?.[0].publicMentionName, '爱丽丝');
+    assert.equal(prepareCalls[1].mentions, undefined);
+
+    prepareCalls.length = 0;
     const staged = await toolDef!.execute(
-      { chatId: 'room1@chatroom', text: ['第一段通知', '第二段补充'], mentions: ['wxid_alice'], reason: 'group_ping' },
+      { chatId: 'room1@chatroom', text: ['第一段通知', '第二段补充'], mentions: ['wxid_alice'], reason: 'group_ping', stageOnly: true },
       exec,
     );
     assert.equal(staged.status, 'staged');

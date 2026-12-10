@@ -603,13 +603,32 @@ export class RouterRuntime {
     next: () => Promise<{ kind: string; reason?: string }>,
   ): Promise<{ kind: string; reason?: string }> {
     const principal = this.hub.resolveSessionPrincipal?.(exec);
-    if (!principal || (principal.role !== 'owner_session' && principal.role !== 'worker')) {
+    if (!principal) {
       return next();
     }
     const rootId = principal.rootSessionId ?? principal.sessionId ?? '';
 
     if (rootId === this.ownerSession.getSessionId() && this.ownerSession.isMemoTurn()) {
       return { kind: 'deny', reason: '便签提醒只生成私聊正文，本轮不调用工具。' };
+    }
+
+    if (exec.name === 'wxarc_proactive_send') {
+      if (
+        (principal.role === 'owner_session' || principal.role === 'interactive') &&
+        principal.tier === 3 &&
+        !principal.isSubagent &&
+        principal.delegationDepth === 0
+      ) {
+        return { kind: 'allow' };
+      }
+      return {
+        kind: 'deny',
+        reason: '只有顶层主人会话可以直接主动发送微信消息。',
+      };
+    }
+
+    if (principal.role !== 'owner_session' && principal.role !== 'worker') {
+      return next();
     }
 
     if (principal.role === 'worker') {
@@ -635,14 +654,6 @@ export class RouterRuntime {
     this.approvals.capture(exec);
     const runId = this.ownerSession.getActiveRunId() ?? `owner:${rootId}`;
     const run = { id: runId };
-
-    if (exec.name === 'wxarc_proactive_send') {
-      this.approvals.eligible(exec, false);
-      return {
-        kind: 'ask',
-        reason: '跨群或主动发送微信消息需要主人微信确认码。',
-      };
-    }
 
     if (exec.name === 'web_fetch') {
       const turnPrivateRead =

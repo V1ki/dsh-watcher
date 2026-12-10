@@ -2299,12 +2299,34 @@ describe('@local/dsh-router backend', () => {
       );
       assert.equal(ownerOutsideWrite.kind, 'ask');
 
-      const ownerProactive = await env.runMiddleware(
+      for (const target of ['wxid_admin_demo', 'wxid_friend_alice', 'grp1@chatroom']) {
+        const ownerProactive = await env.runMiddleware(
+          'tools/pre-execute',
+          {
+            agent: { id: ownerSid, session: { header: { delegationDepth: 0 } } },
+            callId: `o-6-${target}`,
+            name: 'wxarc_proactive_send',
+            arguments: { chatId: target, text: 'hi' },
+          },
+          allowNext,
+        );
+        assert.equal(ownerProactive.kind, 'allow');
+      }
+
+      const subagentProactive = await env.runMiddleware(
         'tools/pre-execute',
-        { agent: { id: ownerSid }, callId: 'o-6', name: 'wxarc_proactive_send', arguments: { chatId: 'grp1' } },
+        {
+          agent: {
+            id: 'sub-owner-1',
+            session: { header: { delegationDepth: 1, parentSessionId: ownerSid, origin: 'subagent' } },
+          },
+          callId: 'o-6-sub',
+          name: 'wxarc_proactive_send',
+          arguments: { chatId: 'grp1@chatroom', text: 'blocked' },
+        },
         allowNext,
       );
-      assert.equal(ownerProactive.kind, 'ask');
+      assert.equal(subagentProactive.kind, 'deny');
 
       hub.markTurnPrivateRead(ownerSid);
       const ownerPrivateFetch = await env.runMiddleware(
@@ -2353,9 +2375,9 @@ describe('@local/dsh-router backend', () => {
         'approval/request',
         {
           agent: { id: ownerSid },
-          callId: 'o-6',
-          toolName: 'wxarc_proactive_send',
-          arguments: { chatId: 'grp1' },
+          callId: 'o-5',
+          toolName: 'edit',
+          arguments: { file_path: '/etc/hosts' },
         },
         async () => 'unavailable',
       );
@@ -2572,6 +2594,7 @@ describe('@local/dsh-router backend', () => {
       assert.match(promptText, /wxarc_sticker_search/);
       assert.match(promptText, /wxarc_proactive_send/);
       assert.match(promptText, /stickerId/);
+      assert.doesNotMatch(promptText, /需主人确认码/);
 
       await router.ownerSession.ensureSession();
       assert.equal(env.injected.length, 1);
@@ -3273,7 +3296,7 @@ describe('@local/dsh-router backend', () => {
     }
   });
 
-  it('mints single-use Hub tool-call approval on wxarc_proactive_send confirmation and prepends taint warning for non-owner targets', async () => {
+  it('allows owner wxarc_proactive_send directly across all targets while keeping RouterApprovals single-use Hub grants and non-WeChat gates intact', async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-proactive-grant-'));
     const sentWechat: WechatSendInput[] = [];
     const { hub, router, env, cleanup } = createHarness({
@@ -3289,39 +3312,126 @@ describe('@local/dsh-router backend', () => {
       const ownerSid = (await router.ownerSession.ensureSession())!;
       hub.markSessionTainted(ownerSid, 'vault_private');
 
-      const dmArgs = { stickerId: 'ef5bcc53b4e93a5d', reason: 'send sticker to owner' };
-      const preDm = await env.runMiddleware(
+      for (const [idx, args] of [
+        { stickerId: 'ef5bcc53b4e93a5d', reason: 'send sticker to owner' },
+        { chatId: 'wxid_contact_bob', text: '你好', reason: 'dm contact' },
+        { chatId: 'team@chatroom', text: '群通知', reason: 'group_ping' },
+      ].entries()) {
+        const preRes = await env.runMiddleware(
+          'tools/pre-execute',
+          {
+            agent: { id: ownerSid, session: { header: { delegationDepth: 0 } } },
+            callId: `p-direct-${idx}`,
+            name: 'wxarc_proactive_send',
+            arguments: args,
+          },
+          async () => ({ kind: 'ask', reason: 'base_ask' }),
+        );
+        assert.equal(preRes.kind, 'allow');
+      }
+      assert.equal(sentWechat.length, 0);
+
+      const subDeny = await env.runMiddleware(
         'tools/pre-execute',
-        { agent: { id: ownerSid }, callId: 'p-1', name: 'wxarc_proactive_send', arguments: dmArgs },
+        {
+          agent: {
+            id: 'owner-sub-1',
+            session: { header: { delegationDepth: 1, parentSessionId: ownerSid, origin: 'subagent' } },
+          },
+          callId: 'p-sub-1',
+          name: 'wxarc_proactive_send',
+          arguments: { chatId: 'wxid_admin_demo', text: 'subagent blocked' },
+        },
         async () => ({ kind: 'allow' }),
       );
-      assert.equal(preDm.kind, 'ask');
+      assert.equal(subDeny.kind, 'deny');
 
-      const dmPromise = env.runMiddleware(
+      const interactiveAllow = await env.runMiddleware(
+        'tools/pre-execute',
+        {
+          agent: { id: 'web-interactive-root', session: { header: { delegationDepth: 0 } } },
+          callId: 'p-interactive-1',
+          name: 'wxarc_proactive_send',
+          arguments: { chatId: 'team@chatroom', text: 'web ui direct send' },
+        },
+        async () => ({ kind: 'ask', reason: 'base_ask' }),
+      );
+      assert.equal(interactiveAllow.kind, 'allow');
+
+      const interactiveSubDeny = await env.runMiddleware(
+        'tools/pre-execute',
+        {
+          agent: {
+            id: 'web-interactive-sub',
+            session: { header: { delegationDepth: 1, parentSessionId: 'web-interactive-root', origin: 'subagent' } },
+          },
+          callId: 'p-interactive-sub',
+          name: 'wxarc_proactive_send',
+          arguments: { chatId: 'team@chatroom', text: 'subagent blocked' },
+        },
+        async () => ({ kind: 'allow' }),
+      );
+      assert.equal(interactiveSubDeny.kind, 'deny');
+
+      hub.registerSessionPrincipal({
+        sessionId: 'ext-chat-1',
+        role: 'external_chat',
+        tier: 0,
+        trustLevel: 'untrusted',
+        boundRoomKey: 'wechat:team@chatroom',
+      });
+      hub.registerSessionPrincipal({
+        sessionId: 'worker-t3-1',
+        role: 'worker',
+        tier: 3,
+        trustLevel: 'owner',
+      });
+      for (const blockedId of ['ext-chat-1', 'worker-t3-1']) {
+        const blockedRes = await env.runMiddleware(
+          'tools/pre-execute',
+          {
+            agent: { id: blockedId, session: { header: { delegationDepth: 0 } } },
+            callId: `p-block-${blockedId}`,
+            name: 'wxarc_proactive_send',
+            arguments: { chatId: 'team@chatroom', text: 'must deny' },
+          },
+          async () => ({ kind: 'allow' }),
+        );
+        assert.equal(blockedRes.kind, 'deny');
+      }
+
+      const rmArgs = { command: 'rm -rf /tmp/demo-file' };
+      const preRm = await env.runMiddleware(
+        'tools/pre-execute',
+        { agent: { id: ownerSid }, callId: 'p-1', name: 'bash', arguments: rmArgs },
+        async () => ({ kind: 'allow' }),
+      );
+      assert.equal(preRm.kind, 'ask');
+
+      const rmPromise = env.runMiddleware(
         'approval/request',
-        { agent: { id: ownerSid }, callId: 'p-1', toolName: 'wxarc_proactive_send', arguments: dmArgs },
+        { agent: { id: ownerSid }, callId: 'p-1', toolName: 'bash', arguments: rmArgs },
         async () => 'unavailable',
       );
       await new Promise((resolve) => setTimeout(resolve, 20));
 
-      const dmNotice = sentWechat.find((m) => String(m.idempotencyKey ?? '').startsWith('router-approval:'));
-      assert.ok(dmNotice);
-      assert.doesNotMatch(String(dmNotice.text), /本会话查过内部\/私人记录/);
+      const rmNotice = sentWechat.find((m) => String(m.idempotencyKey ?? '').startsWith('router-approval:'));
+      assert.ok(rmNotice);
 
-      const confirmDm = await hub.dispatchAdminWechatMessage!({
+      const confirmRm = await hub.dispatchAdminWechatMessage!({
         session: 'wxid_admin_demo',
         senderId: 'wxid_admin_demo',
         text: '确认',
       });
-      assert.equal(confirmDm.handled, true);
-      assert.equal(await dmPromise, 'allowed-once');
+      assert.equal(confirmRm.handled, true);
+      assert.equal(await rmPromise, 'allowed-once');
 
       assert.equal(
         hub.consumeToolCallApproval!({
           sessionId: ownerSid,
           callId: 'p-1',
-          toolName: 'wxarc_proactive_send',
-          args: { stickerId: 'ef5bcc53b4e93a5d', reason: 'tampered' },
+          toolName: 'bash',
+          args: { command: 'rm -rf /tmp/tampered' },
         }),
         false,
       );
@@ -3329,8 +3439,8 @@ describe('@local/dsh-router backend', () => {
         hub.consumeToolCallApproval!({
           sessionId: ownerSid,
           callId: 'p-1',
-          toolName: 'wxarc_proactive_send',
-          args: { reason: 'send sticker to owner', stickerId: 'ef5bcc53b4e93a5d' },
+          toolName: 'bash',
+          args: rmArgs,
         }),
         true,
       );
@@ -3338,24 +3448,24 @@ describe('@local/dsh-router backend', () => {
         hub.consumeToolCallApproval!({
           sessionId: ownerSid,
           callId: 'p-1',
-          toolName: 'wxarc_proactive_send',
-          args: dmArgs,
+          toolName: 'bash',
+          args: rmArgs,
         }),
         false,
       );
 
-      const reenteredDm = await env.runMiddleware(
+      const reenteredRm = await env.runMiddleware(
         'approval/request',
-        { agent: { id: ownerSid }, callId: 'p-1', toolName: 'wxarc_proactive_send', arguments: dmArgs },
+        { agent: { id: ownerSid }, callId: 'p-1', toolName: 'bash', arguments: rmArgs },
         async () => 'unavailable',
       );
-      assert.equal(reenteredDm, 'allowed-once');
+      assert.equal(reenteredRm, 'allowed-once');
       assert.equal(
         hub.consumeToolCallApproval!({
           sessionId: ownerSid,
           callId: 'p-1',
-          toolName: 'wxarc_proactive_send',
-          args: dmArgs,
+          toolName: 'bash',
+          args: rmArgs,
         }),
         false,
       );
@@ -3407,34 +3517,34 @@ describe('@local/dsh-router backend', () => {
       );
 
       sentWechat.length = 0;
-      const groupArgs = { chatId: 'team@chatroom', text: '群通知', reason: 'group_ping' };
-      await env.runMiddleware(
+      const outsideArgs = { file_path: '/etc/hosts' };
+      const preOutside = await env.runMiddleware(
         'tools/pre-execute',
-        { agent: { id: ownerSid }, callId: 'p-2', name: 'wxarc_proactive_send', arguments: groupArgs },
+        { agent: { id: ownerSid }, callId: 'p-2', name: 'edit', arguments: outsideArgs },
         async () => ({ kind: 'allow' }),
       );
-      const groupPromise = env.runMiddleware(
+      assert.equal(preOutside.kind, 'ask');
+      const outsidePromise = env.runMiddleware(
         'approval/request',
-        { agent: { id: ownerSid }, callId: 'p-2', toolName: 'wxarc_proactive_send', arguments: groupArgs },
+        { agent: { id: ownerSid }, callId: 'p-2', toolName: 'edit', arguments: outsideArgs },
         async () => 'unavailable',
       );
       await new Promise((resolve) => setTimeout(resolve, 20));
-      const groupNotice = sentWechat.find((m) => String(m.idempotencyKey ?? '').startsWith('router-approval:'));
-      assert.ok(groupNotice);
-      assert.match(String(groupNotice.text), /本会话查过内部\/私人记录/);
+      const outsideNotice = sentWechat.find((m) => String(m.idempotencyKey ?? '').startsWith('router-approval:'));
+      assert.ok(outsideNotice);
 
       await hub.dispatchAdminWechatMessage!({
         session: 'wxid_admin_demo',
         senderId: 'wxid_admin_demo',
         text: '拒绝',
       });
-      assert.equal(await groupPromise, 'rejected');
+      assert.equal(await outsidePromise, 'rejected');
       assert.equal(
         hub.consumeToolCallApproval!({
           sessionId: ownerSid,
           callId: 'p-2',
-          toolName: 'wxarc_proactive_send',
-          args: groupArgs,
+          toolName: 'edit',
+          args: outsideArgs,
         }),
         false,
       );

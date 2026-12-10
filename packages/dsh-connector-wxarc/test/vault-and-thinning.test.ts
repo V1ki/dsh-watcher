@@ -424,19 +424,37 @@ test('Tool auth lockdown: wxarc_messages/status/targets/nas_search & wxarc_proac
     () => sendTool.execute({ chatId: 'filehelper', text: 'nope' }, { agent: { id: 'worker-2', session: { header: { delegationDepth: 0 } } } }),
     /tier-3/,
   );
+  await assert.rejects(
+    () => sendTool.execute({ chatId: 'filehelper', text: 'nope' }, { agent: { id: 'ext-1', session: { header: { delegationDepth: 0 } } } }),
+    /tier-3/,
+  );
+  await assert.rejects(
+    () =>
+      sendTool.execute(
+        { chatId: 'filehelper', text: 'nope' },
+        { agent: { id: 'sub-owner', session: { header: { delegationDepth: 1, parentSession: 'owner-3', origin: 'subagent' } } } },
+      ),
+    /Subagents are not permitted/,
+  );
 
   const crossGroup = await sendTool.execute(
-    { chatId: 'group@chatroom', text: '跨群必须进草稿', idempotencyKey: 'cross-group-1' },
+    { chatId: 'group@chatroom', text: '主人跨群直发', idempotencyKey: 'cross-group-1' },
     { agent: { id: 'owner-3', session: { header: { delegationDepth: 0 } } } },
   );
-  assert.equal(crossGroup.status, 'staged');
+  assert.equal(crossGroup.status, 'executed');
 
   hub.markSessionTainted('owner-3', 'read_private');
   const taintedSend = await sendTool.execute(
-    { chatId: 'filehelper', text: '污点必须进草稿', idempotencyKey: 'tainted-1' },
+    { chatId: 'filehelper', text: '主人污点会话直发', idempotencyKey: 'tainted-1' },
     { agent: { id: 'owner-3', session: { header: { delegationDepth: 0 } } } },
   );
-  assert.equal(taintedSend.status, 'staged');
+  assert.equal(taintedSend.status, 'executed');
+
+  const explicitStage = await sendTool.execute(
+    { chatId: 'group@chatroom', text: '显式进草稿', idempotencyKey: 'explicit-stage-1', stageOnly: true },
+    { agent: { id: 'owner-3', session: { header: { delegationDepth: 0 } } } },
+  );
+  assert.equal(explicitStage.status, 'staged');
 });
 
 test('AgentBridge: registers external dsh_conversations as tier 0, downgrades legacy wxarc_admin_sessions while preserving disk dir when Router manages admin', async (t) => {

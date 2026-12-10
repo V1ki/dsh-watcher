@@ -21,7 +21,12 @@ import {
   registerGitHubStageTools,
 } from '@local/dsh-connector-github';
 import { apply as applyMemo } from '@local/dsh-trigger-memo';
-import { createWechatVaultProvider } from '@local/dsh-connector-wxarc';
+import {
+  WXARC_PROACTIVE_SEND_TOOL,
+  createWechatSendSink,
+  createWechatVaultProvider,
+  registerWechatSendTool,
+} from '@local/dsh-connector-wxarc';
 
 type AnyTool = {
   name: string;
@@ -588,5 +593,186 @@ describe('dsh-hub-bundle Vault, Taint, Lifecycle & Focus-Free E2E', () => {
     assert.equal(h.sentWechat[0].text.includes('Batch item #104'), false);
     assert.equal(h.router.db.getDecision('dec_batch_104')?.status, 'resolved');
     assert.equal(h.router.listNotifications({ status: 'deferred', limit: 10 }).length, 0);
+  });
+
+  it('5. Owner wxarc_proactive_send executes directly across owner DM, contacts, and groups while preserving bash/github/tier-0/subagent gates', async (t) => {
+    const h = createVaultHarness();
+    t.after(() => h.cleanup());
+
+    const transport = h.hub.getWechatTransport()!;
+    h.hub.registerSink(
+      createWechatSendSink({
+        transport,
+        config: {
+          defaultNotifyTarget: 'wxid_owner_demo',
+          controllerId: 'wxid_owner_demo',
+          allowedTargets: ['wxid_owner_demo', 'wxid_contact_bob', 'team@chatroom'],
+          requireApprovalByDefault: true,
+        },
+        db: h.hub.db,
+      }),
+    );
+    const disposers = registerWechatSendTool(
+      { hub: h.hub, tools: h.ctx.tools as any },
+      {
+        config: {
+          defaultNotifyTarget: 'wxid_owner_demo',
+          controllerId: 'wxid_owner_demo',
+          allowedTargets: ['wxid_owner_demo', 'wxid_contact_bob', 'team@chatroom'],
+          requireApprovalByDefault: true,
+        },
+      },
+    );
+    t.after(() => {
+      for (const dispose of disposers) dispose();
+    });
+
+    const ownerSid = (await h.router.ownerSession.ensureSession())!;
+    h.hub.markSessionTainted(ownerSid, 'owner_vault_read');
+    const ownerAgent = h.agents.get(ownerSid)!;
+    const sendTool = h.tools.get(WXARC_PROACTIVE_SEND_TOOL)!;
+
+    for (const [idx, call] of [
+      { args: { text: '发给自己私聊' }, expectedTarget: 'wxid_owner_demo' },
+      { args: { chatId: 'wxid_contact_bob', text: '发给好友单聊' }, expectedTarget: 'wxid_contact_bob' },
+      { args: { chatId: 'team@chatroom', text: '发给项目群' }, expectedTarget: 'team@chatroom' },
+    ].entries()) {
+      const pre = (await h.emit(
+        'tools/pre-execute',
+        { agent: ownerAgent, callId: `e2e-wx-${idx}`, name: WXARC_PROACTIVE_SEND_TOOL, arguments: call.args },
+        async () => ({ kind: 'ask', reason: 'base_ask' }),
+      )) as { kind: string };
+      assert.equal(pre.kind, 'allow');
+
+      const res = (await sendTool.execute(call.args, { agent: ownerAgent })) as {
+        status: string;
+      };
+      assert.equal(res.status, 'executed');
+      assert.equal(h.sentWechat[idx]?.target, call.expectedTarget);
+    }
+    assert.equal(h.sentWechat.length, 3);
+    assert.equal(h.hub.listDrafts({ status: 'pending_approval' }).length, 0);
+
+    const stagedExplicit = (await sendTool.execute(
+      { chatId: 'team@chatroom', text: '手动暂存草稿', stageOnly: true },
+      { agent: ownerAgent },
+    )) as { status: string; draftId?: string };
+    assert.equal(stagedExplicit.status, 'staged');
+    assert.equal(h.sentWechat.length, 3);
+    const approved = await h.hub.approveDraft(stagedExplicit.draftId!);
+    assert.equal(approved.status, 'executed');
+    assert.equal(h.sentWechat.length, 4);
+
+    const bashGate = (await h.emit(
+      'tools/pre-execute',
+      { agent: ownerAgent, callId: 'e2e-bash-rm', name: 'bash', arguments: { command: 'rm -rf /tmp/x' } },
+      async () => ({ kind: 'allow' }),
+    )) as { kind: string };
+    assert.equal(bashGate.kind, 'ask');
+
+    const { sessionId: interactiveSid } = await h.ctx.sessionController.create();
+    const interactiveAgent = h.agents.get(interactiveSid)!;
+    const interactivePre = (await h.emit(
+      'tools/pre-execute',
+      {
+        agent: interactiveAgent,
+        callId: 'e2e-wx-interactive',
+        name: WXARC_PROACTIVE_SEND_TOOL,
+        arguments: { chatId: 'team@chatroom', text: '网页端顶层会话直发' },
+      },
+      async () => ({ kind: 'ask', reason: 'base_ask' }),
+    )) as { kind: string };
+    assert.equal(interactivePre.kind, 'allow');
+    const interactiveSend = (await sendTool.execute(
+      { chatId: 'team@chatroom', text: '网页端顶层会话直发' },
+      { agent: interactiveAgent },
+    )) as { status: string };
+    assert.equal(interactiveSend.status, 'executed');
+    assert.equal(h.sentWechat.length, 5);
+
+    const interactiveSubAgent = {
+      id: 'interactive-sub-e2e',
+      session: {
+        id: 'interactive-sub-e2e',
+        header: { delegationDepth: 1, parentSessionId: interactiveSid, origin: 'subagent' },
+      },
+    };
+    const interactiveSubPre = (await h.emit(
+      'tools/pre-execute',
+      {
+        agent: interactiveSubAgent,
+        callId: 'e2e-wx-interactive-sub',
+        name: WXARC_PROACTIVE_SEND_TOOL,
+        arguments: { chatId: 'team@chatroom', text: 'sub blocked' },
+      },
+      async () => ({ kind: 'allow' }),
+    )) as { kind: string };
+    assert.equal(interactiveSubPre.kind, 'deny');
+    await assert.rejects(
+      () => sendTool.execute({ chatId: 'team@chatroom', text: 'sub blocked' }, { agent: interactiveSubAgent }),
+      /Subagents are not permitted/,
+    );
+
+    const { sessionId: extSid } = await h.ctx.sessionController.create();
+    h.hub.registerSessionPrincipal({
+      sessionId: extSid,
+      role: 'external_chat',
+      tier: 0,
+      trustLevel: 'untrusted',
+      boundRoomKey: 'wechat:team@chatroom',
+    });
+    const extPre = (await h.emit(
+      'tools/pre-execute',
+      {
+        agent: h.agents.get(extSid),
+        callId: 'e2e-wx-ext',
+        name: WXARC_PROACTIVE_SEND_TOOL,
+        arguments: { chatId: 'team@chatroom', text: 'ext blocked' },
+      },
+      async () => ({ kind: 'allow' }),
+    )) as { kind: string };
+    assert.equal(extPre.kind, 'deny');
+    await assert.rejects(
+      () => sendTool.execute({ chatId: 'team@chatroom', text: 'ext blocked' }, { agent: h.agents.get(extSid) }),
+      /tier-3/,
+    );
+
+    const { sessionId: workerSid } = await h.ctx.sessionController.create();
+    h.hub.registerSessionPrincipal({
+      sessionId: workerSid,
+      role: 'worker',
+      tier: 3,
+      trustLevel: 'owner',
+    });
+    const workerPre = (await h.emit(
+      'tools/pre-execute',
+      {
+        agent: h.agents.get(workerSid),
+        callId: 'e2e-wx-worker',
+        name: WXARC_PROACTIVE_SEND_TOOL,
+        arguments: { chatId: 'team@chatroom', text: 'worker blocked' },
+      },
+      async () => ({ kind: 'allow' }),
+    )) as { kind: string };
+    assert.equal(workerPre.kind, 'deny');
+    await assert.rejects(
+      () => sendTool.execute({ chatId: 'team@chatroom', text: 'worker blocked' }, { agent: h.agents.get(workerSid) }),
+      /tier-3/,
+    );
+
+    const subAgent = {
+      id: 'owner-sub-e2e',
+      session: { id: 'owner-sub-e2e', header: { delegationDepth: 1, parentSessionId: ownerSid, origin: 'subagent' } },
+    };
+    const subPre = (await h.emit(
+      'tools/pre-execute',
+      { agent: subAgent, callId: 'e2e-wx-sub', name: WXARC_PROACTIVE_SEND_TOOL, arguments: { chatId: 'team@chatroom', text: 'sub' } },
+      async () => ({ kind: 'allow' }),
+    )) as { kind: string };
+    assert.equal(subPre.kind, 'deny');
+    await assert.rejects(
+      () => sendTool.execute({ chatId: 'team@chatroom', text: 'sub blocked' }, { agent: subAgent }),
+      /Subagents are not permitted/,
+    );
   });
 });

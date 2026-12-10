@@ -735,7 +735,7 @@ export function registerWechatSendTool(
       if (principal) {
         if (
           !principal.sessionId ||
-          principal.role === 'external_chat' ||
+          (principal.role !== 'owner_session' && principal.role !== 'interactive') ||
           principal.tier !== 3 ||
           principal.delegationDepth !== 0 ||
           principal.isSubagent
@@ -795,28 +795,9 @@ export function registerWechatSendTool(
       if (mentions.length > 0 && textCheck.parts.length === 0) {
         return { status: 'failed', detail: 'mentions requires at least one text segment' };
       }
-      let stageOnly: boolean | undefined = args.stageOnly === true ? true : undefined;
-      const callId = typeof exec?.callId === 'string' ? exec.callId.trim() : '';
-      const approvedByToolGrant =
-        Boolean(callId) &&
-        stageOnly !== true &&
-        service.consumeToolCallApproval?.({
-          sessionId,
-          callId,
-          toolName: WXARC_PROACTIVE_SEND_TOOL,
-          args,
-        }) === true;
-
-      const isTainted = Boolean(
-        principal?.tainted ||
-          service.isSessionTainted?.(sessionId) ||
-          (effectiveSessionId !== sessionId && service.isSessionTainted?.(effectiveSessionId)),
-      );
+      const stageOnly: boolean | undefined = args.stageOnly === true ? true : undefined;
+      const verifiedDirectSend = Boolean(principal) && stageOnly !== true;
       const isGroupTarget = chatId.endsWith('@chatroom');
-      const boundRoomKey = principal?.boundRoomKey || null;
-      const isCrossRoom =
-        isGroupTarget ||
-        Boolean(boundRoomKey && boundRoomKey !== chatId && boundRoomKey !== `wechat:${chatId}`);
       const targetCircle =
         config.resolveTargetCircle?.(chatId) ?? (isGroupTarget ? 'external' : undefined);
       const payload = {
@@ -840,13 +821,6 @@ export function registerWechatSendTool(
         if (!gate.allow) {
           return { status: 'skipped', detail: gate.reason ?? 'blocked_by_guard' };
         }
-        if (!approvedByToolGrant && gate.stageOnly === true) {
-          stageOnly = true;
-        }
-      }
-
-      if (!approvedByToolGrant && (isTainted || isCrossRoom)) {
-        stageOnly = true;
       }
 
       const idempotencyKey =
@@ -863,7 +837,7 @@ export function registerWechatSendTool(
         idempotencyKey,
         sessionId: effectiveSessionId,
         ...(targetCircle ? { targetCircle } : {}),
-        ...(approvedByToolGrant ? { approved: true } : {}),
+        ...(verifiedDirectSend ? { approved: true } : {}),
         stageOnly,
       };
         return service.invokeSink(sinkId, invokeInput);

@@ -34,7 +34,7 @@ function makeTinyPng(): Buffer {
   );
 }
 
-test('wxarc_proactive_send aligns default target to controllerId, executes once after owner approval without double-staging, and supports imagePath + stickerId', async (t) => {
+test('wxarc_proactive_send aligns default target to controllerId, executes directly for verified tier-3 root sessions across all targets, and honors explicit stageOnly + imagePath/stickerId validation', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'wxarc-proactive-media-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const store = new Store(dir);
@@ -155,30 +155,27 @@ test('wxarc_proactive_send aligns default target to controllerId, executes once 
   const sendTool = regTools.get('wxarc_proactive_send')!;
   const baseExec = { agent: { id: 'owner-root', session: { id: 'owner-root', header: { delegationDepth: 0 } } } };
 
-  const unapprovedDefault = await sendTool.execute(
-    { stickerId, reason: 'no confirmation yet' },
-    { ...baseExec, callId: 'call-unapproved' },
+  const directSticker = await sendTool.execute(
+    { reason: '主人要求随便发一个表情包', stickerId, idempotencyKey: 'direct-sticker-1' },
+    { ...baseExec, callId: 'call-sticker-1' },
   );
-  assert.equal(unapprovedDefault.status, 'staged');
-  const stagedDraft = hub.listDrafts({ status: 'pending_approval' }).find((d) => d.id === unapprovedDefault.draftId)!;
-  assert.equal((stagedDraft.target as { chatId?: string }).chatId, 'wxid_owner_viki');
-  assert.equal(sentEvents.length, 0);
-
-  const stickerArgs = { reason: '主人要求随便发一个表情包', stickerId };
-  hub.grantToolCallApproval({
-    sessionId: 'owner-root',
-    callId: 'call-sticker-1',
-    toolName: 'wxarc_proactive_send',
-    args: stickerArgs,
-  });
-  const directSticker = await sendTool.execute(stickerArgs, { ...baseExec, callId: 'call-sticker-1' });
   assert.equal(directSticker.status, 'executed');
   assert.deepEqual(sentEvents, ['sticker:wxid_owner_viki:简笔画白猫举拳中']);
   assert.equal(library.get(stickerId)?.useCount, 1);
 
-  const replayedSticker = await sendTool.execute(stickerArgs, { ...baseExec, callId: 'call-sticker-1' });
-  assert.equal(replayedSticker.status, 'staged');
+  const duplicateSticker = await sendTool.execute(
+    { reason: '主人要求随便发一个表情包', stickerId, idempotencyKey: 'direct-sticker-1' },
+    { ...baseExec, callId: 'call-sticker-dup' },
+  );
+  assert.equal(duplicateSticker.status, 'skipped');
   assert.equal(sentEvents.length, 1);
+
+  const directContact = await sendTool.execute(
+    { chatId: 'wxid_contact_alice', text: '好友直发测试', reason: 'contact dm' },
+    { ...baseExec, callId: 'call-contact-1' },
+  );
+  assert.equal(directContact.status, 'executed');
+  assert.equal(sentEvents[1], 'text:wxid_contact_alice:好友直发测试');
 
   const badExt = await sendTool.execute({ imagePath: join(dir, 'bad.txt') }, { ...baseExec, callId: 'call-bad-1' });
   assert.equal(badExt.status, 'failed');
@@ -203,7 +200,7 @@ test('wxarc_proactive_send aligns default target to controllerId, executes once 
   assert.equal(hub.listDrafts({ status: 'pending_approval' }).length, draftsBeforeBadImg);
 
   const stagedImg = await sendTool.execute(
-    { chatId: 'wxid_owner_viki', imagePath: pngPath, reason: 'stage png' },
+    { chatId: 'wxid_owner_viki', imagePath: pngPath, reason: 'stage png', stageOnly: true },
     { ...baseExec, callId: 'call-img-stage' },
   );
   assert.equal(stagedImg.status, 'staged');
@@ -212,31 +209,66 @@ test('wxarc_proactive_send aligns default target to controllerId, executes once 
   assert.equal(imgDraft.payload.imagePath, pngPath);
   const approvedImg = await hub.approveDraft(imgDraft.id);
   assert.equal(approvedImg.status, 'executed');
-  assert.equal(sentEvents[1], 'image:wxid_owner_viki:report-shot.png');
+  assert.equal(sentEvents[2], 'image:wxid_owner_viki:report-shot.png');
 
-  const comboArgs = { chatId: 'team@chatroom', text: '看看截图', imagePath: pngPath, reason: 'group image' };
-  hub.grantToolCallApproval({
-    sessionId: 'owner-root',
-    callId: 'call-img-combo',
-    toolName: 'wxarc_proactive_send',
-    args: comboArgs,
-  });
-  const directCombo = await sendTool.execute(comboArgs, { ...baseExec, callId: 'call-img-combo' });
+  const directCombo = await sendTool.execute(
+    { chatId: 'team@chatroom', text: '看看截图', imagePath: pngPath, reason: 'group image' },
+    { ...baseExec, callId: 'call-img-combo' },
+  );
   assert.equal(directCombo.status, 'executed');
-  assert.deepEqual(sentEvents.slice(2), [
+  assert.deepEqual(sentEvents.slice(3), [
     'text:team@chatroom:看看截图',
     'image:team@chatroom:report-shot.png',
   ]);
 
-  const holdArgs = { chatId: 'wxid_owner_viki', imagePath: pngPath, stageOnly: true };
-  hub.grantToolCallApproval({
-    sessionId: 'owner-root',
-    callId: 'call-explicit-stage',
-    toolName: 'wxarc_proactive_send',
-    args: holdArgs,
-  });
-  const explicitStage = await sendTool.execute(holdArgs, { ...baseExec, callId: 'call-explicit-stage' });
+  const explicitStage = await sendTool.execute(
+    { chatId: 'wxid_owner_viki', imagePath: pngPath, stageOnly: true },
+    { ...baseExec, callId: 'call-explicit-stage' },
+  );
   assert.equal(explicitStage.status, 'staged');
+
+  hub.registerSessionPrincipal({
+    sessionId: 'ext-room',
+    role: 'external_chat',
+    tier: 0,
+    trustLevel: 'untrusted',
+    boundRoomKey: 'team@chatroom',
+  });
+  hub.registerSessionPrincipal({
+    sessionId: 'worker-t3',
+    role: 'worker',
+    tier: 3,
+    trustLevel: 'owner',
+  });
+  await assert.rejects(
+    () =>
+      sendTool.execute(
+        { chatId: 'wxid_owner_viki', text: 'nope' },
+        { agent: { id: 'ext-room', session: { id: 'ext-room', header: { delegationDepth: 0 } } } },
+      ),
+    /tier-3/,
+  );
+  await assert.rejects(
+    () =>
+      sendTool.execute(
+        { chatId: 'wxid_owner_viki', text: 'nope' },
+        { agent: { id: 'worker-t3', session: { id: 'worker-t3', header: { delegationDepth: 0 } } } },
+      ),
+    /tier-3/,
+  );
+  await assert.rejects(
+    () =>
+      sendTool.execute(
+        { chatId: 'wxid_owner_viki', text: 'nope' },
+        {
+          agent: {
+            id: 'owner-sub',
+            session: { id: 'owner-sub', header: { delegationDepth: 1, parentSessionId: 'owner-root', origin: 'subagent' } },
+          },
+        },
+      ),
+    /Subagents are not permitted/,
+  );
 
   const latest = auto.settings();
   auto.save(
@@ -255,14 +287,10 @@ test('wxarc_proactive_send aligns default target to controllerId, executes once 
     },
     latest.revision,
   );
-  const restrictedArgs = { chatId: 'unlisted@chatroom', text: 'nope' };
-  hub.grantToolCallApproval({
-    sessionId: 'owner-root',
-    callId: 'call-restricted',
-    toolName: 'wxarc_proactive_send',
-    args: restrictedArgs,
-  });
-  const blockedRoom = await sendTool.execute(restrictedArgs, { ...baseExec, callId: 'call-restricted' });
+  const blockedRoom = await sendTool.execute(
+    { chatId: 'unlisted@chatroom', text: 'nope' },
+    { ...baseExec, callId: 'call-restricted' },
+  );
   assert.equal(blockedRoom.status, 'skipped');
   assert.match(blockedRoom.detail ?? '', /allowedTargets/);
 });
@@ -349,7 +377,7 @@ test('apply() default Config aligns omitted chatId to policy controllerId and al
 
   const sendTool = tools.get('wxarc_proactive_send')!;
   const staged = await sendTool.execute(
-    { text: '默认目标应指向主人私聊' },
+    { text: '默认目标应指向主人私聊', stageOnly: true },
     { agent: { id: 'owner-apply', session: { id: 'owner-apply', header: { delegationDepth: 0 } } } },
   );
   assert.equal(staged.status, 'staged');
