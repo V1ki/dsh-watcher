@@ -165,6 +165,12 @@ const STATE_RETRY_DELAYS_MS = [150, 300] as const;
 const NON_TRANSIENT_STATE_ERROR_RE =
   /桌面已锁定|辅助功能权限|not exposed in the app accessibility tree/i;
 const MAIN_WINDOW_TITLES = new Set(['微信', 'WeChat']);
+const WINDOW_CHROME_SUBROLES = new Set([
+  'AXCloseButton',
+  'AXFullScreenButton',
+  'AXMinimizeButton',
+  'AXZoomButton',
+]);
 const MIN_MAIN_WINDOW_WIDTH = 420;
 const MIN_MAIN_WINDOW_HEIGHT = 360;
 const LARGE_MAIN_WINDOW_WIDTH = 500;
@@ -174,8 +180,22 @@ const MENTION_POST_CLICK_PAUSE_MS = 180;
 const isPlausibleMainBounds = (bounds?: Rect): boolean =>
   !bounds || (bounds.width >= MIN_MAIN_WINDOW_WIDTH && bounds.height >= MIN_MAIN_WINDOW_HEIGHT);
 
+const rectArea = (bounds?: Rect): number =>
+  bounds && bounds.width > 0 && bounds.height > 0 ? bounds.width * bounds.height : 0;
+
+export function isWindowChromeOnlyNodes(nodes: CuaNode[]): boolean {
+  return nodes.every(
+    (n) =>
+      n.role === 'AXWindow' ||
+      (n.role === 'AXButton' && Boolean(n.subrole) && WINDOW_CHROME_SUBROLES.has(n.subrole ?? '')),
+  );
+}
+
 export function resolveMainWechatWindow(state: CuaAppState): CuaWindowEntry | undefined {
-  const activeId = state.info?.window?.id;
+  const activeWin = state.info?.window;
+  const activeId = activeWin?.id;
+  const activeIsMainTitle = MAIN_WINDOW_TITLES.has((activeWin?.title ?? '').trim());
+  const activeArea = activeIsMainTitle ? rectArea(activeWin?.bounds) : 0;
   const candidates = (state.windows || []).filter(
     (w) =>
       Boolean(w.id) &&
@@ -183,7 +203,8 @@ export function resolveMainWechatWindow(state: CuaAppState): CuaWindowEntry | un
       w.isOnScreen !== false &&
       (w.layer === undefined || w.layer === 0) &&
       MAIN_WINDOW_TITLES.has((w.title ?? '').trim()) &&
-      isPlausibleMainBounds(w.bounds),
+      isPlausibleMainBounds(w.bounds) &&
+      (!activeIsMainTitle || rectArea(w.bounds) > activeArea),
   );
   if (candidates.length === 1) return candidates[0];
   if (candidates.length > 1) {
@@ -194,6 +215,11 @@ export function resolveMainWechatWindow(state: CuaAppState): CuaWindowEntry | un
         (w.bounds?.height ?? 0) >= LARGE_MAIN_WINDOW_HEIGHT,
     );
     if (large.length === 1) return large[0];
+    const pool = large.length > 0 ? large : candidates;
+    const sorted = [...pool].sort((a, b) => rectArea(b.bounds) - rectArea(a.bounds));
+    if (rectArea(sorted[0]?.bounds) > rectArea(sorted[1]?.bounds)) {
+      return sorted[0];
+    }
   }
   return undefined;
 }
@@ -857,9 +883,11 @@ export class SwiftCua {
       const missing =
         winTitle && !MAIN_WINDOW_TITLES.has(winTitle)
           ? `找不到微信聊天入口（当前活动窗口为「${winTitle}」，请切回微信主窗口）`
-          : nodes.length === 0 && MAIN_WINDOW_TITLES.has(winTitle)
+          : MAIN_WINDOW_TITLES.has(winTitle) && nodes.length === 0
             ? '找不到微信聊天入口（微信主窗口无障碍树为空 elements=0，请检查 SwiftCUA 无障碍唤醒或微信状态）'
-            : '找不到微信聊天入口';
+            : MAIN_WINDOW_TITLES.has(winTitle) && isWindowChromeOnlyNodes(nodes)
+              ? `找不到微信聊天入口（微信主窗口无障碍内容树为空 elements=${nodes.length}，仅可见窗口外壳按钮，微信可能已关闭无障碍暴露）`
+              : '找不到微信聊天入口';
       const tab = one(nodes, (n) => n.role === 'AXButton' && n.title === '微信', missing);
       await this.clickFrame(tab.frame, signal);
       await this.pause(250, signal);

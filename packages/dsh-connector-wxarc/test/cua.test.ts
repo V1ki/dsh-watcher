@@ -1067,3 +1067,96 @@ test('openChat reports explicit elements=0 diagnostic when focused WeChat main w
     /找不到微信聊天入口（微信主窗口无障碍树为空 elements=0/,
   );
 });
+
+test('resolveMainWechatWindow prefers the larger main window over same-titled popups', () => {
+  const popupBounds = { x: 529, y: 309, width: 560, height: 440 };
+  const mainBounds = { x: 187, y: 65, width: 1400, height: 920 };
+  const windows = [
+    { id: 1116, title: '微信', isOnScreen: true, isFocused: false, layer: 0, bounds: popupBounds },
+    { id: 1115, title: '微信', isOnScreen: true, isFocused: true, layer: 0, bounds: mainBounds },
+  ];
+
+  assert.equal(
+    resolveMainWechatWindow({
+      info: {
+        frontmostApp: 'com.tencent.xinWeChat',
+        permissions: { accessibility: true },
+        window: { id: 1115, title: '微信', bounds: mainBounds },
+      },
+      windows,
+    }),
+    undefined,
+  );
+
+  assert.equal(
+    resolveMainWechatWindow({
+      info: {
+        frontmostApp: 'com.tencent.xinWeChat',
+        permissions: { accessibility: true },
+        window: { id: 1116, title: '微信', bounds: popupBounds },
+      },
+      windows,
+    })?.id,
+    1115,
+  );
+
+  assert.equal(
+    resolveMainWechatWindow({
+      info: {
+        frontmostApp: 'com.tencent.xinWeChat',
+        permissions: { accessibility: true },
+        window: { id: 958, title: '朴朴超市', bounds: { x: 788, y: 162, width: 414, height: 780 } },
+      },
+      windows,
+    })?.id,
+    1115,
+  );
+});
+
+test('openChat reports chrome-only AX diagnostic and does not switch to smaller same-titled popup', async () => {
+  const calls: Array<{ method: string; params: Record<string, unknown> }> = [];
+  const mainBounds = { x: 187, y: 65, width: 1400, height: 920 };
+  const popupBounds = { x: 529, y: 309, width: 560, height: 440 };
+  const runner: CuaRunner = async (_path, args) => {
+    const method = args.at(-2) ?? '';
+    const params = JSON.parse(args.at(-1) ?? '{}') as Record<string, unknown>;
+    calls.push({ method, params });
+    return {
+      stdout: JSON.stringify({
+        state: {
+          info: {
+            frontmostApp: 'com.tencent.xinWeChat',
+            permissions: { accessibility: true },
+            window: { id: 1115, title: '微信', bounds: mainBounds },
+          },
+          windows: [
+            { id: 1116, title: '微信', isOnScreen: true, isFocused: false, layer: 0, bounds: popupBounds },
+            { id: 1115, title: '微信', isOnScreen: true, isFocused: true, layer: 0, bounds: mainBounds },
+          ],
+          accessibility: {
+            nodes: [
+              {
+                role: 'AXWindow',
+                subrole: 'AXStandardWindow',
+                title: '微信',
+                index: 0,
+                children: [
+                  { role: 'AXButton', subrole: 'AXCloseButton', index: 1 },
+                  { role: 'AXButton', subrole: 'AXFullScreenButton', index: 2 },
+                  { role: 'AXButton', subrole: 'AXMinimizeButton', index: 3 },
+                ],
+              },
+            ],
+            tree: 'Window: "微信"; elements=4; truncated=false',
+          },
+        },
+      }),
+    };
+  };
+  const cua = new SwiftCua('/test/cua', runner, async () => {});
+  await assert.rejects(
+    cua.openChat({ sourceId: 'peer', title: 'Peer', search: 'peer', wechatId: 'peer' }, new AbortController().signal),
+    /找不到微信聊天入口（微信主窗口无障碍内容树为空 elements=4，仅可见窗口外壳按钮/,
+  );
+  assert.ok(!calls.some((c) => c.params.windowId === 1116));
+});
