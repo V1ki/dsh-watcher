@@ -29,6 +29,22 @@ export interface BatchJob {
   event: WxarcEvent;
 }
 
+export interface BotDirectedFloor {
+  targetIds: string[];
+  targetNames?: string[];
+  sentAt: number;
+  expiresAt: number;
+  source: 'memo' | 'proactive' | 'reply';
+  interruptedByOther?: boolean;
+}
+
+export interface SentFloorMeta {
+  mentions?: Array<{ id?: string; name?: string; groupNickname?: string; nickname?: string } | string>;
+  text?: string | string[];
+  source?: 'memo' | 'proactive' | 'reply';
+  preserveBotDirected?: boolean;
+}
+
 export interface FloorState {
   otherMention?: {
     senderId: string;
@@ -36,6 +52,7 @@ export interface FloorState {
     startedAt: number;
     expiresAt: number;
   };
+  botDirected?: BotDirectedFloor;
   lastAmbientSentAt?: number;
   lastAmbientResponded?: boolean;
   lastClarifyAt?: number;
@@ -51,6 +68,7 @@ export interface RoomWindowEntry {
   isOwner: boolean;
   isBot: boolean;
   mentionsOther: boolean;
+  botMentionTargets?: string[];
   quoteSender?: string;
   text: string;
 }
@@ -431,6 +449,13 @@ export class ChatBatches {
       state.notice = '';
       state.reply_context = '[]';
     }
+    if (
+      floor.botDirected &&
+      nowMs > floor.botDirected.expiresAt
+    ) {
+      floor = { ...floor, botDirected: undefined };
+      this.set(event, { floor_state: JSON.stringify(floor) });
+    }
     const batchSenderIds = Array.from(
       new Set(messages.map((e) => e.senderId || e.sender || '').filter(Boolean)),
     );
@@ -440,6 +465,28 @@ export class ChatBatches {
           !floor.pendingReplySenders?.length ||
           batchSenderIds.some((id) => floor.pendingReplySenders?.includes(id))),
     );
+    const activeBotDirectedForSender = Boolean(
+      group &&
+        floor.botDirected &&
+        nowMs <= floor.botDirected.expiresAt &&
+        !floor.botDirected.interruptedByOther &&
+        batchSenderIds.length === 1 &&
+        floor.botDirected.targetIds.includes(batchSenderIds[0]!),
+    );
+    if (
+      group &&
+      floor.botDirected &&
+      nowMs <= floor.botDirected.expiresAt &&
+      !floor.botDirected.interruptedByOther &&
+      batchSenderIds.length > 0 &&
+      !batchSenderIds.some((id) => floor.botDirected!.targetIds.includes(id))
+    ) {
+      floor = {
+        ...floor,
+        botDirected: { ...floor.botDirected, interruptedByOther: true },
+      };
+      this.set(event, { floor_state: JSON.stringify(floor) });
+    }
     if (group && addressed) {
       floor = { ...floor, otherMention: undefined, lastAmbientResponded: true };
       this.set(event, { floor_state: JSON.stringify(floor) });
@@ -464,10 +511,14 @@ export class ChatBatches {
       if (addressed || (!group && messages.some(directQuestion))) this.set(event, { paused: 0 });
       else skip = '本会话已静默；消息保留为后续背景';
     }
-    if (!skip && group && !addressed && effectivePolicy.participationMode === 'quiet') {
+    if (!skip && group && !addressed && !activeBotDirectedForSender && effectivePolicy.participationMode === 'quiet') {
       skip = '本群仅在点名或引用时回复';
     }
     if (!skip && group && !activePendingForSender && !addressed && messages.every(isClosing)) {
+      if (activeBotDirectedForSender) {
+        floor = { ...floor, botDirected: undefined };
+        this.set(event, { floor_state: JSON.stringify(floor) });
+      }
       skip = '本段仅为收尾或表情，无需接话';
     }
     if (!skip && group && !addressed) {
@@ -486,6 +537,7 @@ export class ChatBatches {
         if (senderKey) {
           floor = {
             ...floor,
+            ...(activeBotDirectedForSender ? { botDirected: undefined } : {}),
             otherMention: {
               senderId: senderKey,
               target: otherMentionTarget(mentionEvent),
@@ -517,14 +569,14 @@ export class ChatBatches {
         }
       }
     }
-    if (!skip && group && !addressed && !activePendingForSender) {
+    if (!skip && group && !addressed && !activePendingForSender && !activeBotDirectedForSender) {
       const recentWindow = this.recentRoomWindow(event, rows[0].event.seq ?? 0, 8);
       const dyad = detectActiveHumanDyad(recentWindow, messages, nowMs, ownerId);
       if (dyad.withOwner) {
         skip = '主人正在群内一对一交流，不抢话';
       }
     }
-    if (!skip && group && !addressed && !activePendingForSender) {
+    if (!skip && group && !addressed && !activePendingForSender && !activeBotDirectedForSender) {
       if (typeof floor.lastAmbientSentAt === 'number' && !floor.lastAmbientResponded) {
         const cooldownMs =
           effectivePolicy.participationMode === 'active' ? 3 * 60_000 : 10 * 60_000;
@@ -532,6 +584,9 @@ export class ChatBatches {
           skip = '主动搭话后暂无回应，先保持克制';
         }
       }
+    }
+    if (!skip && activeBotDirectedForSender) {
+      event.botDirectedFollowUp = true;
     }
     if (skip) {
       for (const [i, row] of rows.entries()) {
@@ -703,9 +758,14 @@ export class ChatBatches {
       }
       if (row.status === 'sent' && row.decision) {
         try {
-          const parsed = JSON.parse(row.decision) as { action?: string; text?: string | string[] };
+          const parsed = JSON.parse(row.decision) as {
+            action?: string;
+            text?: string | string[];
+            mentions?: string[];
+          };
           if (parsed.action === 'reply' && parsed.text) {
             const replyText = Array.isArray(parsed.text) ? parsed.text.join(' ') : parsed.text;
+            const botMentionTargets = resolveMentionLabels(parsed.mentions, source);
             entries.push({
               ts: row.updated_at || row.created_at,
               sender: '本群 AI',
@@ -713,12 +773,90 @@ export class ChatBatches {
               isOwner: false,
               isBot: true,
               mentionsOther: false,
+              ...(botMentionTargets.length ? { botMentionTargets } : {}),
               text: clipCodePoints(replyText, 220),
             });
           }
         } catch {}
       }
     }
+    const sentMemoRows = this.db.prepare(
+      `SELECT event, decision, created_at, updated_at FROM automation_jobs
+       WHERE status='sent'
+       AND json_extract(event,'$.memoTrigger') IS NOT NULL
+       AND json_extract(event,'$.session')=?
+       AND json_extract(event,'$.automationOwnId')=?
+       AND COALESCE(json_extract(event,'$.personaId'),'')=?
+       AND decision IS NOT NULL
+       ORDER BY updated_at DESC LIMIT 6`,
+    ).all(
+      event.session ?? null,
+      p.ownId ?? null,
+      personaId,
+    ) as unknown as Array<{
+      event: string;
+      decision: string;
+      created_at: number;
+      updated_at: number;
+    }>;
+    for (const row of sentMemoRows.reverse()) {
+      try {
+        const source = JSON.parse(row.event) as WxarcEvent;
+        const parsed = JSON.parse(row.decision) as {
+          action?: string;
+          text?: string | string[];
+          mentions?: string[];
+        };
+        if (parsed.action === 'reply' && parsed.text) {
+          const replyText = Array.isArray(parsed.text) ? parsed.text.join(' ') : parsed.text;
+          const botMentionTargets = resolveMentionLabels(parsed.mentions, source);
+          entries.push({
+            ts: row.updated_at || row.created_at,
+            sender: '本群 AI',
+            senderId: p.ownId,
+            isOwner: false,
+            isBot: true,
+            mentionsOther: false,
+            ...(botMentionTargets.length ? { botMentionTargets } : {}),
+            text: clipCodePoints(replyText, 220),
+          });
+        }
+      } catch {}
+    }
+    try {
+      const proactiveRows = this.db.prepare(
+        `SELECT parts_json, created_at, updated_at FROM proactive_deliveries
+         WHERE status='sent' AND session=?
+         ORDER BY updated_at DESC LIMIT 6`,
+      ).all(event.session ?? null) as unknown as Array<{
+        parts_json: string;
+        created_at: number;
+        updated_at: number;
+      }>;
+      for (const row of proactiveRows.reverse()) {
+        try {
+          const parts = JSON.parse(row.parts_json) as unknown;
+          const text = Array.isArray(parts)
+            ? parts
+                .filter((part): part is string => typeof part === 'string' && !/^\[(?:image|sticker):/.test(part))
+                .join(' ')
+                .trim()
+            : '';
+          if (text) {
+            entries.push({
+              ts: row.updated_at || row.created_at,
+              sender: '本群 AI',
+              senderId: p.ownId,
+              isOwner: false,
+              isBot: true,
+              mentionsOther: false,
+              text: clipCodePoints(text, 220),
+            });
+          }
+        } catch {}
+      }
+    } catch {}
+    entries.sort((a, b) => a.ts - b.ts);
     return entries.slice(-limit);
   }
 
@@ -732,6 +870,7 @@ export class ChatBatches {
         reply_context: '[]',
         floor_state: JSON.stringify({
           ...floor,
+          ...(event.botDirectedFollowUp ? { botDirected: undefined } : {}),
           pendingReplyAt: undefined,
           pendingReplySenders: undefined,
         }),
@@ -739,32 +878,112 @@ export class ChatBatches {
     }
   }
 
-  sent(event: WxarcEvent): void {
-    if (this.enabled(event)) {
-      const p = this.auto.settings().policy;
-      const nowMs = this.auto.now();
-      const group = Boolean(event.session?.endsWith('@chatroom'));
-      const addressed = messagesOf(event).some((m) => explicitAddress(m, p));
-      const floor = this.floorState(event);
-      const nextFloor: FloorState = { ...floor };
-      if (group && !event.manualRequestedAt && !event.memoTrigger) {
-        if (!addressed) {
-          nextFloor.lastAmbientSentAt = nowMs;
-          nextFloor.lastAmbientResponded = false;
-          if (event.turnContract?.mode === 'clarify') {
-            nextFloor.lastClarifyAt = nowMs;
-          }
-        } else {
-          nextFloor.lastAmbientResponded = true;
+  sent(event: WxarcEvent, meta?: SentFloorMeta): void {
+    const p = this.auto.settings().policy;
+    const isMemo = Boolean(event.memoTrigger) || meta?.source === 'memo';
+    const isProactive = meta?.source === 'proactive';
+    const group = Boolean(event.session?.endsWith('@chatroom'));
+    if (!this.enabled(event) && !(group && (isMemo || isProactive))) {
+      return;
+    }
+    const nowMs = this.auto.now();
+    const addressed = messagesOf(event).some((m) => explicitAddress(m, p));
+    const directTurn = addressed || Boolean(event.botDirectedFollowUp);
+    const floor = this.floorState(event);
+    const nextFloor: FloorState = { ...floor };
+    const sentText = Array.isArray(meta?.text) ? meta.text.join('\n') : (meta?.text ?? '');
+    const mentionedIds: string[] = [];
+    const mentionedNames: string[] = [];
+    for (const item of meta?.mentions ?? []) {
+      if (typeof item === 'string') {
+        const clean = item.trim();
+        if (clean && clean !== p.ownId && !mentionedIds.includes(clean)) {
+          mentionedIds.push(clean);
+        }
+      } else if (item && typeof item === 'object') {
+        const id = typeof item.id === 'string' ? item.id.trim() : '';
+        if (id && id !== p.ownId && !mentionedIds.includes(id)) {
+          mentionedIds.push(id);
+          const label = (item.groupNickname || item.nickname || item.name || '').trim();
+          if (label) mentionedNames.push(label);
         }
       }
-      this.set(event, {
-        last_reply_at: nowMs,
-        last_sender: event.senderId ?? '',
-        floor_state: JSON.stringify(nextFloor),
-      });
     }
+    if (group) {
+      if ((isMemo || isProactive) && mentionedIds.length > 0) {
+        nextFloor.botDirected = {
+          targetIds: mentionedIds,
+          ...(mentionedNames.length ? { targetNames: mentionedNames } : {}),
+          sentAt: nowMs,
+          expiresAt: nowMs + 15 * 60_000,
+          source: isMemo ? 'memo' : 'proactive',
+          interruptedByOther: false,
+        };
+      } else if (!isMemo && !isProactive) {
+        const askedFollowUp =
+          event.turnContract?.mode === 'clarify' ||
+          (directTurn && /[?？]/.test(sentText));
+        if (askedFollowUp) {
+          const fallbackTarget =
+            event.senderId && event.senderId !== p.ownId ? [event.senderId] : [];
+          const targetIds = mentionedIds.length > 0 ? mentionedIds : fallbackTarget;
+          if (targetIds.length > 0) {
+            nextFloor.botDirected = {
+              targetIds,
+              ...(mentionedNames.length ? { targetNames: mentionedNames } : {}),
+              sentAt: nowMs,
+              expiresAt: nowMs + 5 * 60_000,
+              source: 'reply',
+              interruptedByOther: false,
+            };
+          }
+        } else if (!meta?.preserveBotDirected) {
+          nextFloor.botDirected = undefined;
+        }
+        if (!event.manualRequestedAt) {
+          if (!directTurn) {
+            nextFloor.lastAmbientSentAt = nowMs;
+            nextFloor.lastAmbientResponded = false;
+            if (event.turnContract?.mode === 'clarify') {
+              nextFloor.lastClarifyAt = nowMs;
+            }
+          } else {
+            nextFloor.lastAmbientResponded = true;
+          }
+        }
+      }
+    }
+    this.set(event, {
+      ...(this.enabled(event) ? { last_reply_at: nowMs, last_sender: event.senderId ?? '' } : {}),
+      floor_state: JSON.stringify(nextFloor),
+    });
   }
+}
+
+function resolveMentionLabels(mentions: string[] | undefined, source: WxarcEvent): string[] {
+  const delivery = Array.isArray((source as { deliveryMentions?: unknown }).deliveryMentions)
+    ? ((source as { deliveryMentions?: Array<{ id?: string; uiName?: string; nickname?: string; groupNickname?: string }> })
+        .deliveryMentions ?? [])
+    : [];
+  const rawTokens = Array.isArray(mentions) && mentions.length
+    ? mentions
+    : delivery.map((d) => d.id || '').filter(Boolean);
+  if (!rawTokens.length) return [];
+  const members = source.groupMembers ?? [];
+  const labels: string[] = [];
+  for (const raw of rawTokens) {
+    const token = String(raw || '').trim();
+    if (!token) continue;
+    const fromDelivery = delivery.find((d) => d.id === token);
+    const matched = members.find((m) => m.id === token);
+    const label =
+      (fromDelivery?.groupNickname || fromDelivery?.nickname || fromDelivery?.uiName || '').trim() ||
+      (matched?.groupNickname || matched?.nickname || matched?.uiName || '').trim() ||
+      (source.senderId === token ? (source.sender || '').trim() : '') ||
+      token;
+    if (label && !labels.includes(label)) labels.push(clipCodePoints(label, 20));
+  }
+  return labels;
 }
 
 export function detectActiveHumanDyad(

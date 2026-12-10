@@ -2686,7 +2686,11 @@ export class Automation {
               messages.push(pre ? { ...e, ...pre } : await this.enrich(e, job.rule, signal));
             }
             const primary = messages.find((e) => e.sourceKey === job.event.sourceKey) ?? messages.at(-1);
-            job.event = { ...primary, batch: { ...job.event.batch, messages } };
+            job.event = {
+              ...primary,
+              ...(job.event.botDirectedFollowUp ? { botDirectedFollowUp: true } : {}),
+              batch: { ...job.event.batch, messages },
+            };
           } else {
             const pre = preEnrichedByKey.get(preEnrichKey(job.event));
             job.event = pre ? { ...job.event, ...pre } : await this.enrich(job.event, job.rule, signal);
@@ -2716,6 +2720,7 @@ export class Automation {
               }
               job.event = {
                 ...(keptMessages.find((e) => e.sourceKey === job.event.sourceKey) ?? keptMessages.at(-1)),
+                ...(job.event.botDirectedFollowUp ? { botDirectedFollowUp: true } : {}),
                 batch: { ...job.event.batch, messages: keptMessages },
               };
             }
@@ -3961,7 +3966,17 @@ export class Automation {
       (total > 1 ? `已发送并核对 ${partIndex + 1}/${total} 条` : '已通过 SwiftCUA 操作并核对界面结果') +
         (extraDetail ? '；' + extraDetail : ''),
     );
-    this.batches.sent(job.event as any);
+    const sentMentions = job.mentions?.length
+      ? job.mentions
+      : job.mention
+        ? [job.mention]
+        : job.decision?.mentions;
+    this.batches.sent(job.event as any, {
+      mentions: sentMentions,
+      text: job.decision?.text,
+      source: job.event.memoTrigger ? 'memo' : 'reply',
+      preserveBotDirected: partIndex > 0,
+    });
     return true;
   }
 
@@ -4953,6 +4968,23 @@ export class Automation {
         ];
         const detail = `Delivered ${deliveredParts.join(' and ')} to ${session}`;
         this.updateProactiveStatus(deliveryId, 'sent', detail);
+        if (session.endsWith('@chatroom') && resolvedProactiveMentions.length > 0) {
+          this.batches.sent(
+            {
+              id: 0,
+              kind: 'text',
+              session,
+              senderId: currentOwnId,
+              ts: Math.floor(this.now() / 1000),
+              local_type: 1,
+            },
+            {
+              mentions: resolvedProactiveMentions,
+              text: normalized.parts,
+              source: 'proactive',
+            },
+          );
+        }
         return { status: 'sent', deliveryId, detail };
       } finally {
         if (abort && this.active === abort) {

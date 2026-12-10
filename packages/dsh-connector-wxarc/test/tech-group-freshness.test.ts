@@ -64,6 +64,17 @@ function createHarness(
       botNames: ['knight'],
       sourceKey: 'k:' + e.id,
     }),
+    identify: async (e: Record<string, any>) => ({
+      ...e,
+      ...(e.session === 'family@chatroom'
+        ? {
+            groupMembers: [
+              { id: 'wxid_member_a', uiName: '万小猪', groupNickname: '万小猪21', nickname: '万小猪', uniqueUiName: true },
+              { id: 'wxid_viki', uiName: 'viki', groupNickname: 'viki', nickname: 'viki', uniqueUiName: true },
+            ],
+          }
+        : {}),
+    }),
     resolveTarget: async (e: Record<string, any>) => ({ kind: 'text', sourceId: e.session, title: e.session }),
   });
 
@@ -489,4 +500,228 @@ test('L1 prompt stays under 1800 chars, includes anti-leak and freshness rules, 
   );
   assert.equal(decision.speak, false);
   assert.equal(decision.mode, 'silent');
+});
+
+test('memo @mention follow-up routes directly to canonical session without silence-gate ghosting, respects closing/@other/interruption, and shows in recentRoomWindow', async (t) => {
+  const h = createHarness(t, {
+    ownerId: 'wxid_viki',
+    gateResponder: () =>
+      JSON.stringify({ mode: 'silent', freshness: 'none', reason: '刚发言不久，连续插嘴' }),
+  });
+  const room = 'family@chatroom';
+  h.auto.save(
+    {
+      ...h.auto.settings().policy,
+      rules: [
+        {
+          kind: 'text',
+          sourceId: room,
+          title: '相亲相爱',
+          search: '相亲相爱',
+          wechatId: '相亲相爱',
+          participationMode: 'quiet',
+        },
+      ],
+    },
+    h.auto.settings().revision,
+  );
+
+  const queued = await h.auto.queueMemoNudge({
+    memoId: 'memo_baduanjin_1',
+    kind: 'time_nudge',
+    chatId: room,
+    title: '提醒万小猪21做八段锦',
+    basis: '每天 18:00 前提醒',
+  });
+  assert.equal(queued.status, 'queued');
+  await h.auto.processNative();
+  const memoJob = h.auto.jobs().find((j) => j.id === queued.jobId)!;
+  assert.equal(memoJob.status, 'agent_running');
+  const canonicalSessionId = memoJob.event.dshSessionId;
+  h.completeActiveRun(
+    canonicalSessionId,
+    JSON.stringify({
+      action: 'reply',
+      text: '八段锦今天还没打卡吧，18 点前还有二十分钟',
+      mentions: ['wxid_member_a'],
+      reason: '到点提醒',
+    }),
+  );
+  await h.auto.processNative();
+  assert.equal(h.sent.length, 1);
+
+  const roomWindow = h.auto.batches.recentRoomWindow(
+    { id: 99, kind: 'text', session: room, seq: 999 },
+    999,
+    12,
+  );
+  assert.ok(
+    roomWindow.some(
+      (e) =>
+        e.isBot &&
+        e.text.includes('八段锦今天还没打卡吧') &&
+        e.botMentionTargets?.includes('万小猪21'),
+    ),
+  );
+
+  h.advance(90_000);
+  await h.pushMessage({
+    session: room,
+    sender: '万小猪',
+    senderId: 'wxid_member_a',
+    text: '还没呢，最近胡吃海喝有点没动力，而且膝盖不舒服',
+  });
+  h.advance(4000);
+  await h.auto.processNative();
+  assert.equal(h.gateCalls.length, 0);
+  const followUpJob = h.auto.jobs()[0]!;
+  assert.equal(followUpJob.status, 'agent_running');
+  assert.equal(followUpJob.event.dshSessionId, canonicalSessionId);
+  h.completeActiveRun(
+    canonicalSessionId,
+    JSON.stringify({
+      action: 'reply',
+      text: '膝盖不舒服今天就先歇着，别硬撑，哪边膝盖疼？',
+      reason: '回应对方并关心膝盖',
+    }),
+  );
+  await h.auto.processNative();
+  assert.equal(h.sent.length, 2);
+
+  h.advance(30_000);
+  await h.pushMessage({
+    session: room,
+    sender: '万小猪',
+    senderId: 'wxid_member_a',
+    text: '右膝盖上下楼有点酸',
+  });
+  h.advance(4000);
+  await h.auto.processNative();
+  assert.equal(h.gateCalls.length, 0);
+  const secondFollowUp = h.auto.jobs()[0]!;
+  assert.equal(secondFollowUp.status, 'agent_running');
+  assert.equal(secondFollowUp.event.dshSessionId, canonicalSessionId);
+  h.completeActiveRun(
+    canonicalSessionId,
+    JSON.stringify({
+      action: 'reply',
+      text: '这两天先减少上下楼和深蹲，注意保暖观察一下。',
+      reason: '收尾建议',
+    }),
+  );
+  await h.auto.processNative();
+  assert.equal(h.sent.length, 3);
+
+  const queued2 = await h.auto.queueMemoNudge({
+    memoId: 'memo_baduanjin_2',
+    kind: 'time_nudge',
+    chatId: room,
+    title: '第二天提醒',
+    basis: '18:00 提醒',
+  });
+  await h.auto.processNative();
+  const memoJob2 = h.auto.jobs().find((j) => j.id === queued2.jobId)!;
+  h.completeActiveRun(
+    memoJob2.event.dshSessionId,
+    JSON.stringify({
+      action: 'reply',
+      text: '今天状态好点没？',
+      mentions: ['wxid_member_a'],
+      reason: '到点提醒',
+    }),
+  );
+  await h.auto.processNative();
+  h.advance(30_000);
+  await h.pushMessage({
+    session: room,
+    sender: '万小猪',
+    senderId: 'wxid_member_a',
+    text: '好的',
+  });
+  h.advance(4000);
+  await h.auto.processNative();
+  assert.equal(h.auto.jobs()[0]!.status, 'ignored');
+  assert.match(h.auto.jobs()[0]!.detail, /收尾或表情/);
+
+  const queued3 = await h.auto.queueMemoNudge({
+    memoId: 'memo_baduanjin_3',
+    kind: 'time_nudge',
+    chatId: room,
+    title: '第三天提醒',
+    basis: '18:00 提醒',
+  });
+  await h.auto.processNative();
+  const memoJob3 = h.auto.jobs().find((j) => j.id === queued3.jobId)!;
+  h.completeActiveRun(
+    memoJob3.event.dshSessionId,
+    JSON.stringify({
+      action: 'reply',
+      text: '今天练不练？',
+      mentions: ['wxid_member_a'],
+      reason: '到点提醒',
+    }),
+  );
+  await h.auto.processNative();
+  h.advance(20_000);
+  await h.pushMessage({
+    session: room,
+    sender: 'viki',
+    senderId: 'wxid_viki',
+    text: '你膝盖今天还疼吗？',
+  });
+  h.advance(4000);
+  await h.auto.processNative();
+  h.advance(20_000);
+  await h.pushMessage({
+    session: room,
+    sender: '万小猪',
+    senderId: 'wxid_member_a',
+    text: '好多了，走路不酸了',
+  });
+  h.advance(4000);
+  await h.auto.processNative();
+  assert.equal(h.auto.jobs()[0]!.status, 'ignored');
+  assert.match(h.auto.jobs()[0]!.detail, /仅在点名或引用时回复|主人正在群内一对一交流/);
+});
+
+test('clarify question grants 5m botDirected follow-up lease for the asker without triggering ambient cooldown', async (t) => {
+  const h = createHarness(t, {
+    gateResponder: () =>
+      JSON.stringify({ mode: 'clarify', freshness: 'none', reason: '关键前提不清' }),
+  });
+  const room = 'tech@chatroom';
+  await h.pushMessage({
+    session: room,
+    sender: 'Alice',
+    senderId: 'u_alice',
+    text: '想搭一套客服问答，有什么开源方案？',
+  });
+  h.advance(4000);
+  await h.auto.processNative();
+  assert.equal(h.gateCalls.length, 1);
+  const firstJob = h.auto.jobs()[0]!;
+  h.completeActiveRun(
+    firstJob.event.dshSessionId,
+    JSON.stringify({
+      action: 'reply',
+      text: '你们是只做文档问答，还是要接订单后台接口？',
+      reason: '先澄清关键前提',
+    }),
+  );
+  await h.auto.processNative();
+  assert.equal(h.sent.length, 1);
+
+  h.advance(45_000);
+  await h.pushMessage({
+    session: room,
+    sender: 'Alice',
+    senderId: 'u_alice',
+    text: '既要查 FAQ 文档，也要查后台订单状态',
+  });
+  h.advance(4000);
+  await h.auto.processNative();
+  assert.equal(h.gateCalls.length, 1);
+  const answerJob = h.auto.jobs()[0]!;
+  assert.equal(answerJob.status, 'agent_running');
+  assert.equal(answerJob.event.dshSessionId, firstJob.event.dshSessionId);
 });

@@ -176,6 +176,7 @@ export interface WxarcEvent {
   memoTrigger?: MemoTriggerContext;
   turnContract?: EventTurnContract;
   freshnessRetried?: boolean;
+  botDirectedFollowUp?: boolean;
 }
 
 export interface StoredEvent extends WxarcEvent {
