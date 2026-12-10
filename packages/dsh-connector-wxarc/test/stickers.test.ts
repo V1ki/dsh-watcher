@@ -409,3 +409,75 @@ test('isNonBlankShot rejects real 72x72 solid PNG/JPEG blanks and accepts two-co
   assert.equal(f.service.queryForTicket(ticket), '烧烤');
   assert.equal(f.service.queryForTicket('other'), '烧烤');
 });
+
+test('Tier-2 Stickers panel fails fast cleanly in nativeUi mode without touching drafts or leaving active lease', async () => {
+  let escapePressed = false;
+  let clicked = false;
+  const nativeState: CuaAppState = {
+    info: {
+      frontmostApp: 'com.tencent.xinWeChat',
+      window: { id: 1225, title: '微信', bounds: { x: 520, y: 28, width: 880, height: 1024 } },
+    },
+    accessibility: {
+      nodes: [
+        { identifier: 'current_chat_name_label', value: '测试群' },
+        { identifier: 'chat_input_field', role: 'AXTextArea', value: '', states: ['focused'] },
+      ],
+    },
+    nativeUi: {
+      session: 'room1@chatroom',
+      windowBounds: { x: 520, y: 28, width: 880, height: 1024 },
+      sessionWxid: 'room1@chatroom',
+      chatTitle: '测试群',
+      chatCount: '(4)',
+      inputVisible: true,
+      inputFocused: true,
+      draftText: '',
+      hasRefer: false,
+      referText: '',
+      referCloseRect: null,
+      inputRect: { x: 840, y: 754, width: 540, height: 238 },
+      sendButtonRect: { x: 1320, y: 999, width: 56, height: 34 },
+      sendButtonEnabled: false,
+    },
+  };
+  const job: StickerJob = {
+    id: 19,
+    event: { kind: 'text', session: 'room1@chatroom', dshRunId: 'run-19', text: '斗图' },
+    rule: { sourceId: 'room1@chatroom', title: '测试群' },
+  };
+  const auto: StickersAutomation = {
+    cua: {
+      openChat: async () => nativeState,
+      state: async () => nativeState,
+      chat: (st) => ({ nodes: st.accessibility?.nodes ?? [], input: (st.accessibility?.nodes ?? [])[1] }),
+      clickFrame: async () => {
+        clicked = true;
+      },
+      call: async (method, params) => {
+        if (method === 'pressKey' && params.key === 'Escape') escapePressed = true;
+        return { ok: true };
+      },
+      pause: async () => {},
+    },
+    tail: () => 0,
+    job: () => job,
+    settings: () => ({ policy: { ownId: 'wxid_me' } }),
+    listener: { wechatRoot: '' },
+    store: { db: { prepare: () => ({ all: () => [] }) } },
+    resolveSource: () => ({}),
+  };
+  const bridge: StickersBridge = {
+    owner: () => ({ session_id: 's19' }),
+    active: () => ({ id: 'run-19', job_id: 19 }),
+    ctx: { llm: { resolveModelInfo: async () => ({ inputModalities: ['image'] }) } },
+  };
+  const service = new Stickers(auto, bridge);
+  await assert.rejects(
+    service.search({ query: '开心' }, { agent: {}, signal: signal() }),
+    /无障碍降级模式/,
+  );
+  assert.equal(clicked, false);
+  assert.equal(escapePressed, false);
+  assert.equal(service.hasActiveLease(), false);
+});

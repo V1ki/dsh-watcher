@@ -8,7 +8,16 @@ import { sessionPoint } from './session-position.js';
 import type { DesktopLayout } from './session-position.js';
 import { validateAccount } from './source.js';
 import type { ClipboardFn } from './clipboard.js';
-import type { CuaAppState, CuaNode, CuaRule, CuaRunner, PreparedCommit } from './cua.js';
+import type {
+  CuaAppState,
+  CuaBeforeClickSendHook,
+  CuaJob,
+  CuaNode,
+  CuaRule,
+  CuaRunner,
+  PreparedCommit,
+} from './cua.js';
+import type { NativeUiFn, NativeUiResult } from './native-ui.js';
 
 export interface OutgoingImageData {
   bytes: Buffer;
@@ -30,6 +39,8 @@ export interface OutgoingImageCua {
   runner: CuaRunner;
   pause: (ms: number, signal: AbortSignal) => Promise<void>;
   pasteboard: ClipboardFn;
+  nativeUi?: NativeUiFn;
+  beforeClickSend?: CuaBeforeClickSendHook;
   openChat(rule: CuaRule, signal: AbortSignal): Promise<CuaAppState>;
   focusInput(state: CuaAppState, title: string, signal: AbortSignal): Promise<CuaAppState>;
   state(
@@ -44,6 +55,10 @@ export interface OutgoingImageCua {
     signal: AbortSignal,
     activate?: boolean,
   ): Promise<Record<string, unknown>>;
+}
+
+export interface OutgoingImagePrepareOptions {
+  beforeClickSend?: CuaBeforeClickSendHook;
 }
 
 export interface OutgoingImageAutomation {
@@ -185,19 +200,104 @@ export const pixelDigest = (
     child.stdin?.end(bytes);
   });
 
+function buildNativeImageState(
+  axState: CuaAppState,
+  res: NativeUiResult,
+  expectedSession: string,
+  title: string,
+): { st: CuaAppState; nodes: CuaNode[] } {
+  const nodes: CuaNode[] = [
+    { identifier: 'current_chat_name_label', value: title },
+    {
+      identifier: 'chat_input_field',
+      role: 'AXTextArea',
+      value: res.draftText,
+      ...(res.inputRect ? { frame: res.inputRect } : {}),
+      states: res.inputFocused ? ['focused'] : [],
+    },
+    ...(res.hasRefer
+      ? [
+          {
+            role: 'AXButton',
+            title: '删除引用消息',
+            ...(res.referCloseRect ? { frame: res.referCloseRect } : {}),
+          },
+        ]
+      : []),
+    ...(res.sendButtonRect
+      ? [
+          {
+            role: 'AXButton',
+            title: '发送',
+            frame: res.sendButtonRect,
+            states: res.sendButtonEnabled ? ['enabled'] : ['disabled'],
+          },
+        ]
+      : []),
+  ];
+  const st: CuaAppState = {
+    ...axState,
+    accessibility: {
+      ...axState.accessibility,
+      nodes,
+    },
+    nativeUi: {
+      session: expectedSession,
+      windowBounds: res.windowBounds,
+      sessionWxid: res.sessionWxid,
+      chatTitle: res.chatTitle,
+      chatCount: res.chatCount,
+      inputVisible: res.inputVisible,
+      inputFocused: res.inputFocused,
+      draftText: res.draftText,
+      hasRefer: res.hasRefer,
+      referText: res.referText,
+      referCloseRect: res.referCloseRect,
+      inputRect: res.inputRect,
+      sendButtonRect: res.sendButtonRect,
+      sendButtonEnabled: res.sendButtonEnabled,
+    },
+  };
+  return { st, nodes };
+}
+
+function findEnabledImageSendButton(nodes: CuaNode[], requireIndex: boolean): CuaNode {
+  const buttons = nodes.filter(
+    (n) =>
+      n.role === 'AXButton' &&
+      n.title === '发送' &&
+      Boolean(n.states?.includes('enabled')) &&
+      !n.states?.includes('disabled'),
+  );
+  if (buttons.length !== 1) {
+    throw Error('图片发送按钮不可核实');
+  }
+  const button = buttons[0];
+  if (requireIndex && !Number.isInteger(button.index)) {
+    throw Error('图片发送按钮不可核实');
+  }
+  if (!requireIndex && (!button.frame || button.frame.width <= 0 || button.frame.height <= 0)) {
+    throw Error('图片发送按钮不可核实');
+  }
+  return button;
+}
+
 export async function prepareImage(
   auto: OutgoingImageAutomation,
   job: OutgoingImageJob,
   img: OutgoingImageData,
   signal: AbortSignal,
+  options?: OutgoingImagePrepareOptions,
 ): Promise<PreparedCommit> {
   const c = auto.cua;
   const python = auto.outgoingPython;
   const title = job.rule.title;
+  const beforeClickHook = options?.beforeClickSend ?? c.beforeClickSend;
   await pixelDigest(python, img.bytes, signal);
   let state = await c.openChat(job.rule, signal);
-  if (state.nativeUi) {
-    throw Error('微信当前处于无障碍降级模式，暂不支持自动发送图片');
+  const nativeUiSession = state.nativeUi?.session;
+  if (nativeUiSession && !c.nativeUi) {
+    throw Error('微信原生界面辅助未配置');
   }
   state = await c.focusInput(state, title, signal);
   const wid = state.info?.window?.id;
@@ -206,6 +306,26 @@ export async function prepareImage(
     s: AbortSignal,
     expected: string,
   ): Promise<{ st: CuaAppState; nodes: CuaNode[] }> {
+    if (nativeUiSession) {
+      const axState = await c.state(s);
+      const res = await c.nativeUi!(
+        { action: 'read_input', expectedSession: nativeUiSession },
+        s,
+      );
+      if (
+        axState.info?.frontmostApp !== 'com.tencent.xinWeChat' ||
+        axState.info?.window?.id !== wid ||
+        !res.ok ||
+        res.sessionWxid !== nativeUiSession ||
+        !res.inputVisible ||
+        res.draftText !== expected ||
+        !res.inputFocused ||
+        res.hasRefer
+      ) {
+        throw Error('图片发送前会话、焦点或草稿已改变');
+      }
+      return buildNativeImageState(axState, res, nativeUiSession, title);
+    }
     const st = await c.state(s);
     const { input: field, nodes } = c.chat(st, title);
     if (
@@ -231,96 +351,75 @@ export async function prepareImage(
     };
   };
 
-  const snap = await c.pasteboard({ action: 'snapshot' }, signal);
-  let own: number | undefined;
+  let handoffToCommit = false;
+  let pasted = false;
   let expected: string | undefined;
   try {
-    own = (
-      await c.pasteboard(
-        {
-          action: 'setImage',
-          count: snap.count ?? 0,
-          type: img.mime === 'image/png' ? 'public.png' : 'public.jpeg',
-          data: img.bytes.toString('base64'),
-        },
-        signal,
-      )
-    ).count;
-    const p = await picture(signal);
-    if (p.count !== own) throw Error('剪贴板已改变');
-    expected = p.hash;
-    await input(signal, '');
-    if ((await c.pasteboard({ action: 'count' }, signal)).count !== own) {
-      throw Error('剪贴板已改变');
-    }
-    await key('Cmd+v', signal);
-    await c.pause(300, signal);
-    await input(signal, '\uFFFC');
-  } finally {
-    if (own !== undefined) {
-      await c.pasteboard(
-        { action: 'restore', count: own, items: snap.items ?? [] },
-        AbortSignal.timeout(8000),
-      );
-    }
-  }
-
-  async function verify(s: AbortSignal): Promise<{ st: CuaAppState; nodes: CuaNode[] }> {
-    await input(s, '\uFFFC');
-    const saved = await c.pasteboard({ action: 'snapshot' }, s);
-    let copied: number | undefined;
+    const snap = await c.pasteboard({ action: 'snapshot' }, signal);
+    let own: number | undefined;
     try {
-      await key('Cmd+a', s);
-      await key('Cmd+c', s);
-      const p = await picture(s);
-      copied = p.count;
-      if (p.count === saved.count || p.hash !== expected) {
-        throw Error('微信图片草稿与选中图片不一致');
-      }
-      return await input(s, '\uFFFC');
-    } finally {
-      if (copied !== undefined && copied !== saved.count) {
+      own = (
         await c.pasteboard(
-          { action: 'restore', count: copied, items: saved.items ?? [] },
-          AbortSignal.timeout(8000),
-        );
+          {
+            action: 'setImage',
+            count: snap.count ?? 0,
+            type: img.mime === 'image/png' ? 'public.png' : 'public.jpeg',
+            data: img.bytes.toString('base64'),
+          },
+          signal,
+        )
+      ).count;
+      const p = await picture(signal);
+      if (p.count !== own) throw Error('剪贴板已改变');
+      expected = p.hash;
+      await input(signal, '');
+      if ((await c.pasteboard({ action: 'count' }, signal)).count !== own) {
+        throw Error('剪贴板已改变');
+      }
+      pasted = true;
+      await key('Cmd+v', signal);
+      await c.pause(300, signal);
+      const { nodes } = await input(signal, '\uFFFC');
+      if (nativeUiSession) {
+        findEnabledImageSendButton(nodes, false);
+      }
+    } finally {
+      if (own !== undefined) {
+        try {
+          await c.pasteboard(
+            { action: 'restore', count: own, items: snap.items ?? [] },
+            AbortSignal.timeout(8000),
+          );
+        } catch {}
       }
     }
-  }
 
-  let used = false;
-  const commit: PreparedCommit = async (s: AbortSignal) => {
-    if (used) throw Error('图片已尝试发送');
-    used = true;
-    await verify(s);
-    const { nodes, st } = await input(s, '\uFFFC');
-    const buttons = nodes.filter(
-      (n) => n.role === 'AXButton' && n.title === '发送' && n.states?.includes('enabled'),
-    );
-    if (buttons.length !== 1 || !Number.isInteger(buttons[0].index)) {
-      throw Error('图片发送按钮不可核实');
+    async function verify(s: AbortSignal): Promise<{ st: CuaAppState; nodes: CuaNode[] }> {
+      await input(s, '\uFFFC');
+      const saved = await c.pasteboard({ action: 'snapshot' }, s);
+      let copied: number | undefined;
+      try {
+        await key('Cmd+a', s);
+        await key('Cmd+c', s);
+        const p = await picture(s);
+        copied = p.count;
+        if (p.count === saved.count || p.hash !== expected) {
+          throw Error('微信图片草稿与选中图片不一致');
+        }
+        return await input(s, '\uFFFC');
+      } finally {
+        if (copied !== undefined && copied !== saved.count) {
+          try {
+            await c.pasteboard(
+              { action: 'restore', count: copied, items: saved.items ?? [] },
+              AbortSignal.timeout(8000),
+            );
+          } catch {}
+        }
+      }
     }
-    const { stdout } = await c.runner(
-      '/usr/bin/osascript',
-      ['-l', 'JavaScript', fileURLToPath(new URL('./desktop-layout.jxa', import.meta.url)), String(wid)],
-      { signal: s, timeout: 5000 },
-    );
-    const { point } = sessionPoint(
-      buttons[0].frame,
-      st.info?.window?.bounds,
-      JSON.parse(stdout) as DesktopLayout,
-      false,
-    );
-    await input(s, '\uFFFC');
-    const before = auto.tail();
-    await c.call(
-      'click',
-      { ...point, windowId: wid, coordinateSpace: 'global', strategy: 'coordinate' },
-      s,
-      true,
-    );
-    for (let i = 0; i < 24; i++) {
-      await c.pause(500, s);
+
+    const checkDbSent = (before: number): boolean => {
       const rows = auto.store.db
         .prepare("SELECT payload FROM events WHERE seq>? AND kind='text'")
         .all(before) as Array<{ payload: string }>;
@@ -337,19 +436,122 @@ export async function prepareImage(
             e.senderId === ownId &&
             (e.local_type ?? 0) % 4294967296 === 3
           ) {
-            return { confirmed: true, detail: '已核对本账号在目标会话发出的图片' };
+            return true;
           }
         } catch {}
       }
-    }
-    return { confirmed: false, detail: '未收到图片发送记录，不自动重发' };
-  };
+      return false;
+    };
 
-  commit.discard = async (s: AbortSignal): Promise<void> => {
-    await verify(s);
-    await key('Backspace', s);
-    await input(s, '');
-  };
-  commit.deliveryDetail = '图片：' + (job.decision.image ?? '');
-  return commit;
+    let used = false;
+    const commit: PreparedCommit = async (s: AbortSignal) => {
+      if (used) throw Error('图片已尝试发送');
+      const { nodes, st } = await verify(s);
+      const sendButton = findEnabledImageSendButton(nodes, !nativeUiSession);
+      if (beforeClickHook) {
+        const gate = await beforeClickHook({
+          job: {
+            event: { kind: 'text', session: job.event.session },
+            rule: job.rule,
+            decision: { action: 'image', text: job.decision.image ?? '' },
+          } as CuaJob,
+          state: st,
+          button: sendButton,
+          nativeUi: Boolean(nativeUiSession),
+        });
+        if (gate === false || (gate && typeof gate === 'object' && gate.allow === false)) {
+          const reason =
+            gate && typeof gate === 'object' && typeof gate.reason === 'string' && gate.reason.trim()
+              ? gate.reason.trim()
+              : '发送前校验拦截，未点击发送';
+          throw Error(reason);
+        }
+      }
+      let point: { x: number; y: number } | undefined;
+      if (nativeUiSession) {
+        const frame = sendButton.frame!;
+        point = { x: frame.x + frame.width / 2, y: frame.y + frame.height / 2 };
+      } else {
+        const { stdout } = await c.runner(
+          '/usr/bin/osascript',
+          ['-l', 'JavaScript', fileURLToPath(new URL('./desktop-layout.jxa', import.meta.url)), String(wid)],
+          { signal: s, timeout: 5000 },
+        );
+        ({ point } = sessionPoint(
+          sendButton.frame,
+          st.info?.window?.bounds,
+          JSON.parse(stdout) as DesktopLayout,
+          false,
+        ));
+        await input(s, '\uFFFC');
+      }
+      const before = auto.tail();
+      used = true;
+      await c.call(
+        'click',
+        { ...point, windowId: wid, coordinateSpace: 'global', strategy: 'coordinate' },
+        s,
+        true,
+      );
+      if (nativeUiSession) {
+        await c.pause(500, s);
+        let after = await c.nativeUi!(
+          { action: 'read_input', expectedSession: nativeUiSession },
+          s,
+        );
+        if (after.ok && after.draftText !== '') {
+          await c.pause(500, s);
+          after = await c.nativeUi!(
+            { action: 'read_input', expectedSession: nativeUiSession },
+            s,
+          );
+        }
+        const inputCleared = Boolean(
+          after.ok &&
+            after.sessionWxid === nativeUiSession &&
+            after.inputVisible &&
+            after.draftText === '' &&
+            !after.sendButtonEnabled &&
+            !after.hasRefer,
+        );
+        if (checkDbSent(before)) {
+          return { confirmed: true, detail: '已核对本账号在目标会话发出的图片' };
+        }
+        if (!inputCleared) {
+          return { confirmed: false, detail: '点击发送后图片草稿未清空，不自动重发' };
+        }
+      }
+      for (let i = 0; i < 24; i++) {
+        await c.pause(500, s);
+        if (checkDbSent(before)) {
+          return { confirmed: true, detail: '已核对本账号在目标会话发出的图片' };
+        }
+      }
+      return { confirmed: false, detail: '未收到图片发送记录，不自动重发' };
+    };
+
+    commit.discard = async (s: AbortSignal): Promise<void> => {
+      if (used) return;
+      used = true;
+      await verify(s);
+      await key('Backspace', s);
+      const { st } = await input(s, '');
+      if (nativeUiSession && st.nativeUi?.sendButtonEnabled) {
+        throw Error('图片草稿清理后发送按钮仍可用');
+      }
+    };
+    commit.deliveryDetail = '图片：' + (job.decision.image ?? '');
+    handoffToCommit = true;
+    return commit;
+  } finally {
+    if (!handoffToCommit && pasted) {
+      try {
+        const cleanupSignal = AbortSignal.timeout(5000);
+        await input(cleanupSignal, '\uFFFC');
+        await key('Cmd+a', cleanupSignal);
+        await key('Backspace', cleanupSignal);
+        await input(cleanupSignal, '');
+      } catch {}
+    }
+  }
 }

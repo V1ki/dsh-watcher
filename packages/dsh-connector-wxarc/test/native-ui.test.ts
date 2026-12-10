@@ -11,6 +11,8 @@ import {
   createNativeUiRunner,
   defaultNativeUiHelperPath,
   parseNativeUiOutput,
+  type NativeComposeFn,
+  type NativeComposeRequest,
   type NativeUiFn,
   type NativeUiRequest,
   type NativeUiResult,
@@ -31,6 +33,8 @@ function baseNativeState(overrides: Partial<NativeUiResult> = {}): NativeUiResul
     inputFocused: true,
     draftText: '',
     hasRefer: false,
+    referText: '',
+    referCloseRect: null,
     inputRect: { x: 840, y: 754, width: 540, height: 238 },
     sendButtonRect: { x: 1320, y: 999, width: 56, height: 34 },
     sendButtonEnabled: false,
@@ -43,6 +47,7 @@ interface ChromeOnlyHarnessOptions {
   initialSession?: string;
   initialDraft?: string;
   initialRefer?: boolean;
+  initialReferText?: string;
   targetDraftAfterSwitch?: string;
   targetReferAfterSwitch?: boolean;
   unsupportedBuild?: boolean;
@@ -54,28 +59,38 @@ interface ChromeOnlyHarnessOptions {
   inlineEmoji?: boolean;
   nonMainFirst?: boolean;
   initialFrontmost?: string;
+  nativeCompose?: NativeComposeFn | null;
+  nativeComposeReferText?: string;
+  clearReferSlotFails?: boolean;
 }
 
 function createChromeOnlyHarness(opts: ChromeOnlyHarnessOptions = {}) {
   let activeSession = opts.initialSession ?? 'wxid_other';
   let draftText = opts.initialDraft ?? '';
   let hasRefer = opts.initialRefer ?? false;
+  let referText = opts.initialReferText ?? '';
   let inputFocused = false;
   let frontmostApp = opts.initialFrontmost ?? 'com.tencent.xinWeChat';
   let activeWindowId = opts.nonMainFirst ? 958 : 1225;
   let sendClickCount = 0;
+  let referCloseClickCount = 0;
   let readInputCount = 0;
   let clipCount = 1;
   let copiedText = '';
+  let clipboardImageData = '';
+  let pastedImageData = '';
+  let clipboardFileUrl = '';
+  const pasteboardActions: string[] = [];
 
   const cuaCalls: Array<{ method: string; params: Record<string, unknown>; activate: boolean }> = [];
   const nativeUiCalls: NativeUiRequest[] = [];
-  const nativeComposeCalls: unknown[] = [];
+  const nativeComposeCalls: NativeComposeRequest[] = [];
 
   const mainBounds = { x: 520, y: 28, width: 880, height: 1024 };
   const miniBounds = { x: 100, y: 120, width: 414, height: 780 };
   const inputRect = { x: 840, y: 754, width: 540, height: 238 };
   const sendButtonRect = { x: 1320, y: 999, width: 56, height: 34 };
+  const referCloseRect = { x: 1153, y: 955, width: 19, height: 19 };
 
   const runner: CuaRunner = async (file, args) => {
     if (file === '/usr/bin/osascript') {
@@ -156,6 +171,16 @@ function createChromeOnlyHarness(opts: ChromeOnlyHarnessOptions = {}) {
         inputFocused = true;
       }
       if (
+        cx >= referCloseRect.x &&
+        cx <= referCloseRect.x + referCloseRect.width &&
+        cy >= referCloseRect.y &&
+        cy <= referCloseRect.y + referCloseRect.height
+      ) {
+        referCloseClickCount += 1;
+        hasRefer = false;
+        referText = '';
+      }
+      if (
         cx >= sendButtonRect.x &&
         cx <= sendButtonRect.x + sendButtonRect.width &&
         cy >= sendButtonRect.y &&
@@ -168,19 +193,35 @@ function createChromeOnlyHarness(opts: ChromeOnlyHarnessOptions = {}) {
         if (!opts.keepDraftAfterClick) {
           draftText = '';
           hasRefer = false;
+          referText = '';
+          copiedText = '';
+          pastedImageData = '';
         }
       }
     }
     if (method === 'typeText') {
       const raw = String(params.text ?? '');
-      copiedText = raw;
-      draftText = opts.inlineEmoji ? raw.replace(/\[旺柴\]/g, '\uFFFC') : raw;
+      copiedText += raw;
+      draftText += opts.inlineEmoji ? raw.replace(/\[旺柴\]/g, '\uFFFC') : raw;
+    }
+    if (method === 'pressKey' && params.key === 'Cmd+v') {
+      if (clipboardImageData) {
+        pastedImageData = clipboardImageData;
+        draftText = '\uFFFC';
+      } else if (clipboardFileUrl) {
+        draftText = '\uFFFC';
+      }
     }
     if (method === 'pressKey' && params.key === 'Cmd+c') {
       clipCount += 1;
+      if (pastedImageData) {
+        clipboardImageData = pastedImageData;
+      }
     }
     if (method === 'pressKey' && params.key === 'Backspace') {
       draftText = '';
+      copiedText = '';
+      pastedImageData = '';
     }
     return { stdout: JSON.stringify({}) };
   };
@@ -208,6 +249,8 @@ function createChromeOnlyHarness(opts: ChromeOnlyHarnessOptions = {}) {
           sessionWxid: activeSession,
           draftText,
           hasRefer,
+          referText: hasRefer ? referText : '',
+          referCloseRect: hasRefer ? referCloseRect : null,
         });
       }
       if (opts.sessionMismatchOn === 'open_chat') {
@@ -233,6 +276,8 @@ function createChromeOnlyHarness(opts: ChromeOnlyHarnessOptions = {}) {
           sessionWxid: activeSession,
           draftText,
           hasRefer,
+          referText: hasRefer ? referText : '',
+          referCloseRect: hasRefer ? referCloseRect : null,
         });
       }
       if (req.focus !== false) {
@@ -244,6 +289,8 @@ function createChromeOnlyHarness(opts: ChromeOnlyHarnessOptions = {}) {
         inputFocused,
         draftText,
         hasRefer,
+        referText: hasRefer ? referText : '',
+        referCloseRect: hasRefer ? referCloseRect : null,
         inputRect,
         sendButtonRect,
         sendButtonEnabled: false,
@@ -263,6 +310,48 @@ function createChromeOnlyHarness(opts: ChromeOnlyHarnessOptions = {}) {
         inputFocused,
         draftText,
         hasRefer,
+        referText: hasRefer ? referText : '',
+        referCloseRect: hasRefer ? referCloseRect : null,
+        inputRect,
+        sendButtonRect,
+        sendButtonEnabled: !opts.sendButtonAlwaysDisabled && draftText.length > 0,
+      });
+    }
+    if (req.action === 'clear_refer') {
+      if (req.expectedSession && req.expectedSession !== activeSession) {
+        return baseNativeState({
+          ok: false,
+          code: 'session_mismatch',
+          sessionWxid: activeSession,
+        });
+      }
+      if (opts.clearReferSlotFails && hasRefer) {
+        return baseNativeState({
+          ok: false,
+          code: 'helper_error',
+          detail: 'ComposeReferView::OnDelete unavailable',
+          sessionWxid: activeSession,
+          inputFocused,
+          draftText,
+          hasRefer,
+          referText,
+          referCloseRect,
+          inputRect,
+          sendButtonRect,
+          sendButtonEnabled: !opts.sendButtonAlwaysDisabled && draftText.length > 0,
+        });
+      }
+      const had = hasRefer;
+      hasRefer = false;
+      referText = '';
+      return baseNativeState({
+        sessionWxid: activeSession,
+        inputFocused,
+        draftText,
+        hasRefer: false,
+        referText: '',
+        referCloseRect: null,
+        cleared: had,
         inputRect,
         sendButtonRect,
         sendButtonEnabled: !opts.sendButtonAlwaysDisabled && draftText.length > 0,
@@ -295,6 +384,8 @@ function createChromeOnlyHarness(opts: ChromeOnlyHarnessOptions = {}) {
         inputFocused,
         draftText,
         hasRefer,
+        referText: hasRefer ? referText : '',
+        referCloseRect: hasRefer ? referCloseRect : null,
         inputRect,
         sendButtonRect,
         sendButtonEnabled: !sendDisabled && draftText.length > 0,
@@ -305,6 +396,8 @@ function createChromeOnlyHarness(opts: ChromeOnlyHarnessOptions = {}) {
       inputFocused,
       draftText,
       hasRefer,
+      referText: hasRefer ? referText : '',
+      referCloseRect: hasRefer ? referCloseRect : null,
       inputRect,
       sendButtonRect,
       sendButtonEnabled: !opts.sendButtonAlwaysDisabled && draftText.length > 0,
@@ -312,23 +405,66 @@ function createChromeOnlyHarness(opts: ChromeOnlyHarnessOptions = {}) {
   };
 
   const pasteboard: ClipboardFn = async (req) => {
+    pasteboardActions.push(req.action);
     if (req.action === 'snapshot') return { count: clipCount, items: [{ plain: 'orig' }] };
     if (req.action === 'read') return { count: clipCount, text: copiedText };
     if (req.action === 'count') return { count: clipCount };
+    if (req.action === 'setImage') {
+      clipCount += 1;
+      clipboardImageData = String(req.data ?? '');
+      clipboardFileUrl = '';
+      return { count: clipCount };
+    }
+    if (req.action === 'image') {
+      return { count: clipCount, data: clipboardImageData };
+    }
+    if (req.action === 'setFileUrl') {
+      clipCount += 1;
+      clipboardFileUrl = String(req.path ?? '');
+      clipboardImageData = '';
+      return { count: clipCount };
+    }
+    if (req.action === 'restore') {
+      clipboardImageData = '';
+      clipboardFileUrl = '';
+      return { restored: true };
+    }
     return { restored: true };
   };
 
-  const nativeCompose = async (req: unknown) => {
-    nativeComposeCalls.push(req);
-    return { ok: false, code: 'unsupported_build', quoteApplied: false, mentionsApplied: 0 };
-  };
+  const nativeCompose: NativeComposeFn | undefined =
+    opts.nativeCompose === null
+      ? undefined
+      : async (req, sig) => {
+          nativeComposeCalls.push(req);
+          const handler =
+            opts.nativeCompose ??
+            (async () => ({
+              ok: false,
+              code: 'unsupported_build',
+              quoteApplied: false,
+              mentionsApplied: 0,
+            }));
+          const res = await handler(req, sig);
+          if (res.ok) {
+            if (res.quoteApplied) {
+              hasRefer = true;
+              referText = opts.nativeComposeReferText ?? 'Alice: 晚上吃啥';
+            }
+            if (res.mentionsApplied > 0 && req.mentions?.length) {
+              draftText = '\uFFFC'.repeat(res.mentionsApplied);
+              copiedText = req.mentions.map((m) => `\u2005@${m.name}\u2005`).join('');
+            }
+          }
+          return res;
+        };
 
   const cua = new SwiftCua(
     '/test/cua',
     runner,
     async () => {},
     pasteboard,
-    nativeCompose as any,
+    nativeCompose,
     nativeUi,
   );
 
@@ -344,9 +480,13 @@ function createChromeOnlyHarness(opts: ChromeOnlyHarnessOptions = {}) {
     cuaCalls,
     nativeUiCalls,
     nativeComposeCalls,
+    pasteboardActions,
     signal: new AbortController().signal,
     getSendClickCount: () => sendClickCount,
+    getReferCloseClickCount: () => referCloseClickCount,
     getDraftText: () => draftText,
+    getHasRefer: () => hasRefer,
+    getClipboardFileUrl: () => clipboardFileUrl,
     setDraftText: (next: string) => {
       draftText = next;
     },
@@ -373,7 +513,10 @@ test('parseNativeUiOutput parses success, error fields, stderr classification, a
       inputVisible: true,
       inputFocused: true,
       draftText: 'hello',
-      hasRefer: false,
+      hasRefer: true,
+      referText: 'knight: [github] ...',
+      referCloseRect: { x: 1153, y: 955, width: 19, height: 19 },
+      cleared: false,
       inputRect: { x: 840, y: 754, width: 540, height: 238 },
       sendButtonRect: { x: 1320, y: 999, width: 56, height: 34 },
       sendButtonEnabled: true,
@@ -383,6 +526,10 @@ test('parseNativeUiOutput parses success, error fields, stderr classification, a
   );
   assert.equal(ok.ok, true);
   assert.equal(ok.sessionWxid, 'wxid_yd9fuau9q9bm21');
+  assert.equal(ok.hasRefer, true);
+  assert.equal(ok.referText, 'knight: [github] ...');
+  assert.deepEqual(ok.referCloseRect, { x: 1153, y: 955, width: 19, height: 19 });
+  assert.equal(ok.cleared, false);
   assert.deepEqual(ok.sendButtonRect, { x: 1320, y: 999, width: 56, height: 34 });
   assert.equal(ok.sendButtonEnabled, true);
 
@@ -443,7 +590,11 @@ test('createNativeUiRunner honors WXARC_NATIVE_UI=0, validates inputs, and spawn
         'process.stdin.on("end", () => {',
         '  const req = JSON.parse(data || "{}");',
         '  if (req.action === "open_chat") {',
-        '    process.stdout.write(JSON.stringify({ ok: true, code: "ok", sessionWxid: req.session, chatTitle: "viki", inputVisible: true, inputFocused: Boolean(req.focus), draftText: "", hasRefer: false, inputRect: { x: 10, y: 20, width: 300, height: 100 }, sendButtonRect: { x: 320, y: 120, width: 50, height: 30 }, sendButtonEnabled: false }) + "\\n");',
+        '    process.stdout.write(JSON.stringify({ ok: true, code: "ok", sessionWxid: req.session, chatTitle: "viki", inputVisible: true, inputFocused: Boolean(req.focus), draftText: "", hasRefer: false, referText: "", referCloseRect: null, inputRect: { x: 10, y: 20, width: 300, height: 100 }, sendButtonRect: { x: 320, y: 120, width: 50, height: 30 }, sendButtonEnabled: false }) + "\\n");',
+        '    return;',
+        '  }',
+        '  if (req.action === "clear_refer") {',
+        '    process.stdout.write(JSON.stringify({ ok: true, code: "ok", cleared: true, sessionWxid: req.expectedSession, chatTitle: "viki", inputVisible: true, inputFocused: true, draftText: "keep_me", hasRefer: false, referText: "", referCloseRect: null, inputRect: { x: 10, y: 20, width: 300, height: 100 }, sendButtonRect: { x: 320, y: 120, width: 50, height: 30 }, sendButtonEnabled: true }) + "\\n");',
         '    return;',
         '  }',
         '  process.stdout.write(JSON.stringify({ ok: false, code: "session_mismatch", error: "mismatch" }) + "\\n");',
@@ -462,10 +613,19 @@ test('createNativeUiRunner honors WXARC_NATIVE_UI=0, validates inputs, and spawn
     const invalid = await runner({ action: 'open_chat', session: 'bad session!' });
     assert.equal(invalid.code, 'invalid_input');
 
+    const invalidClear = await runner({ action: 'clear_refer' });
+    assert.equal(invalidClear.code, 'invalid_input');
+
     const ok = await runner({ action: 'open_chat', session: 'filehelper', focus: true });
     assert.equal(ok.ok, true);
     assert.equal(ok.sessionWxid, 'filehelper');
     assert.equal(ok.inputFocused, true);
+
+    const cleared = await runner({ action: 'clear_refer', expectedSession: 'filehelper' });
+    assert.equal(cleared.ok, true);
+    assert.equal(cleared.cleared, true);
+    assert.equal(cleared.hasRefer, false);
+    assert.equal(cleared.draftText, 'keep_me');
 
     const err = await runner({ action: 'read_input', expectedSession: 'wxid_other' });
     assert.equal(err.ok, false);
@@ -679,8 +839,29 @@ test('cleanupOwnedDraft and commit.discard in native-UI mode clear owned text an
   assert.equal(cleanupHarness.getDraftText(), '用户手打内容');
 });
 
-test('replyTo and mentions degrade gracefully in native-UI mode without crashing or invoking nativeCompose', async () => {
-  const h = createChromeOnlyHarness({ elements: 4 });
+test('inline emoji commit.discard in nativeUi mode uses bounded single-pass read_input calls and protects user edits', async () => {
+  const h = createChromeOnlyHarness({ elements: 4, inlineEmoji: true });
+  h.job.decision.text = '收到啦[旺柴]';
+  const commit = await h.cua.prepare(h.job, h.signal);
+  const callsBeforeDiscard = h.nativeUiCalls.length;
+  await commit.discard?.(h.signal);
+  const discardCalls = h.nativeUiCalls.slice(callsBeforeDiscard);
+  assert.equal(h.getDraftText(), '');
+  assert.ok(discardCalls.length <= 4, `expected <= 4 nativeUi calls in discard, got ${discardCalls.length}`);
+  assert.equal(discardCalls.filter((c) => c.action === 'focus_input').length, 0);
+});
+
+test('native quote and @mention work end-to-end in nativeUi mode, verify referText & public names, and clean up via clear_refer / referCloseRect', async () => {
+  const h = createChromeOnlyHarness({
+    elements: 4,
+    nativeComposeReferText: 'Alice: 晚上吃啥',
+    nativeCompose: async (req) => ({
+      ok: true,
+      code: 'ok',
+      quoteApplied: Boolean(req.quoteServerId),
+      mentionsApplied: req.mentions?.length ?? 0,
+    }),
+  });
   h.job.event = {
     kind: 'text',
     session: 'room1@chatroom',
@@ -689,23 +870,284 @@ test('replyTo and mentions degrade gracefully in native-UI mode without crashing
     senderId: 'wxid_alice',
     text: '晚上吃啥',
     serverId: '987654321012345',
+    senderIdentity: {
+      id: 'wxid_alice',
+      uiName: '绝密备注Alice',
+      groupNickname: 'Alice',
+      nickname: 'AliceNick',
+      uniqueUiName: false,
+    },
   };
   h.job.rule = { sourceId: 'room1@chatroom', title: '测试群', search: '测试群', wechatId: '' };
   h.job.decision = { action: 'reply', text: '吃火锅吧', replyTo: 'current' };
   h.job.mentions = [
-    { id: 'wxid_alice', name: 'Alice', groupNickname: 'Alice', nickname: 'Alice', uniqueUiName: true },
+    { id: 'wxid_alice', name: '绝密备注Alice', groupNickname: 'Alice', nickname: 'AliceNick', uniqueUiName: false },
+    { id: 'wxid_remark_only', name: '秘密备注', groupNickname: '', nickname: '', uniqueUiName: true },
   ];
+
   const commit = await h.cua.prepare(h.job, h.signal);
-  assert.equal(h.nativeComposeCalls.length, 0);
-  assert.match(commit.deliveryDetail ?? '', /取消引用/);
-  assert.match(commit.deliveryDetail ?? '', /跳过原生 @/);
+  assert.equal(h.nativeComposeCalls.length, 1);
+  assert.equal(h.nativeComposeCalls[0].quoteServerId, '987654321012345');
+  assert.deepEqual(h.nativeComposeCalls[0].mentions, [{ wxid: 'wxid_alice', name: 'Alice' }]);
+  assert.equal(JSON.stringify(h.nativeComposeCalls[0]).includes('绝密备注'), false);
+  assert.equal(JSON.stringify(h.nativeComposeCalls[0]).includes('秘密备注'), false);
+  assert.equal(h.getHasRefer(), true);
+  assert.equal(h.getDraftText(), '\uFFFC吃火锅吧');
+  assert.ok(!h.cuaCalls.some((c) => c.method === 'axSet'));
+  assert.ok(h.cuaCalls.some((c) => c.method === 'pressKey' && c.params.key === 'Right'));
+
   const receipt = await commit(h.signal);
   assert.equal(receipt.confirmed, true);
   assert.equal(h.getSendClickCount(), 1);
+  assert.equal(h.getHasRefer(), false);
+  assert.equal(h.getDraftText(), '');
+
+  const discardHarness = createChromeOnlyHarness({
+    elements: 4,
+    nativeComposeReferText: 'Alice: 晚上吃啥',
+    nativeCompose: async (req) => ({
+      ok: true,
+      code: 'ok',
+      quoteApplied: Boolean(req.quoteServerId),
+      mentionsApplied: req.mentions?.length ?? 0,
+    }),
+  });
+  discardHarness.job.event = { ...h.job.event };
+  discardHarness.job.rule = { ...h.job.rule };
+  discardHarness.job.decision = { action: 'reply', text: '先不发了', replyTo: 'current' };
+  discardHarness.job.mentions = [{ id: 'wxid_alice', name: 'Alice', groupNickname: 'Alice', uniqueUiName: true }];
+  const blockedCommit = await discardHarness.cua.prepare(discardHarness.job, discardHarness.signal, {
+    beforeClickSend: () => ({ allow: false, reason: '拦截测试' }),
+  });
+  await assert.rejects(blockedCommit(discardHarness.signal), /拦截测试/);
+  assert.equal(discardHarness.getSendClickCount(), 0);
+  await blockedCommit.discard?.(discardHarness.signal);
+  assert.equal(discardHarness.getDraftText(), '');
+  assert.equal(discardHarness.getHasRefer(), false);
+  assert.ok(discardHarness.nativeUiCalls.some((c) => c.action === 'clear_refer'));
+
+  const fallbackClose = createChromeOnlyHarness({
+    elements: 4,
+    clearReferSlotFails: true,
+    nativeComposeReferText: 'Alice: 晚上吃啥',
+    nativeCompose: async (req) => ({
+      ok: true,
+      code: 'ok',
+      quoteApplied: Boolean(req.quoteServerId),
+      mentionsApplied: 0,
+    }),
+  });
+  fallbackClose.job.event = { ...h.job.event };
+  fallbackClose.job.rule = { ...h.job.rule };
+  fallbackClose.job.decision = { action: 'reply', text: '回退点击关闭引用', replyTo: 'current' };
+  const fallbackCommit = await fallbackClose.cua.prepare(fallbackClose.job, fallbackClose.signal);
+  await fallbackCommit.discard?.(fallbackClose.signal);
+  assert.equal(fallbackClose.getDraftText(), '');
+  assert.equal(fallbackClose.getHasRefer(), false);
+  assert.equal(fallbackClose.getReferCloseClickCount(), 1);
+
+  const wrongRefer = createChromeOnlyHarness({
+    elements: 4,
+    nativeComposeReferText: '陌生人: 完全不相关的消息',
+    nativeCompose: async (req) => ({
+      ok: true,
+      code: 'ok',
+      quoteApplied: Boolean(req.quoteServerId),
+      mentionsApplied: 0,
+    }),
+  });
+  wrongRefer.job.event = { ...h.job.event };
+  wrongRefer.job.rule = { ...h.job.rule };
+  wrongRefer.job.decision = { action: 'reply', text: '测试错引用', replyTo: 'current' };
+  await assert.rejects(wrongRefer.cua.prepare(wrongRefer.job, wrongRefer.signal), /发言人或原文不一致/);
+  assert.equal(wrongRefer.getHasRefer(), false);
+  assert.equal(wrongRefer.getDraftText(), '');
+  assert.equal(wrongRefer.getSendClickCount(), 0);
 });
 
-test('OutgoingImageSender and OutgoingStickerSender fail safe in native-UI mode without touching clipboard or keys', async () => {
-  const tmp = mkdtempSync(join(tmpdir(), 'wxarc-native-media-'));
+test('replyTo and mentions degrade gracefully in nativeUi mode on unsupported_build, quote_not_found, or missing nativeCompose', async () => {
+  const unsupported = createChromeOnlyHarness({ elements: 4 });
+  unsupported.job.event = {
+    kind: 'text',
+    session: 'room1@chatroom',
+    local_type: 1,
+    sender: 'Alice',
+    senderId: 'wxid_alice',
+    text: '晚上吃啥',
+    serverId: '987654321012345',
+  };
+  unsupported.job.rule = { sourceId: 'room1@chatroom', title: '测试群', search: '测试群', wechatId: '' };
+  unsupported.job.decision = { action: 'reply', text: '吃火锅吧', replyTo: 'current' };
+  unsupported.job.mentions = [
+    { id: 'wxid_alice', name: 'Alice', groupNickname: 'Alice', nickname: 'Alice', uniqueUiName: true },
+  ];
+  const commit = await unsupported.cua.prepare(unsupported.job, unsupported.signal);
+  assert.equal(unsupported.nativeComposeCalls.length, 1);
+  assert.match(commit.deliveryDetail ?? '', /取消引用/);
+  assert.match(commit.deliveryDetail ?? '', /跳过原生 @/);
+  assert.equal((await commit(unsupported.signal)).confirmed, true);
+  assert.equal(unsupported.getSendClickCount(), 1);
+
+  const noCompose = createChromeOnlyHarness({ elements: 4, nativeCompose: null });
+  noCompose.job.event = { ...unsupported.job.event };
+  noCompose.job.rule = { ...unsupported.job.rule };
+  noCompose.job.decision = { ...unsupported.job.decision };
+  noCompose.job.mentions = [...unsupported.job.mentions];
+  const commitNoCompose = await noCompose.cua.prepare(noCompose.job, noCompose.signal);
+  assert.equal(noCompose.nativeComposeCalls.length, 0);
+  assert.match(commitNoCompose.deliveryDetail ?? '', /取消引用/);
+  assert.match(commitNoCompose.deliveryDetail ?? '', /跳过原生 @/);
+  assert.equal((await commitNoCompose(noCompose.signal)).confirmed, true);
+
+  const quoteMissing = createChromeOnlyHarness({
+    elements: 4,
+    nativeCompose: async (req) =>
+      req.quoteServerId
+        ? { ok: false, code: 'quote_not_found', quoteApplied: false, mentionsApplied: 0 }
+        : { ok: true, code: 'ok', quoteApplied: false, mentionsApplied: req.mentions?.length ?? 0 },
+  });
+  quoteMissing.job.event = { ...unsupported.job.event };
+  quoteMissing.job.rule = { ...unsupported.job.rule };
+  quoteMissing.job.decision = { ...unsupported.job.decision };
+  quoteMissing.job.mentions = [...unsupported.job.mentions];
+  const commitFallbackMentions = await quoteMissing.cua.prepare(quoteMissing.job, quoteMissing.signal);
+  assert.equal(quoteMissing.nativeComposeCalls.length, 2);
+  assert.match(commitFallbackMentions.deliveryDetail ?? '', /取消引用/);
+  assert.equal(quoteMissing.getHasRefer(), false);
+  assert.equal(quoteMissing.getDraftText(), '\uFFFC吃火锅吧');
+  assert.equal((await commitFallbackMentions(quoteMissing.signal)).confirmed, true);
+});
+
+test('OutgoingImageSender works end-to-end in nativeUi mode with pixel verify, beforeClickSend, discard, and safety guards', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'wxarc-native-image-'));
+  try {
+    const fakePy = join(tmp, 'fake-python.sh');
+    writeFileSync(fakePy, '#!/bin/sh\necho deadbeef\n');
+    chmodSync(fakePy, 0o755);
+    const pngBytes = Buffer.from(
+      '89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de0000000c49444154789c63f8cfc000000301010018dd8db00000000049454e44ae426082',
+      'hex',
+    );
+    const imgData = { bytes: pngBytes, mime: 'image/png' as const, hash: 'h' };
+
+    const makeAuto = (h: ReturnType<typeof createChromeOnlyHarness>, confirmedInDb = true) => ({
+      cua: h.cua as any,
+      outgoingPython: fakePy,
+      wxarcHome: tmp,
+      tail: () => 10,
+      settings: () => ({ policy: { ownId: 'wxid_bot' } }),
+      listener: { wechatRoot: join(tmp, 'wxid_bot_acc') },
+      store: {
+        db: {
+          prepare: () => ({
+            all: () =>
+              confirmedInDb
+                ? [{ payload: JSON.stringify({ session: h.job.rule.sourceId, senderId: 'wxid_bot', local_type: 3 }) }]
+                : [],
+          }),
+        },
+      },
+      resolveSource: (_home: string, ev: Record<string, unknown>) =>
+        ev as { session?: string; senderId?: string; local_type?: number; account?: string },
+    });
+
+    const happy = createChromeOnlyHarness({ elements: 4 });
+    const hookEvents: Array<{ nativeUi: boolean; title?: string }> = [];
+    const commit = await prepareImage(
+      makeAuto(happy, true),
+      { rule: happy.job.rule, event: { session: happy.job.rule.sourceId }, decision: { image: 'chart.png' } },
+      imgData,
+      happy.signal,
+      {
+        beforeClickSend: (ctx) => {
+          hookEvents.push({ nativeUi: ctx.nativeUi, title: ctx.button.title });
+          return { allow: true };
+        },
+      },
+    );
+    assert.equal(happy.getDraftText(), '\uFFFC');
+    assert.equal(happy.getSendClickCount(), 0);
+    assert.ok(happy.pasteboardActions.includes('setImage'));
+    assert.ok(happy.pasteboardActions.includes('restore'));
+    const res = await commit(happy.signal);
+    assert.equal(res.confirmed, true);
+    assert.equal(hookEvents.length, 1);
+    assert.equal(hookEvents[0].nativeUi, true);
+    assert.equal(hookEvents[0].title, '发送');
+    assert.equal(happy.getSendClickCount(), 1);
+    assert.equal(happy.getDraftText(), '');
+    await assert.rejects(commit(happy.signal), /已尝试发送/);
+    assert.equal(happy.getSendClickCount(), 1);
+
+    const blocked = createChromeOnlyHarness({ elements: 4 });
+    const blockedCommit = await prepareImage(
+      makeAuto(blocked, true),
+      { rule: blocked.job.rule, event: { session: blocked.job.rule.sourceId }, decision: { image: 'chart.png' } },
+      imgData,
+      blocked.signal,
+      { beforeClickSend: () => ({ allow: false, reason: '图片发送拦截' }) },
+    );
+    await assert.rejects(blockedCommit(blocked.signal), /图片发送拦截/);
+    assert.equal(blocked.getSendClickCount(), 0);
+    await blockedCommit.discard?.(blocked.signal);
+    assert.equal(blocked.getDraftText(), '');
+
+    const editedImg = createChromeOnlyHarness({ elements: 4 });
+    const editedImgCommit = await prepareImage(
+      makeAuto(editedImg, true),
+      { rule: editedImg.job.rule, event: { session: editedImg.job.rule.sourceId }, decision: { image: 'chart.png' } },
+      imgData,
+      editedImg.signal,
+    );
+    editedImg.setDraftText('主人改写的文字');
+    await assert.rejects(editedImgCommit.discard!(editedImg.signal), /草稿已改变/);
+    assert.equal(editedImg.getDraftText(), '主人改写的文字');
+
+    const disabledBtn = createChromeOnlyHarness({ elements: 4, sendButtonAlwaysDisabled: true });
+    await assert.rejects(
+      prepareImage(
+        makeAuto(disabledBtn, true),
+        { rule: disabledBtn.job.rule, event: { session: disabledBtn.job.rule.sourceId }, decision: { image: 'chart.png' } },
+        imgData,
+        disabledBtn.signal,
+      ),
+      /图片发送按钮不可核实/,
+    );
+    assert.equal(disabledBtn.getDraftText(), '');
+    assert.equal(disabledBtn.getSendClickCount(), 0);
+
+    const unsent = createChromeOnlyHarness({ elements: 4, initialDraft: '用户正在打字' });
+    await assert.rejects(
+      prepareImage(
+        makeAuto(unsent, true),
+        { rule: unsent.job.rule, event: { session: unsent.job.rule.sourceId }, decision: { image: 'chart.png' } },
+        imgData,
+        unsent.signal,
+      ),
+      /未发送草稿/,
+    );
+    assert.equal(unsent.pasteboardActions.length, 0);
+    assert.equal(unsent.getDraftText(), '用户正在打字');
+
+    const unconfirmed = createChromeOnlyHarness({ elements: 4, keepDraftAfterClick: true });
+    const unconfirmedCommit = await prepareImage(
+      makeAuto(unconfirmed, false),
+      { rule: unconfirmed.job.rule, event: { session: unconfirmed.job.rule.sourceId }, decision: { image: 'chart.png' } },
+      imgData,
+      unconfirmed.signal,
+    );
+    const unconfirmedRes = await unconfirmedCommit(unconfirmed.signal);
+    assert.equal(unconfirmedRes.confirmed, false);
+    assert.equal(unconfirmed.getSendClickCount(), 1);
+    await assert.rejects(unconfirmedCommit(unconfirmed.signal), /已尝试发送/);
+    assert.equal(unconfirmed.getSendClickCount(), 1);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('OutgoingStickerSender works end-to-end in nativeUi mode with staged GIF, beforeClickSend, discard, and safety guards', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'wxarc-native-sticker-'));
   try {
     const gifPath = join(tmp, 'tiny.gif');
     const gifBytes = Buffer.from(
@@ -714,54 +1156,177 @@ test('OutgoingImageSender and OutgoingStickerSender fail safe in native-UI mode 
     );
     writeFileSync(gifPath, gifBytes);
 
-    let clipboardTouched = false;
-    const h = createChromeOnlyHarness({ elements: 4 });
-    h.cua.pasteboard = async () => {
-      clipboardTouched = true;
-      return { count: 1, items: [] };
-    };
+    const makeConfirm = (session: string, confirmedInDb = true) => ({
+      wxarcHome: tmp,
+      tail: () => 5,
+      ownId: () => 'wxid_bot',
+      wechatRoot: join(tmp, 'wxid_bot_acc'),
+      store: {
+        db: {
+          prepare: () => ({
+            all: () =>
+              confirmedInDb
+                ? [{ payload: JSON.stringify({ session, senderId: 'wxid_bot', local_type: 47 }) }]
+                : [],
+          }),
+        },
+      },
+      resolveSource: (_home: string, ev: Record<string, unknown>) =>
+        ev as { session?: string; senderId?: string; local_type?: number; account?: string },
+    });
 
-    const stickerSender = new OutgoingStickerSender({
-      cua: h.cua as any,
+    const happy = createChromeOnlyHarness({ elements: 4 });
+    let stagedSeen = '';
+    const origPb = happy.cua.pasteboard;
+    happy.cua.pasteboard = async (req, sig) => {
+      if (req.action === 'setFileUrl') {
+        stagedSeen = req.path;
+        assert.equal(existsSync(req.path), true);
+      }
+      return origPb(req, sig);
+    };
+    const hookEvents: Array<{ nativeUi: boolean; title?: string }> = [];
+    const sender = new OutgoingStickerSender({
+      cua: happy.cua as any,
       staging: { containerTmpDir: tmp },
+      pastePauseMs: 0,
+      confirmAttempts: 2,
+      confirmIntervalMs: 0,
+      confirm: makeConfirm(happy.job.rule.sourceId!, true),
+    });
+    const commit = await sender.prepare(
+      {
+        rule: happy.job.rule,
+        gifPath,
+        session: happy.job.rule.sourceId,
+        label: 'tiny',
+        beforeClickSend: (ctx) => {
+          hookEvents.push({ nativeUi: ctx.nativeUi, title: ctx.button.title });
+          return { allow: true };
+        },
+      },
+      happy.signal,
+    );
+    assert.equal(happy.getDraftText(), '\uFFFC');
+    assert.equal(happy.getSendClickCount(), 0);
+    assert.ok(happy.pasteboardActions.includes('setFileUrl'));
+    assert.ok(happy.pasteboardActions.includes('restore'));
+    const receipt = await commit(happy.signal);
+    assert.equal(receipt.confirmed, true);
+    assert.equal(hookEvents.length, 1);
+    assert.equal(hookEvents[0].nativeUi, true);
+    assert.equal(hookEvents[0].title, '发送');
+    assert.equal(happy.getSendClickCount(), 1);
+    assert.equal(happy.getDraftText(), '');
+    assert.equal(existsSync(stagedSeen), false);
+    await assert.rejects(commit(happy.signal), /已尝试发送/);
+    assert.equal(happy.getSendClickCount(), 1);
+
+    const blocked = createChromeOnlyHarness({ elements: 4 });
+    let blockedStaged = '';
+    const origBlockedPb = blocked.cua.pasteboard;
+    blocked.cua.pasteboard = async (req, sig) => {
+      if (req.action === 'setFileUrl') blockedStaged = req.path;
+      return origBlockedPb(req, sig);
+    };
+    const blockedSender = new OutgoingStickerSender({
+      cua: blocked.cua as any,
+      staging: { containerTmpDir: tmp },
+      pastePauseMs: 0,
+    });
+    const blockedCommit = await blockedSender.prepare(
+      {
+        rule: blocked.job.rule,
+        gifPath,
+        session: blocked.job.rule.sourceId,
+        label: 'tiny',
+        beforeClickSend: () => ({ allow: false, reason: '表情发送拦截' }),
+      },
+      blocked.signal,
+    );
+    await assert.rejects(blockedCommit(blocked.signal), /表情发送拦截/);
+    assert.equal(blocked.getSendClickCount(), 0);
+    await blockedCommit.discard?.(blocked.signal);
+    assert.equal(blocked.getDraftText(), '');
+    assert.equal(existsSync(blockedStaged), false);
+
+    const editedSticker = createChromeOnlyHarness({ elements: 4 });
+    let editedStaged = '';
+    const origEditedPb = editedSticker.cua.pasteboard;
+    editedSticker.cua.pasteboard = async (req, sig) => {
+      if (req.action === 'setFileUrl') editedStaged = req.path;
+      return origEditedPb(req, sig);
+    };
+    const editedStickerSender = new OutgoingStickerSender({
+      cua: editedSticker.cua as any,
+      staging: { containerTmpDir: tmp },
+      pastePauseMs: 0,
+    });
+    const editedStickerCommit = await editedStickerSender.prepare(
+      { rule: editedSticker.job.rule, gifPath, session: editedSticker.job.rule.sourceId, label: 'tiny' },
+      editedSticker.signal,
+    );
+    editedSticker.setDraftText('主人改写的草稿');
+    await assert.rejects(editedStickerCommit.discard!(editedSticker.signal), /草稿已改变/);
+    assert.equal(editedSticker.getDraftText(), '主人改写的草稿');
+    assert.equal(existsSync(editedStaged), false);
+
+    const disabledBtn = createChromeOnlyHarness({ elements: 4, sendButtonAlwaysDisabled: true });
+    let disabledStaged = '';
+    const origDisabledPb = disabledBtn.cua.pasteboard;
+    disabledBtn.cua.pasteboard = async (req, sig) => {
+      if (req.action === 'setFileUrl') disabledStaged = req.path;
+      return origDisabledPb(req, sig);
+    };
+    const disabledSender = new OutgoingStickerSender({
+      cua: disabledBtn.cua as any,
+      staging: { containerTmpDir: tmp },
+      pastePauseMs: 0,
     });
     await assert.rejects(
-      stickerSender.prepare(
-        { rule: h.job.rule, gifPath, session: h.job.rule.sourceId, label: 'tiny' },
-        h.signal,
+      disabledSender.prepare(
+        { rule: disabledBtn.job.rule, gifPath, session: disabledBtn.job.rule.sourceId, label: 'tiny' },
+        disabledBtn.signal,
       ),
-      /无障碍降级模式/,
+      /表情发送按钮不可核实/,
     );
-    assert.equal(clipboardTouched, false);
-    assert.ok(!h.cuaCalls.some((c) => c.method === 'pressKey' || c.method === 'click'));
+    assert.equal(disabledBtn.getDraftText(), '');
+    assert.equal(disabledBtn.getSendClickCount(), 0);
+    assert.equal(existsSync(disabledStaged), false);
 
-    const fakePy = join(tmp, 'fake-python.sh');
-    writeFileSync(fakePy, '#!/bin/sh\necho deadbeef\n');
-    chmodSync(fakePy, 0o755);
-    const pngBytes = Buffer.from(
-      '89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de0000000c49444154789c63f8cfc000000301010018dd8db00000000049454e44ae426082',
-      'hex',
-    );
+    const unsent = createChromeOnlyHarness({ elements: 4, initialDraft: '手打草稿' });
+    const unsentSender = new OutgoingStickerSender({
+      cua: unsent.cua as any,
+      staging: { containerTmpDir: tmp },
+      pastePauseMs: 0,
+    });
     await assert.rejects(
-      prepareImage(
-        {
-          cua: h.cua as any,
-          outgoingPython: fakePy,
-          wxarcHome: tmp,
-          tail: () => 0,
-          settings: () => ({ policy: { ownId: 'wxid_bot' } }),
-          listener: {},
-          store: { db: { prepare: () => ({ all: () => [] }) } },
-          resolveSource: () => ({}),
-        },
-        { rule: h.job.rule, event: { session: h.job.rule.sourceId }, decision: { image: 'a.png' } },
-        { bytes: pngBytes, mime: 'image/png', hash: 'h' },
-        h.signal,
+      unsentSender.prepare(
+        { rule: unsent.job.rule, gifPath, session: unsent.job.rule.sourceId, label: 'tiny' },
+        unsent.signal,
       ),
-      /无障碍降级模式/,
+      /未发送草稿/,
     );
-    assert.equal(clipboardTouched, false);
-    assert.ok(!h.cuaCalls.some((c) => c.method === 'pressKey' || c.method === 'click'));
+    assert.equal(unsent.pasteboardActions.length, 0);
+    assert.equal(unsent.getDraftText(), '手打草稿');
+
+    const unconfirmed = createChromeOnlyHarness({ elements: 4, keepDraftAfterClick: true });
+    const unconfirmedSender = new OutgoingStickerSender({
+      cua: unconfirmed.cua as any,
+      staging: { containerTmpDir: tmp },
+      pastePauseMs: 0,
+      confirmAttempts: 1,
+      confirmIntervalMs: 0,
+    });
+    const unconfirmedCommit = await unconfirmedSender.prepare(
+      { rule: unconfirmed.job.rule, gifPath, session: unconfirmed.job.rule.sourceId, label: 'tiny' },
+      unconfirmed.signal,
+    );
+    const unconfirmedRes = await unconfirmedCommit(unconfirmed.signal);
+    assert.equal(unconfirmedRes.confirmed, false);
+    assert.equal(unconfirmed.getSendClickCount(), 1);
+    await assert.rejects(unconfirmedCommit(unconfirmed.signal), /已尝试发送/);
+    assert.equal(unconfirmed.getSendClickCount(), 1);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

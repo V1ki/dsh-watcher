@@ -17,7 +17,7 @@ import time
 
 WECHAT_COMM = '/Applications/WeChat.app/Contents/MacOS/WeChat'
 WXID_RE = re.compile(r'^[\w@.\-]{1,200}$')
-VALID_ACTIONS = frozenset({'inspect', 'open_chat', 'focus_input', 'read_input'})
+VALID_ACTIONS = frozenset({'inspect', 'open_chat', 'focus_input', 'read_input', 'clear_refer'})
 DRAIN_INITIAL_MS = 2000
 DRAIN_POLL_MS = 2000
 DRAIN_EXTRA_S = 15.0
@@ -470,6 +470,8 @@ try {
     }
 
     let hasRefer = false;
+    let referView = null;
+    let composeReferView = null;
     let sendBtn = null;
     if (inputView) {
       function walkInput(o, d) {
@@ -477,6 +479,8 @@ try {
         const cn = getClassName(o);
         if ((cn === 'mmui::ComposeReferView' || cn === 'mmui::ReferView') && readPropBool(o, 'visible') === true) {
           hasRefer = true;
+          if (cn === 'mmui::ComposeReferView' && !composeReferView) composeReferView = o;
+          if (!referView) referView = o;
         }
         if (!sendBtn && cn === 'mmui::XOutlineButton' && readPropQString(o, 'Text') === '发送') {
           sendBtn = o;
@@ -486,6 +490,37 @@ try {
       }
       walkInput(inputView, 0);
     }
+
+    let referText = '';
+    let referCloseBtn = null;
+    let referCloseFallback = null;
+    const referRoot = composeReferView || referView;
+    if (hasRefer && referRoot) {
+      const textParts = [];
+      function walkRefer(o, d) {
+        if (d > 12) return;
+        const cn = getClassName(o);
+        if (readPropBool(o, 'visible') === true) {
+          if (cn === 'mmui::XTextView') {
+            const t = readPropQString(o, 'Text').trim();
+            if (t) textParts.push(t);
+          } else if (cn === 'mmui::XButton') {
+            const acc = readPropQString(o, 'accessibleName').trim();
+            if (acc === '删除引用消息' && !referCloseBtn) {
+              referCloseBtn = o;
+            } else if (!referCloseFallback) {
+              referCloseFallback = o;
+            }
+          }
+        }
+        const kids = getChildren(o);
+        for (let i = 0; i < kids.length; i++) walkRefer(kids[i], d + 1);
+      }
+      walkRefer(referRoot, 0);
+      referText = textParts.join(' ');
+    }
+    const chosenCloseBtn = referCloseBtn || referCloseFallback;
+    const referCloseRect = chosenCloseBtn ? globalRectOf(chosenCloseBtn, mainWin, windowBounds) : null;
 
     const inputRect = inputVisible && inputField ? globalRectOf(inputField, mainWin, windowBounds) : null;
     let sendButtonRect = null;
@@ -499,7 +534,7 @@ try {
 
     return {
       mainWin,
-      widgets,
+      widgets: Object.assign({}, widgets, { composeReferView, referCloseBtn: chosenCloseBtn }),
       state: {
         windowBounds,
         sessionWxid,
@@ -509,6 +544,8 @@ try {
         inputFocused,
         draftText,
         hasRefer,
+        referText,
+        referCloseRect,
         inputRect,
         sendButtonRect,
         sendButtonEnabled,
@@ -522,6 +559,15 @@ try {
     const hit = findMethodMeta(inputField, 'setFocus', 0);
     if (!hit || !hit.parsed.staticMetacall) return false;
     callStaticMetacall(hit.parsed.staticMetacall, inputField, 0, hit.method.i, [NULL]);
+    return true;
+  }
+
+  function clearReferSafe(composeReferView) {
+    if (!composeReferView) return false;
+    if (readPropBool(composeReferView, 'visible') !== true) return false;
+    const hit = findMethodMeta(composeReferView, 'OnDelete', 0);
+    if (!hit || !hit.parsed.staticMetacall) return false;
+    callStaticMetacall(hit.parsed.staticMetacall, composeReferView, 0, hit.method.i, [NULL]);
     return true;
   }
 
@@ -601,6 +647,36 @@ try {
           if (after.error) return after.error;
           return Object.assign({ ok: true, code: 'ok' }, after.state);
         }, timeoutMs);
+      }
+
+      if (action === 'clear_refer') {
+        const expectedSession = typeof req.expectedSession === 'string' ? req.expectedSession.trim() : '';
+        if (!expectedSession) return fail('invalid_input', 'Missing expectedSession');
+        const first = await runOnMain(() => {
+          const snap = collectStateOnMain();
+          if (snap.error) return snap.error;
+          if (!snap.state.inputVisible || snap.state.sessionWxid !== expectedSession) {
+            return fail('session_mismatch', '当前会话与预期目标不一致或输入框不可见', snap.state);
+          }
+          if (!snap.state.hasRefer) {
+            return Object.assign({ ok: true, code: 'ok', cleared: false }, snap.state);
+          }
+          const invoked = clearReferSafe(snap.widgets.composeReferView);
+          if (!invoked) {
+            return fail('helper_error', 'ComposeReferView::OnDelete unavailable', snap.state);
+          }
+          return { ok: true, invoked: true };
+        }, Math.max(1000, deadline - Date.now()));
+        if (!first || !first.ok || !first.invoked) return first || fail('helper_error', 'clear_refer failed');
+        await sleepMs(80);
+        return runOnMain(() => {
+          const after = collectStateOnMain();
+          if (after.error) return after.error;
+          if (!after.state.inputVisible || after.state.sessionWxid !== expectedSession) {
+            return fail('session_mismatch', '当前会话与预期目标不一致或输入框不可见', after.state);
+          }
+          return Object.assign({ ok: true, code: 'ok', cleared: !after.state.hasRefer }, after.state);
+        }, Math.max(800, deadline - Date.now()));
       }
 
       if (action === 'open_chat') {
@@ -774,7 +850,7 @@ def validate_request(raw):
         req['session'] = validate_wxid(raw.get('session'), 'session')
         req['focus'] = bool(raw.get('focus', True))
         req['checkCurrentDraft'] = bool(raw.get('checkCurrentDraft', True))
-    elif action == 'focus_input':
+    elif action in ('focus_input', 'clear_refer'):
         req['expectedSession'] = validate_wxid(raw.get('expectedSession'), 'expectedSession')
     elif action == 'read_input':
         if raw.get('expectedSession') is not None and raw.get('expectedSession') != '':

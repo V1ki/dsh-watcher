@@ -282,6 +282,58 @@ const matchesInsertedMentionsAxValue = (value: string, count: number): boolean =
   return rest.length === 0;
 };
 
+const matchesNativeReferText = (referText: string, event: CuaEvent): boolean => {
+  const trimmed = referText.trim();
+  if (!trimmed) return true;
+  const norm = (value: string): string => value.normalize('NFKC').replace(/\s+/g, '');
+  const normRefer = norm(trimmed);
+  const authorCandidates = [
+    event.senderIdentity?.uiName,
+    event.senderIdentity?.groupNickname,
+    event.senderIdentity?.nickname,
+    event.sender,
+  ]
+    .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+    .map((v) => norm(v));
+  if (
+    authorCandidates.length > 0 &&
+    !authorCandidates.some(
+      (author) =>
+        normRefer.startsWith(`${author}:`) ||
+        normRefer.startsWith(`${author}：`) ||
+        normRefer.startsWith(`引用${author}的消息`) ||
+        normRefer.includes(author),
+    )
+  ) {
+    return false;
+  }
+  const typedEvent = event as { kind: string; local_type: number; text: string };
+  const isTextOrQuote =
+    event.local_type === undefined || event.local_type === 1 || isQuote(typedEvent);
+  if (!isTextOrQuote) return true;
+  const body = norm(messageBody(typedEvent) ?? '');
+  if (!body) return true;
+  let previewRaw = trimmed;
+  const quotedSep = /的消息\s*[:：]\s*/.exec(trimmed);
+  if (quotedSep) {
+    previewRaw = trimmed.slice(quotedSep.index + quotedSep[0].length);
+  } else {
+    const colonIdx = trimmed.search(/[:：]/);
+    if (colonIdx >= 0) {
+      previewRaw = trimmed.slice(colonIdx + 1);
+    }
+  }
+  const preview = norm(previewRaw).replace(/(?:\u2026|\.{2,3})$/, '');
+  if (!preview) return true;
+  const bodyHead = body.slice(0, Math.min(body.length, 6));
+  return (
+    body.startsWith(preview) ||
+    body.includes(preview) ||
+    preview.startsWith(body) ||
+    preview.includes(bodyHead)
+  );
+};
+
 const matchesNativeMentionCopiedText = (copiedText: string, expectedNames: string[]): boolean => {
   let rest = copiedText;
   for (const name of expectedNames) {
@@ -605,7 +657,15 @@ export class SwiftCua {
         ...(res.inputRect ? { frame: res.inputRect } : {}),
         states: res.inputFocused ? ['focused'] : [],
       },
-      ...(res.hasRefer ? [{ role: 'AXButton', title: '删除引用消息' }] : []),
+      ...(res.hasRefer
+        ? [
+            {
+              role: 'AXButton',
+              title: '删除引用消息',
+              ...(res.referCloseRect ? { frame: res.referCloseRect } : {}),
+            },
+          ]
+        : []),
       ...(res.sendButtonRect
         ? [
             {
@@ -639,11 +699,42 @@ export class SwiftCua {
         inputFocused: res.inputFocused,
         draftText: res.draftText,
         hasRefer: res.hasRefer,
+        referText: res.referText,
+        referCloseRect: res.referCloseRect,
         inputRect: res.inputRect,
         sendButtonRect: res.sendButtonRect,
         sendButtonEnabled: res.sendButtonEnabled,
       },
     };
+  }
+
+  private async clearNativeRefer(
+    expectedSession: string,
+    title: string,
+    fallbackRect: Rect | null | undefined,
+    signal: AbortSignal,
+  ): Promise<CuaAppState> {
+    if (!this.nativeUi) {
+      throw new Error('微信原生界面辅助未配置');
+    }
+    const res = await this.nativeUi(
+      { action: 'clear_refer', expectedSession },
+      signal,
+    );
+    if (res.code === 'session_mismatch') {
+      throw this.formatNativeUiError('微信原生界面清理引用失败', res);
+    }
+    if (res.ok && !res.hasRefer) {
+      const axState = await this.state(signal);
+      return this.synthesizeNativeUiState(axState, res, expectedSession, title);
+    }
+    const closeRect = res.referCloseRect ?? fallbackRect;
+    if (closeRect) {
+      await this.clickFrame(closeRect, signal);
+      await this.pause(150, signal);
+      return this.readNativeUiState(expectedSession, title, signal);
+    }
+    throw this.formatNativeUiError('微信原生界面清理引用失败', res);
   }
 
   private async readNativeUiState(
@@ -1573,6 +1664,18 @@ export class SwiftCua {
     const { nodes, input } = this.chat(state, job.rule.title);
     const remove = one(nodes, (n) => n.title === '删除引用消息', '没有唯一的微信引用框');
     const event = quoteEvent(job);
+    if (state.nativeUi) {
+      if (!state.nativeUi.hasRefer) {
+        throw new Error('没有唯一的微信引用框');
+      }
+      if (!matchesNativeReferText(state.nativeUi.referText, event)) {
+        throw new Error('微信引用框中的发言人或原文不一致');
+      }
+      return {
+        role: 'AXGroup',
+        title: state.nativeUi.referText.trim() || '引用消息',
+      };
+    }
     const typedEvent = event as { kind: string; local_type: number; text: string };
     const author =
       event.senderIdentity && event.senderIdentity.id === event.senderId
@@ -1602,7 +1705,10 @@ export class SwiftCua {
 
   verifyQuoteState(state: CuaAppState, job: CuaJob): CuaNode | undefined {
     if (job.decision.replyTo) return this.quotePreview(state, job);
-    if (this.chat(state, job.rule.title).nodes.some((n) => n.title === '删除引用消息')) {
+    if (
+      state.nativeUi?.hasRefer ||
+      this.chat(state, job.rule.title).nodes.some((n) => n.title === '删除引用消息')
+    ) {
       throw Error('出现了未选择的引用');
     }
     return undefined;
@@ -1898,14 +2004,27 @@ export class SwiftCua {
     }
     if (job.decision.replyTo) {
       this.quotePreview(after, job);
-      await this.clickFrame(
-        one(afterChat.nodes, (n) => n.title === '删除引用消息', '无法核对旧草稿引用').frame,
-        cleanup,
-      );
-      after = await readState();
+      if (nativeUiSession) {
+        after = await this.clearNativeRefer(
+          nativeUiSession,
+          job.rule.title,
+          after.nativeUi?.referCloseRect,
+          cleanup,
+        );
+      } else {
+        await this.clickFrame(
+          one(afterChat.nodes, (n) => n.title === '删除引用消息', '无法核对旧草稿引用').frame,
+          cleanup,
+        );
+        after = await readState();
+      }
       afterChat = this.chat(after, job.rule.title);
     }
-    if (afterChat.input.value || afterChat.nodes.some((n) => n.title === '删除引用消息')) {
+    if (
+      afterChat.input.value ||
+      afterChat.nodes.some((n) => n.title === '删除引用消息') ||
+      after.nativeUi?.hasRefer
+    ) {
       throw Error('草稿或引用尚未清理');
     }
     return 'cleaned';
@@ -1976,6 +2095,10 @@ export class SwiftCua {
   }
 
   async finishCopy(state: CuaAppState, job: CuaJob, signal: AbortSignal): Promise<void> {
+    if (state.nativeUi) {
+      await this.call('pressKey', { key: 'Right' }, signal, true);
+      return;
+    }
     if (jobMentions(job).length > 0) {
       state = await this.focusInput(state, job.rule.title, signal);
       const input = this.chat(state, job.rule.title).input;
@@ -2360,10 +2483,20 @@ export class SwiftCua {
     }
     const saved = await this.pasteboard({ action: 'snapshot' }, signal);
     try {
-      await this.focusInput(state, job.rule.title, signal);
-      const focused = this.chat(await readState(), job.rule.title).input;
-      if (focused.value !== input.value || !focused.states?.includes('focused')) {
-        throw new Error('核对表情前输入框发生变化');
+      if (nativeUiSession) {
+        if (!input.states?.includes('focused')) {
+          state = await this.focusInput(state, job.rule.title, signal);
+          const focused = this.chat(state, job.rule.title).input;
+          if (focused.value !== input.value || !focused.states?.includes('focused')) {
+            throw new Error('核对表情前输入框发生变化');
+          }
+        }
+      } else {
+        await this.focusInput(state, job.rule.title, signal);
+        const focused = this.chat(await readState(), job.rule.title).input;
+        if (focused.value !== input.value || !focused.states?.includes('focused')) {
+          throw new Error('核对表情前输入框发生变化');
+        }
       }
       await this.call('pressKey', { key: 'Cmd+a' }, signal, true);
       await this.call('pressKey', { key: 'Cmd+c' }, signal, true);
@@ -2381,7 +2514,7 @@ export class SwiftCua {
       if (copied.count === saved.count || copied.text !== text) {
         throw new Error('微信输入内容（含表情）与回复不一致，未点击发送');
       }
-      return await readState();
+      return nativeUiSession ? state : await readState();
     } finally {
       await this.pasteboard({ action: 'restore', items: saved.items ?? [] });
     }
@@ -2392,7 +2525,13 @@ export class SwiftCua {
     job: CuaJob,
     expectedPublicNames: string[],
     signal: AbortSignal,
+    nativeUiSession?: string,
   ): Promise<{ state: CuaAppState; axPrefix: string; copiedText: string }> {
+    const activeNativeUiSession = nativeUiSession ?? state.nativeUi?.session;
+    const readState = (): Promise<CuaAppState> =>
+      activeNativeUiSession
+        ? this.readNativeUiState(activeNativeUiSession, job.rule.title, signal)
+        : this.state(signal);
     const chat = this.chat(state, job.rule.title);
     const axPrefix = chat.input.value ?? '';
     if (!matchesInsertedMentionsAxValue(axPrefix, expectedPublicNames.length)) {
@@ -2400,12 +2539,14 @@ export class SwiftCua {
     }
     const saved = await this.pasteboard({ action: 'snapshot' }, signal);
     try {
-      await this.focusInput(state, job.rule.title, signal);
+      if (!activeNativeUiSession || !chat.input.states?.includes('focused')) {
+        state = await this.focusInput(state, job.rule.title, signal);
+      }
       await this.call('pressKey', { key: 'Cmd+a' }, signal, true);
       await this.call('pressKey', { key: 'Cmd+c' }, signal, true);
       const copied = await this.pasteboard({ action: 'read' }, signal);
       const copiedText = copied.text ?? '';
-      const refreshed = await this.state(signal);
+      const refreshed = await readState();
       const after = this.chat(refreshed, job.rule.title).input;
       if (
         copied.count === saved.count ||
@@ -2416,7 +2557,11 @@ export class SwiftCua {
         throw new Error('原生 @ 名称或成员对象不一致');
       }
       await this.finishCopy(refreshed, job, signal);
-      return { state: await this.state(signal), axPrefix, copiedText };
+      return {
+        state: activeNativeUiSession ? refreshed : await this.state(signal),
+        axPrefix,
+        copiedText,
+      };
     } finally {
       await this.pasteboard({ action: 'restore', items: saved.items ?? [] });
     }
@@ -2424,13 +2569,25 @@ export class SwiftCua {
 
   async cleanupNativeDraft(
     job: CuaJob,
-    options: { clearInput: boolean; clearQuote: boolean; expectedMentionCount: number },
+    options: {
+      clearInput: boolean;
+      clearQuote: boolean;
+      expectedMentionCount: number;
+      nativeUiSession?: string;
+    },
   ): Promise<'cleaned' | 'already_clean'> {
     const cleanup = AbortSignal.timeout(20000);
-    let current = await this.state(cleanup);
+    const nativeUiSession = options.nativeUiSession;
+    const readState = (): Promise<CuaAppState> =>
+      nativeUiSession
+        ? this.readNativeUiState(nativeUiSession, job.rule.title, cleanup)
+        : this.state(cleanup);
+    let current = await readState();
     let currentChat = this.chat(current, job.rule.title);
     const currentValue = currentChat.input.value ?? '';
-    const hasRemove = currentChat.nodes.some((n) => n.title === '删除引用消息');
+    const hasRemove =
+      Boolean(current.nativeUi?.hasRefer) ||
+      currentChat.nodes.some((n) => n.title === '删除引用消息');
     if (current.info?.frontmostApp !== APP) {
       throw new Error('草稿已改变');
     }
@@ -2450,7 +2607,7 @@ export class SwiftCua {
       }
       await this.call('pressKey', { key: 'Cmd+a' }, cleanup, true);
       await this.call('pressKey', { key: 'Backspace' }, cleanup, true);
-      current = await this.state(cleanup);
+      current = await readState();
       currentChat = this.chat(current, job.rule.title);
       if (currentChat.input.value) throw new Error('草稿清理未确认');
     }
@@ -2458,16 +2615,29 @@ export class SwiftCua {
       if (!options.clearQuote) {
         throw new Error('出现了未选择的引用');
       }
-      const removeButtons = currentChat.nodes.filter((n) => n.title === '删除引用消息');
-      if (removeButtons.length !== 1) {
-        throw new Error('无法唯一核对引用清理按钮');
+      if (nativeUiSession) {
+        current = await this.clearNativeRefer(
+          nativeUiSession,
+          job.rule.title,
+          current.nativeUi?.referCloseRect,
+          cleanup,
+        );
+      } else {
+        const removeButtons = currentChat.nodes.filter((n) => n.title === '删除引用消息');
+        if (removeButtons.length !== 1) {
+          throw new Error('无法唯一核对引用清理按钮');
+        }
+        await this.clickFrame(removeButtons[0].frame, cleanup);
+        await this.pause(150, cleanup);
+        current = await readState();
       }
-      await this.clickFrame(removeButtons[0].frame, cleanup);
-      await this.pause(150, cleanup);
-      current = await this.state(cleanup);
       currentChat = this.chat(current, job.rule.title);
     }
-    if (currentChat.input.value || currentChat.nodes.some((n) => n.title === '删除引用消息')) {
+    if (
+      currentChat.input.value ||
+      currentChat.nodes.some((n) => n.title === '删除引用消息') ||
+      current.nativeUi?.hasRefer
+    ) {
       throw new Error('草稿或引用尚未清理');
     }
     return 'cleaned';
@@ -2485,53 +2655,12 @@ export class SwiftCua {
     if (input.value || flatten(state.accessibility?.nodes).some((n) => n.title === '删除引用消息')) {
       throw new Error('目标会话中已有草稿或引用，未覆盖');
     }
-    if (nativeUiSession) {
-      if (job.decision.replyTo === 'current') {
-        job = dropReplyTo(job, '微信无障碍不可用，已取消引用并直接回复');
-      }
-      if (jobMentions(job).length > 0) {
-        job = {
-          ...appendDeliveryDetail(job, '微信无障碍不可用，已跳过原生 @ 并直接回复'),
-          mentions: [],
-          mention: null,
-        };
-      }
-      let typedBody = false;
-      try {
-        state = await this.focusInput(state, job.rule.title, signal);
-        const focused = this.chat(state, job.rule.title).input;
-        if (focused.value || !focused.states?.includes('focused')) {
-          throw new Error('目标输入框未取得焦点或已有内容');
-        }
-        typedBody = true;
-        await this.call('typeText', { text: job.decision.text }, signal, true);
-        return await this.preparedReply(job, signal, {
-          nativeUiSession,
-          beforeClickSend: options?.beforeClickSend,
-        });
-      } catch (error) {
-        if (isCleanupHandled(error)) throw error;
-        if (!typedBody) throw error;
-        const message = error instanceof Error ? error.message : String(error);
-        let outcome: 'cleaned' | 'already_clean';
-        try {
-          outcome = await this.cleanupOwnedDraft(job, {
-            allowInput: (value) => value === '' || matchesOwnedBody(value, '', job.decision.text),
-            nativeUiSession,
-          });
-        } catch {
-          throw new Error(message + '；半成品草稿无法安全清理，请核对微信输入框', { cause: error });
-        }
-        if (outcome === 'already_clean') throw error;
-        throw new Error(message + '；已清理本次未发送的草稿', { cause: error });
-      }
-    }
     const qEvent = quoteEvent(job);
-    const session = (qEvent.session || job.event.session || job.rule.sourceId || '').trim();
+    const session = (nativeUiSession || qEvent.session || job.event.session || job.rule.sourceId || '').trim();
     if (job.decision.replyTo === 'current' && (qEvent.recalled || qEvent.local_type === 10000)) {
       job = dropReplyTo(job, '原消息已撤回，已取消引用并直接回复');
     }
-    const triggerVisible = hasTrigger(state, qEvent);
+    const triggerVisible = nativeUiSession ? false : hasTrigger(state, qEvent);
     const quoteServerId =
       job.decision.replyTo === 'current' && isValidServerId(qEvent.serverId)
         ? qEvent.serverId.trim()
@@ -2567,7 +2696,28 @@ export class SwiftCua {
     const canNativeMentions = Boolean(
       this.nativeCompose && session && nativeMentionTargets.length > 0,
     );
-    if (!triggerVisible && !canNativeQuote) {
+    if (nativeUiSession) {
+      if (job.decision.replyTo === 'current' && !canNativeQuote) {
+        job = dropReplyTo(
+          job,
+          this.hasNativeCompose()
+            ? '当前消息缺少原生引用条件，已取消引用并直接回复'
+            : '微信无障碍不可用，已取消引用并直接回复',
+        );
+      }
+      if (!canNativeMentions && jobMentions(job).length > 0) {
+        job = {
+          ...appendDeliveryDetail(
+            job,
+            this.hasNativeCompose()
+              ? '群成员缺少原生 @ 条件，已跳过原生 @ 并直接回复'
+              : '微信无障碍不可用，已跳过原生 @ 并直接回复',
+          ),
+          mentions: [],
+          mention: null,
+        };
+      }
+    } else if (!triggerVisible && !canNativeQuote) {
       const { replyTo, ...decision } = job.decision;
       const note = replyTo
         ? '当前会话未显示触发原消息，已取消引用并直接回复'
@@ -2582,13 +2732,16 @@ export class SwiftCua {
     let nativeQuoteApplied = false;
     let nativeMentionsApplied = false;
     if (canNativeQuote || canNativeMentions) {
-      state = await this.ensureMainWindowFocused(state, job.rule.title, signal);
+      if (!nativeUiSession) {
+        state = await this.ensureMainWindowFocused(state, job.rule.title, signal);
+      }
       state = await this.focusInput(state, job.rule.title, signal);
       const preNative = this.chat(state, job.rule.title);
       if (
         preNative.input.value ||
         !preNative.input.states?.includes('focused') ||
-        preNative.nodes.some((n) => n.title === '删除引用消息')
+        preNative.nodes.some((n) => n.title === '删除引用消息') ||
+        state.nativeUi?.hasRefer
       ) {
         throw new Error('目标输入框未取得焦点或已有内容');
       }
@@ -2628,22 +2781,35 @@ export class SwiftCua {
         }
       }
       if (!nativeResult.ok && shouldFallbackToOcr(nativeResult.code)) {
-        if (job.decision.replyTo === 'current') {
-          if (!triggerVisible) {
-            job = dropReplyTo(job, '当前会话未显示触发原消息，已取消引用并直接回复');
-          } else if (job.quoteUnique === false) {
-            job = dropReplyTo(job, '原文在本会话重复，已取消引用并直接回复');
+        if (nativeUiSession) {
+          if (job.decision.replyTo === 'current') {
+            job = dropReplyTo(job, '微信原生引用不可用，已取消引用并直接回复');
           }
-        }
-        const fallbackMentions = jobMentions(job);
-        if (fallbackMentions.length > 0) {
-          const uniqueOnly = fallbackMentions.filter((m) => m.uniqueUiName === true);
-          if (uniqueOnly.length < fallbackMentions.length) {
+          if (jobMentions(job).length > 0) {
             job = {
-              ...appendDeliveryDetail(job, '群内存在重名显示名，已跳过重名成员的原生 @'),
-              mentions: uniqueOnly,
-              mention: uniqueOnly[0] ?? null,
+              ...appendDeliveryDetail(job, '微信原生 @ 不可用，已跳过原生 @ 并直接回复'),
+              mentions: [],
+              mention: null,
             };
+          }
+        } else {
+          if (job.decision.replyTo === 'current') {
+            if (!triggerVisible) {
+              job = dropReplyTo(job, '当前会话未显示触发原消息，已取消引用并直接回复');
+            } else if (job.quoteUnique === false) {
+              job = dropReplyTo(job, '原文在本会话重复，已取消引用并直接回复');
+            }
+          }
+          const fallbackMentions = jobMentions(job);
+          if (fallbackMentions.length > 0) {
+            const uniqueOnly = fallbackMentions.filter((m) => m.uniqueUiName === true);
+            if (uniqueOnly.length < fallbackMentions.length) {
+              job = {
+                ...appendDeliveryDetail(job, '群内存在重名显示名，已跳过重名成员的原生 @'),
+                mentions: uniqueOnly,
+                mention: uniqueOnly[0] ?? null,
+              };
+            }
           }
         }
       } else if (!nativeResult.ok) {
@@ -2654,6 +2820,7 @@ export class SwiftCua {
               clearInput: nativeResult.mentionsApplied > 0,
               clearQuote: nativeResult.quoteApplied,
               expectedMentionCount: nativeResult.mentionsApplied,
+              nativeUiSession,
             });
           } catch {
             throw markCleanupHandled(
@@ -2675,6 +2842,7 @@ export class SwiftCua {
                 clearInput: nativeResult.mentionsApplied > 0,
                 clearQuote: nativeResult.quoteApplied,
                 expectedMentionCount: nativeResult.mentionsApplied,
+                nativeUiSession,
               });
             } catch {
               throw markCleanupHandled(
@@ -2687,7 +2855,9 @@ export class SwiftCua {
         }
         if (nativeResult.quoteApplied || nativeResult.mentionsApplied > 0) {
           await this.pause(150, signal);
-          state = await this.state(signal);
+          state = nativeUiSession
+            ? await this.readNativeUiState(nativeUiSession, job.rule.title, signal)
+            : await this.state(signal);
           try {
             if (nativeResult.quoteApplied) {
               quoteAttached = true;
@@ -2700,6 +2870,7 @@ export class SwiftCua {
                 job,
                 nativeMentionTargets.map(({ publicName }) => publicName),
                 signal,
+                nativeUiSession,
               );
               state = verified.state;
               nativeMentionsApplied = true;
@@ -2717,6 +2888,7 @@ export class SwiftCua {
                 clearInput: nativeResult.mentionsApplied > 0,
                 clearQuote: nativeResult.quoteApplied,
                 expectedMentionCount: nativeResult.mentionsApplied,
+                nativeUiSession,
               });
             } catch {
               throw markCleanupHandled(
@@ -2732,7 +2904,7 @@ export class SwiftCua {
         }
       }
     }
-    if (job.decision.replyTo === 'current' && !nativeQuoteApplied) {
+    if (!nativeUiSession && job.decision.replyTo === 'current' && !nativeQuoteApplied) {
       try {
         state = await this.prepareQuote(job, state, signal);
         quoteAttached = true;
@@ -2798,6 +2970,12 @@ export class SwiftCua {
         if (focused.value !== expectedAxPrefix || !focused.states?.includes('focused')) {
           throw new Error('目标输入框未取得焦点或已有内容');
         }
+      } else if (nativeUiSession) {
+        state = await this.focusInput(state, job.rule.title, signal);
+        const focused = this.chat(state, job.rule.title).input;
+        if (focused.value || !focused.states?.includes('focused')) {
+          throw new Error('目标输入框未取得焦点或已有内容');
+        }
       } else {
         await this.focusInput(state, job.rule.title, signal);
         const focused = this.chat(await this.state(signal), job.rule.title).input;
@@ -2809,6 +2987,7 @@ export class SwiftCua {
       typedBody = true;
       await this.call('typeText', { text: job.decision.text }, signal, true);
       return await this.preparedReply(job, signal, {
+        nativeUiSession,
         beforeClickSend: options?.beforeClickSend,
       });
     } catch (error) {
@@ -2823,6 +3002,7 @@ export class SwiftCua {
             typedBody
               ? value === axPrefix || matchesOwnedBody(value, axPrefix, job.decision.text)
               : value === axPrefix,
+          nativeUiSession,
         });
       } catch {
         throw new Error(message + '；半成品草稿无法安全清理，请核对微信输入框', { cause: error });
@@ -2953,12 +3133,25 @@ export class SwiftCua {
         nativeUiSession
           ? this.readNativeUiState(nativeUiSession, job.rule.title, cleanupSignal)
           : this.state(cleanupSignal);
-      const state = await this.verifyInput(job, cleanupSignal, nativeUiSession);
+      let state = await this.verifyInput(job, cleanupSignal, nativeUiSession);
       this.verifyQuoteState(state, job);
-      await this.focusInput(state, job.rule.title, cleanupSignal);
-      const checked = await this.verifyInput(job, cleanupSignal, nativeUiSession);
-      if (!this.chat(checked, job.rule.title).input.states?.includes('focused')) {
-        throw Error('旧草稿焦点无法确认，未清理');
+      if (nativeUiSession) {
+        const verifiedInput = this.chat(state, job.rule.title).input;
+        const verifiedValue = verifiedInput.value ?? '';
+        if (!verifiedInput.states?.includes('focused')) {
+          state = await this.focusInput(state, job.rule.title, cleanupSignal);
+          const refocused = this.chat(state, job.rule.title).input;
+          if (!refocused.states?.includes('focused') || (refocused.value ?? '') !== verifiedValue) {
+            throw Error('旧草稿焦点无法确认，未清理');
+          }
+          this.verifyQuoteState(state, job);
+        }
+      } else {
+        await this.focusInput(state, job.rule.title, cleanupSignal);
+        const checked = await this.verifyInput(job, cleanupSignal, nativeUiSession);
+        if (!this.chat(checked, job.rule.title).input.states?.includes('focused')) {
+          throw Error('旧草稿焦点无法确认，未清理');
+        }
       }
       await this.call('pressKey', { key: 'Cmd+a' }, cleanupSignal, true);
       await this.call('pressKey', { key: 'Backspace' }, cleanupSignal, true);
@@ -2966,18 +3159,31 @@ export class SwiftCua {
       if (this.chat(after, job.rule.title).input.value) throw Error('旧草稿清理未确认');
       if (job.decision.replyTo) {
         this.quotePreview(after, job);
-        await this.clickFrame(
-          one(
-            this.chat(after, job.rule.title).nodes,
-            (n) => n.title === '删除引用消息',
-            '无法核对旧草稿引用',
-          ).frame,
-          cleanupSignal,
-        );
-        after = await readAfter();
+        if (nativeUiSession) {
+          after = await this.clearNativeRefer(
+            nativeUiSession,
+            job.rule.title,
+            after.nativeUi?.referCloseRect,
+            cleanupSignal,
+          );
+        } else {
+          await this.clickFrame(
+            one(
+              this.chat(after, job.rule.title).nodes,
+              (n) => n.title === '删除引用消息',
+              '无法核对旧草稿引用',
+            ).frame,
+            cleanupSignal,
+          );
+          after = await readAfter();
+        }
       }
       const chat = this.chat(after, job.rule.title);
-      if (chat.input.value || chat.nodes.some((n) => n.title === '删除引用消息')) {
+      if (
+        chat.input.value ||
+        chat.nodes.some((n) => n.title === '删除引用消息') ||
+        after.nativeUi?.hasRefer
+      ) {
         throw Error('旧草稿或引用尚未清理');
       }
     };

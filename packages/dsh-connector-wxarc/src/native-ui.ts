@@ -4,7 +4,7 @@ import { dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Rect } from './session-position.js';
 
-export type NativeUiAction = 'inspect' | 'open_chat' | 'focus_input' | 'read_input';
+export type NativeUiAction = 'inspect' | 'open_chat' | 'focus_input' | 'read_input' | 'clear_refer';
 
 export type NativeUiCode =
   | 'ok'
@@ -38,6 +38,8 @@ export interface NativeUiState {
   inputFocused: boolean;
   draftText: string;
   hasRefer: boolean;
+  referText: string;
+  referCloseRect: Rect | null;
   inputRect: Rect | null;
   sendButtonRect: Rect | null;
   sendButtonEnabled: boolean;
@@ -46,6 +48,7 @@ export interface NativeUiState {
 export interface NativeUiResult extends NativeUiState {
   ok: boolean;
   code: NativeUiCode | string;
+  cleared?: boolean;
   detail?: string;
 }
 
@@ -70,6 +73,7 @@ const VALID_ACTIONS = new Set<NativeUiAction>([
   'open_chat',
   'focus_input',
   'read_input',
+  'clear_refer',
 ]);
 const SESSION_RE = /^[\w@.\-]{1,200}$/;
 const MAX_OUTPUT_BYTES = 65536;
@@ -91,6 +95,8 @@ function emptyState(): NativeUiState {
     inputFocused: false,
     draftText: '',
     hasRefer: false,
+    referText: '',
+    referCloseRect: null,
     inputRect: null,
     sendButtonRect: null,
     sendButtonEnabled: false,
@@ -174,9 +180,12 @@ export function parseNativeUiOutput(
         inputFocused: parsed.inputFocused === true,
         draftText: typeof parsed.draftText === 'string' ? parsed.draftText : '',
         hasRefer: parsed.hasRefer === true,
+        referText: typeof parsed.referText === 'string' ? parsed.referText : '',
+        referCloseRect: parseRect(parsed.referCloseRect),
         inputRect: parseRect(parsed.inputRect),
         sendButtonRect: parseRect(parsed.sendButtonRect),
         sendButtonEnabled: parsed.sendButtonEnabled === true,
+        ...(typeof parsed.cleared === 'boolean' ? { cleared: parsed.cleared } : {}),
         ...(detail ? { detail } : {}),
       };
     } catch {
@@ -228,7 +237,7 @@ function validateRequest(
     if (request.checkCurrentDraft !== undefined) {
       payload.checkCurrentDraft = Boolean(request.checkCurrentDraft);
     }
-  } else if (action === 'focus_input') {
+  } else if (action === 'focus_input' || action === 'clear_refer') {
     const expectedSession =
       typeof request.expectedSession === 'string' ? request.expectedSession.trim() : '';
     if (!expectedSession || !SESSION_RE.test(expectedSession)) {

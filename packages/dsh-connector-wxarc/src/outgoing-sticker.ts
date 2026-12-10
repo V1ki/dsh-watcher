@@ -3,7 +3,16 @@ import { isAbsolute } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setFileUrl } from './clipboard.js';
 import type { ClipboardFn } from './clipboard.js';
-import type { CuaAppState, CuaNode, CuaRule, CuaRunner, PreparedCommit } from './cua.js';
+import type {
+  CuaAppState,
+  CuaBeforeClickSendHook,
+  CuaJob,
+  CuaNode,
+  CuaRule,
+  CuaRunner,
+  PreparedCommit,
+} from './cua.js';
+import type { NativeUiFn, NativeUiResult } from './native-ui.js';
 import { sessionPoint } from './session-position.js';
 import type { DesktopLayout } from './session-position.js';
 import { validateAccount } from './source.js';
@@ -19,6 +28,8 @@ export interface OutgoingStickerCua {
   runner: CuaRunner;
   pause: (ms: number, signal: AbortSignal) => Promise<void>;
   pasteboard: ClipboardFn;
+  nativeUi?: NativeUiFn;
+  beforeClickSend?: CuaBeforeClickSendHook;
   openChat(rule: CuaRule, signal: AbortSignal): Promise<CuaAppState>;
   focusInput(state: CuaAppState, title: string, signal: AbortSignal): Promise<CuaAppState>;
   state(signal: AbortSignal, extra?: Record<string, unknown>, activate?: boolean): Promise<CuaAppState>;
@@ -47,6 +58,7 @@ export interface OutgoingStickerSenderOptions {
   confirmAttempts?: number;
   confirmIntervalMs?: number;
   pastePauseMs?: number;
+  beforeClickSend?: CuaBeforeClickSendHook;
 }
 
 export interface OutgoingStickerJob {
@@ -55,6 +67,7 @@ export interface OutgoingStickerJob {
   session?: string;
   label?: string;
   commit?: 'send' | 'discard';
+  beforeClickSend?: CuaBeforeClickSendHook;
 }
 
 export interface OutgoingStickerSendResult {
@@ -105,14 +118,86 @@ export function validateStickerGifFile(gifPath: string): ValidatedStickerGif {
   }
 }
 
-function findEnabledSendButton(nodes: CuaNode[]): CuaNode {
+function buildNativeStickerState(
+  axState: CuaAppState,
+  res: NativeUiResult,
+  expectedSession: string,
+  title: string,
+): { st: CuaAppState; nodes: CuaNode[] } {
+  const nodes: CuaNode[] = [
+    { identifier: 'current_chat_name_label', value: title },
+    {
+      identifier: 'chat_input_field',
+      role: 'AXTextArea',
+      value: res.draftText,
+      ...(res.inputRect ? { frame: res.inputRect } : {}),
+      states: res.inputFocused ? ['focused'] : [],
+    },
+    ...(res.hasRefer
+      ? [
+          {
+            role: 'AXButton',
+            title: '删除引用消息',
+            ...(res.referCloseRect ? { frame: res.referCloseRect } : {}),
+          },
+        ]
+      : []),
+    ...(res.sendButtonRect
+      ? [
+          {
+            role: 'AXButton',
+            title: '发送',
+            frame: res.sendButtonRect,
+            states: res.sendButtonEnabled ? ['enabled'] : ['disabled'],
+          },
+        ]
+      : []),
+  ];
+  const st: CuaAppState = {
+    ...axState,
+    accessibility: {
+      ...axState.accessibility,
+      nodes,
+    },
+    nativeUi: {
+      session: expectedSession,
+      windowBounds: res.windowBounds,
+      sessionWxid: res.sessionWxid,
+      chatTitle: res.chatTitle,
+      chatCount: res.chatCount,
+      inputVisible: res.inputVisible,
+      inputFocused: res.inputFocused,
+      draftText: res.draftText,
+      hasRefer: res.hasRefer,
+      referText: res.referText,
+      referCloseRect: res.referCloseRect,
+      inputRect: res.inputRect,
+      sendButtonRect: res.sendButtonRect,
+      sendButtonEnabled: res.sendButtonEnabled,
+    },
+  };
+  return { st, nodes };
+}
+
+function findEnabledSendButton(nodes: CuaNode[], requireIndex = true): CuaNode {
   const buttons = nodes.filter(
-    (n) => n.role === 'AXButton' && n.title === '发送' && n.states?.includes('enabled'),
+    (n) =>
+      n.role === 'AXButton' &&
+      n.title === '发送' &&
+      Boolean(n.states?.includes('enabled')) &&
+      !n.states?.includes('disabled'),
   );
-  if (buttons.length !== 1 || !Number.isInteger(buttons[0].index)) {
+  if (buttons.length !== 1) {
     throw new Error('表情发送按钮不可核实');
   }
-  return buttons[0];
+  const button = buttons[0];
+  if (requireIndex && !Number.isInteger(button.index)) {
+    throw new Error('表情发送按钮不可核实');
+  }
+  if (!requireIndex && (!button.frame || button.frame.width <= 0 || button.frame.height <= 0)) {
+    throw new Error('表情发送按钮不可核实');
+  }
+  return button;
 }
 
 export class OutgoingStickerSender {
@@ -122,6 +207,7 @@ export class OutgoingStickerSender {
   private readonly confirmAttempts: number;
   private readonly confirmIntervalMs: number;
   private readonly pastePauseMs: number;
+  private readonly beforeClickSend?: CuaBeforeClickSendHook;
 
   constructor(options: OutgoingStickerSenderOptions) {
     this.cua = options.cua;
@@ -130,6 +216,7 @@ export class OutgoingStickerSender {
     this.confirmAttempts = options.confirmAttempts ?? 24;
     this.confirmIntervalMs = options.confirmIntervalMs ?? 500;
     this.pastePauseMs = options.pastePauseMs ?? 300;
+    this.beforeClickSend = options.beforeClickSend;
   }
 
   async prepare(job: OutgoingStickerJob, signal: AbortSignal): Promise<PreparedCommit> {
@@ -137,18 +224,42 @@ export class OutgoingStickerSender {
     const staged = stageStickerForWechat(job.gifPath, this.staging);
     const cua = this.cua;
     const title = job.rule.title;
+    const beforeClickHook = job.beforeClickSend ?? this.beforeClickSend ?? cua.beforeClickSend;
     let handoffToCommit = false;
     let pasted = false;
+    let nativeUiSession: string | undefined;
     let assertInput: ((s: AbortSignal, expected: string) => Promise<{ st: CuaAppState; nodes: CuaNode[] }>) | null = null;
     let pressKey: ((key: string, s: AbortSignal) => Promise<Record<string, unknown>>) | null = null;
     try {
       let state = await cua.openChat(job.rule, signal);
-      if (state.nativeUi) {
-        throw new Error('微信当前处于无障碍降级模式，暂不支持自动发送表情');
+      nativeUiSession = state.nativeUi?.session;
+      if (nativeUiSession && !cua.nativeUi) {
+        throw new Error('微信原生界面辅助未配置');
       }
       state = await cua.focusInput(state, title, signal);
       const wid = state.info?.window?.id;
+      const activeNativeUiSession = nativeUiSession;
       assertInput = async (s: AbortSignal, expected: string): Promise<{ st: CuaAppState; nodes: CuaNode[] }> => {
+        if (activeNativeUiSession) {
+          const axState = await cua.state(s);
+          const res = await cua.nativeUi!(
+            { action: 'read_input', expectedSession: activeNativeUiSession },
+            s,
+          );
+          if (
+            axState.info?.frontmostApp !== 'com.tencent.xinWeChat' ||
+            axState.info?.window?.id !== wid ||
+            !res.ok ||
+            res.sessionWxid !== activeNativeUiSession ||
+            !res.inputVisible ||
+            res.draftText !== expected ||
+            !res.inputFocused ||
+            res.hasRefer
+          ) {
+            throw new Error('表情发送前会话、焦点或草稿已改变');
+          }
+          return buildNativeStickerState(axState, res, activeNativeUiSession, title);
+        }
         const st = await cua.state(s);
         const { input: field, nodes } = cua.chat(st, title);
         if (
@@ -174,7 +285,7 @@ export class OutgoingStickerSender {
         await pressKey('Cmd+v', signal);
         await cua.pause(this.pastePauseMs, signal);
         const { nodes } = await assertInput(signal, '\uFFFC');
-        findEnabledSendButton(nodes);
+        findEnabledSendButton(nodes, !activeNativeUiSession);
       } finally {
         if (own !== undefined) {
           try {
@@ -187,19 +298,78 @@ export class OutgoingStickerSender {
       let used = false;
       const commit: PreparedCommit = async (s: AbortSignal) => {
         if (used) throw new Error('表情已尝试发送');
-        used = true;
-        try {
-          const { nodes, st } = await verifiedInput(s, '\uFFFC');
-          const sendButton = findEnabledSendButton(nodes);
+        const { nodes, st } = await verifiedInput(s, '\uFFFC');
+        const sendButton = findEnabledSendButton(nodes, !activeNativeUiSession);
+        if (beforeClickHook) {
+          const gate = await beforeClickHook({
+            job: {
+              event: { kind: 'text', session: job.session ?? job.rule.sourceId },
+              rule: job.rule,
+              decision: { action: 'sticker', text: job.label ?? job.gifPath },
+            } as CuaJob,
+            state: st,
+            button: sendButton,
+            nativeUi: Boolean(activeNativeUiSession),
+          });
+          if (gate === false || (gate && typeof gate === 'object' && gate.allow === false)) {
+            const reason =
+              gate && typeof gate === 'object' && typeof gate.reason === 'string' && gate.reason.trim()
+                ? gate.reason.trim()
+                : '发送前校验拦截，未点击发送';
+            throw new Error(reason);
+          }
+        }
+        let point: { x: number; y: number } | undefined;
+        if (activeNativeUiSession) {
+          const frame = sendButton.frame!;
+          point = { x: frame.x + frame.width / 2, y: frame.y + frame.height / 2 };
+        } else {
           const { stdout } = await cua.runner(
             '/usr/bin/osascript',
             ['-l', 'JavaScript', fileURLToPath(new URL('./desktop-layout.jxa', import.meta.url)), String(wid)],
             { signal: s, timeout: 5000 },
           );
-          const { point } = sessionPoint(sendButton.frame, st.info?.window?.bounds, JSON.parse(stdout) as DesktopLayout, false);
+          ({ point } = sessionPoint(sendButton.frame, st.info?.window?.bounds, JSON.parse(stdout) as DesktopLayout, false));
           await verifiedInput(s, '\uFFFC');
-          const before = this.confirm?.tail() ?? 0;
+        }
+        const before = this.confirm?.tail() ?? 0;
+        used = true;
+        try {
           await cua.call('click', { ...point, windowId: wid, coordinateSpace: 'global', strategy: 'coordinate' }, s, true);
+          if (activeNativeUiSession) {
+            await cua.pause(this.pastePauseMs, s);
+            let after = await cua.nativeUi!(
+              { action: 'read_input', expectedSession: activeNativeUiSession },
+              s,
+            );
+            if (after.ok && after.draftText !== '') {
+              await cua.pause(500, s);
+              after = await cua.nativeUi!(
+                { action: 'read_input', expectedSession: activeNativeUiSession },
+                s,
+              );
+            }
+            const cleared = Boolean(
+              after.ok &&
+                after.sessionWxid === activeNativeUiSession &&
+                after.inputVisible &&
+                after.draftText === '' &&
+                !after.sendButtonEnabled &&
+                !after.hasRefer,
+            );
+            if (!this.confirm) {
+              return {
+                confirmed: cleared,
+                detail: cleared ? '已触发微信表情发送' : '点击发送后表情草稿未清空，不自动重发',
+              };
+            }
+            if (this.hasConfirmedStickerEvent(before, job.session)) {
+              return { confirmed: true, detail: '已核对本账号在目标会话发出的表情' };
+            }
+            if (!cleared) {
+              return { confirmed: false, detail: '点击发送后表情草稿未清空，不自动重发' };
+            }
+          }
           return await this.confirmDelivery(before, job.session, s, verifiedInput);
         } finally {
           staged.cleanup();
@@ -210,8 +380,14 @@ export class OutgoingStickerSender {
         used = true;
         try {
           await verifiedInput(s, '\uFFFC');
+          if (activeNativeUiSession) {
+            await verifiedKey('Cmd+a', s);
+          }
           await verifiedKey('Backspace', s);
-          await verifiedInput(s, '');
+          const { st } = await verifiedInput(s, '');
+          if (activeNativeUiSession && st.nativeUi?.sendButtonEnabled) {
+            throw new Error('表情草稿清理后发送按钮仍可用');
+          }
         } finally {
           staged.cleanup();
         }
@@ -223,8 +399,11 @@ export class OutgoingStickerSender {
       if (!handoffToCommit) {
         if (pasted && assertInput && pressKey) {
           try {
-            const cleanupSignal = AbortSignal.timeout(3000);
+            const cleanupSignal = AbortSignal.timeout(5000);
             await assertInput(cleanupSignal, '\uFFFC');
+            if (nativeUiSession) {
+              await pressKey('Cmd+a', cleanupSignal);
+            }
             await pressKey('Backspace', cleanupSignal);
           } catch {}
         }
@@ -242,6 +421,28 @@ export class OutgoingStickerSender {
     return commit(signal);
   }
 
+  private hasConfirmedStickerEvent(before: number, session: string | undefined): boolean {
+    if (!this.confirm) return false;
+    const ownId = this.confirm.ownId();
+    const rows = this.confirm.store.db
+      .prepare("SELECT payload FROM events WHERE seq>? AND kind='text'")
+      .all(before) as Array<{ payload: string }>;
+    for (const r of rows) {
+      try {
+        const ev = this.confirm.resolveSource(this.confirm.wxarcHome, JSON.parse(r.payload) as Record<string, unknown>);
+        const wechatRoot =
+          typeof this.confirm.wechatRoot === 'function'
+            ? this.confirm.wechatRoot()
+            : this.confirm.wechatRoot;
+        validateAccount(ev, ownId, wechatRoot ?? '');
+        if ((!session || ev.session === session) && ev.senderId === ownId && (ev.local_type ?? 0) % 4294967296 === 47) {
+          return true;
+        }
+      } catch {}
+    }
+    return false;
+  }
+
   private async confirmDelivery(
     before: number,
     session: string | undefined,
@@ -253,22 +454,10 @@ export class OutgoingStickerSender {
       await assertInput(signal, '');
       return { confirmed: true, detail: '已触发微信表情发送' };
     }
-    const ownId = this.confirm.ownId();
     for (let i = 0; i < this.confirmAttempts; i++) {
       await this.cua.pause(this.confirmIntervalMs, signal);
-      const rows = this.confirm.store.db.prepare("SELECT payload FROM events WHERE seq>? AND kind='text'").all(before) as Array<{ payload: string }>;
-      for (const r of rows) {
-        try {
-          const ev = this.confirm.resolveSource(this.confirm.wxarcHome, JSON.parse(r.payload) as Record<string, unknown>);
-          const wechatRoot =
-            typeof this.confirm.wechatRoot === 'function'
-              ? this.confirm.wechatRoot()
-              : this.confirm.wechatRoot;
-          validateAccount(ev, ownId, wechatRoot ?? '');
-          if ((!session || ev.session === session) && ev.senderId === ownId && (ev.local_type ?? 0) % 4294967296 === 47) {
-            return { confirmed: true, detail: '已核对本账号在目标会话发出的表情' };
-          }
-        } catch {}
+      if (this.hasConfirmedStickerEvent(before, session)) {
+        return { confirmed: true, detail: '已核对本账号在目标会话发出的表情' };
       }
     }
     return { confirmed: false, detail: '未收到表情发送记录，不自动重发' };

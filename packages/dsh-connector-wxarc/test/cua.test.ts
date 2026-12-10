@@ -1217,6 +1217,8 @@ test('openChat automatically falls back to nativeUi when main window AX is chrom
       inputFocused: true,
       draftText: '',
       hasRefer: false,
+      referText: '',
+      referCloseRect: null,
       inputRect: { x: 840, y: 754, width: 540, height: 238 },
       sendButtonRect: { x: 1320, y: 999, width: 56, height: 34 },
       sendButtonEnabled: false,

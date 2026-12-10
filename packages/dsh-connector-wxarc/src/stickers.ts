@@ -523,6 +523,9 @@ export class Stickers {
       throw Error('表情面板未打开且无法重新定位聊天窗口');
     }
     let state = await this.cua.openChat(rule, signal);
+    if (state.nativeUi) {
+      throw Error('微信当前处于无障碍降级模式，暂不支持表情搜索面板');
+    }
     const chat = this.cua.chat(state, rule.title);
     if (chat.input.value || (triggerEvent && !hasTrigger(state, triggerEvent))) {
       throw Error('当前聊天或触发消息无法核实');
