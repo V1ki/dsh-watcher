@@ -463,7 +463,7 @@ test('P1: adminPrincipal, wxarcMemoPrincipal, wxarc_nas_search and wxarc_targets
     { agent: groupAgent, name: 'watcher_memo_list', arguments: { allRooms: true } },
     async () => ({ kind: 'allow' }),
   );
-  assert.equal(preGroupAllRooms.kind, 'ask');
+  assert.equal(preGroupAllRooms.kind, 'deny');
   assert.doesNotMatch(f.bridge.prompt(groupRun.session_id), /管理员总控模式/);
 
   f.bridge.update(adminRun.id, { status: 'done' });

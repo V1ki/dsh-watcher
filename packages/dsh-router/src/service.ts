@@ -157,6 +157,7 @@ export interface RouterRuntimeOptions {
   now?: () => Date;
   homeDir?: string;
   ownerDebounceMs?: number;
+  ownerMediaCaptionDebounceMs?: number;
   pendingMediaHoldMaxMs?: number;
   approvalTtlMs?: number;
   initialPolicy?: Partial<AttentionPolicy>;
@@ -222,6 +223,7 @@ export class RouterRuntime {
       ctx: this.ctx,
       homeDir: this.homeDir,
       debounceMs: options.ownerDebounceMs,
+      mediaCaptionDebounceMs: options.ownerMediaCaptionDebounceMs,
       pendingMediaHoldMaxMs: options.pendingMediaHoldMaxMs,
       resolveOwnerTarget: () => this.resolveWechatTarget(),
       onTurnEnded: ({ runId }) => {

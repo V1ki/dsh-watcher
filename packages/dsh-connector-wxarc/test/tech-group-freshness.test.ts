@@ -1,0 +1,492 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test, { type TestContext } from 'node:test';
+import { AgentBridge } from '../src/agent.js';
+import { buildStaticAgentSystemPrompt, LEGACY_BUILTIN_INSTRUCTIONS_PREFIX } from '../src/ai.js';
+import { Automation } from '../src/automation.js';
+import { Store } from '../src/core.js';
+import { decideAmbientTurn, needsAmbientDecision, parseSilenceGateDecision } from '../src/silence-gate.js';
+
+function createHarness(
+  t: TestContext,
+  options?: {
+    gateResponder?: (system: string, user: string) => string;
+    ownerId?: string;
+    isRouterManagedAdmin?: () => boolean;
+  },
+) {
+  const dir = mkdtempSync(join(tmpdir(), 'wxarc-freshness-'));
+  const store = new Store(dir);
+  let clock = Date.UTC(2026, 11, 10, 4, 0, 0);
+  const hooks: Record<string, (...args: any[]) => any> = {};
+  const agents = new Map<string, any>();
+  const prompts: Array<{ sessionId: string; text: string }> = [];
+  const gateCalls: Array<{ system: string; user: string }> = [];
+  const sent: Array<{ session: string; text: string | string[] }> = [];
+  let seq = 0;
+
+  const llm = {
+    async prepareCall(config: Record<string, unknown>) {
+      return {
+        config,
+        async *stream(request: { system: string; messages: Array<{ content: Array<{ text: string }> }> }) {
+          const user = request.messages.map((m) => m.content.map((p) => p.text).join('\n')).join('\n');
+          gateCalls.push({ system: request.system, user });
+          const text = options?.gateResponder
+            ? options.gateResponder(request.system, user)
+            : JSON.stringify({ mode: 'contribute', freshness: 'none', reason: 'default' });
+          yield { type: 'text-delta', text };
+          yield { type: 'finish', reason: { kind: 'stop' } };
+        },
+      };
+    },
+  };
+
+  const cua = {
+    prepare: async (job: Record<string, any>) => async () => {
+      sent.push({ session: job.event.session, text: job.decision.text });
+      return { confirmed: true };
+    },
+  };
+
+  const auto = new Automation({
+    store,
+    llm: llm as any,
+    cua: cua as any,
+    wxarcHome: dir,
+    listener: { status: () => ({ healthy: true }), wechatRoot: join(dir, 'wxid_bot_root') },
+    now: () => clock,
+    resolveSource: (_home: string, e: Record<string, any>) => ({
+      ...e,
+      senderId: e.senderId || e.sender,
+      botNames: ['knight'],
+      sourceKey: 'k:' + e.id,
+    }),
+    resolveTarget: async (e: Record<string, any>) => ({ kind: 'text', sourceId: e.session, title: e.session }),
+  });
+
+  const ctx: any = {
+    on: (name: string, fn: (...args: any[]) => any) => {
+      hooks[name] = fn;
+      return () => {
+        delete hooks[name];
+      };
+    },
+    systemPrompt: { section: () => () => {} },
+    approval: { setPolicy() {} },
+    permissionPresets: { set() {} },
+    agents: { get: (id: string) => agents.get(id) },
+    llm: { resolveCallConfig: async () => ({}), resolveModelInfo: async () => ({ inputModalities: ['text', 'image'] }) },
+    workspaceController: { create: async () => ({ workspace: { workspaceId: 'ws-1' } }), rename: async () => {} },
+    workspaceRegistry: { get: () => ({ attachSession: async () => {} }) },
+    sessionController: {
+      resolveAgent: async (id: string) => (agents.has(id) ? { agent: agents.get(id) } : { error: { code: 'session/not-found' } }),
+      create: async ({ sessionId, cwd }: { sessionId: string; cwd: string }) => {
+        agents.set(sessionId, {
+          id: sessionId,
+          cwd,
+          session: { header: {} },
+          inbox: { clear() {} },
+          model: { select() {} },
+          whenIdle: async () => {},
+          cancel() {},
+        });
+        return { sessionId };
+      },
+      rename: async () => {},
+      state: async () => ({ running: false }),
+      prompt: async ({ sessionId, content }: { sessionId: string; content: Array<{ text?: string }> }) => {
+        prompts.push({
+          sessionId,
+          text: content.map((part) => part.text || '').join(''),
+        });
+      },
+    },
+  };
+
+  const bridge = new AgentBridge(ctx, store, {
+    root: join(dir, 'work'),
+    personas: { context: () => null },
+    settings: () => auto.settings(),
+    isRouterManagedAdmin: options?.isRouterManagedAdmin,
+    images: { part: () => ({ type: 'text', text: '[图片]' }) },
+  });
+  auto.agentBridge = bridge;
+
+  auto.save(
+    {
+      ...auto.settings().policy,
+      enabled: true,
+      allChats: true,
+      mode: 'send',
+      provider: 'deepseek-official',
+      model: 'deepseek-flash',
+      ownId: 'wxid_bot',
+      controllerId: options?.ownerId ?? 'wxid_owner',
+      instructions: `${LEGACY_BUILTIN_INSTRUCTIONS_PREFIX}，旧默认提示词`,
+      debounceMs: 3000,
+      debounceMaxMessages: 20,
+    },
+    0,
+  );
+
+  t.after(async () => {
+    await auto.close();
+    await bridge.close();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const pushMessage = async (msg: {
+    session: string;
+    sender: string;
+    senderId?: string;
+    text: string;
+    mentions?: any;
+    quote?: any;
+  }) => {
+    store.commit(
+      'text',
+      store.cursor('text').id,
+      [
+        {
+          id: ++seq,
+          kind: 'text',
+          session: msg.session,
+          session_name: 'AI时代空谷幽兰',
+          sender: msg.sender,
+          senderId: msg.senderId || msg.sender,
+          text: msg.text,
+          ts: Math.floor(clock / 1000),
+          local_type: 1,
+          ...(msg.mentions ? { mentions: msg.mentions } : {}),
+          ...(msg.quote ? { quote: msg.quote } : {}),
+        },
+      ],
+      1000,
+    );
+    await auto.collect();
+  };
+
+  const completeActiveRun = (
+    sessionId: string,
+    output: string,
+    options?: { webSearchResult?: unknown; webSearchError?: boolean },
+  ) => {
+    const run = bridge.active(sessionId)!;
+    assert.ok(run, 'expected active run');
+    const agent = agents.get(sessionId);
+    const turn = (run.turn || 0) + 1;
+    bridge.event(sessionId, { type: 'turn/start', data: { turn } });
+    if (options?.webSearchResult !== undefined || options?.webSearchError) {
+      const exec = {
+        agent,
+        callId: `ws-${turn}`,
+        name: 'web_search',
+        arguments: { query: '2026 open source livechat' },
+        result: options.webSearchResult,
+        isError: Boolean(options.webSearchError),
+      };
+      void hooks['tools/pre-execute'](exec, async () => ({ kind: 'allow' }));
+      hooks['tools/result'](exec);
+    }
+    bridge.event(sessionId, {
+      type: 'assistant/message',
+      data: { turn, message: { content: [{ type: 'text', text: output }] } },
+    });
+    bridge.event(sessionId, { type: 'turn/end', data: { turn, reason: { kind: 'completed' } } });
+  };
+
+  return {
+    auto,
+    bridge,
+    store,
+    hooks,
+    agents,
+    prompts,
+    gateCalls,
+    sent,
+    advance: (ms: number) => {
+      clock += ms;
+    },
+    now: () => clock,
+    pushMessage,
+    completeActiveRun,
+  };
+}
+
+test('cross-batch @other follow-up within 90s is deterministically skipped without LLM, and 3rd speaker unlocks', async (t) => {
+  const h = createHarness(t);
+  const room = 'tech@chatroom';
+  await h.pushMessage({ session: room, sender: 'stOne', senderId: 'u_stone', text: '@. 有推荐吗？' });
+  h.advance(4000);
+  await h.auto.processNative();
+  assert.equal(h.gateCalls.length, 0);
+  assert.equal(h.auto.jobs()[0].status, 'ignored');
+  assert.match(h.auto.jobs()[0].detail, /点名其他成员/);
+
+  h.advance(52_000);
+  await h.pushMessage({ session: room, sender: 'stOne', senderId: 'u_stone', text: '比如RAGFLOW' });
+  h.advance(4000);
+  await h.auto.processNative();
+  assert.equal(h.gateCalls.length, 0);
+  assert.equal(h.auto.jobs()[0].status, 'ignored');
+  assert.match(h.auto.jobs()[0].detail, /补句/);
+
+  h.advance(10_000);
+  await h.pushMessage({ session: room, sender: 'Alice', senderId: 'u_alice', text: '大家用过新的本地模型量化工具吗？' });
+  h.advance(4000);
+  await h.auto.processNative();
+  assert.equal(h.gateCalls.length, 1);
+  assert.doesNotMatch(h.gateCalls[0].user, /按照当前人物和关系自然接话/);
+});
+
+test('owner active 1-on-1 clarifying dyad is hard-skipped at 0 LLM calls', async (t) => {
+  const h = createHarness(t, { ownerId: 'wxid_viki' });
+  const room = 'tech@chatroom';
+
+  await h.pushMessage({ session: room, sender: 'viki', senderId: 'wxid_viki', text: '你想要干啥？其实我没太理解' });
+  h.advance(4000);
+  await h.auto.processNative();
+  const gateBefore = h.gateCalls.length;
+  h.auto.jobs().forEach((j) => {
+    if (j.status === 'agent_running') {
+      h.completeActiveRun(j.event.dshSessionId, JSON.stringify({ action: 'ignore', text: '', reason: 'owner asking' }));
+    }
+  });
+  await h.auto.processNative();
+
+  h.advance(30_000);
+  await h.pushMessage({
+    session: room,
+    sender: 'stOne',
+    senderId: 'u_stone',
+    text: '我们有个商城卖相机，想减少客服查文档和查订单的人力投入',
+  });
+  h.advance(4000);
+  await h.auto.processNative();
+  assert.equal(h.gateCalls.length, gateBefore);
+  const lastJob = h.auto.jobs()[0]!;
+  assert.equal(lastJob.status, 'ignored');
+  assert.match(lastJob.detail, /主人正在群内一对一交流/);
+});
+
+test('freshness guard intercepts zero-search web_required ambient reply, forces web_search retry, and enforces single bubble', async (t) => {
+  const h = createHarness(t, {
+    gateResponder: () =>
+      JSON.stringify({ mode: 'contribute', freshness: 'web_required', reason: '需要检索最新开源选型' }),
+  });
+  const room = 'tech@chatroom';
+  await h.pushMessage({
+    session: room,
+    sender: 'Alice',
+    senderId: 'u_alice',
+    text: '有没有支持私有化和 API 的开源文档问答项目推荐？我们主要给内部技术支持用',
+  });
+  h.advance(4000);
+  await h.auto.processNative();
+  assert.equal(h.prompts.length, 1);
+  assert.match(h.prompts[0].text, /必须先调用 web_search/);
+
+  const job1 = h.auto.jobs()[0];
+  h.completeActiveRun(
+    job1.event.dshSessionId,
+    JSON.stringify({ action: 'reply', text: ['可以试试旧方案 A', '再配旧方案 B'], reason: 'stale' }),
+  );
+  await h.auto.processNative();
+  assert.equal(h.sent.length, 0);
+  assert.equal(h.prompts.length, 2);
+  assert.match(h.prompts[1].text, /时效核实拦截/);
+
+  const retriedJob = h.auto.job(job1.id);
+  h.completeActiveRun(
+    retriedJob.event.dshSessionId,
+    JSON.stringify({ action: 'reply', text: ['查了最新进展，轻量场景推荐直接拼接口。', '第二段冗余'], reason: 'verified' }),
+    { webSearchResult: { results: [{ title: '2026 comparison', snippet: 'fresh result' }] } },
+  );
+  await h.auto.processNative();
+  assert.equal(h.sent.length, 1);
+  assert.equal(typeof h.sent[0].text, 'string');
+  assert.match(String(h.sent[0].text), /查了最新进展/);
+});
+
+test('freshness guard fails closed on ambient retry when web_search returns empty or error', async (t) => {
+  const h = createHarness(t, {
+    gateResponder: () =>
+      JSON.stringify({ mode: 'contribute', freshness: 'web_required', reason: '需要检索最新项目' }),
+  });
+  const room = 'tech@chatroom';
+  await h.pushMessage({
+    session: room,
+    sender: 'Alice',
+    senderId: 'u_alice',
+    text: '现在最轻量的私有化开源工单系统推荐哪个？',
+  });
+  h.advance(4000);
+  await h.auto.processNative();
+  const job = h.auto.jobs()[0];
+  h.completeActiveRun(
+    job.event.dshSessionId,
+    JSON.stringify({ action: 'reply', text: '旧印象里 X 挺好用。', reason: 'stale' }),
+  );
+  await h.auto.processNative();
+  h.completeActiveRun(
+    h.auto.job(job.id).event.dshSessionId,
+    JSON.stringify({ action: 'reply', text: '还是推荐旧的 X。', reason: 'still stale' }),
+    { webSearchResult: { results: [] } },
+  );
+  await h.auto.processNative();
+  assert.equal(h.sent.length, 0);
+  assert.equal(h.auto.job(job.id).status, 'ignored');
+  assert.match(h.auto.job(job.id).detail, /时效核实未获有效检索结果/);
+});
+
+test('addressed @AI reply >=60 chars with zero search triggers Track-3 auditStaleRisk and retries with search, while short reply skips audit', async (t) => {
+  const h = createHarness(t, {
+    gateResponder: (system) => {
+      if (system.includes('时效性核查器')) {
+        return JSON.stringify({ staleRisk: true, reason: '直接推荐了未核实项目' });
+      }
+      return JSON.stringify({ mode: 'silent', freshness: 'none', reason: 'unused' });
+    },
+  });
+  const room = 'tech@chatroom';
+  await h.pushMessage({
+    session: room,
+    sender: 'viki',
+    senderId: 'wxid_owner',
+    text: '@knight 推荐个 2026 好用的开源客服方案',
+    mentions: { status: 'verified', toSelf: true, recipients: ['wxid_bot'] },
+  });
+  h.advance(4000);
+  await h.auto.processNative();
+  assert.equal(h.gateCalls.length, 0);
+  const job = h.auto.jobs()[0];
+  h.completeActiveRun(
+    job.event.dshSessionId,
+    JSON.stringify({
+      action: 'reply',
+      text: '方案我按三层拆：知识库用老牌框架 A 解析文档和历史工单，编排层用老牌工具 B 负责判断意图并调用订单接口，前端继续用现有客服窗口或补充老牌系统 C 提供转人工和回调接口，最后用模板锁死输出格式。',
+      reason: 'from memory',
+    }),
+  );
+  await h.auto.processNative();
+  assert.equal(h.gateCalls.length, 1);
+  assert.equal(h.sent.length, 0);
+  assert.equal(h.prompts.length, 2);
+
+  h.completeActiveRun(
+    h.auto.job(job.id).event.dshSessionId,
+    JSON.stringify({ action: 'reply', text: '刚查了一圈 2026 最新生态，这类要接私有业务接口的，轻量化自建比硬套重框架更省心。', reason: 'searched' }),
+    { webSearchResult: '2026 fresh findings' },
+  );
+  await h.auto.processNative();
+  assert.equal(h.sent.length, 1);
+  assert.match(String(h.sent[0].text), /刚查了一圈/);
+
+  h.advance(5000);
+  await h.pushMessage({
+    session: room,
+    sender: 'viki',
+    senderId: 'wxid_owner',
+    text: '@knight 收到没',
+    mentions: { status: 'verified', toSelf: true, recipients: ['wxid_bot'] },
+  });
+  h.advance(4000);
+  await h.auto.processNative();
+  const shortJob = h.auto.jobs()[0]!;
+  h.completeActiveRun(shortJob.event.dshSessionId, JSON.stringify({ action: 'reply', text: '收到了。', reason: 'ack' }));
+  await h.auto.processNative();
+  assert.equal(h.gateCalls.length, 1);
+  assert.equal(h.sent.length, 2);
+});
+
+test('unanswered ambient cooldown suppresses follow-up for 10min, zombie pending_reply expires after 3min, and router-managed approvals bypass WechatApprovals', async (t) => {
+  const h = createHarness(t, { isRouterManagedAdmin: () => true });
+  const room = 'tech@chatroom';
+  await h.pushMessage({ session: room, sender: 'Alice', senderId: 'u_alice', text: '最近开源生态变化真快啊' });
+  h.advance(4000);
+  await h.auto.processNative();
+  const firstJob = h.auto.jobs()[0];
+  h.completeActiveRun(firstJob.event.dshSessionId, JSON.stringify({ action: 'reply', text: '确实半年就翻一轮。', reason: 'chat' }));
+  await h.auto.processNative();
+  assert.equal(h.sent.length, 1);
+
+  const windowAfterSend = h.auto.batches.recentRoomWindow(firstJob.event as any, 999, 12);
+  assert.ok(windowAfterSend.length >= 2);
+  assert.ok(windowAfterSend.some((e) => e.isBot && e.text.includes('半年就翻一轮')));
+
+  h.advance(120_000);
+  await h.pushMessage({ session: room, sender: 'Bob', senderId: 'u_bob', text: '大家周末准备看什么技术分享？' });
+  h.advance(4000);
+  await h.auto.processNative();
+  assert.equal(h.auto.jobs()[0]!.status, 'ignored');
+  assert.match(h.auto.jobs()[0]!.detail, /主动搭话后暂无回应/);
+
+  assert.equal(
+    needsAmbientDecision(
+      { id: 9, kind: 'text', session: room, senderId: 'u_other', text: '新话题' },
+      { ownId: 'wxid_bot' },
+      {
+        pending_reply: 1,
+        floor_state: JSON.stringify({
+          pendingReplyAt: h.now() - 200_000,
+          pendingReplySenders: ['u_old'],
+        }),
+      },
+      h.now(),
+    ),
+    true,
+  );
+
+  const res = await h.hooks['approval/request'](
+    { agent: h.agents.get(firstJob.event.dshSessionId), callId: 'c1', toolName: 'bash' },
+    async () => 'router-next',
+  );
+  assert.equal(res, 'router-next');
+});
+
+test('L1 prompt stays under 1800 chars, includes anti-leak and freshness rules, and clarify cooldown downgrades repeat clarify to silent', async () => {
+  const prompt = buildStaticAgentSystemPrompt(
+    { instructions: `${LEGACY_BUILTIN_INSTRUCTIONS_PREFIX} legacy` },
+    { kind: 'text', session: 'g@chatroom' },
+    {
+      name: '小伴',
+      kind: 'buddy',
+      definition: '务实克制的群友',
+      work: '',
+      character: '直白幽默',
+      learning: true,
+    },
+  );
+  assert.ok(prompt.length <= 1800, `L1 length ${prompt.length} exceeded 1800`);
+  assert.match(prompt, /web_search/);
+  assert.match(prompt, /绝不向群友复述/);
+  assert.doesNotMatch(prompt, /按照当前人物和关系自然接话/);
+
+  assert.deepEqual(
+    parseSilenceGateDecision('{"mode":"clarify","freshness":"web_required","reason":"需求模糊"}'),
+    { speak: true, mode: 'clarify', freshness: 'none', reason: '需求模糊' },
+  );
+
+  const decision = await decideAmbientTurn(
+    {
+      async prepareCall(config: Record<string, unknown>) {
+        return {
+          config,
+          async *stream() {
+            yield { type: 'text-delta', text: '{"mode":"clarify","freshness":"none","reason":"再问一句"}' };
+            yield { type: 'finish', reason: { kind: 'stop' } };
+          },
+        };
+      },
+    } as any,
+    { participationMode: 'buddy' },
+    { id: 1, kind: 'text', session: 'g@chatroom', sender: '甲', text: '有推荐吗' },
+    { yourRepliesLast30Min: 0, minutesSinceLastReply: null, recentReplies: [], clarifyCooldownActive: true },
+  );
+  assert.equal(decision.speak, false);
+  assert.equal(decision.mode, 'silent');
+});

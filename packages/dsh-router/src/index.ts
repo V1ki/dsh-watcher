@@ -12,6 +12,7 @@ export const inject = ['hub'] as const;
 export interface RouterPluginConfig extends RouterDbOptions {
   tickIntervalMs?: number;
   ownerDebounceMs?: number;
+  ownerMediaCaptionDebounceMs?: number;
   approvalTtlMs?: number;
   initialPolicy?: Partial<AttentionPolicy>;
   llm?: TriageLlmLike | null;
@@ -56,6 +57,7 @@ export function apply(ctx: CordisRouterContext, config: RouterPluginConfig = {})
     now: config.now,
     homeDir: config.homeDir,
     ownerDebounceMs: config.ownerDebounceMs,
+    ownerMediaCaptionDebounceMs: config.ownerMediaCaptionDebounceMs,
     approvalTtlMs: config.approvalTtlMs,
     initialPolicy: config.initialPolicy,
   });

@@ -113,6 +113,13 @@ export interface EventVideo {
   nasDegraded?: boolean;
 }
 
+export interface EventTurnContract {
+  mode: 'clarify' | 'contribute';
+  freshness: 'none' | 'web_required';
+  ambient: boolean;
+  reason?: string;
+}
+
 export interface EventBatch {
   messages: WxarcEvent[];
   background?: WxarcEvent[];
@@ -167,6 +174,8 @@ export interface WxarcEvent {
   manualRequestedAt?: number;
   dshRunId?: string;
   memoTrigger?: MemoTriggerContext;
+  turnContract?: EventTurnContract;
+  freshnessRetried?: boolean;
 }
 
 export interface StoredEvent extends WxarcEvent {

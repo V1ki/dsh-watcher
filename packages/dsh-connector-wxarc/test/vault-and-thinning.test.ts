@@ -1150,12 +1150,12 @@ test('Owner group @-mention grants single-turn read-only cross-group access, exe
     { agent: groupAgent, name: 'bash', arguments: { command: 'ls' } },
     async () => ({ kind: 'allow' }),
   );
-  assert.equal(preBash.kind, 'ask');
+  assert.equal(preBash.kind, 'deny');
   const preCrossMemo = await gate(
     { agent: groupAgent, name: 'watcher_memo_list', arguments: { allRooms: true } },
     async () => ({ kind: 'allow' }),
   );
-  assert.equal(preCrossMemo.kind, 'ask');
+  assert.equal(preCrossMemo.kind, 'deny');
 
   const subagent = {
     id: 'sub-group-1',

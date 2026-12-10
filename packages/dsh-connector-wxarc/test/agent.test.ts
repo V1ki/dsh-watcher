@@ -213,7 +213,7 @@ test('tool guard preserves denial and asks for commands or paths outside chat cw
   ] as const) {
     assert.equal(
       (await gate({ agent, name, arguments: args }, async () => ({ kind: 'allow' }))).kind,
-      'ask',
+      'deny',
     );
   }
   assert.equal(
@@ -373,7 +373,7 @@ test('controller notification recipient alone has ordinary tool permissions', as
   assert.equal(
     (await gate({ agent, name: 'bash', arguments: { command: 'ls /Applications' } }, async () => ({ kind: 'allow' })))
       .kind,
-    'ask',
+    'deny',
   );
   assert.equal(
     (await gate({ agent, name: 'bash', arguments: {} }, async () => ({ kind: 'ask' }))).kind,
@@ -388,7 +388,7 @@ test('controller notification recipient alone has ordinary tool permissions', as
         async () => ({ kind: 'allow' }),
       )
     ).kind,
-    'ask',
+    'deny',
   );
 });
 
@@ -404,7 +404,7 @@ test('controller configuration does not let another sender claim the private ses
         async () => ({ kind: 'allow' }),
       )
     ).kind,
-    'ask',
+    'deny',
   );
 });
 
@@ -634,7 +634,7 @@ test('group sticker messages reach the vision route and search is allowed withou
         async () => ({ kind: 'allow' }),
       )
     ).kind,
-    'ask',
+    'deny',
   );
 });
 
@@ -655,7 +655,7 @@ test('local continuation of a verified group task keeps group tool restrictions'
     { agent: f.agents.get(j.event.dshSessionId), name: 'bash', arguments: { command: 'pwd' } },
     async () => ({ kind: 'allow' }),
   );
-  assert.equal(gate.kind, 'ask');
+  assert.equal(gate.kind, 'deny');
   assert.equal(j.event.dshSessionId, old.event.dshSessionId);
 });
 
@@ -1526,7 +1526,7 @@ test('task grants skip only plugin prompts, retain native restrictions and end w
   const agent = f.agents.get(r.session_id);
   const gate = f.hooks['tools/pre-execute'];
   const exec = { agent, callId: 'first', name: 'bash', arguments: { command: 'ls /Applications' } };
-  assert.equal((await gate(exec, async () => ({ kind: 'allow' }))).kind, 'ask');
+  assert.equal((await gate(exec, async () => ({ kind: 'allow' }))).kind, 'deny');
   const pending = broker.request(
     { agent, callId: exec.callId, signal: signal() },
     async () => 'unavailable',
@@ -1544,7 +1544,7 @@ test('task grants skip only plugin prompts, retain native restrictions and end w
     assert.equal(
       (await gate({ ...later, callId: command, arguments: { command } }, async () => ({ kind: 'allow' })))
         .kind,
-      'ask',
+      'deny',
     );
   }
   f.done(r);
@@ -1557,7 +1557,7 @@ test('task grants skip only plugin prompts, retain native restrictions and end w
         async () => ({ kind: 'allow' }),
       )
     ).kind,
-    'ask',
+    'deny',
   );
 });
 
@@ -1591,8 +1591,8 @@ test('verified admin gets full access only in private chat and reuses the ordina
   assert.equal(knobs.get(g.session), 'workspace-write');
   const call = (name: string, command: string, kind = 'allow') =>
     f.hooks['tools/pre-execute']({ agent: g, name, arguments: { command } }, async () => ({ kind }));
-  assert.equal((await call('bash', 'pwd')).kind, 'ask');
-  assert.equal((await call('bash', 'rm x')).kind, 'ask');
+  assert.equal((await call('bash', 'pwd')).kind, 'deny');
+  assert.equal((await call('bash', 'rm x')).kind, 'deny');
   assert.equal((await call('bash', 'pwd', 'deny')).kind, 'deny');
   f.done(isolated);
   const mixed = await f.start({ ...e(room, admin), batch: { messages: [e(room, other), e(room, admin)] } });

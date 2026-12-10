@@ -554,7 +554,7 @@ test('watcher_memo_* whitelist binds current chat session and blocks cross-chat 
     },
     async () => ({ kind: 'allow' }),
   );
-  assert.equal(injectedTarget.kind, 'ask');
+  assert.equal(injectedTarget.kind, 'deny');
 
   const injectedRoom = await gate(
     {
@@ -569,7 +569,7 @@ test('watcher_memo_* whitelist binds current chat session and blocks cross-chat 
     },
     async () => ({ kind: 'allow' }),
   );
-  assert.equal(injectedRoom.kind, 'ask');
+  assert.equal(injectedRoom.kind, 'deny');
 
   const injectedNotify = await gate(
     {
@@ -584,7 +584,7 @@ test('watcher_memo_* whitelist binds current chat session and blocks cross-chat 
     },
     async () => ({ kind: 'allow' }),
   );
-  assert.equal(injectedNotify.kind, 'ask');
+  assert.equal(injectedNotify.kind, 'deny');
 
   const listArgs: Record<string, unknown> = {};
   const listOk = await gate(
@@ -603,7 +603,7 @@ test('watcher_memo_* whitelist binds current chat session and blocks cross-chat 
     },
     async () => ({ kind: 'allow' }),
   );
-  assert.equal(listForeign.kind, 'ask');
+  assert.equal(listForeign.kind, 'deny');
 
   const cancelOk = await gate(
     {
@@ -629,7 +629,7 @@ test('watcher_memo_* whitelist binds current chat session and blocks cross-chat 
     },
     async () => ({ kind: 'allow' }),
   );
-  assert.equal(subDenied.kind, 'ask');
+  assert.equal(subDenied.kind, 'deny');
 });
 
 test('mounted owner bridge consumes a memo before allocating a local conversation or job', async (t) => {

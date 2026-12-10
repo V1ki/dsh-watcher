@@ -18,6 +18,7 @@ function delay(ms: number): Promise<void> {
 
 function createHarness(options: {
   ownerDebounceMs?: number;
+  ownerMediaCaptionDebounceMs?: number;
   pendingMediaHoldMaxMs?: number;
 } = {}) {
   const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-media-hold-'));
@@ -98,6 +99,7 @@ function createHarness(options: {
     ctx,
     homeDir,
     ownerDebounceMs: options.ownerDebounceMs ?? 40,
+    ownerMediaCaptionDebounceMs: options.ownerMediaCaptionDebounceMs,
     pendingMediaHoldMaxMs: options.pendingMediaHoldMaxMs ?? 1000,
     llm: null,
   });
@@ -400,6 +402,40 @@ describe('OwnerSessionBridge pending media hold and formatting', () => {
       await delay(80);
       assert.equal(h.prompts.length, 1);
       assert.equal(h.prompts[0]?.text, `[图片路径] /tmp/thumb-only.jpg${notice}`);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it('holds media-only owner batch for caption grace window and merges delayed caption into one single turn', async () => {
+    const h = createHarness({
+      ownerDebounceMs: 30,
+      ownerMediaCaptionDebounceMs: 180,
+      pendingMediaHoldMaxMs: 5000,
+    });
+    try {
+      await h.hub.dispatchAdminWechatMessage?.({
+        session: 'wxid_owner',
+        senderId: 'wxid_owner',
+        text: '[图片]',
+        imagePath: '/tmp/lunch.jpg',
+        seq: 601,
+      });
+
+      await delay(90);
+      assert.equal(h.prompts.length, 0);
+
+      await h.hub.dispatchAdminWechatMessage?.({
+        session: 'wxid_owner',
+        senderId: 'wxid_owner',
+        text: '牛肉，青菜，米饭',
+        seq: 602,
+      });
+
+      await delay(70);
+      assert.equal(h.prompts.length, 1);
+      assert.match(h.prompts[0]?.text ?? '', /\[图片路径\] \/tmp\/lunch\.jpg/);
+      assert.match(h.prompts[0]?.text ?? '', /牛肉，青菜，米饭/);
     } finally {
       h.cleanup();
     }

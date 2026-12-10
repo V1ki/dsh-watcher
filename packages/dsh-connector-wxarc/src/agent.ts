@@ -122,6 +122,53 @@ export interface AgentToolExecLike {
   callId: string;
   name: string;
   arguments?: Record<string, unknown>;
+  result?: unknown;
+  output?: unknown;
+  error?: unknown;
+  isError?: boolean;
+  status?: string;
+}
+
+export interface RunWebSearchStats {
+  attempted: number;
+  succeeded: number;
+}
+
+function isValidWebSearchResult(exec: AgentToolExecLike): boolean {
+  if (exec.isError || exec.error || exec.status === 'error' || exec.status === 'failed') {
+    return false;
+  }
+  const payload = exec.result !== undefined ? exec.result : exec.output;
+  if (payload === undefined) {
+    return true;
+  }
+  if (payload === null) {
+    return false;
+  }
+  if (typeof payload === 'string') {
+    const trimmed = payload.trim();
+    return trimmed.length > 0 && trimmed !== '[]' && trimmed !== '{}';
+  }
+  if (Array.isArray(payload)) {
+    return payload.length > 0;
+  }
+  if (typeof payload === 'object') {
+    const record = payload as Record<string, unknown>;
+    if (record.isError || record.error) {
+      return false;
+    }
+    if (Array.isArray(record.results)) {
+      return record.results.length > 0;
+    }
+    if (Array.isArray(record.content)) {
+      return record.content.length > 0;
+    }
+    if (typeof record.text === 'string') {
+      return record.text.trim().length > 0;
+    }
+    return Object.keys(record).length > 0;
+  }
+  return true;
 }
 
 export interface AgentBridgeStoreLike {
@@ -670,6 +717,7 @@ export class AgentBridge {
   draining: Set<Promise<void>>;
   starting: Set<string>;
   interrupted: Set<string>;
+  runWebSearchStats: Map<string, RunWebSearchStats>;
 
   constructor(
     ctx: AgentBridgeContextLike,
@@ -707,6 +755,7 @@ export class AgentBridge {
     this.creation = new Map();
     this.draining = new Set();
     this.starting = new Set();
+    this.runWebSearchStats = new Map();
     store.db.exec(`CREATE TABLE IF NOT EXISTS dsh_conversations(id TEXT PRIMARY KEY,session_id TEXT NOT NULL UNIQUE,title TEXT NOT NULL,cwd TEXT NOT NULL,workspace_id TEXT,context TEXT NOT NULL,created_at INTEGER NOT NULL);
   CREATE TABLE IF NOT EXISTS dsh_runs(id TEXT PRIMARY KEY,job_id INTEGER,session_id TEXT NOT NULL,request_id TEXT NOT NULL UNIQUE,status TEXT NOT NULL,turn INTEGER,steps INTEGER NOT NULL DEFAULT 0,manual INTEGER NOT NULL DEFAULT 0,preview INTEGER NOT NULL,event TEXT NOT NULL,decision TEXT,output TEXT NOT NULL DEFAULT '',detail TEXT NOT NULL DEFAULT '',created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL);`);
     store.db.exec('CREATE INDEX IF NOT EXISTS dsh_runs_session_time ON dsh_runs(session_id, created_at)');
@@ -801,8 +850,18 @@ export class AgentBridge {
               this.isOwnerGroupCrossReadActive(row.session_id, run.id),
           );
           if (run && !run.manual && !run.preview) {
-            this.approvals?.capture(exec);
+            if (!this.isRouterManagedAdmin?.()) {
+              this.approvals?.capture(exec);
+            }
           }
+          const trackWebSearchAttempt = (res: { kind: string; reason?: string }) => {
+            if (res.kind === 'allow' && exec.name === 'web_search' && run) {
+              const current = this.runWebSearchStats.get(run.id) || { attempted: 0, succeeded: 0 };
+              current.attempted += 1;
+              this.runWebSearchStats.set(run.id, current);
+            }
+            return res;
+          };
           if (ownerGroupCrossRead) {
             const grant = this.ownerGroupCrossRead.get(row.session_id);
             if (OWNER_GROUP_CROSS_READ_TOOLS.has(exec.name)) {
@@ -850,7 +909,7 @@ export class AgentBridge {
             (depth > 0 || !exec.agent || exec.agent.id !== row.session_id)
           ) {
             return {
-              kind: 'ask',
+              kind: 'deny',
               reason: `子代理或跨会话上下文禁止调用 ${exec.name}。`,
             };
           }
@@ -865,7 +924,7 @@ export class AgentBridge {
                 reason: '管理员任务涉及删除、安装或系统变更，请单独确认。',
               };
             }
-            return decision;
+            return trackWebSearchAttempt(decision);
           }
           if (!run || run.manual || run.preview) {
             return next();
@@ -874,26 +933,22 @@ export class AgentBridge {
           if (decision.kind !== 'allow') {
             return decision;
           }
-          this.approvals?.eligible(exec, taskReusable(exec));
-          if (this.approvals?.allows(exec, run)) {
-            return decision;
+          if (!this.isRouterManagedAdmin?.()) {
+            this.approvals?.eligible(exec, taskReusable(exec));
+            if (this.approvals?.allows(exec, run)) {
+              return trackWebSearchAttempt(decision);
+            }
           }
           if (['web_search', 'web_fetch', 'wxarc_sticker_search'].includes(exec.name)) {
-            return decision;
+            return trackWebSearchAttempt(decision);
           }
           if (WATCHER_MEMO_TOOLS.has(exec.name)) {
             if (this.bindWatcherMemoTarget(exec, row, run)) {
               return decision;
             }
             return {
-              kind: 'ask',
-              reason: `微信任务尝试跨会话调用 ${exec.name}；已拦截，请在 DSH 核对这次具体操作。`,
-            };
-          }
-          if (exec.name === 'working_directory') {
-            return {
               kind: 'deny',
-              reason: '普通微信聊天无需查询或切换本地工作目录，请直接基于对话和已授权工具回复。',
+              reason: `普通微信聊天禁止跨会话调用 ${exec.name}。`,
             };
           }
           const runEvent = run?.event ? (JSON.parse(run.event) as Record<string, any>) : null;
@@ -913,14 +968,21 @@ export class AgentBridge {
             return decision;
           }
           return {
-            kind: 'ask',
-            reason: `微信任务需要调用 ${exec.name}；请在 DSH 核对这次具体操作。`,
+            kind: 'deny',
+            reason: `普通微信聊天未开放工具 ${exec.name}，请仅基于对话和已授权工具回复。`,
           };
         },
       ),
     );
     this.disposers.push(
       ctx.on('tools/result', (exec: AgentToolExecLike) => {
+        const row = this.owner(exec.agent);
+        const run = row ? this.active(row.session_id) : undefined;
+        if (exec.name === 'web_search' && run && isValidWebSearchResult(exec)) {
+          const current = this.runWebSearchStats.get(run.id) || { attempted: 0, succeeded: 0 };
+          current.succeeded += 1;
+          this.runWebSearchStats.set(run.id, current);
+        }
         this.approvals?.release(exec);
       }),
     );
@@ -928,6 +990,9 @@ export class AgentBridge {
       ctx.on(
         'approval/request',
         (req: Record<string, any>, next: () => Promise<string>) => {
+          if (this.isRouterManagedAdmin?.()) {
+            return next();
+          }
           const row = this.owner(req.agent as DshAgentLike | undefined);
           const run = row ? this.active(row.session_id) : null;
           return this.approvals ? this.approvals.request(req as any, next, run) : next();
@@ -1546,12 +1611,20 @@ export class AgentBridge {
       .get(id) as AgentRunRow | undefined;
   }
 
+  webSearchStats(runId: string | undefined): RunWebSearchStats {
+    if (!runId) return { attempted: 0, succeeded: 0 };
+    return this.runWebSearchStats.get(runId) || { attempted: 0, succeeded: 0 };
+  }
+
   update(id: string, values: Record<string, unknown>): void {
     if (
       values.manual ||
       (typeof values.status === 'string' && !OPEN.includes(values.status))
     ) {
       this.approvals?.revoke(id);
+      if (values.status !== 'ready') {
+        this.runWebSearchStats.delete(id);
+      }
       const runRow = this.store.db
         .prepare('SELECT session_id FROM dsh_runs WHERE id=?')
         .get(id) as { session_id: string } | undefined;
@@ -1984,9 +2057,15 @@ export class AgentBridge {
       }
     }
     if (jobId && !resumeFrom) {
-      const existing = this.store.db
-        .prepare('SELECT id FROM dsh_runs WHERE job_id=? LIMIT 1')
-        .get(jobId) as { id: string } | undefined;
+      const existing = event.freshnessRetried
+        ? (this.store.db
+            .prepare(
+              "SELECT id FROM dsh_runs WHERE job_id=? AND json_extract(event,'$.freshnessRetried')=1 LIMIT 1",
+            )
+            .get(jobId) as { id: string } | undefined)
+        : (this.store.db
+            .prepare('SELECT id FROM dsh_runs WHERE job_id=? LIMIT 1')
+            .get(jobId) as { id: string } | undefined);
       if (existing) {
         return this.run(existing.id)!;
       }
@@ -2427,7 +2506,13 @@ export class AgentBridge {
         "SELECT 1 FROM dsh_runs WHERE session_id=? AND id<>? AND status NOT IN ('failed','admitting','interrupted','cancelled') LIMIT 1",
       ).get(row.session_id, id);
       if (!priorTurn && previousEnvelope?.recentContext?.length) {
-        turnTailBlocks.push('本会话近期记录（参考材料）：' + JSON.stringify(previousEnvelope.recentContext));
+        const formattedHistory = previousEnvelope.recentContext
+          .map((line) => String(line || '').trim())
+          .filter(Boolean)
+          .join('\n');
+        if (formattedHistory) {
+          turnTailBlocks.push('本会话近期记录（参考材料）：\n' + formattedHistory);
+        }
       }
       const members = this.cachedGroupMembers.get(row.session_id);
       if (members && members.length > 20) {
@@ -2493,11 +2578,41 @@ export class AgentBridge {
           '【本轮系统运行态提示】本轮为系统定时便签触发，管理员总控与跨群高危工具已在代码层收敛禁用，请仅作当前会话轻提醒。',
         );
       }
-      if (turnTailBlocks.length > 0) {
+      const turnContract = event.turnContract as
+        | { mode?: 'clarify' | 'contribute'; freshness?: 'none' | 'web_required'; ambient?: boolean }
+        | undefined;
+      if (event.freshnessRetried) {
+        content.length = 0;
         content.push({
           type: 'text',
-          text: sanitizeExternalSystemReminderTags(turnTailBlocks.join('\n\n')),
+          text: '【时效核实拦截】你上一份草稿涉及工具/项目/产品推荐或会过时的公开事实，但尚未通过 web_search 获取有效最新资料（草稿未发送）。请立即调用 web_search 核实当前最新情况后再严格按 JSON 格式重新生成简短回复；若检索无结果或无法确认，请坦白说明不确定或返回 {"action":"ignore","text":"","reason":"..."}，严禁凭旧记忆列举推荐清单。',
         });
+      } else if (turnContract && !memoTrigger) {
+        if (turnContract.mode === 'clarify') {
+          turnTailBlocks.push(
+            '【本轮发言约束】当前需求前提尚不清晰：严禁直接给出整套方案或推荐清单。只用 1 个简短气泡（≤80字）提 1 个最关键的澄清问题；如觉得不必开口，返回 ignore。',
+          );
+        } else if (turnContract.mode === 'contribute' && turnContract.freshness === 'web_required') {
+          turnTailBlocks.push(
+            '【本轮发言约束】本轮涉及工具/项目/产品推荐或时效性公开信息，严禁凭旧记忆硬答。必须先调用 web_search 核实当前最新情况再开口；若查不到可靠信息，请坦白说明不确定或返回 ignore。主动搭话克制在 1 个短气泡（≤140字），不贴裸链接。',
+          );
+        } else if (turnContract.mode === 'contribute' && turnContract.ambient) {
+          turnTailBlocks.push(
+            '【本轮发言约束】本轮为主动搭话：克制在 1 个简短气泡（≤140字），补一个实在观点即可，不长篇大论。',
+          );
+        }
+      }
+      if (!event.freshnessRetried && turnTailBlocks.length > 0) {
+        const tailText = sanitizeExternalSystemReminderTags(turnTailBlocks.join('\n\n'));
+        const lastPart = content.at(-1);
+        if (lastPart && lastPart.type === 'text' && typeof lastPart.text === 'string') {
+          lastPart.text = lastPart.text ? `${lastPart.text}\n\n${tailText}` : tailText;
+        } else {
+          content.push({
+            type: 'text',
+            text: `\n\n${tailText}`,
+          });
+        }
       }
       if (referenceParts.length > 0) {
         content.push({
