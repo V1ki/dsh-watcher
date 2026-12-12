@@ -171,7 +171,7 @@ function createHarness(
           senderId: msg.senderId || msg.sender,
           text: msg.text,
           ts: Math.floor(clock / 1000),
-          local_type: 1,
+          local_type: msg.quote ? 57 * 2 ** 32 + 49 : 1,
           ...(msg.mentions ? { mentions: msg.mentions } : {}),
           ...(msg.quote ? { quote: msg.quote } : {}),
         },
@@ -227,6 +227,28 @@ function createHarness(
     completeActiveRun,
   };
 }
+
+test('a mixed group batch keeps the quote author and the open question visible together', async (t) => {
+  const h = createHarness(t, {
+    gateResponder: () => JSON.stringify({ mode: 'silent', freshness: 'none', reason: '暂不接话' }),
+  });
+  const session = 'mixed@chatroom';
+  await h.pushMessage({
+    session,
+    sender: '乙',
+    text: '[引用] 你几点到？',
+    quote: { status: 'available', sender: '甲', text: '我快到了', type: 1, body: '你几点到？' },
+  });
+  await h.pushMessage({ session, sender: '丙', text: '大家知道会议在哪一层吗？' });
+  h.advance(4000);
+  await h.auto.processNative();
+  assert.equal(h.gateCalls.length, 1);
+  const { current } = JSON.parse(h.gateCalls[0].user);
+  assert.equal(current.length, 2);
+  assert.match(current[0], /\[引用:甲\]乙：.*你几点到？/);
+  assert.equal(current[1], '丙：大家知道会议在哪一层吗？');
+  assert.equal(h.prompts.length, 0);
+});
 
 test('cross-batch @other follow-up within 90s is deterministically skipped without LLM, and 3rd speaker unlocks', async (t) => {
   const h = createHarness(t);

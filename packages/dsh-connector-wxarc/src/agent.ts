@@ -9,6 +9,7 @@ import {
   buildStaticAgentSystemPrompt,
   decisionPrompt,
   formatGroupMembersBlock,
+  formatMemoryDiagnostic,
   parseReply,
 } from './ai.js';
 import type { WechatApprovals } from './approvals.js';
@@ -2728,10 +2729,11 @@ export class AgentBridge {
           const row = this.conversation(sessionId)!;
           decision.imageHash = outgoingImage(this.root, row.cwd, decision.image).hash;
         }
+        const memoryDiag = formatMemoryDiagnostic(decision.memoryDiagnostic);
         this.update(run.id, {
           status: 'ready',
           decision: JSON.stringify(decision),
-          detail: 'DSH Agent 已完成',
+          detail: memoryDiag ? `DSH Agent 已完成；${memoryDiag}` : 'DSH Agent 已完成',
         });
       } catch (e) {
         this.update(run.id, {

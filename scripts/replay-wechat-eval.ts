@@ -6,6 +6,7 @@ import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import type { AgentBridgeContextLike, DshAgentLike } from '../packages/dsh-connector-wxarc/src/agent.js';
 import type { LlmClient } from '../packages/dsh-connector-wxarc/src/ai.js';
+import type { QuoteData } from '../packages/dsh-connector-wxarc/src/core.js';
 
 const { values } = parseArgs({
   options: {
@@ -47,6 +48,8 @@ interface SpecimenMessage {
   text: string;
   image?: boolean;
   thumbnail?: boolean;
+  quote?: QuoteData;
+  mentionBot?: boolean;
 }
 
 interface SpecimenStep {
@@ -389,7 +392,16 @@ async function evaluate(entry: Specimen) {
         senderId: message.senderId || message.sender,
         text: message.text,
         ts: Math.floor(clock / 1000),
-        local_type: message.image ? 3 : 1,
+        local_type: message.quote ? 57 * 2 ** 32 + 49 : message.image ? 3 : 1,
+        ...(message.quote ? { quote: message.quote } : {}),
+        ...(message.mentionBot ? {
+          mentions: {
+            status: 'verified',
+            sourceKey: 'replay:' + seq,
+            recipients: [auto.settings().policy.ownId],
+            toSelf: true,
+          },
+        } : {}),
         ...(message.image ? { image: { status: 'read', thumbnailOnly: Boolean(message.thumbnail) } } : {}),
       }], 1000);
     }

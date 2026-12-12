@@ -10,6 +10,11 @@ export interface DecisionMemoryItem {
   quote: string;
 }
 
+export interface DecisionMemoryDiagnostic {
+  dropped: number;
+  reasons: string[];
+}
+
 export interface StickerSelection {
   ticket: string;
   index: number;
@@ -21,6 +26,7 @@ export interface Decision {
   reason: string;
   image?: string;
   memory?: DecisionMemoryItem[];
+  memoryDiagnostic?: DecisionMemoryDiagnostic;
   sticker?: StickerSelection;
   stickerId?: string;
   replyTo?: string;
@@ -75,6 +81,72 @@ export interface PreparedLlmCall {
 
 export interface LlmClient {
   prepareCall(config: LlmCallConfig, signal?: AbortSignal): Promise<PreparedLlmCall>;
+}
+
+export function formatMemoryDiagnostic(diagnostic?: DecisionMemoryDiagnostic): string {
+  if (!diagnostic || diagnostic.dropped <= 0) {
+    return '';
+  }
+  const codes = diagnostic.reasons.length ? diagnostic.reasons.join(',') : 'invalid';
+  return `已丢弃 ${diagnostic.dropped} 条不合规学习记录（${codes}）`;
+}
+
+function validateOptionalMemory(raw: unknown): {
+  memory?: DecisionMemoryItem[];
+  memoryDiagnostic?: DecisionMemoryDiagnostic;
+} {
+  if (raw === undefined) {
+    return {};
+  }
+  if (!Array.isArray(raw)) {
+    return {
+      memoryDiagnostic: {
+        dropped: 1,
+        reasons: ['not_array'],
+      },
+    };
+  }
+  if (raw.length > 3) {
+    return {
+      memoryDiagnostic: {
+        dropped: raw.length,
+        reasons: ['too_many_items'],
+      },
+    };
+  }
+  const valid: DecisionMemoryItem[] = [];
+  const reasons = new Set<string>();
+  let dropped = 0;
+  for (const item of raw) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      dropped += 1;
+      reasons.add('invalid_item');
+      continue;
+    }
+    const m = item as Record<string, unknown>;
+    if (Object.keys(m).some((k) => k !== 'note' && k !== 'quote')) {
+      dropped += 1;
+      reasons.add('extra_keys');
+      continue;
+    }
+    if (typeof m.note !== 'string' || !m.note.trim() || m.note.length > 160) {
+      dropped += 1;
+      reasons.add('invalid_note');
+      continue;
+    }
+    if (typeof m.quote !== 'string' || m.quote.length < 4 || m.quote.length > 200) {
+      dropped += 1;
+      reasons.add('invalid_quote');
+      continue;
+    }
+    valid.push({ note: m.note, quote: m.quote });
+  }
+  return {
+    ...(valid.length || !dropped ? { memory: valid } : {}),
+    ...(dropped > 0
+      ? { memoryDiagnostic: { dropped, reasons: Array.from(reasons) } }
+      : {}),
+  };
 }
 
 export function parseDecision(
@@ -199,33 +271,16 @@ export function parseDecision(
   if (value.reason !== undefined && (typeof value.reason !== 'string' || value.reason.length > 500)) {
     throw new Error('模型返回的说明格式无效');
   }
-  if (value.memory !== undefined) {
-    if (
-      !Array.isArray(value.memory) ||
-      value.memory.length > 3 ||
-      value.memory.some((item: unknown) => {
-        if (!item || typeof item !== 'object') return true;
-        const m = item as Record<string, unknown>;
-        return (
-          Object.keys(m).some((k) => !['note', 'quote'].includes(k)) ||
-          typeof m.note !== 'string' ||
-          !m.note.trim() ||
-          m.note.length > 160 ||
-          typeof m.quote !== 'string' ||
-          m.quote.length < 4 ||
-          m.quote.length > 200
-        );
-      })
-    ) {
-      throw new Error('学习记录格式无效');
-    }
+  const optionalMemory = validateOptionalMemory(value.memory);
+  if (optionalMemory.memoryDiagnostic && (kind !== 'text' || value.action !== 'reply')) {
+    throw new Error('学习记录格式无效');
   }
   return {
     action: value.action as DecisionAction,
     text: pieces ? (pieces as string[]).map((t) => t.trim()) : (value.text as string).trim(),
     reason: (value.reason as string | undefined) || '',
     ...(value.action === 'image' ? { image: value.image as string } : {}),
-    ...(value.memory ? { memory: value.memory as DecisionMemoryItem[] } : {}),
+    ...optionalMemory,
     ...(value.action === 'sticker' && value.sticker ? { sticker: value.sticker as StickerSelection } : {}),
     ...(parsedStickerId ? { stickerId: parsedStickerId } : {}),
     ...(value.replyTo ? { replyTo: value.replyTo as string } : {}),

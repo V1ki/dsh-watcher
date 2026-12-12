@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
+import { createDoorGuard, createHubService, openHubDb } from '@local/dsh-hub';
 import {
   AgentBridge,
   nativeReply,
@@ -2036,6 +2037,134 @@ test('unaddressed group chime-in passes fail-closed silence gate into canonical 
   assert.equal(followJob.status, 'agent_running');
   assert.equal(followJob.event.dshSessionId, canonicalSessionId);
   assert.equal(f.prompts[1].sessionId, canonicalSessionId);
+});
+
+test('a side question quoting a different member does not cancel an in-flight addressed answer', async (t) => {
+  const f = debounced(t);
+  f.push(1, 'a', '@小助手 汇总一下今天的安排');
+  await f.auto.collect();
+  f.advance(2000);
+  await f.auto.process();
+  const first = f.auto.job(1);
+  assert.equal(first.status, 'agent_running');
+  f.auto.listener.enrichQuote = async (event) => ({
+    ...event,
+    quote: { status: 'available', sender: 'b', text: '我快到了。', type: 1 },
+  });
+  f.push(2, 'a', '[引用] 你从哪个门进来？', 'room@chatroom', {
+    local_type: 57 * 2 ** 32 + 49,
+    quote: { status: 'missing' },
+  });
+  await f.auto.collect();
+  f.done(f.bridge.run(first.event.dshRunId)!, '{"action":"reply","text":"下午两点集合。"}');
+  await f.auto.process();
+  f.advance(10000);
+  await f.auto.process();
+  assert.equal(f.auto.job(1).status, 'sent');
+  assert.equal(f.auto.job(2).status, 'ignored');
+  assert.deepEqual(f.sent.map((job) => job.decision.text), ['下午两点集合。']);
+});
+
+test('a member quoting another person cannot be mistaken for a reply to the bot', async (t) => {
+  const f = setup(t);
+  let calls = 0;
+  f.auto.llm = {
+    async prepareCall(config: unknown) {
+      calls++;
+      return {
+        config,
+        async *stream() {
+          yield { type: 'text-delta', text: '{"mode":"contribute","freshness":"none","reason":"open"}' };
+          yield { type: 'finish', reason: { kind: 'stop' } };
+        },
+      };
+    },
+  };
+  for (const [index, state] of ['idle', 'asked', 'pending'].entries()) {
+    const room = state + '@chatroom';
+    const event = {
+      ...f.event(room),
+      id: index + 1,
+      local_type: 57 * 2 ** 32 + 49,
+      text: '[引用] 这张图拍的是哪里？',
+      quote: { status: 'available' as const, sender: 'another', type: 3, text: '[图片]' },
+    };
+    const now = Date.now();
+    if (state === 'asked') {
+      f.auto.batches.set(event, {
+        floor_state: JSON.stringify({
+          botDirected: { targetIds: [event.sender], sentAt: now, expiresAt: now + 60000, source: 'reply' },
+        }),
+      });
+    }
+    if (state === 'pending') {
+      f.auto.batches.set(event, {
+        pending_reply: 1,
+        floor_state: JSON.stringify({ pendingReplyAt: now, pendingReplySenders: [event.sender] }),
+      });
+    }
+    f.store.commit('text', index, [event], 1000);
+    await f.auto.collect();
+    await f.auto.process();
+    assert.equal(f.auto.job(event.id).status, 'ignored', state);
+  }
+  assert.equal(calls, 0);
+  assert.equal(f.prompts.length, 0);
+  assert.equal(f.sent.length, 0);
+});
+
+test('a verified mention on a human quote survives invalid learning and a quoted follow-up stays in the same Hub room', async (t) => {
+  const f = setup(t);
+  const db = openHubDb({ inMemory: true });
+  t.after(() => db.close());
+  const hub = createHubService({}, { db, guard: createDoorGuard() });
+  f.bridge.setHub(hub);
+  const room = 'meeting@chatroom';
+  const pushQuote = async (id: number, sender: string, body: string, quoted: string, mention: boolean) => {
+    f.store.commit('text', f.store.cursor('text').id, [{
+      ...f.event(room),
+      id,
+      local_type: 57 * 2 ** 32 + 49,
+      text: '[引用] ' + body,
+      quote: { status: 'available', sender, text: quoted, type: 1, body },
+      mentions: {
+        status: 'verified',
+        sourceKey: 'key-' + id,
+        recipients: mention ? ['wxid_me'] : [],
+        toSelf: mention,
+      },
+    }], 1000);
+    await f.auto.collect();
+    await f.auto.process();
+  };
+  const reply = '下周二上午在四楼见。';
+  await pushQuote(1, '甲', '帮我缩短这条通知', '下周二上午请到四楼参加讨论。', true);
+  const first = f.auto.job(1);
+  assert.equal(first.status, 'agent_running');
+  const sessionId = first.event.dshSessionId;
+  f.done(f.bridge.run(first.event.dshRunId)!, JSON.stringify({
+    action: 'reply',
+    text: reply,
+    memory: [{ note: '偏好简洁', quote: '帮我缩短这条通知', visibility: 'room' }],
+  }));
+  await f.auto.process();
+  assert.equal(f.auto.job(1).status, 'sent');
+  assert.equal(f.auto.job(1).decision?.memory, undefined);
+  assert.equal(f.sent.length, 1);
+  assert.equal(f.sent[0].decision.text, reply);
+  assert.equal(f.sent[0].event.session, room);
+  await pushQuote(2, 'wxid_me', '几楼？', reply, false);
+  const second = f.auto.job(2);
+  assert.equal(second.status, 'agent_running');
+  assert.equal(second.event.dshSessionId, sessionId);
+  assert.ok(JSON.stringify(f.prompts.at(-1)?.content).includes(reply));
+  const principal = hub.resolveSessionPrincipal({ agent: { id: sessionId } });
+  assert.equal(principal.boundRoomKey, 'wechat:' + room);
+  assert.equal(principal.tier, 0);
+  f.done(f.bridge.run(second.event.dshRunId)!, '{"action":"reply","text":"四楼。"}');
+  await f.auto.process();
+  await f.auto.process();
+  assert.deepEqual(f.sent.map((job) => job.decision.text), [reply, '四楼。']);
 });
 
 test('boundHistory prefers native sessionController.compact before rotation and clips code points safely', async (t) => {

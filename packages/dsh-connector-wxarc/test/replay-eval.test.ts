@@ -21,16 +21,21 @@ interface Result {
 test('offline replay exercises batch skips, stateless decisions, native turns and memo delivery in draft mode', async () => {
   const { stdout } = await promisify(execFile)(process.execPath, [cli, '--mode=mock', '--json']);
   const report = JSON.parse(stdout);
-  assert.equal(report.totalCases, 9);
-  assert.equal(report.passedCases, 9);
+  assert.equal(report.totalCases, 12);
+  assert.equal(report.passedCases, report.totalCases);
   assert.equal(report.silenceAccuracy, 1);
   assert.ok(report.l1CharsGroup > 0 && report.l1CharsGroup <= 1800);
   assert.ok(report.l1CharsDm > 0 && report.l1CharsDm <= 1800);
   const rows = new Map<string, Result>(report.results.map((r: Result) => [r.id, r]));
-  for (const id of ['other-recipient', 'unasked-image']) {
+  for (const id of ['other-recipient', 'unasked-image', 'quote-member-image']) {
     assert.equal(rows.get(id)?.path, 'batch');
     assert.equal(rows.get(id)?.calls, 0);
     assert.equal(rows.get(id)?.persistentTurns, 0);
+  }
+  for (const id of ['quote-member-ask-bot', 'quote-bot-question']) {
+    assert.equal(rows.get(id)?.path, 'session');
+    assert.equal(rows.get(id)?.action, 'reply');
+    assert.equal(rows.get(id)?.persistentTurns, 1);
   }
   for (const id of ['two-friends', 'closing']) {
     assert.equal(rows.get(id)?.path, 'gate');

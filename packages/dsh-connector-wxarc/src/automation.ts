@@ -14,7 +14,8 @@ import type {
 } from '@local/dsh-hub/contracts';
 import type { AdminEventLike, ChatOverrides } from './admin.js';
 import { resolveEffectiveChatPolicy, resolveOwnerId, workspaceKey } from './admin.js';
-import { decide } from './ai.js';
+import { decide, formatMemoryDiagnostic } from './ai.js';
+import type { DecisionMemoryItem, DecisionMemoryDiagnostic } from './ai.js';
 import {
   auditStaleRisk,
   decideAmbientTurn,
@@ -1885,6 +1886,10 @@ export class Automation {
             source = null;
           }
           if (source?.session?.endsWith('@chatroom') && (source.text?.includes('@') || isQuote(source))) {
+            if (isQuote(source) && !source.quote?.sender && this.listener.enrichQuote) {
+              const refreshed = await this.listener.enrichQuote(source).catch(() => null);
+              if (refreshed?.quote?.status === 'available') source = { ...source, quote: refreshed.quote };
+            }
             const identified = await this.identify(source, this.controller.signal);
             source = { ...source, mentions: identified.mentions, botNames: identified.botNames };
           }
@@ -2180,6 +2185,32 @@ export class Automation {
     return resolveEffectiveChatPolicy(current.policy, job.event);
   }
 
+  private recordOptionalMemory(
+    policy: AutomationPolicy,
+    job: AutomationJob,
+    decision: { memory?: DecisionMemoryItem[]; memoryDiagnostic?: DecisionMemoryDiagnostic },
+  ): void {
+    const diagnostic = formatMemoryDiagnostic(decision.memoryDiagnostic);
+    if (diagnostic) this.logger?.warn?.(`任务 ${job.id} ${diagnostic}`);
+    if (job.event.memoTrigger || !this.personas?.remember || !decision.memory?.length) return;
+    const remember = (event: Record<string, any>, memory: DecisionMemoryItem[]) => {
+      try {
+        this.personas.remember(policy.personaId, event, { memory });
+      } catch {
+        this.logger?.warn?.(`任务 ${job.id} 未能保存聊天偏好，继续处理回复`);
+      }
+    };
+    if (!job.event.batch) {
+      remember(job.event, decision.memory);
+      return;
+    }
+    const batch = messagesOf(job.event as any);
+    for (const memory of decision.memory) {
+      const matching = batch.filter((e) => e.text?.includes(memory.quote));
+      if (matching.length === 1) remember(matching[0]!, [memory]);
+    }
+  }
+
   async process(): Promise<void> {
     if (this.agentBridge) {
       return this.processNative();
@@ -2264,7 +2295,7 @@ export class Automation {
         this.personas?.context(policy.personaId, job.event, policy),
       );
       this.assertCurrent(job, signal);
-      this.personas?.remember(policy.personaId, job.event, decision);
+      this.recordOptionalMemory(policy, job, decision);
       this.state(
         job.id,
         decision.action === 'ignore' ? 'ignored' : 'draft',
@@ -2485,20 +2516,7 @@ export class Automation {
                 contract.mode === 'clarify' ? parts[0] || '' : parts.join('\n');
             }
           }
-          if (!job.event.memoTrigger) {
-            if (job.event.batch) {
-              for (const memory of (decision.memory || []) as Array<{ quote: string; note: string }>) {
-                const matching = messagesOf(job.event as any).filter((e: Record<string, any>) =>
-                  e.text.includes(memory.quote),
-                );
-                if (matching.length === 1) {
-                  this.personas?.remember(policy.personaId, matching[0], { memory: [memory] });
-                }
-              }
-            } else {
-              this.personas?.remember(policy.personaId, job.event, decision);
-            }
-          }
+          this.recordOptionalMemory(policy, job, decision);
           this.state(
             job.id,
             decision.action === 'ignore' ? 'ignored' : 'draft',

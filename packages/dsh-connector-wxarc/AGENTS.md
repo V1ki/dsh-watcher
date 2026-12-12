@@ -23,6 +23,9 @@ Follow the repository-root [`AGENTS.md`](../../AGENTS.md) plus these package-lev
 
 ### Chat policy and admission
 
+- In a group, a single available quote of another human without an explicit address is skipped before model admission, even with a pending answer or a directed follow-up. It cannot supersede an in-flight reply. Look up missing quote metadata during collection when available. Self-quotes and mixed batches stay on the regular path. The gate receives the quoted speaker on current messages. Native mentions and quotes of the assistant keep their existing routing and authorization checks.
+- For valid text replies with learning permitted, `parseDecision` discards invalid optional memory entries (the whole list above three items) and reports only counts and validation codes in `memoryDiagnostic`. Top-level fields, actions and destinations still pass strict validation. Both delivery paths isolate optional preference writes, match batch evidence to a single source, and omit private data from warnings.
+
 - **Chat floor invariants, 4-state `TurnContract`, Freshness Guard & strict default-deny (`src/batch.ts`, `src/silence-gate.ts`, `src/ai.ts`, `src/agent.ts`, `src/automation.ts`)**:
   - `wxarc_chat_state.floor_state` persists cross-batch floor state: 90s `@other` follow-up lease (extended up to 180s on same-sender follow-up; unlocked on 3rd-speaker turn or `@AI`), `botDirected` direct follow-up lease (15-min for `memo`/`proactive` `@mention` sends even with `manualRequestedAt`, 5-min for `clarify` turns or direct replies ending with a question; admits the targeted sender's unbroken non-closing, non-`@other` reply directly into the canonical session without `silence-gate` or `quiet`/ambient-cooldown blocking, while marking `interruptedByOther` if another member speaks in between), 10-min (`buddy`) / 3-min (`active`) unanswered ambient cooldown (never triggered by direct/bot-directed replies), 30-min `lastClarifyAt` cooldown, and 3-min `pending_reply` TTL with sender binding (auto-clears expired zombie `pending_reply`/`notice`).
   - `ChatBatches.recentRoomWindow(event, beforeSeq, 12)` reads the last 12 room messages chronologically independent of `context_seq` — including sent `memoTrigger` reminders (with resolved `[@target]` labels) and sent `proactive_deliveries` — with relative timestamps, owner/bot tags, `@other`, and quote sender. `detectActiveHumanDyad` deterministically skips unaddressed group turns (`0` LLM calls) when the verified owner is actively exchanging a 1-on-1 question/reply dyad in the last 180s, and surfaces non-owner human dyads to `silence-gate.ts`.
@@ -83,6 +86,8 @@ pnpm run check:comments
 ```
 
 ## Offline WeChat Replay
+
+- Fixture messages can carry `quote: QuoteData` for native references and `mentionBot: true` for verified mention metadata tied to the replay source. Test the actual admission path as well as the reply text.
 
 - From the repository root, Node 24 runs `node scripts/replay-wechat-eval.ts --mode=mock --json` against the anonymized fixture cassette in `test/fixtures/wechat-replay.json`. The runner uses a fresh temporary store, actual collection/batching, participation decisions, memo queuing and AgentBridge prompt assembly. Session execution and model I/O are adapters. Every run uses draft mode with no WeChat sender or ambient chat database.
 - `--mode=live` replaces the recorded model output with a chat-completions HTTP call. Choose the model with `--model=<id>` or `DEEPSEEK_MODEL` (default `deepseek-flash`); set `DEEPSEEK_BASE_URL` and `DEEPSEEK_API_KEY` for compatible providers. Only the official DeepSeek origin may use the local DSH credential fallback. The runner reports both requested and provider-returned model IDs.

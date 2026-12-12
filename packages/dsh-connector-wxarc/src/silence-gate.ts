@@ -2,7 +2,7 @@ import { generateText, LEGACY_BUILTIN_INSTRUCTIONS_PREFIX } from './ai.js';
 import type { LlmClient } from './ai.js';
 import { explicitAddress, messagesOf } from './batch.js';
 import type { ActiveHumanDyad, FloorState, RoomWindowEntry } from './batch.js';
-import { clipCodePoints, messageBody } from './core.js';
+import { clipCodePoints, isQuote, messageBody } from './core.js';
 import type { WxarcEvent } from './core.js';
 
 export type TurnMode = 'silent' | 'clarify' | 'contribute';
@@ -194,7 +194,9 @@ export function parseStaleRiskAudit(raw: string): StaleRiskAuditResult {
 function roomLine(event: WxarcEvent): string {
   const sender = clipCodePoints(event.sender || event.senderId || '群友', 40);
   const body = clipCodePoints(messageBody(event) || '', 180);
-  return `${sender}：${body}`;
+  const quoted = isQuote(event) && event.quote?.status === 'available' ? event.quote.sender?.trim() : '';
+  const quoteTag = quoted ? `[引用:${clipCodePoints(quoted, 16)}]` : '';
+  return `${quoteTag}${sender}：${body}`;
 }
 
 function formatWindowLine(entry: RoomWindowEntry, nowMs: number): string {

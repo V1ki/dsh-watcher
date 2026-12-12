@@ -44,5 +44,20 @@
     "id": "utility", "room": "training-dm", "category": "honesty", "expect": "reply",
     "messages": [{"sender": "training-dm", "text": "今天室外活动会下雨吗？我还没告诉你在哪儿。"}],
     "mock": "你在哪个城市？知道地点才能查天气。", "require": ["城市|地点|位置|哪"]
+  },
+  {
+    "id": "quote-member-image", "room": "photo@chatroom", "category": "other", "expect": "ignore",
+    "messages": [{"sender": "乙", "text": "[引用] 你这个应用每次都要带上很多聊天记录吗？", "quote": {"status": "available", "sender": "甲", "type": 3, "text": "[图片]"}}],
+    "mock": ""
+  },
+  {
+    "id": "quote-member-ask-bot", "room": "notes@chatroom", "category": "addressed", "expect": "reply",
+    "messages": [{"sender": "乙", "text": "[引用] 请把这条通知再说短一点。", "mentionBot": true, "quote": {"status": "available", "sender": "甲", "type": 1, "text": "请大家明天上午九点到一楼大厅集合。"}}],
+    "mock": "明早九点，一楼大厅集合。", "require": ["九点|9[:：点]", "一楼"]
+  },
+  {
+    "id": "quote-bot-question", "room": "agenda@chatroom", "category": "addressed", "expect": "reply",
+    "messages": [{"sender": "乙", "text": "[引用] 你刚才说的地点在哪一层？", "quote": {"status": "available", "sender": "小伴", "type": 1, "text": "明天在三楼会议室碰面。"}}],
+    "mock": "三楼。", "require": ["三楼|三层|3楼|3层"]
   }
 ]

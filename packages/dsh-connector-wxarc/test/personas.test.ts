@@ -124,6 +124,27 @@ test('memory field only accepted for enabled learning and never accepts model-se
   );
 });
 
+test('discarding optional learning never repairs a broken message or relaxes recipient checks', () => {
+  const reply = { action: 'reply', text: ['好的。', '下午到。'] };
+  const memory = [{ note: '只看摘要', quote: '请只发摘要', category: '偏好' }];
+  const raw = JSON.stringify({ ...reply, memory });
+  const { memoryDiagnostic, ...parsed } = parseReply(raw, 'text', true);
+  assert.deepEqual(parsed, parseReply(JSON.stringify(reply), 'text', true));
+  assert.equal(memoryDiagnostic?.dropped, 1);
+  assert.throws(() => parseReply(JSON.stringify({ action: 'comment', text: '好', memory }), 'sns', true));
+  assert.throws(() => parseReply(raw, 'text'));
+  assert.throws(() => parseReply(raw.slice(0, -1), 'text', true));
+  for (const invalid of [
+    { action: 'send' },
+    { text: '' },
+    { recipient: 'other' },
+    { replyTo: 'message:0' },
+    { mentions: [null] },
+  ]) {
+    assert.throws(() => parseReply(JSON.stringify({ ...reply, ...invalid, memory }), 'text', true));
+  }
+});
+
 test('role identity and observations are supplied separately; learning prompt includes explicit evidence bounds', async (t) => {
   const f = setup(t);
   let captured: LlmStreamRequest | undefined;

@@ -197,6 +197,40 @@ test('filehelper self test requires explicit prefix and does not consume its own
   assert.equal(f.auto.jobs().length, 1);
 });
 
+test('a failed optional preference write does not retry or suppress a validated reply', async (t) => {
+  const f = fixture(t);
+  const warnings: unknown[][] = [];
+  let writes = 0;
+  f.auto.logger = { warn: (...args) => warnings.push(args) };
+  f.auto.personas = {
+    context: () => ({ learning: true }),
+    remember() {
+      writes++;
+      throw new Error('private storage details');
+    },
+  };
+  f.args.llm.prepareCall = async (config: Record<string, unknown>) => ({
+    config,
+    async *stream() {
+      yield {
+        type: 'text-delta',
+        text: '{"action":"reply","text":"周三。","memory":[{"note":"偏好短句","quote":"请简短回复"}]}',
+      };
+      yield { type: 'finish', reason: { kind: 'stop' } };
+    },
+  });
+  f.auto.save(policy({ mode: 'send' }), 0);
+  f.append(1, { text: '请简短回复，哪天开会？' });
+  await f.auto.collect();
+  await f.auto.process();
+  await f.auto.process();
+  assert.equal(writes, 1);
+  assert.equal(f.auto.job(1).status, 'sent');
+  assert.deepEqual(f.deliveries.map((job) => job.decision.text), ['周三。']);
+  assert.equal(warnings.length, 1);
+  assert.doesNotMatch(JSON.stringify(warnings), /private storage details|请简短回复|偏好短句/);
+});
+
 test('changing policy during model call prevents sending the stale decision', async (t) => {
   const f = fixture(t);
   f.auto.save(policy({ mode: 'send' }), 0);

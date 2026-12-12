@@ -149,6 +149,22 @@ export function explicitAddress(e: WxarcEvent, policy: { ownId?: string }): bool
   );
 }
 
+function isQuoteOfOther(e: WxarcEvent): boolean {
+  if (!e.session?.endsWith('@chatroom') || !isQuote(e) || e.quote?.status !== 'available') return false;
+  const sender = e.quote.sender?.trim();
+  if (!sender) return false;
+  const identity = e.senderIdentity;
+  const authors = [
+    e.sender,
+    e.senderId,
+    identity?.nickname,
+    identity?.groupNickname,
+    identity?.uiName,
+    identity?.publicMentionName,
+  ];
+  return !authors.some((name) => name?.trim() === sender);
+}
+
 function command(e: WxarcEvent): '' | 'pause' | 'cancel' {
   if (typeof e.local_type !== 'number' || e.local_type % 4294967296 !== 1) return '';
   const text = normalized({ ...e, text: body(e).replace(/^@[^\s\u2005]+[\s\u2005]+/u, '') });
@@ -304,7 +320,7 @@ export class ChatBatches {
       const e: WxarcEvent = { ...j.event, botNames: j.event.botNames || job.event.botNames };
       const addressed = explicitAddress(e, p);
       if ((e.seq ?? 0) <= (job.event.seq ?? 0) || isClosing(e)) return false;
-      if (/^\s*@[^\s]+/.test(body(e)) && !addressed) return false;
+      if ((/^\s*@[^\s]+/.test(body(e)) || isQuoteOfOther(e)) && !addressed) return false;
       return (
         authors.has(e.senderId) ||
         addressed ||
@@ -548,6 +564,12 @@ export class ChatBatches {
           this.set(event, { floor_state: JSON.stringify(floor) });
         }
         skip = '本段在点名其他成员，不插话';
+      } else if (messages.length === 1 && isQuoteOfOther(messages[0]!)) {
+        if (activeBotDirectedForSender) {
+          floor = { ...floor, botDirected: undefined };
+          this.set(event, { floor_state: JSON.stringify(floor) });
+        }
+        skip = '本条在引用其他成员消息，不插话';
       } else if (floor.otherMention) {
         if (
           nowMs <= floor.otherMention.expiresAt &&
