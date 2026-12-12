@@ -578,11 +578,6 @@ export class MemoEngine {
           windowStart: memo.windowStart,
           windowEnd: memo.windowEnd,
           ...(top ? { matchedTitle: top.title, matchedUrl: top.url, matchedSnippet: top.snippet } : {}),
-          recentMessages: atmosphere.recentMessages.slice(-30).map((line) => ({
-            sender: line.sender ?? line.senderId ?? '',
-            text: line.text.slice(0, 500),
-            ts: line.timestamp,
-          })),
         };
         const result = await transport.triggerMemoNudge(input, signal);
         if (result.status === 'skipped' && result.detail === 'already_addressed') {

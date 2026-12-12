@@ -848,9 +848,9 @@ export class ChatBatches {
     try {
       const proactiveRows = this.db.prepare(
         `SELECT parts_json, created_at, updated_at FROM proactive_deliveries
-         WHERE status='sent' AND session=?
+         WHERE status='sent' AND session=? AND own_id=? AND persona_id=?
          ORDER BY updated_at DESC LIMIT 6`,
-      ).all(event.session ?? null) as unknown as Array<{
+      ).all(event.session ?? null, p.ownId ?? null, personaId) as unknown as Array<{
         parts_json: string;
         created_at: number;
         updated_at: number;
@@ -943,8 +943,7 @@ export class ChatBatches {
         };
       } else if (!isMemo && !isProactive) {
         const askedFollowUp =
-          event.turnContract?.mode === 'clarify' ||
-          (directTurn && /[?？]/.test(sentText));
+          (directTurn || event.turnContract?.ambient || event.directGroupDecision) && /[?？]/.test(sentText);
         if (askedFollowUp) {
           const fallbackTarget =
             event.senderId && event.senderId !== p.ownId ? [event.senderId] : [];
@@ -966,7 +965,7 @@ export class ChatBatches {
           if (!directTurn) {
             nextFloor.lastAmbientSentAt = nowMs;
             nextFloor.lastAmbientResponded = false;
-            if (event.turnContract?.mode === 'clarify') {
+            if (askedFollowUp) {
               nextFloor.lastClarifyAt = nowMs;
             }
           } else {
@@ -982,7 +981,7 @@ export class ChatBatches {
   }
 }
 
-function resolveMentionLabels(mentions: string[] | undefined, source: WxarcEvent): string[] {
+export function resolveMentionLabels(mentions: string[] | undefined, source: WxarcEvent, allowId = true): string[] {
   const delivery = Array.isArray((source as { deliveryMentions?: unknown }).deliveryMentions)
     ? ((source as { deliveryMentions?: Array<{ id?: string; uiName?: string; nickname?: string; groupNickname?: string }> })
         .deliveryMentions ?? [])
@@ -1002,7 +1001,7 @@ function resolveMentionLabels(mentions: string[] | undefined, source: WxarcEvent
       (fromDelivery?.groupNickname || fromDelivery?.nickname || fromDelivery?.uiName || '').trim() ||
       (matched?.groupNickname || matched?.nickname || matched?.uiName || '').trim() ||
       (source.senderId === token ? (source.sender || '').trim() : '') ||
-      token;
+      (allowId ? token : '');
     if (label && !labels.includes(label)) labels.push(clipCodePoints(label, 20));
   }
   return labels;

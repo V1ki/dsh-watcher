@@ -184,6 +184,7 @@ export type MemoNudgeQueueInput = WechatMemoNudgeInput;
 export type MemoNudgeQueueResult = WechatMemoNudgeResult;
 
 export interface AutomationOptions {
+  directGroupDecision?: boolean;
   store: { dir: string; db: DatabaseSync };
   listener: {
     status(): { healthy: boolean; [key: string]: unknown };
@@ -929,6 +930,7 @@ export class Automation {
   enrich: (event: any, rule: any, signal?: AbortSignal) => Promise<any>;
   identify: (event: any, signal?: AbortSignal) => Promise<any>;
   now: () => number;
+  readonly directGroupDecision: boolean;
   lease: DatabaseSync | null;
   stopped: boolean;
   active: AbortController | null;
@@ -996,6 +998,7 @@ export class Automation {
     adminImagePendingPollMs = DEFAULT_ADMIN_IMAGE_PENDING_POLL_MS,
     adminImagePendingMaxWaitMs = DEFAULT_ADMIN_IMAGE_PENDING_MAX_WAIT_MS,
     logger,
+    directGroupDecision = false,
     now = Date.now,
     proactiveRetryDelaysMs = DEFAULT_PROACTIVE_RETRY_DELAYS_MS,
   }: AutomationOptions) {
@@ -1049,6 +1052,7 @@ export class Automation {
         ? adminImagePendingMaxWaitMs
         : DEFAULT_ADMIN_IMAGE_PENDING_MAX_WAIT_MS;
     this.logger = logger;
+    this.directGroupDecision = directGroupDecision;
     this.now = now;
     this.proactiveRetryDelaysMs = proactiveRetryDelaysMs;
     const leasePath = join(store.dir, 'automation-owner.sqlite');
@@ -1148,6 +1152,12 @@ export class Automation {
     store.db.exec(
       'CREATE INDEX IF NOT EXISTS idx_proactive_deliveries_session_created ON proactive_deliveries (session, created_at DESC)',
     );
+    const proactiveColumns = store.db.prepare('PRAGMA table_info(proactive_deliveries)').all();
+    for (const column of ['own_id', 'persona_id']) {
+      if (!proactiveColumns.some((item) => item.name === column)) {
+        store.db.exec('ALTER TABLE proactive_deliveries ADD COLUMN ' + column + ' TEXT');
+      }
+    }
     store.db
       .prepare(
         "UPDATE proactive_deliveries SET status='uncertain',detail='Interrupted during active send before restart; never automatically replayed',updated_at=? WHERE status='sending'",
@@ -2467,7 +2477,7 @@ export class Automation {
             } else if (
               !contract?.ambient &&
               searchStats.succeeded === 0 &&
-              replyText.length >= 60 &&
+              (job.event.directGroupDecision || replyText.length >= 60) &&
               !isShortSingleClarifyQuestion(replyText)
             ) {
               const audit = await auditStaleRisk(this.llm, policy, job.event as any, replyText, signal);
@@ -2499,7 +2509,7 @@ export class Automation {
                 this.state(job.id, 'agent_running', '未检索最新资料，正在强制联网核实后重写');
                 continue;
               }
-              if (contract?.ambient) {
+              if (contract?.ambient || job.event.directGroupDecision) {
                 this.batches.ignoreAmbient(job as any, '时效核实未获有效检索结果，放弃主动发言');
                 this.agentBridge.update(run.id, {
                   status: 'completed',
@@ -2512,8 +2522,7 @@ export class Automation {
               const parts = decision.text
                 .map((part: unknown) => String(part ?? '').trim())
                 .filter(Boolean);
-              decision.text =
-                contract.mode === 'clarify' ? parts[0] || '' : parts.join('\n');
+              decision.text = parts.join('\n');
             }
           }
           this.recordOptionalMemory(policy, job, decision);
@@ -2532,6 +2541,11 @@ export class Automation {
                 job.event.ts * 1000 >= policy.momentsNotBefore))
           ) {
             await this.deliver(this.job(job.id), signal);
+          }
+          if (decision.action === 'ignore') {
+            await this.agentBridge.settleSilence?.(run, this.now(), signal).catch(() => {
+              this.logger?.warn?.(`任务 ${job.id} 的静默记录将在下次对话前整理`);
+            });
           }
           if (['sent', 'ignored'].includes(this.job(job.id).status)) {
             this.agentBridge.update(run.id, { status: 'completed' });
@@ -2746,7 +2760,11 @@ export class Automation {
           this.assertCurrent(job, signal);
           const chatState = this.batches.state(job.event as any);
           const gateNowMs = this.now();
-          if (needsAmbientDecision(job.event as any, policy, chatState, gateNowMs)) {
+          const ambient = needsAmbientDecision(job.event as any, policy, chatState, gateNowMs);
+          if (ambient && this.directGroupDecision && policy.mode === 'draft' &&
+            resolveEffectiveChatPolicy(policy, job.event).participationMode !== 'quiet') {
+            job.event = { ...job.event, directGroupDecision: true };
+          } else if (ambient) {
             const recent = this.store.db.prepare(
               `SELECT decision,updated_at FROM automation_jobs WHERE status='sent'
                AND json_extract(event,'$.session')=? AND json_extract(event,'$.automationOwnId')=?
@@ -2816,7 +2834,7 @@ export class Automation {
             };
           }
           const run = await this.agentBridge.start(
-            { jobId: job.id, event: job.event, rule: job.rule, policy },
+            { jobId: job.id, event: job.event, rule: job.rule, policy, nowMs: gateNowMs },
             signal,
           );
           try {
@@ -4301,7 +4319,11 @@ export class Automation {
     }
 
     if (this.ownerMemoHandler) {
-      const handled = await this.ownerMemoHandler({ ...input, memoId, chatId, targetSessionId }, resolveOwnerId(policy));
+      const { recentMessages: _droppedRecentMessages, ...forwardInput } = input;
+      const handled = await this.ownerMemoHandler(
+        { ...forwardInput, memoId, chatId, targetSessionId },
+        resolveOwnerId(policy),
+      );
       if (handled) return handled;
     }
     if (!this.agentBridge) {
@@ -4371,7 +4393,6 @@ export class Automation {
         matchedTitle: input.matchedTitle,
         matchedUrl: input.matchedUrl,
         matchedSnippet: input.matchedSnippet,
-        recentMessages: input.recentMessages,
         memoId,
         targetSessionId,
         title,
@@ -4985,7 +5006,10 @@ export class Automation {
           ...(stickerItem ? ['1 sticker'] : []),
         ];
         const detail = `Delivered ${deliveredParts.join(' and ')} to ${session}`;
-        this.updateProactiveStatus(deliveryId, 'sent', detail);
+        const chatPolicy = resolveEffectiveChatPolicy(policy, syntheticEvent);
+        this.store.db.prepare(
+          "UPDATE proactive_deliveries SET status='sent', detail=?, updated_at=?, own_id=?, persona_id=? WHERE id=?",
+        ).run(detail, this.now(), currentOwnId, chatPolicy.personaId || '', deliveryId);
         if (session.endsWith('@chatroom') && resolvedProactiveMentions.length > 0) {
           this.batches.sent(
             {

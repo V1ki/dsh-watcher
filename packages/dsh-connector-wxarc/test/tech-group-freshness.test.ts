@@ -13,6 +13,7 @@ function createHarness(
   t: TestContext,
   options?: {
     gateResponder?: (system: string, user: string) => string;
+    directGroupDecision?: boolean;
     ownerId?: string;
     isRouterManagedAdmin?: () => boolean;
   },
@@ -53,6 +54,7 @@ function createHarness(
 
   const auto = new Automation({
     store,
+    directGroupDecision: options?.directGroupDecision,
     llm: llm as any,
     cua: cua as any,
     wxarcHome: dir,
@@ -306,6 +308,35 @@ test('owner active 1-on-1 clarifying dyad is hard-skipped at 0 LLM calls', async
   assert.match(lastJob.detail, /主人正在群内一对一交流/);
 });
 
+test('direct group experiment cannot bypass screening for automatic sends or update memos from drafts', async (t) => {
+  const h = createHarness(t, {
+    directGroupDecision: true,
+    gateResponder: () => JSON.stringify({ mode: 'silent', freshness: 'none' }),
+  });
+  const ask = async (session: string) => {
+    await h.pushMessage({ session, sender: '小林', text: '大家觉得这个办法怎么样？' });
+    h.advance(4000);
+    await h.auto.processNative();
+  };
+  await ask('auto@chatroom');
+  assert.equal(h.gateCalls.length, 1);
+  assert.equal(h.prompts.length, 0);
+  const { policy, revision } = h.auto.settings();
+  h.auto.save({ ...policy, mode: 'draft' }, revision);
+  await ask('draft@chatroom');
+  assert.equal(h.gateCalls.length, 1);
+  assert.equal(h.prompts.length, 1);
+  const agent = { id: h.prompts[0].sessionId };
+  const decision = await h.hooks['tools/pre-execute'](
+    { agent, name: 'watcher_memo_add', arguments: {} },
+    async () => ({ kind: 'allow' }),
+  );
+  assert.equal(decision.kind, 'deny');
+  h.completeActiveRun(agent.id, JSON.stringify({ action: 'ignore', text: '' }));
+  await h.auto.processNative();
+  assert.equal(h.sent.length, 0);
+});
+
 test('freshness guard intercepts zero-search web_required ambient reply, forces web_search retry, and enforces single bubble', async (t) => {
   const h = createHarness(t, {
     gateResponder: () =>
@@ -321,7 +352,8 @@ test('freshness guard intercepts zero-search web_required ambient reply, forces 
   h.advance(4000);
   await h.auto.processNative();
   assert.equal(h.prompts.length, 1);
-  assert.match(h.prompts[0].text, /必须先调用 web_search/);
+  assert.doesNotMatch(h.prompts[0].text, /本轮发言约束|必须先调用 web_search/);
+  assert.match(h.prompts[0].text, /文档问答项目推荐/);
 
   const job1 = h.auto.jobs()[0];
   h.completeActiveRun(
@@ -343,6 +375,7 @@ test('freshness guard intercepts zero-search web_required ambient reply, forces 
   assert.equal(h.sent.length, 1);
   assert.equal(typeof h.sent[0].text, 'string');
   assert.match(String(h.sent[0].text), /查了最新进展/);
+  assert.match(String(h.sent[0].text), /第二段冗余/);
 });
 
 test('freshness guard fails closed on ambient retry when web_search returns empty or error', async (t) => {

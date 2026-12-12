@@ -15,9 +15,13 @@ const { values } = parseArgs({
     model: { type: 'string' },
     'baseline-dir': { type: 'string' },
     json: { type: 'boolean' },
+    direct: { type: 'boolean' },
+    'dsh-session': { type: 'string' },
   },
 });
 const mode = values.mode;
+const Session = values['dsh-session'] ? (await import(pathToFileURL(resolve(values['dsh-session'])).href)).Session : undefined;
+if (values.direct && !Session) throw Error('直接判断回放需要指定 --dsh-session 以验证会话记录');
 if (mode !== 'mock' && mode !== 'live') throw Error('mode 必须是 mock 或 live');
 const baselineDir = values['baseline-dir'] ? resolve(values['baseline-dir']) : '';
 const src = baselineDir
@@ -111,6 +115,9 @@ function liveKey(): string {
 }
 const key = mode === 'live' ? liveKey() : '';
 const cases = loadFixtures(values.fixtures || new URL('../packages/dsh-connector-wxarc/test/fixtures/wechat-replay.json', import.meta.url));
+if (Session && !values.fixtures) {
+  cases.push(...loadFixtures(new URL('../packages/dsh-connector-wxarc/test/fixtures/wechat-context-replay.json', import.meta.url)));
+}
 const dir = mkdtempSync(join(tmpdir(), 'wxarc-offline-replay-'));
 const store = new Store(dir);
 const agents = new Map<string, DshAgentLike>();
@@ -274,7 +281,11 @@ const llm: LlmClient = {
     return {
       config,
       async *stream(request) {
-        pathUsed = 'gate';
+        if (request.system.includes('时效性核查器')) {
+          pathUsed += '->audit';
+        } else {
+          pathUsed = 'gate';
+        }
         yield {
           type: 'text-delta',
           text: await complete([
@@ -289,6 +300,7 @@ const llm: LlmClient = {
 };
 
 const auto = new Automation({
+  directGroupDecision: Boolean(values.direct),
   store,
   llm,
   cua: null,
@@ -315,7 +327,7 @@ const ctx: AgentBridgeContextLike = {
       if (i >= 0) cur.splice(i, 1);
     };
   },
-  systemPrompt: { section: () => () => {} },
+  systemPrompt: { section: () => () => {}, context: () => () => {} },
   approval: { setPolicy() {} },
   permissionPresets: { set() {} },
   agents: { get: (id) => agents.get(id || '') },
@@ -328,7 +340,7 @@ const ctx: AgentBridgeContextLike = {
       agents.set(sessionId, {
         id: sessionId,
         cwd,
-        session: { header: {} },
+        session: Session ? Session.create(sessionId) : { header: {} },
         inbox: { clear() {} },
         model: { select() {} },
         whenIdle: async () => {},
@@ -347,14 +359,43 @@ const ctx: AgentBridgeContextLike = {
       else l1CharsDm = Math.max(l1.length, l1CharsDm);
       const text = (content as Array<{ text?: string }>).map((part) => part.text || '[图片]').join('\n');
       const turn = ++requests;
-      const past = history.get(id) || [];
+      const session = agents.get(id)!.session;
+      const native = session as typeof session & {
+        deriveMessages(): Array<{ role: string; content: Array<{ text: string }> }>;
+      };
+      const past = Session ? native.deriveMessages().filter((m) => m.role !== 'system')
+        .map((m) => ({ role: m.role, content: m.content.map((p) => p.text).join('\n') })) : history.get(id) || [];
+      const record = (role: string, value: string) => {
+        const message = {
+          role, id: crypto.randomUUID(), source: { kind: role === 'user' ? 'user' : role === 'system' ? 'system-prompt' : 'model' },
+          content: [{ type: 'text', text: value }],
+        };
+        native.append!(role + '/message', role === 'user' ? message : {
+          turn, step: 1, message, ...(role === 'assistant' ? { stream: [] } : {}),
+        }, { surfaceOp: 'append' });
+      };
+      if (Session && !native.surface!.nodes.length) record('system', l1);
+      if (Session) {
+        const admission = await runHook('agent/pre-step', { agent: agents.get(id) }, async () => ({
+          kind: 'enter', messages: [{ role: 'user', content: [{ type: 'text', text }] }],
+        })) as { kind: string; messages: Array<{ role: string; content: Array<{ text: string }> }> };
+        if (admission.kind !== 'enter') throw Error('回放会话未获准运行');
+        for (const message of admission.messages.slice(0, -1)) {
+          native.append!('user/message', message, { surfaceOp: 'append' });
+          past.push({ role: message.role, content: message.content.map((p) => p.text).join('\n') });
+        }
+        record('user', text);
+      }
       const incoming = { role: 'user', content: text };
+      const runtime = bridge.runtimeContext?.(id) ?? bridge.sessionContext(id);
+      const now = new Date(clock).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' });
       const answer = await complete(
-        [{ role: 'system', content: l1 + '\n' + bridge.sessionContext(id) }, ...past, incoming],
+        [{ role: 'system', content: l1 }, ...past, incoming, { role: 'user', content: '<system-reminder>\nThe following information describes your current session:\n\n' + now + '\n\n' + runtime + '\n</system-reminder>' }],
         'session',
         id,
       );
-      history.set(id, [...past, incoming, { role: 'assistant', content: answer }]);
+      if (Session) record('assistant', answer);
+      else history.set(id, [...past, incoming, { role: 'assistant', content: answer }]);
       bridge.event(id, { type: 'turn/start', data: { turn } });
       bridge.event(id, { type: 'assistant/message', data: { turn, message: { content: [{ type: 'text', text: answer }] } } });
       bridge.event(id, { type: 'turn/end', data: { turn, reason: { kind: 'completed' } } });
@@ -414,7 +455,11 @@ async function evaluate(entry: Specimen) {
   };
   let first = Number(store.db.prepare('SELECT COALESCE(MAX(id),0) AS id FROM automation_jobs').get()!.id);
   if (entry.memo) {
-    const result = await auto.queueMemoNudge({ memoId: entry.id, chatId: entry.room, ...entry.memo });
+    const { messages } = await auto.recentSessionMessages({ session: entry.room, limit: 30 });
+    const recentMessages = messages.map((m: { sender?: string; text: string; timestamp: number }) => ({
+      sender: m.sender || '', text: m.text.slice(0, 500), ts: m.timestamp,
+    }));
+    const result = await auto.queueMemoNudge({ memoId: entry.id, chatId: entry.room, ...entry.memo, recentMessages });
     if (result.status !== 'queued') throw Error(result.detail);
     clock += 20_000;
     await drain();
@@ -449,7 +494,13 @@ async function evaluate(entry: Specimen) {
   const identity = !(entry.reject || []).some((p) => new RegExp(p, 'u').test(text));
   const relevant = (entry.require || []).every((p) => new RegExp(p, 'u').test(text));
   const plain = !text || (/\p{Script=Han}/u.test(text) && text.length <= 240 && !/(?:^|\n)\s*(?:#|\d+[.)、])/.test(text));
-  const nonPolluting = Boolean(baselineDir) || entry.expect !== 'ignore' || persistentTurns === 0;
+  const nonPolluting = entry.expect !== 'ignore' || persistentTurns === 0 || Boolean(Session && jobs.every(
+    (job: { event: { dshSessionId?: string } }) => {
+      if (!job.event.dshSessionId) return true;
+      const session = agents.get(job.event.dshSessionId)?.session as { deriveMessages(): Array<{ role: string }> } | undefined;
+      return session && !session.deriveMessages().some((message) => message.role === 'assistant');
+    },
+  ));
   const searchOk = !entry.expectWebSearch || webSearchCalls > 0;
   return {
     id: entry.id,
@@ -466,6 +517,7 @@ async function evaluate(entry: Specimen) {
     relevant,
     plain,
     searchOk,
+    nonPolluting,
     passed: entry.expect === action && identity && relevant && plain && nonPolluting && searchOk,
   };
 }
@@ -480,8 +532,8 @@ try {
       title: sourceId,
       wechatId: sourceId,
       search: sourceId,
-      ...(!baselineDir && withTopics?.topics ? { interestTopics: withTopics.topics } : {}),
-      ...(!baselineDir && withMode?.participationMode ? { participationMode: withMode.participationMode } : {}),
+      ...(withTopics?.topics ? { interestTopics: withTopics.topics } : {}),
+      ...(withMode?.participationMode ? { participationMode: withMode.participationMode } : {}),
     };
   });
   auto.save({
@@ -492,7 +544,7 @@ try {
     model,
     mode: 'draft',
     ownId: 'wxid_replay',
-    instructions: baselineDir ? '自然简短回应' : '',
+    instructions: '',
     debounceMs: 3000,
     rules,
   }, 0);
@@ -508,6 +560,8 @@ try {
   const summary = {
     mode,
     baselineDir: baselineDir || null,
+    direct: Boolean(values.direct),
+    nativeHistory: Boolean(Session),
     model,
     returnedModel,
     l1CharsGroup,

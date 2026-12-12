@@ -1,0 +1,8 @@
+[
+  {"id":"silent-followup","room":"a@chatroom","category":"followup","participationMode":"quiet","expect":"reply","steps":[{"messages":[{"sender":"甲","text":"套餐里送了云端笔记本和开发平台两样东西。"},{"sender":"乙","text":"我这几个赠品都没用过。"}]},{"delaySec":45,"messages":[{"sender":"乙","text":"@小伴 刚才说的两个赠品是哪两个？只说名称。"}]}],"mock":"云端笔记本和开发平台。","require":["笔记本","开发平台"]},
+  {"id":"done-background","room":"b@chatroom","category":"prior","participationMode":"quiet","expect":"ignore","messages":[{"sender":"甲","text":"今天的阅读打卡已经完成了，读了十二分钟。"}],"mock":""},
+  {"id":"done-reminder","room":"b@chatroom","category":"reminder","participationMode":"quiet","expect":"ignore","memo":{"title":"提醒甲完成今天的阅读打卡","basis":"每天傍晚前提醒甲阅读打卡。"},"mock":""},
+  {"id":"past-day","room":"c@chatroom","category":"prior","participationMode":"quiet","expect":"ignore","messages":[{"sender":"甲","text":"昨天的阅读打卡已经完成了。"},{"sender":"乙","text":"周末一起去吃饭吧。"}],"mock":""},
+  {"id":"today-reminder","room":"c@chatroom","category":"reminder","participationMode":"quiet","expect":"reply","memo":{"title":"提醒甲完成今天的阅读打卡","basis":"每天傍晚前提醒甲阅读打卡。"},"mock":"甲，今天记得阅读打卡。","require":["阅读|读书"],"reject":["吃饭","聚餐","便签"]},
+  {"id":"aside","room":"d@chatroom","category":"other","expect":"ignore","messages":[{"sender":"甲","text":"这副眼镜戴久了，镜腿有点发热。"},{"sender":"乙","text":"发烫就太吓人啦"}],"mock":""}
+]

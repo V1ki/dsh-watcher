@@ -2322,3 +2322,92 @@ test('WechatApprovals resolves pending wxarc approval even when Router admin han
   assert.equal(await approvalPromise, 'allowed-once');
   assert.deepEqual(routerReceived, []);
 });
+
+test('Hub room history replaces old prompts, keeps silent messages and only carries delivered reminder text into follow-ups', async (t) => {
+  const f = setup(t);
+  const db = openHubDb({ inMemory: true });
+  t.after(() => db.close());
+  const hub = createHubService({}, { db, guard: createDoorGuard() });
+  f.bridge.setHub(hub);
+  const session = 'history@chatroom';
+  const row = await f.bridge.ensure(f.event(session), { title: '项目群' }, f.auto.settings().policy, signal());
+  const native = f.agents.get(row.session_id).session;
+  const ledger = ['固定身份', '旧提醒内部备注', '未确认的草稿'];
+  const surface = { nodes: [0, 1, 2] };
+  native.surface = surface;
+  native.eventAt = (seq: number) => ({ type: seq === 0 ? 'system/message' : 'user/message' });
+  native.append = (type: string, data: any, intent: any) => {
+    assert.equal(type, 'user/message');
+    assert.deepEqual(intent.sourceEventSeqs, surface.nodes.slice(1));
+    assert.deepEqual(intent.surfaceOp, { op: 'replace', startSeq: surface.nodes[1], endSeq: surface.nodes.at(-1) });
+    assert.equal(data.source.kind, 'wxarc-history');
+    surface.nodes = [0, ledger.push(data.content[0].text) - 1];
+    f.emit(row.session_id, type, data);
+  };
+  const push = async (id: number, text: string) => {
+    f.store.commit('text', f.store.cursor('text').id, [{ ...f.event(session), id, text, local_type: 1 }], 1000);
+    await f.auto.collect();
+    await f.auto.process();
+  };
+  await push(1, '@同事 交接清单的封面改成蓝色了');
+  assert.equal(f.auto.job(1).status, 'ignored');
+  const queued = await f.auto.queueMemoNudge({
+    chatId: session, memoId: 'internal-xyz', title: '提醒核对交接清单', basis: '内部记录 0930',
+    recentMessages: [{ sender: '旧背景', text: '不应重放的杂谈', ts: 1 }],
+  });
+  await f.auto.process();
+  const memo = f.auto.job(queued.jobId!);
+  assert.equal(memo.event.dshSessionId, row.session_id);
+  assert.match(ledger.at(-1)!, /封面改成蓝色/);
+  assert.doesNotMatch(ledger.at(-1)!, /内部备注|未确认|不应重放/);
+  const body = JSON.stringify(f.prompts.at(-1)?.content);
+  assert.doesNotMatch(body, /封面改成蓝色|内部记录|internal-xyz|不应重放|近期聊天/);
+  const answer = '记得核对蓝色封面的交接清单。';
+  surface.nodes.push(ledger.push(body) - 1, ledger.push('临时工具记录') - 1);
+  f.done(f.bridge.run(memo.event.dshRunId)!, JSON.stringify({ action: 'reply', text: answer }));
+  await f.auto.process();
+  assert.equal(f.sent.length, 1);
+  await push(2, '@wxid_me 哪份？');
+  const followUp = f.auto.jobs()[0]!;
+  assert.equal(followUp.event.dshSessionId, row.session_id);
+  const visible = surface.nodes.map((seq) => ledger[seq]).join('\n');
+  assert.equal(visible.split(answer).length - 1, 1);
+  assert.equal(visible.split('封面改成蓝色').length - 1, 1);
+  assert.doesNotMatch(visible, /到点提醒|内部备注|内部记录|临时工具记录|未确认|近期聊天|本轮发言约束/);
+  assert.equal(hub.resolveSessionPrincipal({ agent: { id: row.session_id } }).boundRoomKey, 'wechat:' + session);
+  f.done(f.bridge.run(followUp.event.dshRunId)!, '{"action":"reply","text":"蓝色封面的那份。"}');
+  await f.auto.process();
+  assert.deepEqual(f.sent.map((j) => j.decision.text), [answer, '蓝色封面的那份。']);
+});
+
+test('first native turn admits silent background before the current message once and only after acceptance', async (t) => {
+  const f = setup(t);
+  const session = 'first-turn@chatroom';
+  const row = await f.bridge.ensure(f.event(session), { title: '项目群' }, f.auto.settings().policy, signal());
+  const agent = f.agents.get(row.session_id);
+  Object.assign(agent.session, {
+    surface: { nodes: [] },
+    eventAt: () => undefined,
+    append: () => assert.fail('the first step must initialize the system message first'),
+  });
+  f.store.commit('text', f.store.cursor('text').id, [
+    { ...f.event(session), id: 1, text: '@同事 新版交接清单在共享盘', local_type: 1 },
+  ], 1000);
+  await f.auto.collect();
+  await f.auto.process();
+  assert.equal(f.auto.job(1).status, 'ignored');
+  await f.auto.queueMemoNudge({ chatId: session, memoId: 'first', title: '核对清单', basis: '交接前确认' });
+  await f.auto.process();
+  const enter = f.hooks['agent/pre-step'];
+  const current = { role: 'user', content: f.prompts.at(-1)!.content };
+  assert.doesNotMatch(JSON.stringify(current), /共享盘/);
+  assert.doesNotMatch(f.bridge.runtimeContext(row.session_id), /共享盘/);
+  assert.equal((await enter({ agent }, async () => ({ kind: 'reject' }))).kind, 'reject');
+  const next = async () => ({ kind: 'enter', messages: [current] });
+  const accepted = await enter({ agent }, next);
+  assert.equal(accepted.messages.length, 2);
+  assert.equal(accepted.messages[0].source.kind, 'wxarc-history');
+  assert.match(accepted.messages[0].content[0].text, /共享盘/);
+  assert.equal(accepted.messages[1], current);
+  assert.deepEqual((await enter({ agent }, next)).messages, [current]);
+});

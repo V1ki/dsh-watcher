@@ -291,6 +291,7 @@ export const inject = [
 export const GITHUB_TO_WECHAT_RULE_ID = 'wxarc.cross-channel.github-action-required';
 
 export const Config = s.object({
+  directGroupDecision: s.boolean().default(false).description('草稿实验中由主模型直接决定是否参与未点名群聊'),
   url: s.string().default('http://127.0.0.1:28765').description('本机 wxarc 服务地址'),
   stateDir: s
     .string()
@@ -481,6 +482,7 @@ export interface WatcherBridgeHandle {
 }
 
 export interface WxarcPluginConfig extends RawWechatBridgeConfig {
+  directGroupDecision?: boolean;
   url: string;
   stateDir: string;
   pollMs: number;
@@ -1240,6 +1242,7 @@ export function apply(
     });
     try {
       automation = new Automation({
+        directGroupDecision: config.directGroupDecision === true,
         store: store as any,
         listener: listener as any,
         personas,

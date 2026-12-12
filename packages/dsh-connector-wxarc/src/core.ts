@@ -175,6 +175,7 @@ export interface WxarcEvent {
   dshRunId?: string;
   memoTrigger?: MemoTriggerContext;
   turnContract?: EventTurnContract;
+  directGroupDecision?: boolean;
   freshnessRetried?: boolean;
   botDirectedFollowUp?: boolean;
 }

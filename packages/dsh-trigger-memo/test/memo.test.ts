@@ -368,7 +368,10 @@ describe('Mode 1: time_nudge (randomized odd-minute window, no backfill, atmosph
         assert.equal(tickRes.results[0].reason, tc.expectedReason, tc.label);
         assert.equal(harness.ingested.length, queued ? 1 : 0, tc.label);
         assert.equal(engine.store.getMemo(memo.id)?.status, queued ? 'fired' : 'active', tc.label);
-        if (tc.atm.recentMessages?.length) assert.equal(harness.nudges[0].recentMessages?.[0].text, tc.atm.recentMessages[0].text);
+        if (tc.atm.recentMessages?.length) {
+          assert.equal('recentMessages' in harness.nudges[0], false);
+          assert.equal(harness.nudges[0].recentMessages, undefined);
+        }
       } finally {
         harness.close();
       }
@@ -622,6 +625,7 @@ describe('Mode 2: news_followup (dedupe seen URLs, filter clickbait/stale, fire 
       assert.equal(secondRun.results[0].action, 'completed');
       assert.equal(engine.store.listSeenUrls(memo.id).length, 1);
       assert.equal(harness.nudges[0].matchedUrl, EV_OFFICIAL_URL);
+      assert.equal('recentMessages' in harness.nudges[0], false);
       assert.equal(engine.store.listProactiveBudget(memo.roomKey).length, 1);
       assert.equal(engine.store.getMemo(memo.id)?.status, 'completed');
       assert.equal(harness.ingested.length, 1);
