@@ -1840,8 +1840,9 @@ test('ambient silence leaves the native transcript alone while speak:true carrie
         config: {},
         async *stream(request: { system: string; messages: Array<{ content: Array<{ text: string }> }> }) {
           assert.ok(request.system.length < 600);
-          gateInputs.push(request.messages[0].content[0].text);
-          yield { type: 'text-delta', text: answers.shift() };
+          const audit = request.system.includes('时效性核查器');
+          if (!audit) gateInputs.push(request.messages[0].content[0].text);
+          yield { type: 'text-delta', text: audit ? '{"staleRisk":false}' : answers.shift() };
           yield { type: 'finish', reason: { kind: 'stop' } };
         },
       };
@@ -1976,8 +1977,10 @@ test('unaddressed group chime-in passes fail-closed silence gate into canonical 
     async prepareCall(config: unknown) {
       return {
         config,
-        async *stream() {
-          const text = verdicts[gateCalls++] ?? '{"speak":false}';
+        async *stream(request: { system: string }) {
+          const text = request.system.includes('时效性核查器')
+            ? '{"staleRisk":false}'
+            : verdicts[gateCalls++] ?? '{"speak":false}';
           yield { type: 'text-delta', text };
           yield { type: 'finish', reason: { kind: 'stop' } };
         },
@@ -2410,4 +2413,97 @@ test('first native turn admits silent background before the current message once
   assert.match(accepted.messages[0].content[0].text, /共享盘/);
   assert.equal(accepted.messages[1], current);
   assert.deepEqual((await enter({ agent }, next)).messages, [current]);
+});
+
+test('a same-speaker correction after a group comment is evaluated in context and reaches the same Hub session', async (t) => {
+  const f = setup(t);
+  const db = openHubDb({ inMemory: true });
+  t.after(() => db.close());
+  const hub = createHubService({}, { db, guard: createDoorGuard() });
+  f.bridge.setHub(hub);
+  const room = 'corrections@chatroom';
+  let clock = Date.now();
+  f.auto.now = () => clock;
+  const gates: string[] = [];
+  f.auto.llm = {
+    async prepareCall(config: unknown) {
+      return {
+        config,
+        async *stream(request: { system: string; messages: unknown[] }) {
+          const audit = request.system.includes('时效性核查器');
+          if (!audit) gates.push(JSON.stringify(request.messages));
+          const text = JSON.stringify(audit ? { staleRisk: false } : { mode: 'contribute', freshness: 'web_required' });
+          yield { type: 'text-delta', text };
+          yield { type: 'finish', reason: { kind: 'stop' } };
+        },
+      };
+    },
+  };
+  const push = async (id: number, text: string) => {
+    f.store.commit('text', f.store.cursor('text').id, [{
+      ...f.event(room), text, id, local_type: 1, ts: Math.floor(clock / 1000),
+    }], 1000);
+    await f.auto.collect();
+    await f.auto.process();
+    return f.auto.job(id);
+  };
+  const first = await push(1, '翻到前阵子那份试用记录了');
+  const session = first.event.dshSessionId;
+  const reply = '上次那份用的是旧版。';
+  f.done(f.bridge.run(first.event.dshRunId)!, JSON.stringify({ action: 'reply', text: reply }));
+  await f.auto.process();
+  assert.equal(f.auto.job(1).status, 'sent');
+  assert.equal(f.prompts.length, 1);
+  clock += 210_000;
+  const second = await push(2, '已经换成新版了，差异更明显了');
+  assert.equal(gates.length, 2);
+  assert.ok(gates[1].includes(reply));
+  assert.equal(second.status, 'agent_running');
+  assert.equal(second.event.dshSessionId, session);
+  assert.equal(hub.resolveSessionPrincipal({ agent: { id: session } }).boundRoomKey, 'wechat:' + room);
+  f.done(f.bridge.run(second.event.dshRunId)!, JSON.stringify({ action: 'reply', text: '那得看新版的记录了。' }));
+  await f.auto.process();
+  assert.equal(f.sent.length, 2);
+  const aside = await push(3, '@小周 你发我一份文件');
+  assert.equal(aside.status, 'ignored');
+  assert.equal(gates.length, 2);
+  assert.equal(f.sent.length, 2);
+});
+
+test('a quiet gap drops obsolete chatter and prior reply copies from both screening and fallback prompts', async (t) => {
+  const f = debounced(t);
+  const screened: string[] = [];
+  f.auto.llm = {
+    async prepareCall(config: unknown) {
+      return {
+        config,
+        async *stream(request: { system: string; messages: unknown[] }) {
+          const audit = request.system.includes('时效性核查器');
+          if (!audit) screened.push(JSON.stringify(request.messages));
+          yield { type: 'text-delta', text: JSON.stringify(audit ? { staleRisk: false } : { mode: 'contribute' }) };
+          yield { type: 'finish', reason: { kind: 'stop' } };
+        },
+      };
+    },
+  };
+  const receive = async (id: number, text: string) => {
+    f.push(id, 'a', text);
+    await f.auto.collect();
+    f.advance(11000);
+    await f.auto.process();
+  };
+  await receive(1, '@小助手 下午会议在哪开？');
+  const first = f.auto.job(1);
+  f.done(f.bridge.run(first.event.dshRunId)!, '{"action":"reply","text":"四楼会议室。"}');
+  await f.auto.process();
+  f.advance(45_000);
+  await receive(2, '@小林 帮我带支铅笔');
+  assert.equal(f.auto.job(2).status, 'ignored');
+  f.advance(3 * 3600_000);
+  await receive(3, '大家知道周末的活动几点开始吗？');
+  assert.equal(screened.length, 1);
+  assert.doesNotMatch(screened[0], /铅笔|会议/);
+  assert.equal(f.prompts.length, 2);
+  assert.doesNotMatch(JSON.stringify(f.prompts[1].content), /铅笔|会议/);
+  assert.equal(f.prompts[1].sessionId, first.event.dshSessionId);
 });

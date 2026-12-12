@@ -1,7 +1,10 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { messagesOf, resolveMentionLabels } from './batch.js';
+import { CHAT_HISTORY_WINDOW_MS, sliceRecentConversation } from './conversation-window.js';
 import { isQuote, messageBody } from './core.js';
 import type { WxarcEvent } from './core.js';
+
+export type ChatHistoryPurpose = 'chat' | 'reminder';
 
 export interface ChatHistoryScope {
   session: string;
@@ -9,6 +12,7 @@ export interface ChatHistoryScope {
   personaId: string;
   beforeSeq: number;
   beforeMs: number;
+  purpose?: ChatHistoryPurpose;
 }
 
 export interface ChatLine {
@@ -38,7 +42,6 @@ interface ParsedDecision {
   mentions?: unknown;
 }
 
-const HISTORY_WINDOW_MS = 24 * 60 * 60 * 1000;
 const MAX_HISTORY_LINES = 40;
 const MAX_LINE_TEXT_CHARS = 480;
 const MAX_QUOTE_LINE_CHARS = 120;
@@ -278,13 +281,22 @@ function deliveredExtras(db: DatabaseSync, scope: ChatHistoryScope, start: numbe
   ).all(scope.session, scope.ownId, scope.personaId, start, scope.beforeMs);
   const lines: ChatLine[] = [];
   for (const row of rows) {
+    const ts = normalizeMs(Number(row.updated_at));
+    if (!ts) continue;
     const parts = JSON.parse(String(row.parts_json));
     if (!Array.isArray(parts)) continue;
-    const text = parts.filter((part) => typeof part === 'string' && !/^\[(image|sticker):/.test(part)).join(' ');
-    if (text) lines.push({
-      ts: Number(row.updated_at), sender: BOT_SENDER_LABEL, isBot: true,
-      text: clipSafe(sanitizeInlineText(text), MAX_LINE_TEXT_CHARS),
-    });
+    const rawText = parts
+      .filter((part) => typeof part === 'string' && !/^\[(image|sticker):/.test(part))
+      .join(' ');
+    const text = clipSafe(sanitizeInlineText(rawText), MAX_LINE_TEXT_CHARS);
+    if (text) {
+      lines.push({
+        ts,
+        sender: BOT_SENDER_LABEL,
+        isBot: true,
+        text,
+      });
+    }
   }
   return lines;
 }
@@ -294,7 +306,7 @@ export function readChatHistory(db: DatabaseSync, scope: ChatHistoryScope): Chat
   const beforeMs = normalizeMs(scope.beforeMs);
   if (!session || !ownId || session.startsWith('preview-') || !beforeMs) return [];
   if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='automation_jobs'").get()) return [];
-  const start = beforeMs - HISTORY_WINDOW_MS;
+  const start = beforeMs - CHAT_HISTORY_WINDOW_MS;
   const rows = db.prepare(
     `SELECT id, event_seq, source_key, event, status, decision, created_at, updated_at
      FROM automation_jobs
@@ -344,14 +356,15 @@ export function readChatHistory(db: DatabaseSync, scope: ChatHistoryScope): Chat
         const ts = normalizeMs(part.updated_at);
         if (!ts || ts < start || ts > beforeMs || !part.text) continue;
         const text = clipSafe(sanitizeInlineText(String(part.text)), MAX_LINE_TEXT_CHARS);
-        lines.push({ ts, sender: BOT_SENDER_LABEL, text, isBot: true });
+        if (text) lines.push({ ts, sender: BOT_SENDER_LABEL, text, isBot: true });
       }
     }
   }
   lines.sort((a, b) => a.ts - b.ts || Number(a.isBot) - Number(b.isBot) || (a.seq ?? 0) - (b.seq ?? 0));
+  const windowed = scope.purpose === 'reminder' ? lines : sliceRecentConversation(lines, beforeMs);
   let remaining = MAX_TOTAL_CHARS - BOUNDARY_OVERHEAD;
   const picked: ChatLine[] = [];
-  for (const line of lines.slice(-MAX_HISTORY_LINES).reverse()) {
+  for (const line of windowed.slice(-MAX_HISTORY_LINES).reverse()) {
     remaining -= formatChatLine(line).length + 1;
     if (remaining < 0) break;
     picked.push(line);

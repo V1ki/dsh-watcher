@@ -1,3 +1,4 @@
+import { sliceRecentConversation } from './conversation-window.js';
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
 import { resolveEffectiveChatPolicy, resolveOwnerId } from './admin.js';
 import type { AdminPolicyLike } from './admin.js';
@@ -189,6 +190,15 @@ function directQuestion(e: WxarcEvent): boolean {
   return /^(?:你(?:能|会|知道|觉得|怎么)|请你|帮我|请帮我|能不能帮我|可以帮我)/.test(body(e));
 }
 
+function serializeFloorState(floor: FloorState): string {
+  const next: FloorState = {};
+  if (floor.otherMention) next.otherMention = floor.otherMention;
+  if (floor.botDirected) next.botDirected = floor.botDirected;
+  if (typeof floor.pendingReplyAt === 'number') next.pendingReplyAt = floor.pendingReplyAt;
+  if (floor.pendingReplySenders?.length) next.pendingReplySenders = floor.pendingReplySenders;
+  return JSON.stringify(next);
+}
+
 export class ChatBatches {
   auto: BatchAutomationHost;
   db: DatabaseSync;
@@ -264,7 +274,7 @@ export class ChatBatches {
   setFloorState(e: WxarcEvent, updater: Partial<FloorState> | ((prev: FloorState) => FloorState)): void {
     const prev = this.floorState(e);
     const next = typeof updater === 'function' ? updater(prev) : { ...prev, ...updater };
-    this.set(e, { floor_state: JSON.stringify(next) });
+    this.set(e, { floor_state: serializeFloorState(next) });
   }
 
   set(e: WxarcEvent, values: Partial<Omit<ChatStateRow, 'scope'>>): void {
@@ -406,7 +416,7 @@ export class ChatBatches {
           .slice(-24),
       ),
       notice,
-      floor_state: JSON.stringify({
+      floor_state: serializeFloorState({
         ...floor,
         pendingReplyAt: this.auto.now(),
         pendingReplySenders: authors,
@@ -459,18 +469,26 @@ export class ChatBatches {
         pending_reply: 0,
         notice: '',
         reply_context: '[]',
-        floor_state: JSON.stringify(floor),
+        floor_state: serializeFloorState(floor),
       });
       state.pending_reply = 0;
       state.notice = '';
       state.reply_context = '[]';
     }
-    if (
-      floor.botDirected &&
-      nowMs > floor.botDirected.expiresAt
-    ) {
+    let floorDirty =
+      floor.lastAmbientSentAt !== undefined ||
+      floor.lastAmbientResponded !== undefined ||
+      floor.lastClarifyAt !== undefined;
+    if (floor.botDirected && nowMs > floor.botDirected.expiresAt) {
       floor = { ...floor, botDirected: undefined };
-      this.set(event, { floor_state: JSON.stringify(floor) });
+      floorDirty = true;
+    }
+    if (floor.otherMention && nowMs > floor.otherMention.expiresAt) {
+      floor = { ...floor, otherMention: undefined };
+      floorDirty = true;
+    }
+    if (floorDirty) {
+      this.set(event, { floor_state: serializeFloorState(floor) });
     }
     const batchSenderIds = Array.from(
       new Set(messages.map((e) => e.senderId || e.sender || '').filter(Boolean)),
@@ -501,11 +519,11 @@ export class ChatBatches {
         ...floor,
         botDirected: { ...floor.botDirected, interruptedByOther: true },
       };
-      this.set(event, { floor_state: JSON.stringify(floor) });
+      this.set(event, { floor_state: serializeFloorState(floor) });
     }
-    if (group && addressed) {
-      floor = { ...floor, otherMention: undefined, lastAmbientResponded: true };
-      this.set(event, { floor_state: JSON.stringify(floor) });
+    if (group && addressed && floor.otherMention) {
+      floor = { ...floor, otherMention: undefined };
+      this.set(event, { floor_state: serializeFloorState(floor) });
     }
     const control = messages.find(
       (e) =>
@@ -533,7 +551,7 @@ export class ChatBatches {
     if (!skip && group && !activePendingForSender && !addressed && messages.every(isClosing)) {
       if (activeBotDirectedForSender) {
         floor = { ...floor, botDirected: undefined };
-        this.set(event, { floor_state: JSON.stringify(floor) });
+        this.set(event, { floor_state: serializeFloorState(floor) });
       }
       skip = '本段仅为收尾或表情，无需接话';
     }
@@ -561,13 +579,13 @@ export class ChatBatches {
               expiresAt: nowMs + 90_000,
             },
           };
-          this.set(event, { floor_state: JSON.stringify(floor) });
+          this.set(event, { floor_state: serializeFloorState(floor) });
         }
         skip = '本段在点名其他成员，不插话';
       } else if (messages.length === 1 && isQuoteOfOther(messages[0]!)) {
         if (activeBotDirectedForSender) {
           floor = { ...floor, botDirected: undefined };
-          this.set(event, { floor_state: JSON.stringify(floor) });
+          this.set(event, { floor_state: serializeFloorState(floor) });
         }
         skip = '本条在引用其他成员消息，不插话';
       } else if (floor.otherMention) {
@@ -583,11 +601,11 @@ export class ChatBatches {
               expiresAt: Math.min(floor.otherMention.startedAt + 180_000, nowMs + 90_000),
             },
           };
-          this.set(event, { floor_state: JSON.stringify(floor) });
+          this.set(event, { floor_state: serializeFloorState(floor) });
           skip = '承接刚点名其他成员的补句，不插话';
         } else {
           floor = { ...floor, otherMention: undefined };
-          this.set(event, { floor_state: JSON.stringify(floor) });
+          this.set(event, { floor_state: serializeFloorState(floor) });
         }
       }
     }
@@ -596,15 +614,6 @@ export class ChatBatches {
       const dyad = detectActiveHumanDyad(recentWindow, messages, nowMs, ownerId);
       if (dyad.withOwner) {
         skip = '主人正在群内一对一交流，不抢话';
-      }
-    }
-    if (!skip && group && !addressed && !activePendingForSender && !activeBotDirectedForSender) {
-      if (typeof floor.lastAmbientSentAt === 'number' && !floor.lastAmbientResponded) {
-        const cooldownMs =
-          effectivePolicy.participationMode === 'active' ? 3 * 60_000 : 10 * 60_000;
-        if (nowMs - floor.lastAmbientSentAt < cooldownMs) {
-          skip = '主动搭话后暂无回应，先保持克制';
-        }
       }
     }
     if (!skip && activeBotDirectedForSender) {
@@ -651,7 +660,7 @@ export class ChatBatches {
   background(event: WxarcEvent, beforeSeq: number): WxarcEvent[] {
     const contextSeq = this.state(event).context_seq;
     const rows = this.db.prepare(
-      `SELECT event, status, decision FROM automation_jobs
+      `SELECT event, status, decision, created_at, updated_at FROM automation_jobs
        WHERE status IN ('ignored','sent') AND json_extract(event,'$.dshRunId') IS NULL
        AND event_seq>? AND event_seq<? AND json_extract(event,'$.session')=?
        AND json_extract(event,'$.automationOwnId')=?
@@ -664,8 +673,10 @@ export class ChatBatches {
       event: string;
       status: string;
       decision: string | null;
+      created_at: number;
+      updated_at: number;
     }>;
-    const flattened: WxarcEvent[] = [];
+    const flattened: Array<{ ts: number; isBot: boolean; message: WxarcEvent }> = [];
     const seenSeq = new Set<number>();
     for (const row of rows.reverse()) {
       const source = JSON.parse(row.event) as WxarcEvent;
@@ -674,23 +685,26 @@ export class ChatBatches {
           if (item.seq <= contextSeq || item.seq >= beforeSeq || seenSeq.has(item.seq)) continue;
           seenSeq.add(item.seq);
         }
-        flattened.push(item);
+        const ts = item.ts && item.ts > 0 ? (item.ts < 1e12 ? item.ts * 1000 : item.ts) : row.created_at;
+        flattened.push({ ts, isBot: false, message: item });
       }
       if (row.status === 'sent' && row.decision) {
         const { text } = JSON.parse(row.decision) as { text?: string | string[] };
         if (text) {
-          flattened.push({
+          const message: WxarcEvent = {
             id: source.id,
             kind: 'text',
             sender: '本群 AI',
             senderId: this.auto.settings().policy.ownId,
             local_type: 1,
             text: Array.isArray(text) ? text.join(' ') : text,
-          });
+          };
+          flattened.push({ ts: row.updated_at, isBot: true, message });
         }
       }
     }
-    return flattened.slice(-16).map((message) => ({
+    flattened.sort((a, b) => a.ts - b.ts);
+    return sliceRecentConversation(flattened, this.auto.now()).slice(-16).map(({ message }) => ({
       id: message.id,
       kind: message.kind,
       sender: message.sender,
@@ -754,6 +768,7 @@ export class ChatBatches {
     const seenSeq = new Set<number>();
     for (const row of rows.reverse()) {
       const source = JSON.parse(row.event) as WxarcEvent;
+      let lastSourceTs = 0;
       for (const item of messagesOf(source)) {
         if (typeof item.seq === 'number') {
           if (item.seq >= beforeSeq || seenSeq.has(item.seq)) continue;
@@ -762,6 +777,7 @@ export class ChatBatches {
         const rawTs = typeof item.ts === 'number' && item.ts > 0
           ? (item.ts < 1e12 ? item.ts * 1000 : item.ts)
           : row.created_at;
+        if (rawTs > lastSourceTs) lastSourceTs = rawTs;
         const text = clipCodePoints(messageBody(item) || '', 220);
         const mentionsOther =
           !explicitAddress(item, p) &&
@@ -789,7 +805,7 @@ export class ChatBatches {
             const replyText = Array.isArray(parsed.text) ? parsed.text.join(' ') : parsed.text;
             const botMentionTargets = resolveMentionLabels(parsed.mentions, source);
             entries.push({
-              ts: row.updated_at || row.created_at,
+              ts: Math.max(row.updated_at || row.created_at, lastSourceTs),
               sender: '本群 AI',
               senderId: p.ownId,
               isOwner: false,
@@ -879,7 +895,7 @@ export class ChatBatches {
       }
     } catch {}
     entries.sort((a, b) => a.ts - b.ts);
-    return entries.slice(-limit);
+    return sliceRecentConversation(entries, this.auto.now()).slice(-limit);
   }
 
   admitted(event: WxarcEvent): void {
@@ -890,7 +906,7 @@ export class ChatBatches {
         notice: '',
         pending_reply: 0,
         reply_context: '[]',
-        floor_state: JSON.stringify({
+        floor_state: serializeFloorState({
           ...floor,
           ...(event.botDirectedFollowUp ? { botDirected: undefined } : {}),
           pendingReplyAt: undefined,
@@ -961,22 +977,11 @@ export class ChatBatches {
         } else if (!meta?.preserveBotDirected) {
           nextFloor.botDirected = undefined;
         }
-        if (!event.manualRequestedAt) {
-          if (!directTurn) {
-            nextFloor.lastAmbientSentAt = nowMs;
-            nextFloor.lastAmbientResponded = false;
-            if (askedFollowUp) {
-              nextFloor.lastClarifyAt = nowMs;
-            }
-          } else {
-            nextFloor.lastAmbientResponded = true;
-          }
-        }
       }
     }
     this.set(event, {
       ...(this.enabled(event) ? { last_reply_at: nowMs, last_sender: event.senderId ?? '' } : {}),
-      floor_state: JSON.stringify(nextFloor),
+      floor_state: serializeFloorState(nextFloor),
     });
   }
 }

@@ -7,7 +7,12 @@ import { AgentBridge } from '../src/agent.js';
 import { buildStaticAgentSystemPrompt, LEGACY_BUILTIN_INSTRUCTIONS_PREFIX } from '../src/ai.js';
 import { Automation } from '../src/automation.js';
 import { Store } from '../src/core.js';
-import { decideAmbientTurn, needsAmbientDecision, parseSilenceGateDecision } from '../src/silence-gate.js';
+import {
+  decideAmbientTurn,
+  needsAmbientDecision,
+  parseSilenceGateDecision,
+  SILENCE_GATE_SYSTEM_PROMPT,
+} from '../src/silence-gate.js';
 
 function createHarness(
   t: TestContext,
@@ -337,10 +342,16 @@ test('direct group experiment cannot bypass screening for automatic sends or upd
   assert.equal(h.sent.length, 0);
 });
 
-test('freshness guard intercepts zero-search web_required ambient reply, forces web_search retry, and enforces single bubble', async (t) => {
+test('ambient gate does not pre-mandate search; auditStaleRisk intercepts stale short ambient draft, skips re-audit after web_search succeeds, and enforces single bubble', async (t) => {
+  let auditCalls = 0;
   const h = createHarness(t, {
-    gateResponder: () =>
-      JSON.stringify({ mode: 'contribute', freshness: 'web_required', reason: '需要检索最新开源选型' }),
+    gateResponder: (system) => {
+      if (system.includes('时效性核查器')) {
+        auditCalls += 1;
+        return JSON.stringify({ staleRisk: true, reason: '直接推荐未核实旧方案' });
+      }
+      return JSON.stringify({ mode: 'contribute', freshness: 'web_required', reason: '开放技术选型提问' });
+    },
   });
   const room = 'tech@chatroom';
   await h.pushMessage({
@@ -356,11 +367,13 @@ test('freshness guard intercepts zero-search web_required ambient reply, forces 
   assert.match(h.prompts[0].text, /文档问答项目推荐/);
 
   const job1 = h.auto.jobs()[0];
+  assert.equal(job1.event.turnContract?.freshness, 'none');
   h.completeActiveRun(
     job1.event.dshSessionId,
     JSON.stringify({ action: 'reply', text: ['可以试试旧方案 A', '再配旧方案 B'], reason: 'stale' }),
   );
   await h.auto.processNative();
+  assert.equal(auditCalls, 1);
   assert.equal(h.sent.length, 0);
   assert.equal(h.prompts.length, 2);
   assert.match(h.prompts[1].text, /时效核实拦截/);
@@ -372,16 +385,23 @@ test('freshness guard intercepts zero-search web_required ambient reply, forces 
     { webSearchResult: { results: [{ title: '2026 comparison', snippet: 'fresh result' }] } },
   );
   await h.auto.processNative();
+  assert.equal(auditCalls, 1);
   assert.equal(h.sent.length, 1);
   assert.equal(typeof h.sent[0].text, 'string');
   assert.match(String(h.sent[0].text), /查了最新进展/);
   assert.match(String(h.sent[0].text), /第二段冗余/);
 });
 
-test('freshness guard fails closed on ambient retry when web_search returns empty or error', async (t) => {
+test('freshness guard covers short unaddressed group replies, retries at most once, and fails closed when web_search returns empty or error', async (t) => {
+  let auditCalls = 0;
   const h = createHarness(t, {
-    gateResponder: () =>
-      JSON.stringify({ mode: 'contribute', freshness: 'web_required', reason: '需要检索最新项目' }),
+    gateResponder: (system) => {
+      if (system.includes('时效性核查器')) {
+        auditCalls += 1;
+        return JSON.stringify({ staleRisk: true, reason: '短回复直接推荐旧项目' });
+      }
+      return JSON.stringify({ mode: 'contribute', reason: '开放工单选型提问' });
+    },
   });
   const room = 'tech@chatroom';
   await h.pushMessage({
@@ -398,12 +418,16 @@ test('freshness guard fails closed on ambient retry when web_search returns empt
     JSON.stringify({ action: 'reply', text: '旧印象里 X 挺好用。', reason: 'stale' }),
   );
   await h.auto.processNative();
+  assert.equal(auditCalls, 1);
+  assert.equal(h.prompts.length, 2);
   h.completeActiveRun(
     h.auto.job(job.id).event.dshSessionId,
     JSON.stringify({ action: 'reply', text: '还是推荐旧的 X。', reason: 'still stale' }),
     { webSearchResult: { results: [] } },
   );
   await h.auto.processNative();
+  assert.equal(auditCalls, 1);
+  assert.equal(h.prompts.length, 2);
   assert.equal(h.sent.length, 0);
   assert.equal(h.auto.job(job.id).status, 'ignored');
   assert.match(h.auto.job(job.id).detail, /时效核实未获有效检索结果/);
@@ -469,8 +493,22 @@ test('addressed @AI reply >=60 chars with zero search triggers Track-3 auditStal
   assert.equal(h.sent.length, 2);
 });
 
-test('unanswered ambient cooldown suppresses follow-up for 10min, zombie pending_reply expires after 3min, and router-managed approvals bypass WechatApprovals', async (t) => {
-  const h = createHarness(t, { isRouterManagedAdmin: () => true });
+test('post-ambient follow-up routes to participation gate with the chronological room history instead of time hard-block, zombie pending_reply expires after 3min, and router-managed approvals bypass WechatApprovals', async (t) => {
+  const gateInputs: Array<Record<string, any>> = [];
+  const h = createHarness(t, {
+    isRouterManagedAdmin: () => true,
+    gateResponder: (system, user) => {
+      if (system.includes('时效性核查器')) {
+        return JSON.stringify({ staleRisk: false, reason: '泛泛谈感受' });
+      }
+      const parsed = JSON.parse(user) as Record<string, any>;
+      gateInputs.push(parsed);
+      if (parsed.recentRoom.some((line: string) => line.includes('[AI]'))) {
+        return JSON.stringify({ mode: 'silent', reason: '刚发过言且无人接茬，避免连续插嘴' });
+      }
+      return JSON.stringify({ mode: 'contribute', reason: '开放话题' });
+    },
+  });
   const room = 'tech@chatroom';
   await h.pushMessage({ session: room, sender: 'Alice', senderId: 'u_alice', text: '最近开源生态变化真快啊' });
   h.advance(4000);
@@ -488,8 +526,14 @@ test('unanswered ambient cooldown suppresses follow-up for 10min, zombie pending
   await h.pushMessage({ session: room, sender: 'Bob', senderId: 'u_bob', text: '大家周末准备看什么技术分享？' });
   h.advance(4000);
   await h.auto.processNative();
+  assert.equal(gateInputs.length, 2);
+  assert.match(gateInputs[1]!.recentRoom[0], /Alice/);
+  assert.match(gateInputs[1]!.recentRoom[1], /确实半年就翻一轮/);
+  assert.match(gateInputs[1]!.current[0], /Bob/);
+  assert.equal(JSON.stringify(gateInputs[1]).split('确实半年就翻一轮').length, 2);
   assert.equal(h.auto.jobs()[0]!.status, 'ignored');
-  assert.match(h.auto.jobs()[0]!.detail, /主动搭话后暂无回应/);
+  assert.match(h.auto.jobs()[0]!.detail, /避免连续插嘴/);
+  assert.equal(h.prompts.length, 1);
 
   assert.equal(
     needsAmbientDecision(
@@ -514,7 +558,7 @@ test('unanswered ambient cooldown suppresses follow-up for 10min, zombie pending
   assert.equal(res, 'router-next');
 });
 
-test('L1 prompt stays under 1800 chars, includes anti-leak and freshness rules, and clarify cooldown downgrades repeat clarify to silent', async () => {
+test('L1 prompt stays under 1800 chars, includes anti-leak and freshness rules, gate omits web_required, and clarify cooldown downgrades repeat clarify to silent', async () => {
   const prompt = buildStaticAgentSystemPrompt(
     { instructions: `${LEGACY_BUILTIN_INSTRUCTIONS_PREFIX} legacy` },
     { kind: 'text', session: 'g@chatroom' },
@@ -531,7 +575,12 @@ test('L1 prompt stays under 1800 chars, includes anti-leak and freshness rules, 
   assert.match(prompt, /web_search/);
   assert.match(prompt, /绝不向群友复述/);
   assert.doesNotMatch(prompt, /按照当前人物和关系自然接话/);
+  assert.doesNotMatch(SILENCE_GATE_SYSTEM_PROMPT, /web_required/);
 
+  assert.deepEqual(
+    parseSilenceGateDecision('{"mode":"contribute","freshness":"web_required","reason":"技术讨论"}'),
+    { speak: true, mode: 'contribute', freshness: 'none', reason: '技术讨论' },
+  );
   assert.deepEqual(
     parseSilenceGateDecision('{"mode":"clarify","freshness":"web_required","reason":"需求模糊"}'),
     { speak: true, mode: 'clarify', freshness: 'none', reason: '需求模糊' },
@@ -779,4 +828,240 @@ test('clarify question grants 5m botDirected follow-up lease for the asker witho
   const answerJob = h.auto.jobs()[0]!;
   assert.equal(answerJob.status, 'agent_running');
   assert.equal(answerJob.event.dshSessionId, firstJob.event.dshSessionId);
+});
+
+test('casual feelings ambient reply is not forced to rewrite, and succeeded web_search or short clarify skips auditStaleRisk', async (t) => {
+  let auditCalls = 0;
+  const h = createHarness(t, {
+    gateResponder: (system) => {
+      if (system.includes('时效性核查器')) {
+        auditCalls += 1;
+        return JSON.stringify({ staleRisk: false, reason: '泛泛谈感受，无需检索' });
+      }
+      return JSON.stringify({ mode: 'contribute', reason: '自然接话' });
+    },
+  });
+  const room = 'casual@chatroom';
+
+  await h.pushMessage({
+    session: room,
+    sender: 'Alice',
+    senderId: 'u_alice',
+    text: '最近新技术迭代太快，总感觉学不过来',
+  });
+  h.advance(4000);
+  await h.auto.processNative();
+  const job1 = h.auto.jobs()[0]!;
+  h.completeActiveRun(
+    job1.event.dshSessionId,
+    JSON.stringify({ action: 'reply', text: '确实节奏太快，挑顺手的用就行。', reason: '共鸣感受' }),
+  );
+  await h.auto.processNative();
+  assert.equal(auditCalls, 1);
+  assert.equal(h.prompts.length, 1);
+  assert.equal(h.sent.length, 1);
+
+  h.advance(20_000);
+  await h.pushMessage({
+    session: room,
+    sender: 'Bob',
+    senderId: 'u_bob',
+    text: '有好用的轻量开源日志收集工具吗？',
+  });
+  h.advance(4000);
+  await h.auto.processNative();
+  const job2 = h.auto.jobs()[0]!;
+  h.completeActiveRun(
+    job2.event.dshSessionId,
+    JSON.stringify({ action: 'reply', text: '刚查了下最新社区维护情况，Vector 和 Fluent Bit 都很稳。', reason: '已检索' }),
+    { webSearchResult: { results: [{ title: '2026 log collectors', snippet: 'active' }] } },
+  );
+  await h.auto.processNative();
+  assert.equal(auditCalls, 1);
+  assert.equal(h.sent.length, 2);
+
+  h.advance(20_000);
+  await h.pushMessage({
+    session: room,
+    sender: 'Carol',
+    senderId: 'u_carol',
+    text: '想给小团队挑个知识库工具',
+  });
+  h.advance(4000);
+  await h.auto.processNative();
+  const job3 = h.auto.jobs()[0]!;
+  h.completeActiveRun(
+    job3.event.dshSessionId,
+    JSON.stringify({ action: 'reply', text: '你们更看重本地部署还是多人协同？', reason: '先澄清' }),
+  );
+  await h.auto.processNative();
+  assert.equal(auditCalls, 1);
+  assert.equal(h.sent.length, 3);
+});
+
+test('auditStaleRisk failure fails closed on ambient replies and fails open on addressed replies', async (t) => {
+  const h = createHarness(t, {
+    gateResponder: (system) => {
+      if (system.includes('时效性核查器')) {
+        throw new Error('audit upstream unavailable');
+      }
+      return JSON.stringify({ mode: 'contribute', reason: '开放提问' });
+    },
+  });
+  const room = 'audit-fail@chatroom';
+
+  await h.pushMessage({
+    session: room,
+    sender: 'Alice',
+    senderId: 'u_alice',
+    text: '开源文档方案现在推荐哪个？',
+  });
+  h.advance(4000);
+  await h.auto.processNative();
+  const ambientJob = h.auto.jobs()[0]!;
+  h.completeActiveRun(
+    ambientJob.event.dshSessionId,
+    JSON.stringify({ action: 'reply', text: '试试旧工具 X。', reason: 'unverified' }),
+  );
+  await h.auto.processNative();
+  assert.equal(h.sent.length, 0);
+  assert.equal(h.auto.job(ambientJob.id).status, 'ignored');
+  assert.match(h.auto.job(ambientJob.id).detail, /时效核查异常/);
+
+  h.advance(10_000);
+  await h.pushMessage({
+    session: room,
+    sender: 'viki',
+    senderId: 'wxid_owner',
+    text: '@knight 帮我整理一下思路',
+    mentions: { status: 'verified', toSelf: true, recipients: ['wxid_bot'] },
+  });
+  h.advance(4000);
+  await h.auto.processNative();
+  const addressedJob = h.auto.jobs()[0]!;
+  h.completeActiveRun(
+    addressedJob.event.dshSessionId,
+    JSON.stringify({
+      action: 'reply',
+      text: '思路可以先拆成三步：先定目标范围，再梳理现有接口和权限边界，最后挑最小改动路径上线验证，每一步都能单独回滚。',
+      reason: 'addressed',
+    }),
+  );
+  await h.auto.processNative();
+  assert.equal(h.sent.length, 1);
+  assert.equal(h.auto.job(addressedJob.id).status, 'sent');
+});
+
+test('same-speaker continuation and unrelated topic both route through participation gate with the chronological room history, while legacy floor_state and paused state stay safe', async (t) => {
+  const gateInputs: Array<Record<string, any>> = [];
+  const h = createHarness(t, {
+    gateResponder: (system, user) => {
+      if (system.includes('时效性核查器')) {
+        return JSON.stringify({ staleRisk: false, reason: '纯讨论' });
+      }
+      const parsed = JSON.parse(user) as Record<string, any>;
+      gateInputs.push(parsed);
+      const currentText = (parsed.current || []).join(' ');
+      if (currentText.includes('中午食堂')) {
+        return JSON.stringify({ mode: 'silent', reason: '同一人换了无关话题，不是对助手说话' });
+      }
+      return JSON.stringify({ mode: 'contribute', reason: '延续或纠正刚才助手发言' });
+    },
+  });
+  const room = 'flow@chatroom';
+  const legacyEvent = { id: 0, kind: 'text' as const, session: room };
+  h.auto.batches.set(legacyEvent, {
+    floor_state: JSON.stringify({
+      lastAmbientSentAt: h.now() - 10_000,
+      lastAmbientResponded: false,
+      lastClarifyAt: h.now() - 10_000,
+    }),
+  });
+
+  await h.pushMessage({
+    session: room,
+    sender: 'Alice',
+    senderId: 'u_alice',
+    text: '最近构建工具老出兼容性问题',
+  });
+  h.advance(4000);
+  await h.auto.processNative();
+  assert.equal(gateInputs.length, 1);
+  const cleanedFloor = h.auto.batches.floorState(legacyEvent);
+  assert.equal(cleanedFloor.lastAmbientSentAt, undefined);
+  assert.equal(cleanedFloor.lastAmbientResponded, undefined);
+  assert.equal(cleanedFloor.lastClarifyAt, undefined);
+
+  const firstJob = h.auto.jobs()[0]!;
+  const canonicalSessionId = firstJob.event.dshSessionId;
+  h.completeActiveRun(
+    canonicalSessionId,
+    JSON.stringify({ action: 'reply', text: '多半是插件大版本升级把旧配置顶掉了。', reason: '接话' }),
+  );
+  await h.auto.processNative();
+  assert.equal(h.sent.length, 1);
+
+  h.advance(25_000);
+  await h.pushMessage({
+    session: room,
+    sender: 'Alice',
+    senderId: 'u_alice',
+    text: '对了中午食堂今天有啥菜啊',
+  });
+  h.advance(4000);
+  await h.auto.processNative();
+  assert.equal(gateInputs.length, 2);
+  assert.match(gateInputs[1]!.recentRoom[1], /多半是插件大版本升级/);
+  assert.match(gateInputs[1]!.current[0], /Alice/);
+  assert.equal(gateInputs[1]!.recentRoom.length, 2);
+  assert.equal(h.auto.jobs()[0]!.status, 'ignored');
+  assert.equal(h.prompts.length, 1);
+
+  h.advance(20_000);
+  await h.pushMessage({
+    session: room,
+    sender: 'Alice',
+    senderId: 'u_alice',
+    text: '不对，刚才说构建工具不是插件升级，是 Node 升级后原生依赖挂了',
+  });
+  h.advance(4000);
+  await h.auto.processNative();
+  assert.equal(gateInputs.length, 3);
+  assert.match(gateInputs[2]!.recentRoom[1], /多半是插件大版本升级/);
+  assert.match(gateInputs[2]!.current[0], /Alice/);
+  assert.equal(gateInputs[2]!.recentRoom.length, 3);
+  const correctionJob = h.auto.jobs()[0]!;
+  assert.equal(correctionJob.status, 'agent_running');
+  assert.equal(correctionJob.event.dshSessionId, canonicalSessionId);
+  h.completeActiveRun(
+    canonicalSessionId,
+    JSON.stringify({ action: 'reply', text: '哦那是 ABI 对不上了，重装一下原生模块就行。', reason: '承接纠正' }),
+  );
+  await h.auto.processNative();
+  assert.equal(h.sent.length, 2);
+
+  h.advance(10_000);
+  await h.pushMessage({
+    session: room,
+    sender: 'viki',
+    senderId: 'wxid_owner',
+    text: '你先别说话了',
+  });
+  h.advance(4000);
+  await h.auto.processNative();
+  assert.equal(h.auto.jobs()[0]!.status, 'ignored');
+  assert.match(h.auto.jobs()[0]!.detail, /暂停主动接话/);
+
+  h.advance(15_000);
+  await h.pushMessage({
+    session: room,
+    sender: 'Alice',
+    senderId: 'u_alice',
+    text: '刚才那个原生依赖我重新编好了',
+  });
+  h.advance(4000);
+  await h.auto.processNative();
+  assert.equal(gateInputs.length, 3);
+  assert.equal(h.auto.jobs()[0]!.status, 'ignored');
+  assert.match(h.auto.jobs()[0]!.detail, /本会话已静默/);
 });

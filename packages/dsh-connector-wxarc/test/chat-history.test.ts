@@ -651,17 +651,27 @@ test('enforces 24h window, beforeSeq/beforeMs bounds, 40-line cap, 480-char line
     status: 'ignored',
   });
 
-  const windowed = readChatHistory(db, {
+  const reminderWindowed = readChatHistory(db, {
+    session: 'room1@chatroom',
+    ownId: 'wxid_bot_a',
+    personaId: '',
+    beforeSeq: Number.MAX_SAFE_INTEGER,
+    beforeMs: Math.floor(baseMs / 1000),
+    purpose: 'reminder',
+  });
+  assert.deepEqual(
+    reminderWindowed.map((line) => line.text),
+    ['刚满24小时窗口内'],
+  );
+
+  const chatWindowed = readChatHistory(db, {
     session: 'room1@chatroom',
     ownId: 'wxid_bot_a',
     personaId: '',
     beforeSeq: Number.MAX_SAFE_INTEGER,
     beforeMs: Math.floor(baseMs / 1000),
   });
-  assert.deepEqual(
-    windowed.map((line) => line.text),
-    ['刚满24小时窗口内'],
-  );
+  assert.deepEqual(chatWindowed, []);
 
   const dbMany = createDb();
   for (let i = 1; i <= 55; i += 1) {
@@ -806,5 +816,41 @@ test('confirmed segments and proactive sends stay in scope, excluding unverified
     session: 'room1@chatroom', ownId: 'wxid_bot_a', personaId: '', beforeSeq: 10, beforeMs: now,
   });
   assert.deepEqual(lines.map((line) => line.text), ['请发一下安排', '已发的前半句', '主动发送a']);
+  db.close();
+});
+
+test('ordinary history stops at a gap longer than an hour but reminders can see earlier progress', () => {
+  const db = createDb();
+  const beforeMs = Date.parse('2026-12-12T20:00:00+08:00');
+  const hour = 60 * 60 * 1000;
+  const scope = { session: 'room1@chatroom', ownId: 'wxid_bot_a', personaId: '', beforeSeq: 100, beforeMs };
+  insertJob(db, {
+    seq: 1, text: '早上的旧话题', ts: beforeMs - 3 * hour - 1,
+    decision: { action: 'reply', text: '早上的旧回复' },
+  });
+  insertJob(db, { seq: 2, text: '傍晚开聊第一句', ts: beforeMs - 2 * hour, status: 'ignored' });
+  insertJob(db, { seq: 3, text: '刚好相隔一小时', ts: beforeMs - hour, status: 'ignored' });
+  assert.deepEqual(readChatHistory(db, scope).map((line) => line.text), ['傍晚开聊第一句', '刚好相隔一小时']);
+  assert.deepEqual(readChatHistory(db, { ...scope, purpose: 'reminder' }).map((line) => line.text), [
+    '早上的旧话题', '早上的旧回复', '傍晚开聊第一句', '刚好相隔一小时',
+  ]);
+  db.close();
+});
+
+test('only the last confirmed assistant message can bridge a long gap within one day', () => {
+  const db = createDb();
+  const beforeMs = Date.parse('2026-12-12T20:00:00+08:00');
+  const hour = 60 * 60 * 1000;
+  const scope = { session: 'room1@chatroom', ownId: 'wxid_bot_a', personaId: '', beforeSeq: 100, beforeMs };
+  insertJob(db, { seq: 1, text: '早先的普通聊天', ts: beforeMs - 4 * hour, status: 'ignored' });
+  insertJob(db, {
+    seq: -1, sourceKey: 'memo:meeting', text: '内部便签', ts: beforeMs - 3 * hour,
+    extraEvent: { memoTrigger: { memoId: 'meeting' } },
+    decision: { action: 'reply', text: '提醒一下，今晚八点半有会' },
+  });
+  assert.deepEqual(readChatHistory(db, scope).map((line) => line.text), ['提醒一下，今晚八点半有会']);
+  assert.deepEqual(readChatHistory(db, { ...scope, beforeMs: beforeMs + 22 * hour }), []);
+  insertJob(db, { seq: 2, text: '另一个话题', ts: beforeMs - 2 * hour, status: 'ignored' });
+  assert.deepEqual(readChatHistory(db, scope), []);
   db.close();
 });

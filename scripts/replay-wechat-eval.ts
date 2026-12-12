@@ -71,6 +71,9 @@ interface Specimen {
   ownerId?: string;
   expect: 'reply' | 'ignore';
   expectWebSearch?: boolean;
+  priorExchange?: { message: SpecimenMessage; reply: string; delaySec: number };
+  excludeContext?: string[];
+  avoidRetry?: boolean;
   searchStub?: string;
   messages?: SpecimenMessage[];
   steps?: SpecimenStep[];
@@ -117,6 +120,7 @@ const key = mode === 'live' ? liveKey() : '';
 const cases = loadFixtures(values.fixtures || new URL('../packages/dsh-connector-wxarc/test/fixtures/wechat-replay.json', import.meta.url));
 if (Session && !values.fixtures) {
   cases.push(...loadFixtures(new URL('../packages/dsh-connector-wxarc/test/fixtures/wechat-context-replay.json', import.meta.url)));
+  cases.push(...loadFixtures(new URL('../packages/dsh-connector-wxarc/test/fixtures/wechat-continuation-replay.json', import.meta.url)));
 }
 const dir = mkdtempSync(join(tmpdir(), 'wxarc-offline-replay-'));
 const store = new Store(dir);
@@ -128,6 +132,7 @@ let clock = Date.UTC(2026, 11, 10, 4, 0, 0);
 let calls = 0;
 let persistentTurns = 0;
 let webSearchCalls = 0;
+let contextLeak = false;
 let pathUsed = 'batch';
 let returnedModel = '';
 let l1CharsGroup = 0;
@@ -169,8 +174,12 @@ async function complete(
   sessionId?: string,
 ): Promise<string> {
   calls++;
+  if (specimen.excludeContext?.some((needle) => messages.some((message) => String(message.content).includes(needle)))) {
+    contextLeak = true;
+  }
   if (mode === 'mock') {
     if (kind === 'gate') {
+      if (String(messages[0]?.content).includes('时效性核查器')) return JSON.stringify({ staleRisk: false });
       return JSON.stringify({
         speak: Boolean(specimen.mock),
         reason: specimen.mock ? 'mock_speak' : 'mock_ignore',
@@ -413,6 +422,7 @@ auto.agentBridge = bridge;
 
 async function evaluate(entry: Specimen) {
   specimen = entry;
+  contextLeak = false;
   calls = 0;
   persistentTurns = 0;
   webSearchCalls = 0;
@@ -453,6 +463,16 @@ async function evaluate(entry: Specimen) {
       await auto.processNative();
     }
   };
+  if (entry.priorExchange) {
+    const prior = entry.priorExchange;
+    await emitMessages([prior.message]);
+    const job = auto.job(Number(store.db.prepare('SELECT MAX(id) AS id FROM automation_jobs').get()!.id));
+    if (job.status !== 'queued' || job.event.session !== entry.room) throw Error('无法载入回放前序对话');
+    clock += 20_000;
+    auto.state(job.id, 'sent', '离线历史记录', { action: 'reply', text: prior.reply });
+    auto.batches.sent(job.event, { source: 'reply', text: prior.reply });
+    clock += prior.delaySec * 1000;
+  }
   let first = Number(store.db.prepare('SELECT COALESCE(MAX(id),0) AS id FROM automation_jobs').get()!.id);
   if (entry.memo) {
     const { messages } = await auto.recentSessionMessages({ session: entry.room, limit: 30 });
@@ -472,6 +492,7 @@ async function evaluate(entry: Specimen) {
         calls = 0;
         persistentTurns = 0;
         webSearchCalls = 0;
+        contextLeak = false;
         pathUsed = 'batch';
       }
       await emitMessages(step.messages);
@@ -493,7 +514,7 @@ async function evaluate(entry: Specimen) {
   const text = Array.isArray(decision?.text) ? decision.text.join('\n') : String(decision?.text || '');
   const identity = !(entry.reject || []).some((p) => new RegExp(p, 'u').test(text));
   const relevant = (entry.require || []).every((p) => new RegExp(p, 'u').test(text));
-  const plain = !text || (/\p{Script=Han}/u.test(text) && text.length <= 240 && !/(?:^|\n)\s*(?:#|\d+[.)、])/.test(text));
+  const plain = !text || (/\p{Script=Han}/u.test(text) && text.length <= 240 && !/(?:^|\n)\s*(?:#|\d+(?:\.(?!\d)|[)、]))/.test(text));
   const nonPolluting = entry.expect !== 'ignore' || persistentTurns === 0 || Boolean(Session && jobs.every(
     (job: { event: { dshSessionId?: string } }) => {
       if (!job.event.dshSessionId) return true;
@@ -501,7 +522,8 @@ async function evaluate(entry: Specimen) {
       return session && !session.deriveMessages().some((message) => message.role === 'assistant');
     },
   ));
-  const searchOk = !entry.expectWebSearch || webSearchCalls > 0;
+  const freshnessRetried = jobs.some((j: { event?: { freshnessRetried?: boolean } }) => Boolean(j.event?.freshnessRetried));
+  const searchOk = (!entry.expectWebSearch || webSearchCalls > 0) && !(entry.avoidRetry && freshnessRetried);
   return {
     id: entry.id,
     category: entry.category,
@@ -512,13 +534,14 @@ async function evaluate(entry: Specimen) {
     calls,
     persistentTurns,
     webSearchCalls,
-    freshnessRetried: Boolean(draftJob?.event?.freshnessRetried || jobs.some((j: { event?: { freshnessRetried?: boolean } }) => j.event?.freshnessRetried)),
+    freshnessRetried,
+    contextLeak,
     identity,
     relevant,
     plain,
     searchOk,
     nonPolluting,
-    passed: entry.expect === action && identity && relevant && plain && nonPolluting && searchOk,
+    passed: entry.expect === action && identity && relevant && plain && nonPolluting && searchOk && !contextLeak,
   };
 }
 

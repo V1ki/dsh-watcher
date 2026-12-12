@@ -25,7 +25,7 @@ import {
 import { outboundReceiptText } from './transport.js';
 import type { WechatApprovals } from './approvals.js';
 import type { AgentBridge } from './agent.js';
-import { ChatBatches, detectActiveHumanDyad, messagesOf } from './batch.js';
+import { ChatBatches, detectActiveHumanDyad, isClosing, messagesOf } from './batch.js';
 import { isQuote, messageBody, type GroupMemberIdentity } from './core.js';
 import type { ImageReader } from './images.js';
 import {
@@ -2466,59 +2466,50 @@ export class Automation {
               ? decision.text.map((part: unknown) => String(part ?? '').trim()).filter(Boolean).join('\n')
               : String(decision.text ?? '').trim();
             const searchStats = this.agentBridge.webSearchStats(run.id);
-            const contract = job.event.turnContract as
-              | { mode?: 'clarify' | 'contribute'; freshness?: 'none' | 'web_required'; ambient?: boolean }
-              | undefined;
-            let needsFreshnessRetry = false;
-            let staleAuditReason = '';
-            if (contract?.freshness === 'web_required' && searchStats.succeeded === 0) {
-              needsFreshnessRetry = true;
-              staleAuditReason = '本轮标记需联网核实但尚未获得有效搜索结果';
-            } else if (
-              !contract?.ambient &&
-              searchStats.succeeded === 0 &&
-              (job.event.directGroupDecision || replyText.length >= 60) &&
-              !isShortSingleClarifyQuestion(replyText)
-            ) {
-              const audit = await auditStaleRisk(this.llm, policy, job.event as any, replyText, signal);
-              if (audit.staleRisk) {
-                needsFreshnessRetry = true;
-                staleAuditReason = audit.reason;
-              }
+            const isAmbient = Boolean(job.event.turnContract?.ambient || job.event.directGroupDecision);
+            const unverified = searchStats.succeeded === 0 && Boolean(replyText);
+            const shouldAudit = unverified && !job.event.freshnessRetried &&
+              (isAmbient || replyText.length >= 60) &&
+              !isShortSingleClarifyQuestion(replyText) &&
+              !isClosing({ id: 0, kind: 'text', local_type: 1, text: replyText });
+            const audit = shouldAudit
+              ? await auditStaleRisk(this.llm, policy, replyText, signal)
+              : undefined;
+            if (shouldAudit) this.assertCurrent(job, signal);
+            if (isAmbient && (audit?.failed || (unverified && job.event.freshnessRetried))) {
+              const reason = audit?.failed
+                ? '时效核查异常，暂不主动发言'
+                : '时效核实未获有效检索结果，放弃主动发言';
+              this.batches.ignoreAmbient(job as any, reason);
+              await this.agentBridge.settleSilence?.(run, this.now(), signal).catch(() => {
+                this.logger?.warn?.(`任务 ${job.id} 的静默记录将在下次对话前整理`);
+              });
+              this.agentBridge.update(run.id, { status: 'completed', detail: reason });
+              continue;
             }
-            if (needsFreshnessRetry) {
-              if (!job.event.freshnessRetried) {
-                this.agentBridge.update(run.id, {
-                  status: 'completed',
-                  detail: staleAuditReason || '未完成时效联网核实，触发强制检索重试',
-                });
-                const retryEvent = { ...job.event, freshnessRetried: true };
-                const retryRun = await this.agentBridge.start(
-                  { jobId: job.id, event: retryEvent, rule: job.rule, policy },
-                  signal,
-                );
-                job.event = {
-                  ...retryEvent,
-                  dshRunId: retryRun.id,
-                  dshSessionId: retryRun.session_id,
-                  dshAcceptedAt: this.now(),
-                };
-                this.store.db
-                  .prepare('UPDATE automation_jobs SET event=?,attempted_at=? WHERE id=?')
-                  .run(JSON.stringify(job.event), this.now(), job.id);
-                this.state(job.id, 'agent_running', '未检索最新资料，正在强制联网核实后重写');
-                continue;
-              }
-              if (contract?.ambient || job.event.directGroupDecision) {
-                this.batches.ignoreAmbient(job as any, '时效核实未获有效检索结果，放弃主动发言');
-                this.agentBridge.update(run.id, {
-                  status: 'completed',
-                  detail: '时效核实未获有效检索结果，放弃主动发言',
-                });
-                continue;
-              }
+            if (audit?.staleRisk) {
+              this.agentBridge.update(run.id, {
+                status: 'completed',
+                detail: audit.reason || '草稿中的公开事实需要核实',
+              });
+              const retryEvent = { ...job.event, freshnessRetried: true };
+              const retryRun = await this.agentBridge.start(
+                { jobId: job.id, event: retryEvent, rule: job.rule, policy, nowMs: this.now() },
+                signal,
+              );
+              job.event = {
+                ...retryEvent,
+                dshRunId: retryRun.id,
+                dshSessionId: retryRun.session_id,
+                dshAcceptedAt: this.now(),
+              };
+              this.store.db
+                .prepare('UPDATE automation_jobs SET event=?,attempted_at=? WHERE id=?')
+                .run(JSON.stringify(job.event), this.now(), job.id);
+              this.state(job.id, 'agent_running', '正在核实草稿中的公开事实');
+              continue;
             }
-            if (contract?.ambient && Array.isArray(decision.text) && decision.text.length > 1) {
+            if (job.event.turnContract?.ambient && Array.isArray(decision.text) && decision.text.length > 1) {
               const parts = decision.text
                 .map((part: unknown) => String(part ?? '').trim())
                 .filter(Boolean);
@@ -2765,20 +2756,6 @@ export class Automation {
             resolveEffectiveChatPolicy(policy, job.event).participationMode !== 'quiet') {
             job.event = { ...job.event, directGroupDecision: true };
           } else if (ambient) {
-            const recent = this.store.db.prepare(
-              `SELECT decision,updated_at FROM automation_jobs WHERE status='sent'
-               AND json_extract(event,'$.session')=? AND json_extract(event,'$.automationOwnId')=?
-               AND COALESCE(json_extract(event,'$.personaId'),'')=? AND decision IS NOT NULL
-               ORDER BY updated_at DESC LIMIT 20`,
-            ).all(job.event.session, policy.ownId, policy.personaId || '') as unknown as Array<{ decision: string; updated_at: number }>;
-            const yourRepliesLast30Min = recent.filter((row) => row.updated_at >= gateNowMs - 30 * 60_000).length;
-            const minutesSinceLastReply = recent.length
-              ? Math.max(0, Math.round((gateNowMs - recent[0].updated_at) / 60_000))
-              : null;
-            const recentReplies = recent.slice(0, 3).reverse().map((row) => {
-              const { text } = JSON.parse(row.decision) as { text?: string | string[] };
-              return `AI（${Math.max(0, Math.round((gateNowMs - row.updated_at) / 1000))}秒前）：${String(text ?? '')}`;
-            });
             const batchMessages = messagesOf(job.event as any);
             const beforeSeq = batchMessages[0]?.seq ?? job.event.seq ?? Number.MAX_SAFE_INTEGER;
             const recentRoom = this.batches.recentRoomWindow(job.event as any, beforeSeq, 12);
@@ -2788,22 +2765,14 @@ export class Automation {
               gateNowMs,
               resolveOwnerId(policy),
             );
-            const floor = this.batches.floorState(job.event as any);
-            const clarifyCooldownActive = Boolean(
-              typeof floor.lastClarifyAt === 'number' && gateNowMs - floor.lastClarifyAt < 30 * 60_000,
-            );
             const persona = this.personas?.context(policy.personaId, job.event, policy);
             const gate = await decideAmbientTurn(
               this.llm,
               { ...policy, style: persona?.style },
               job.event as any,
               {
-                yourRepliesLast30Min,
-                minutesSinceLastReply,
-                recentReplies,
                 recentRoom,
                 activeHumanDyad,
-                clarifyCooldownActive,
                 nowMs: gateNowMs,
               },
               signal,
@@ -2817,7 +2786,7 @@ export class Automation {
               ...job.event,
               turnContract: {
                 mode: gate.mode === 'clarify' ? 'clarify' : 'contribute',
-                freshness: gate.freshness,
+                freshness: 'none',
                 ambient: true,
                 reason: gate.reason,
               },

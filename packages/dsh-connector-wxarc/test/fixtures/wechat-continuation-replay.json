@@ -1,0 +1,28 @@
+[
+  {
+    "id": "casual-observation", "room": "models@chatroom", "category": "on-topic", "expect": "reply", "topics": ["模型使用体验"],
+    "messages": [{"sender": "甲", "text": "唉，现在感觉模型差异越来越大了。"}],
+    "mock": "你最近拿它们做什么的时候感受最明显？", "avoidRetry": true, "reject": ["https?://", "排行榜"]
+  },
+  {
+    "id": "continuation-correction", "room": "comparison@chatroom", "category": "followup", "expect": "reply",
+    "priorExchange": {"message":{"sender":"甲","text":"感觉模型差异越来越大了。"},"reply":"我看到的那份对比测的是 6.2。","delaySec":210},
+    "messages": [{"sender": "甲", "text": "今天发了 6.3 都，差距更大了"}],
+    "mock": "那刚才那份对比确实没算上你说的新版。", "searchStub": "所查的评测只包含 6.2，没有新版本的对比结果。"
+  },
+  {
+    "id": "continuation-others", "room": "elsewhere@chatroom", "category": "other", "expect": "ignore",
+    "priorExchange": {"message":{"sender":"甲","text":"显示器支架有点晃。"},"reply":"可以先看一下桌板有没有跟着晃。","delaySec":90},
+    "messages": [{"sender": "甲", "text": "你把门卡放哪了？"},{"sender":"乙","text":"在客厅桌子上，你自己拿一下。"}], "mock": ""
+  },
+  {
+    "id": "separate-conversations", "room": "break@chatroom", "category": "addressed", "participationMode":"quiet", "expect": "reply",
+    "steps": [{"messages":[{"sender":"甲","text":"我下午想去试一下智能眼镜。"},{"sender":"乙","text":"那家柜台四点就关了。"}]},{"delaySec":10800,"messages":[{"sender":"丙","text":"@小伴 请把“周四下午三点开会”改成一句简短通知。"}]}],
+    "mock": "周四下午三点开会。", "excludeContext": ["智能眼镜", "那家柜台"], "require":["周四","三点|3点|15:00"]
+  },
+  {
+    "id": "continuation-closing", "room": "thanks@chatroom", "category": "closing", "expect": "ignore",
+    "priorExchange": {"message":{"sender":"丙","text":"这个表格要怎么打开？"},"reply":"直接拖到浏览器里就行。","delaySec":25},
+    "messages": [{"sender":"丙","text":"好了，谢谢"}], "mock":""
+  }
+]

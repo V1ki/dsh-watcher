@@ -42,8 +42,8 @@ test('offline replay exercises batch skips, stateless decisions, native turns an
     assert.equal(rows.get(id)?.calls, 1);
     assert.equal(rows.get(id)?.persistentTurns, 0);
   }
-  assert.equal(rows.get('open-topic')?.path, 'gate->session');
-  assert.equal(rows.get('open-topic')?.calls, 2);
+  assert.equal(rows.get('open-topic')?.path, 'gate->session->audit');
+  assert.equal(rows.get('open-topic')?.calls, 3);
   assert.equal(rows.get('open-topic')?.persistentTurns, 1);
   assert.equal(rows.get('reminder')?.path, 'session');
   assert.equal(rows.get('reminder')?.action, 'reply');

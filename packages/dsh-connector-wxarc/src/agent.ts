@@ -2643,7 +2643,7 @@ export class AgentBridge {
         content.length = 0;
         content.push({
           type: 'text',
-          text: '【时效核实拦截】你上一份草稿涉及工具/项目/产品推荐或会过时的公开事实，但尚未通过 web_search 获取有效最新资料（草稿未发送）。请立即调用 web_search 核实当前最新情况后再严格按 JSON 格式重新生成简短回复；若检索无结果或无法确认，请坦白说明不确定或返回 {"action":"ignore","text":"","reason":"..."}，严禁凭旧记忆列举推荐清单。',
+          text: '【时效核实拦截】草稿未发送。用 web_search 核实草稿中的公开事实，仍然回答对方原来那句话。只说有依据的内容，无法核实就说明不确定或返回 ignore。',
         });
       }
       if (!event.freshnessRetried && turnTailBlocks.length > 0) {
@@ -2680,6 +2680,7 @@ export class AgentBridge {
         );
         const lines = readChatHistory(this.store.db, {
           session: event.session,
+          purpose: event.memoTrigger ? 'reminder' : 'chat',
           ownId: policy.ownId!,
           personaId: policy.personaId || '',
           beforeSeq,
