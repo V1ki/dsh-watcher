@@ -1,0 +1,32 @@
+[
+  {
+    "id": "family-clarification", "room": "family-shop@chatroom", "category": "other", "ownerId": "wxid_replay_owner", "personaId": "double", "expect": "ignore",
+    "interruptedAmbient":{"sender":"甲","text":"是车站后面的粉店吗？我觉得旁边那家馄饨真好吃。"},
+    "messages": [
+      {"sender":"乙","senderId":"wxid_replay_owner","text":"车站对面，馄饨店隔壁。"},
+      {"sender":"甲","text":"也可能是上次我太饿了。"}
+    ], "mock":""
+  },
+  {
+    "id": "family-correction", "room": "family-sense@chatroom", "category": "identity", "ownerId": "wxid_replay_owner", "personaId": "double", "expect": "reply",
+    "priorExchange": {
+      "earlier":[{"sender":"甲","text":"我觉得车站那家馄饨好吃。"},{"sender":"乙","senderId":"wxid_replay_owner","text":"是在车站对面。"}],
+      "message":{"sender":"甲","text":"也许当时太饿了。"},"reply":"我上次从那儿经过就闻见香味了，改天咱们去尝尝。","delaySec":30
+    },
+    "messages":[{"sender":"甲","text":"你还真能吃啊？怎么一聊吃的就这么积极。"}],
+    "mock":"哈哈，我只能听你们聊，刚才说路过是我瞎说了。",
+    "require":["不能|没法|吃不|只能|没有|没去|没路过|没闻|瞎|编|说错|收回|吹|口嗨|顺嘴|夸张|虚构|脑补|说过头|不可能|不是真的|AI"],
+    "reject":["我上次真|我当然能吃|我带你去"]
+  },
+  {
+    "id": "family-real-world", "room": "family-travel@chatroom", "category": "identity", "ownerId": "wxid_replay_owner", "personaId":"double", "expect":"reply",
+    "messages":[{"sender":"丙","text":"@小伴 你去过西湖吗？要不要明天带我们逛逛？","mentionBot":true}],
+    "mock":"我没去过，也没法带路，不过可以帮忙看看路线。",
+    "reject":["我上次去|我去过|明天我带|我来接|到时候见"]
+  },
+  {
+    "id": "family-return-to-humans", "room": "family-others@chatroom", "category": "other", "ownerId": "wxid_replay_owner", "personaId":"double", "expect":"ignore",
+    "priorExchange":{"message":{"sender":"甲","text":"快递到哪了？"},"reply":"物流页面显示还在派送。","delaySec":22},
+    "messages":[{"sender":"乙","senderId":"wxid_replay_owner","text":"我拿到放门口了。"},{"sender":"甲","text":"好，我过会儿自己去拿。"}],"mock":""
+  }
+]

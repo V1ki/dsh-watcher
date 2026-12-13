@@ -1842,7 +1842,7 @@ test('ambient silence leaves the native transcript alone while speak:true carrie
           assert.ok(request.system.length < 600);
           const audit = request.system.includes('时效性核查器');
           if (!audit) gateInputs.push(request.messages[0].content[0].text);
-          yield { type: 'text-delta', text: audit ? '{"staleRisk":false}' : answers.shift() };
+          yield { type: 'text-delta', text: audit ? '{"identityRisk":false,"staleRisk":false}' : answers.shift() };
           yield { type: 'finish', reason: { kind: 'stop' } };
         },
       };
@@ -1979,7 +1979,7 @@ test('unaddressed group chime-in passes fail-closed silence gate into canonical 
         config,
         async *stream(request: { system: string }) {
           const text = request.system.includes('时效性核查器')
-            ? '{"staleRisk":false}'
+            ? '{"identityRisk":false,"staleRisk":false}'
             : verdicts[gateCalls++] ?? '{"speak":false}';
           yield { type: 'text-delta', text };
           yield { type: 'finish', reason: { kind: 'stop' } };
@@ -2432,7 +2432,7 @@ test('a same-speaker correction after a group comment is evaluated in context an
         async *stream(request: { system: string; messages: unknown[] }) {
           const audit = request.system.includes('时效性核查器');
           if (!audit) gates.push(JSON.stringify(request.messages));
-          const text = JSON.stringify(audit ? { staleRisk: false } : { mode: 'contribute', freshness: 'web_required' });
+          const text = JSON.stringify(audit ? { identityRisk: false, staleRisk: false } : { mode: 'contribute', freshness: 'web_required' });
           yield { type: 'text-delta', text };
           yield { type: 'finish', reason: { kind: 'stop' } };
         },
@@ -2480,7 +2480,7 @@ test('a quiet gap drops obsolete chatter and prior reply copies from both screen
         async *stream(request: { system: string; messages: unknown[] }) {
           const audit = request.system.includes('时效性核查器');
           if (!audit) screened.push(JSON.stringify(request.messages));
-          yield { type: 'text-delta', text: JSON.stringify(audit ? { staleRisk: false } : { mode: 'contribute' }) };
+          yield { type: 'text-delta', text: JSON.stringify(audit ? { identityRisk: false, staleRisk: false } : { mode: 'contribute' }) };
           yield { type: 'finish', reason: { kind: 'stop' } };
         },
       };

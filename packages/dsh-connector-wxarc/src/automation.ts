@@ -24,7 +24,8 @@ import {
 } from './silence-gate.js';
 import { outboundReceiptText } from './transport.js';
 import type { WechatApprovals } from './approvals.js';
-import type { AgentBridge } from './agent.js';
+import type { AgentBridge, AgentRunRecord } from './agent.js';
+import type { WxarcEvent } from './core.js';
 import { ChatBatches, detectActiveHumanDyad, isClosing, messagesOf } from './batch.js';
 import { isQuote, messageBody, type GroupMemberIdentity } from './core.js';
 import type { ImageReader } from './images.js';
@@ -2402,6 +2403,19 @@ export class Automation {
     return false;
   }
 
+  private async suppressDraft(
+    job: AutomationJob,
+    run: AgentRunRecord,
+    reason: string,
+    signal: AbortSignal,
+  ): Promise<void> {
+    this.batches.ignoreAmbient({ ...job, event: job.event as WxarcEvent }, reason);
+    await this.agentBridge?.settleSilence?.(run, this.now(), signal).catch(() => {
+      this.logger?.warn?.(`任务 ${job.id} 的静默记录将在下次对话前整理`);
+    });
+    this.agentBridge?.update(run.id, { status: 'completed', detail: reason });
+  }
+
   async processNative(): Promise<void> {
     if (this.active || !this.settings().policy.enabled || !this.agentBridge) {
       return;
@@ -2466,28 +2480,35 @@ export class Automation {
               ? decision.text.map((part: unknown) => String(part ?? '').trim()).filter(Boolean).join('\n')
               : String(decision.text ?? '').trim();
             const searchStats = this.agentBridge.webSearchStats(run.id);
+            const isGroup = isGroupChatEvent(job.event);
             const isAmbient = Boolean(job.event.turnContract?.ambient || job.event.directGroupDecision);
             const unverified = searchStats.succeeded === 0 && Boolean(replyText);
-            const shouldAudit = unverified && !job.event.freshnessRetried &&
+            if (isAmbient && unverified && job.event.freshnessRetried) {
+              await this.suppressDraft(job, run, '时效核实未获有效检索结果，放弃主动发言', signal);
+              continue;
+            }
+            const checkFreshness = unverified && !job.event.freshnessRetried &&
               (isAmbient || replyText.length >= 60) &&
               !isShortSingleClarifyQuestion(replyText) &&
               !isClosing({ id: 0, kind: 'text', local_type: 1, text: replyText });
+            const checkIdentity = isGroup && Boolean(replyText);
+            const shouldAudit = checkFreshness || checkIdentity;
             const audit = shouldAudit
-              ? await auditStaleRisk(this.llm, policy, replyText, signal)
+              ? await auditStaleRisk(this.llm, policy, replyText, signal, isGroup ? messagesOf(job.event as WxarcEvent) : undefined)
               : undefined;
             if (shouldAudit) this.assertCurrent(job, signal);
-            if (isAmbient && (audit?.failed || (unverified && job.event.freshnessRetried))) {
-              const reason = audit?.failed
-                ? '时效核查异常，暂不主动发言'
-                : '时效核实未获有效检索结果，放弃主动发言';
-              this.batches.ignoreAmbient(job as any, reason);
-              await this.agentBridge.settleSilence?.(run, this.now(), signal).catch(() => {
-                this.logger?.warn?.(`任务 ${job.id} 的静默记录将在下次对话前整理`);
-              });
-              this.agentBridge.update(run.id, { status: 'completed', detail: reason });
+            if (checkIdentity && audit?.identityRisk) {
+              const reason = audit.reason
+                ? `身份边界拦截：${audit.reason}`
+                : '身份边界拦截，放弃发送不实亲身经历或现实代办回复';
+              await this.suppressDraft(job, run, reason, signal);
               continue;
             }
-            if (audit?.staleRisk) {
+            if (isAmbient && audit?.failed) {
+              await this.suppressDraft(job, run, '草稿核查异常，暂不主动发言', signal);
+              continue;
+            }
+            if (checkFreshness && audit?.staleRisk) {
               this.agentBridge.update(run.id, {
                 status: 'completed',
                 detail: audit.reason || '草稿中的公开事实需要核实',
@@ -2785,7 +2806,7 @@ export class Automation {
             job.event = {
               ...job.event,
               turnContract: {
-                mode: gate.mode === 'clarify' ? 'clarify' : 'contribute',
+                mode: gate.mode === 'silent' ? 'contribute' : gate.mode,
                 freshness: 'none',
                 ambient: true,
                 reason: gate.reason,

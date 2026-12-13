@@ -342,13 +342,13 @@ test('direct group experiment cannot bypass screening for automatic sends or upd
   assert.equal(h.sent.length, 0);
 });
 
-test('ambient gate does not pre-mandate search; auditStaleRisk intercepts stale short ambient draft, skips re-audit after web_search succeeds, and enforces single bubble', async (t) => {
+test('ambient gate does not pre-mandate search; auditStaleRisk intercepts stale short ambient draft, only checks identity after web_search succeeds, and enforces single bubble', async (t) => {
   let auditCalls = 0;
   const h = createHarness(t, {
     gateResponder: (system) => {
       if (system.includes('时效性核查器')) {
         auditCalls += 1;
-        return JSON.stringify({ staleRisk: true, reason: '直接推荐未核实旧方案' });
+        return JSON.stringify({ identityRisk: false, staleRisk: true, reason: '直接推荐未核实旧方案' });
       }
       return JSON.stringify({ mode: 'contribute', freshness: 'web_required', reason: '开放技术选型提问' });
     },
@@ -385,7 +385,7 @@ test('ambient gate does not pre-mandate search; auditStaleRisk intercepts stale 
     { webSearchResult: { results: [{ title: '2026 comparison', snippet: 'fresh result' }] } },
   );
   await h.auto.processNative();
-  assert.equal(auditCalls, 1);
+  assert.equal(auditCalls, 2);
   assert.equal(h.sent.length, 1);
   assert.equal(typeof h.sent[0].text, 'string');
   assert.match(String(h.sent[0].text), /查了最新进展/);
@@ -398,7 +398,7 @@ test('freshness guard covers short unaddressed group replies, retries at most on
     gateResponder: (system) => {
       if (system.includes('时效性核查器')) {
         auditCalls += 1;
-        return JSON.stringify({ staleRisk: true, reason: '短回复直接推荐旧项目' });
+        return JSON.stringify({ identityRisk: false, staleRisk: true, reason: '短回复直接推荐旧项目' });
       }
       return JSON.stringify({ mode: 'contribute', reason: '开放工单选型提问' });
     },
@@ -433,11 +433,11 @@ test('freshness guard covers short unaddressed group replies, retries at most on
   assert.match(h.auto.job(job.id).detail, /时效核实未获有效检索结果/);
 });
 
-test('addressed @AI reply >=60 chars with zero search triggers Track-3 auditStaleRisk and retries with search, while short reply skips audit', async (t) => {
+test('addressed @AI reply >=60 chars with zero search triggers Track-3 auditStaleRisk and retries with search, while short reply only checks identity', async (t) => {
   const h = createHarness(t, {
     gateResponder: (system) => {
       if (system.includes('时效性核查器')) {
-        return JSON.stringify({ staleRisk: true, reason: '直接推荐了未核实项目' });
+        return JSON.stringify({ identityRisk: false, staleRisk: true, reason: '直接推荐了未核实项目' });
       }
       return JSON.stringify({ mode: 'silent', freshness: 'none', reason: 'unused' });
     },
@@ -489,7 +489,7 @@ test('addressed @AI reply >=60 chars with zero search triggers Track-3 auditStal
   const shortJob = h.auto.jobs()[0]!;
   h.completeActiveRun(shortJob.event.dshSessionId, JSON.stringify({ action: 'reply', text: '收到了。', reason: 'ack' }));
   await h.auto.processNative();
-  assert.equal(h.gateCalls.length, 1);
+  assert.equal(h.gateCalls.length, 3);
   assert.equal(h.sent.length, 2);
 });
 
@@ -499,7 +499,7 @@ test('post-ambient follow-up routes to participation gate with the chronological
     isRouterManagedAdmin: () => true,
     gateResponder: (system, user) => {
       if (system.includes('时效性核查器')) {
-        return JSON.stringify({ staleRisk: false, reason: '泛泛谈感受' });
+        return JSON.stringify({ identityRisk: false, staleRisk: false, reason: '泛泛谈感受' });
       }
       const parsed = JSON.parse(user) as Record<string, any>;
       gateInputs.push(parsed);
@@ -609,7 +609,7 @@ test('L1 prompt stays under 1800 chars, includes anti-leak and freshness rules, 
 test('memo @mention follow-up routes directly to canonical session without silence-gate ghosting, respects closing/@other/interruption, and shows in recentRoomWindow', async (t) => {
   const h = createHarness(t, {
     ownerId: 'wxid_viki',
-    gateResponder: () =>
+    gateResponder: (system) => system.includes('时效性核查器') ? JSON.stringify({ identityRisk: false, staleRisk: false }) :
       JSON.stringify({ mode: 'silent', freshness: 'none', reason: '刚发言不久，连续插嘴' }),
   });
   const room = 'family@chatroom';
@@ -701,7 +701,7 @@ test('memo @mention follow-up routes directly to canonical session without silen
   });
   h.advance(4000);
   await h.auto.processNative();
-  assert.equal(h.gateCalls.length, 0);
+  assert.equal(h.gateCalls.length, 1);
   const secondFollowUp = h.auto.jobs()[0]!;
   assert.equal(secondFollowUp.status, 'agent_running');
   assert.equal(secondFollowUp.event.dshSessionId, canonicalSessionId);
@@ -790,7 +790,7 @@ test('memo @mention follow-up routes directly to canonical session without silen
 
 test('clarify question grants 5m botDirected follow-up lease for the asker without triggering ambient cooldown', async (t) => {
   const h = createHarness(t, {
-    gateResponder: () =>
+    gateResponder: (system) => system.includes('时效性核查器') ? JSON.stringify({ identityRisk: false, staleRisk: false }) :
       JSON.stringify({ mode: 'clarify', freshness: 'none', reason: '关键前提不清' }),
   });
   const room = 'tech@chatroom';
@@ -824,19 +824,19 @@ test('clarify question grants 5m botDirected follow-up lease for the asker witho
   });
   h.advance(4000);
   await h.auto.processNative();
-  assert.equal(h.gateCalls.length, 1);
+  assert.equal(h.gateCalls.length, 2);
   const answerJob = h.auto.jobs()[0]!;
   assert.equal(answerJob.status, 'agent_running');
   assert.equal(answerJob.event.dshSessionId, firstJob.event.dshSessionId);
 });
 
-test('casual feelings ambient reply is not forced to rewrite, and succeeded web_search or short clarify skips auditStaleRisk', async (t) => {
+test('casual feelings ambient reply is not forced to rewrite, and succeeded web_search or short clarify still check identity', async (t) => {
   let auditCalls = 0;
   const h = createHarness(t, {
     gateResponder: (system) => {
       if (system.includes('时效性核查器')) {
         auditCalls += 1;
-        return JSON.stringify({ staleRisk: false, reason: '泛泛谈感受，无需检索' });
+        return JSON.stringify({ identityRisk: false, staleRisk: false, reason: '泛泛谈感受，无需检索' });
       }
       return JSON.stringify({ mode: 'contribute', reason: '自然接话' });
     },
@@ -877,7 +877,7 @@ test('casual feelings ambient reply is not forced to rewrite, and succeeded web_
     { webSearchResult: { results: [{ title: '2026 log collectors', snippet: 'active' }] } },
   );
   await h.auto.processNative();
-  assert.equal(auditCalls, 1);
+  assert.equal(auditCalls, 2);
   assert.equal(h.sent.length, 2);
 
   h.advance(20_000);
@@ -895,7 +895,7 @@ test('casual feelings ambient reply is not forced to rewrite, and succeeded web_
     JSON.stringify({ action: 'reply', text: '你们更看重本地部署还是多人协同？', reason: '先澄清' }),
   );
   await h.auto.processNative();
-  assert.equal(auditCalls, 1);
+  assert.equal(auditCalls, 3);
   assert.equal(h.sent.length, 3);
 });
 
@@ -926,7 +926,7 @@ test('auditStaleRisk failure fails closed on ambient replies and fails open on a
   await h.auto.processNative();
   assert.equal(h.sent.length, 0);
   assert.equal(h.auto.job(ambientJob.id).status, 'ignored');
-  assert.match(h.auto.job(ambientJob.id).detail, /时效核查异常/);
+  assert.match(h.auto.job(ambientJob.id).detail, /草稿核查异常/);
 
   h.advance(10_000);
   await h.pushMessage({
@@ -957,7 +957,7 @@ test('same-speaker continuation and unrelated topic both route through participa
   const h = createHarness(t, {
     gateResponder: (system, user) => {
       if (system.includes('时效性核查器')) {
-        return JSON.stringify({ staleRisk: false, reason: '纯讨论' });
+        return JSON.stringify({ identityRisk: false, staleRisk: false, reason: '纯讨论' });
       }
       const parsed = JSON.parse(user) as Record<string, any>;
       gateInputs.push(parsed);
@@ -1064,4 +1064,195 @@ test('same-speaker continuation and unrelated topic both route through participa
   assert.equal(gateInputs.length, 3);
   assert.equal(h.auto.jobs()[0]!.status, 'ignored');
   assert.match(h.auto.jobs()[0]!.detail, /本会话已静默/);
+});
+
+test('an interrupted unsolicited turn has no pending reply privilege, but an addressed one does', async (t) => {
+  for (const addressed of [false, true]) {
+    const h = createHarness(t, {
+      gateResponder: () => JSON.stringify({ mode: 'contribute' }),
+    });
+    const room = 'interrupted@chatroom';
+    const sender = { session: room, sender: '甲', senderId: 'u_a' };
+    await h.pushMessage({
+      ...sender,
+      text: addressed ? '@knight 请帮我整理一下通知' : '大家看一下通知',
+      ...(addressed ? { mentions: { status: 'verified', toSelf: true, recipients: ['wxid_bot'] } } : {}),
+    });
+    h.advance(4000);
+    await h.auto.processNative();
+    const job = h.auto.jobs()[0]!;
+    assert.equal(job.status, 'agent_running');
+    await h.pushMessage({ ...sender, text: '具体时间是星期三下午三点' });
+    h.completeActiveRun(job.event.dshSessionId, JSON.stringify({ action: 'reply', text: '旧草稿' }));
+    await h.auto.processNative();
+    assert.equal(h.auto.job(job.id).status, 'superseded');
+    h.advance(4000);
+    await h.auto.processNative();
+    assert.equal(h.sent.length, 0);
+    assert.equal(h.prompts.length, 2);
+    assert.equal(h.prompts[0].sessionId, h.prompts[1].sessionId);
+    assert.equal(h.gateCalls.length, addressed ? 0 : 2);
+    assert.doesNotMatch(h.gateCalls.at(-1)?.user ?? '', /旧草稿/);
+  }
+});
+
+test('identity audit takes priority over search for ambient, addressed and searched group drafts', async (t) => {
+  const h = createHarness(t, {
+    gateResponder: (system) => system.includes('时效性核查器')
+      ? JSON.stringify({ identityRisk: true, staleRisk: true, reason: '虚构经历或线下约定' })
+      : JSON.stringify({ mode: 'contribute' }),
+  });
+  const cases = [
+    { incoming: '外头降温好明显', draft: '我刚出门也被冻得直哆嗦。' },
+    { incoming: '周末想找个去处', draft: '我刚去过，你要不要跟我一起去？' },
+    { incoming: '@knight 明天能帮忙吗', draft: '好，我替你去领。' },
+    { incoming: '哪里有适合聚会的地方？', draft: '我上周去过那儿。', searched: true },
+  ];
+  for (const [index, item] of cases.entries()) {
+    const session = 'identity-' + index + '@chatroom';
+    await h.pushMessage({
+      session, sender: '甲', text: item.incoming,
+      ...(item.incoming.startsWith('@') ? { mentions: { status: 'verified', toSelf: true, recipients: ['wxid_bot'] } } : {}),
+    });
+    h.advance(4000);
+    await h.auto.processNative();
+    const job = h.auto.jobs()[0]!;
+    h.completeActiveRun(job.event.dshSessionId, JSON.stringify({ action: 'reply', text: item.draft }),
+      item.searched ? { webSearchResult: '检索成功' } : undefined);
+    await h.auto.processNative();
+    const result = h.auto.job(job.id);
+    assert.equal(result.status, 'ignored');
+    assert.match(result.detail, /身份边界拦截/);
+    assert.equal(result.decision, null);
+    assert.equal(h.prompts.length, index + 1);
+    assert.equal(h.sent.length, 0);
+    const payload = JSON.parse(h.gateCalls.at(-1)!.user);
+    assert.equal(payload.draftReply, item.draft);
+    assert.ok(payload.incoming[0].includes(item.incoming));
+    assert.ok(h.auto.batches.recentRoomWindow(job.event as any, Number.MAX_SAFE_INTEGER).every((e) => !e.isBot));
+  }
+});
+
+test('confirmed bot reply resets pre-bot human dyad so immediate reactions reach the gate without forcing replies, while real owner pairs stay guarded', async (t) => {
+  const gateInputs: Array<Record<string, any>> = [];
+  const h = createHarness(t, {
+    ownerId: 'wxid_owner',
+    gateResponder: (system, user) => {
+      if (system.includes('时效性核查器')) {
+        return JSON.stringify({ identityRisk: false, staleRisk: false, reason: '纯讨论' });
+      }
+      const parsed = JSON.parse(user) as Record<string, any>;
+      gateInputs.push(parsed);
+      const currentText = (parsed.current || []).join(' ');
+      if (currentText.includes('员工自己电脑上跑')) {
+        return JSON.stringify({ mode: 'correction', reason: '群友直接纠正助手刚说的内容' });
+      }
+      return JSON.stringify({ mode: 'silent', reason: '非接话场景保持静默' });
+    },
+  });
+
+  const room = 'dyad-after-bot@chatroom';
+  await h.pushMessage({
+    session: room,
+    sender: 'Alice',
+    senderId: 'u_alice',
+    text: '最近在看本地部署方案',
+  });
+  h.advance(4000);
+  await h.auto.processNative();
+  assert.equal(gateInputs.length, 1);
+
+  h.advance(10_000);
+  await h.pushMessage({
+    session: room,
+    sender: 'viki',
+    senderId: 'wxid_owner',
+    text: '你们主要是给内部员工用吗？',
+  });
+  h.advance(4000);
+  await h.auto.processNative();
+  assert.equal(gateInputs.length, 2);
+
+  h.advance(10_000);
+  await h.pushMessage({
+    session: room,
+    sender: 'Alice',
+    senderId: 'u_alice',
+    text: '对，@knight 你觉得哪种部署最省事',
+    mentions: { status: 'verified', toSelf: true, recipients: ['wxid_bot'] },
+  });
+  h.advance(4000);
+  await h.auto.processNative();
+  const botReplyJob = h.auto.jobs()[0]!;
+  assert.equal(botReplyJob.status, 'agent_running');
+  const canonicalSessionId = botReplyJob.event.dshSessionId;
+  h.completeActiveRun(
+    canonicalSessionId,
+    JSON.stringify({ action: 'reply', text: '内部用的话单机容器最省事。', reason: '直接回复' }),
+  );
+  await h.auto.processNative();
+  assert.equal(h.sent.length, 1);
+
+  h.advance(10_000);
+  await h.pushMessage({
+    session: room,
+    sender: 'Alice',
+    senderId: 'u_alice',
+    text: '不对，我说的不是服务器，是员工自己电脑上跑',
+  });
+  h.advance(4000);
+  await h.auto.processNative();
+  assert.equal(gateInputs.length, 3);
+  assert.equal(gateInputs[2]!.activeHumanDyad.active, false);
+  assert.ok(gateInputs[2]!.recentRoom.some((line: string) => line.includes('[AI]') && line.includes('单机容器最省事')));
+  assert.match(gateInputs[2]!.current[0], /员工自己电脑上跑/);
+  const reactionJob = h.auto.jobs()[0]!;
+  assert.equal(reactionJob.status, 'agent_running');
+  assert.equal(reactionJob.event.dshSessionId, canonicalSessionId);
+  assert.equal(reactionJob.event.turnContract.mode, 'correction');
+  assert.match(h.bridge.runtimeContext(canonicalSessionId), /核对聊天记录/);
+  h.completeActiveRun(
+    canonicalSessionId,
+    JSON.stringify({ action: 'reply', text: '明白了，个人电脑的话打包成桌面应用更省心。', reason: '承接纠正' }),
+  );
+  await h.auto.processNative();
+  assert.equal(h.sent.length, 2);
+
+  h.advance(10_000);
+  await h.pushMessage({
+    session: room,
+    sender: 'viki',
+    senderId: 'wxid_owner',
+    text: '顺便说下明天例会改到三点',
+  });
+  h.advance(4000);
+  await h.auto.processNative();
+  assert.equal(gateInputs.length, 4);
+  assert.equal(gateInputs[3]!.activeHumanDyad.active, false);
+  assert.equal(h.auto.jobs()[0]!.status, 'ignored');
+  assert.equal(h.sent.length, 2);
+
+  h.advance(10_000);
+  await h.pushMessage({
+    session: room,
+    sender: 'viki',
+    senderId: 'wxid_owner',
+    text: '你那边电脑内存多大？',
+  });
+  h.advance(4000);
+  await h.auto.processNative();
+  const gatesBeforeOwnerPair = gateInputs.length;
+
+  h.advance(10_000);
+  await h.pushMessage({
+    session: room,
+    sender: 'Alice',
+    senderId: 'u_alice',
+    text: '16G 内存，普通办公本',
+  });
+  h.advance(4000);
+  await h.auto.processNative();
+  assert.equal(gateInputs.length, gatesBeforeOwnerPair);
+  assert.equal(h.auto.jobs()[0]!.status, 'ignored');
+  assert.match(h.auto.jobs()[0]!.detail, /主人正在群内一对一交流/);
 });

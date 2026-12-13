@@ -190,6 +190,33 @@ function directQuestion(e: WxarcEvent): boolean {
   return /^(?:你(?:能|会|知道|觉得|怎么)|请你|帮我|请帮我|能不能帮我|可以帮我)/.test(body(e));
 }
 
+function parseFloorState(raw?: string): FloorState {
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw) as FloorState;
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+export function hasActivePendingReply(
+  messages: WxarcEvent[],
+  state: { pending_reply?: number; floor_state?: string },
+  nowMs: number,
+): boolean {
+  if (!state.pending_reply) return false;
+  const floor = parseFloorState(state.floor_state);
+  if (typeof floor.pendingReplyAt === 'number' && nowMs - floor.pendingReplyAt > 180_000) {
+    return false;
+  }
+  if (!floor.pendingReplySenders?.length) return true;
+  const currentSenders = messages
+    .map((m) => m.senderId || m.sender || '')
+    .filter(Boolean);
+  return currentSenders.some((id) => floor.pendingReplySenders?.includes(id));
+}
+
 function serializeFloorState(floor: FloorState): string {
   const next: FloorState = {};
   if (floor.otherMention) next.otherMention = floor.otherMention;
@@ -261,14 +288,7 @@ export class ChatBatches {
   }
 
   floorState(e: WxarcEvent): FloorState {
-    const raw = this.state(e).floor_state;
-    if (!raw) return {};
-    try {
-      const parsed = JSON.parse(raw) as FloorState;
-      return parsed && typeof parsed === 'object' ? parsed : {};
-    } catch {
-      return {};
-    }
+    return parseFloorState(this.state(e).floor_state);
   }
 
   setFloorState(e: WxarcEvent, updater: Partial<FloorState> | ((prev: FloorState) => FloorState)): void {
@@ -369,11 +389,17 @@ export class ChatBatches {
       reason + (delivered.length ? `；此前已发送 ${delivered.length} 条` : ''),
     );
     this.auto.state(row.id, 'ignored', reason);
+    const floor = this.floorState(job.event);
     this.set(job.event, {
       ...(action === 'pause' ? { paused: 1 } : {}),
       pending_reply: 0,
       reply_context: '[]',
       notice: '此前微信任务已由发起人取消；之前已执行的工具保留，不要自动重做。',
+      floor_state: serializeFloorState({
+        ...floor,
+        pendingReplyAt: undefined,
+        pendingReplySenders: undefined,
+      }),
     });
     await this.auto.stickers?.release(AbortSignal.timeout(5000));
     return true;
@@ -400,6 +426,23 @@ export class ChatBatches {
         ? '部分回复已发送；由本会话后续消息继续'
         : '旧回复未发送；由本会话后续消息继续',
     });
+    const unsolicitedGroupDraft = delivered.length === 0 &&
+      (job.event.turnContract?.ambient || job.event.directGroupDecision);
+    const floor = this.floorState(job.event);
+    if (unsolicitedGroupDraft) {
+      this.set(job.event, {
+        pending_reply: 0,
+        reply_context: '[]',
+        notice: '',
+        floor_state: serializeFloorState({
+          ...floor,
+          pendingReplyAt: undefined,
+          pendingReplySenders: undefined,
+        }),
+      });
+      await this.auto.stickers?.release(AbortSignal.timeout(5000));
+      return true;
+    }
     const authors = Array.from(
       new Set(
         messagesOf(job.event)
@@ -407,7 +450,6 @@ export class ChatBatches {
           .filter(Boolean),
       ),
     );
-    const floor = this.floorState(job.event);
     this.set(job.event, {
       pending_reply: 1,
       reply_context: JSON.stringify(
@@ -464,7 +506,11 @@ export class ChatBatches {
       typeof floor.pendingReplyAt === 'number' &&
       nowMs - floor.pendingReplyAt > 180_000
     ) {
-      floor = { ...floor, pendingReplyAt: undefined, pendingReplySenders: undefined };
+      floor = {
+        ...floor,
+        pendingReplyAt: undefined,
+        pendingReplySenders: undefined,
+      };
       this.set(event, {
         pending_reply: 0,
         notice: '',
@@ -493,12 +539,7 @@ export class ChatBatches {
     const batchSenderIds = Array.from(
       new Set(messages.map((e) => e.senderId || e.sender || '').filter(Boolean)),
     );
-    const activePendingForSender = Boolean(
-      state.pending_reply &&
-        (addressed ||
-          !floor.pendingReplySenders?.length ||
-          batchSenderIds.some((id) => floor.pendingReplySenders?.includes(id))),
-    );
+    const activePendingForSender = hasActivePendingReply(messages, state, nowMs);
     const activeBotDirectedForSender = Boolean(
       group &&
         floor.botDirected &&
@@ -1018,9 +1059,9 @@ export function detectActiveHumanDyad(
   nowMs: number,
   ownerId?: string,
 ): ActiveHumanDyad {
-  const recentHumans = window.filter(
+  const afterBot = window.slice(window.findLastIndex((entry) => entry.isBot) + 1);
+  const recentHumans = afterBot.filter(
     (entry) =>
-      !entry.isBot &&
       nowMs - entry.ts <= 180_000 &&
       entry.text.trim().length > 0 &&
       !isClosing({ id: 0, kind: 'text', local_type: 1, text: entry.text }),

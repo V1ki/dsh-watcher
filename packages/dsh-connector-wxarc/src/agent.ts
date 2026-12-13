@@ -1734,11 +1734,10 @@ export class AgentBridge {
     const event = JSON.parse(run.event);
     const memo = event.memoTrigger;
     const context = this.sessionContext(id, Boolean(memo));
-    if (!memo) {
-      return event.turnContract?.ambient || event.directGroupDecision
-        ? [context, '这段群聊没有点名你。'].filter(Boolean).join('\n')
-        : context;
+    if (!memo && event.turnContract?.mode === 'correction') {
+      return [context, '核对聊天记录中你刚才的回答。你是没有身体的 AI，若先前自称有现实经历，必须坦率收回那句话。对其他质疑也要直接回应。'].filter(Boolean).join('\n');
     }
+    if (!memo) return context;
     const basis = String(memo.basis || '').trim();
     const title = String(memo.title || '').trim();
     return [

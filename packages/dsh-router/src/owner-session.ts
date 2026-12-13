@@ -26,6 +26,8 @@ export const DEFAULT_PENDING_MEDIA_HOLD_MAX_MS = 130_000;
 const OWNER_PROMPT_TIMEOUT_MS = 30_000;
 const OWNER_HISTORY_SEED_LIMIT = 25;
 const APPROVAL_NOISE_PREFIX = 'DSH 有一项操作需要你确认：';
+const SUPPRESSED_MEDIA_DRAFT_NOTICE =
+  '刚才的看图回复没有发出。结合原图和下面的新消息一起回答，不重复执行已完成的操作。';
 
 export interface AgentDefaultModelLike {
   currentSelection?: () =>
@@ -83,7 +85,12 @@ interface MemoTurn {
   finish(result: WechatMemoNudgeResult): void;
 }
 
-type OwnerQueueItem = { messages: AdminWechatMessage[] } | { memo: MemoTurn };
+interface OwnerMessageQueueItem {
+  messages: AdminWechatMessage[];
+  afterSuppressedMediaDraft?: boolean;
+}
+
+type OwnerQueueItem = OwnerMessageQueueItem | { memo: MemoTurn };
 
 interface ActiveOwnerTurn {
   memo?: MemoTurn;
@@ -93,6 +100,7 @@ interface ActiveOwnerTurn {
   turnNumber: number | null;
   outputText: string;
   replied: boolean;
+  mediaOnly: boolean;
 }
 
 const OWNER_ASSISTANT_PROMPT = [
@@ -166,6 +174,41 @@ export function formatOwnerMessage(msg: AdminWechatMessage): string {
     if (valid.length > 0) parts.push(`[媒体文件] ${valid.join(', ')}`);
   }
   return parts.join('\n');
+}
+
+function messageHasMedia(msg: AdminWechatMessage): boolean {
+  return (
+    Boolean(msg.imagePath?.trim()) ||
+    Boolean(Array.isArray(msg.mediaPaths) && msg.mediaPaths.some((p) => p.trim()))
+  );
+}
+
+function messageHasNonPlaceholderText(msg: AdminWechatMessage): boolean {
+  const text = (msg.text ?? '').trim();
+  return Boolean(text && !/^\[(?:图片|视频|语音|动画表情)\]$/.test(text));
+}
+
+function messageHasSubstantiveText(msg: AdminWechatMessage): boolean {
+  return (
+    messageHasNonPlaceholderText(msg) ||
+    Boolean(msg.voiceTranscript?.trim()) ||
+    Boolean(msg.quotedText?.trim()) ||
+    Boolean(msg.articleSummary?.trim())
+  );
+}
+
+function isMediaOnlyBatch(messages: AdminWechatMessage[]): boolean {
+  return messages.some(messageHasMedia) && !messages.some(messageHasSubstantiveText);
+}
+
+function isSupplementalPlainTextMessage(msg: AdminWechatMessage): boolean {
+  return (
+    !messageHasMedia(msg) &&
+    messageHasNonPlaceholderText(msg) &&
+    !msg.voiceTranscript?.trim() &&
+    !msg.quotedText?.trim() &&
+    !msg.articleSummary?.trim()
+  );
 }
 
 function sortOwnerBatch(batch: AdminWechatMessage[]): AdminWechatMessage[] {
@@ -570,27 +613,7 @@ export class OwnerSessionBridge {
     if (!tail || !('messages' in tail) || tail.messages.length === 0) {
       return this.debounceMs;
     }
-    const hasMedia = tail.messages.some(
-      (msg) =>
-        Boolean(msg.imagePath?.trim()) ||
-        Boolean(Array.isArray(msg.mediaPaths) && msg.mediaPaths.some((p) => p.trim())),
-    );
-    if (!hasMedia) {
-      return this.debounceMs;
-    }
-    const hasSubstantiveText = tail.messages.some((msg) => {
-      const text = (msg.text ?? '').trim();
-      const nonPlaceholderText = Boolean(
-        text && !/^\[(?:图片|视频|语音|动画表情)\]$/.test(text),
-      );
-      return (
-        nonPlaceholderText ||
-        Boolean(msg.voiceTranscript?.trim()) ||
-        Boolean(msg.quotedText?.trim()) ||
-        Boolean(msg.articleSummary?.trim())
-      );
-    });
-    return hasSubstantiveText ? this.debounceMs : this.mediaCaptionDebounceMs;
+    return isMediaOnlyBatch(tail.messages) ? this.mediaCaptionDebounceMs : this.debounceMs;
   }
 
   private scheduleDebounce(): void {
@@ -696,6 +719,7 @@ export class OwnerSessionBridge {
     const item = this.pending.shift()!;
     const memo = 'memo' in item ? item.memo : undefined;
     const batch = 'messages' in item ? sortOwnerBatch(item.messages) : [];
+    const afterSuppressedMediaDraft = 'messages' in item && item.afterSuppressedMediaDraft === true;
     const failMemo = () => memo?.finish({ status: 'failed', detail: 'Owner prompt unavailable' });
     try {
       const textBlocks = batch.map(formatOwnerMessage).filter(Boolean);
@@ -733,6 +757,9 @@ export class OwnerSessionBridge {
         );
       }
       if (textBlocks.length === 0) return;
+      if (!memo && afterSuppressedMediaDraft) {
+        textBlocks.unshift(SUPPRESSED_MEDIA_DRAFT_NOTICE);
+      }
 
       const sessionId = await this.ensureSession();
       if (!sessionId || this.disposed) return failMemo();
@@ -741,6 +768,7 @@ export class OwnerSessionBridge {
       const turnId = randomUUID();
       const requestId = turnId;
       const content = [{ type: 'text', text: textBlocks.join('\n') }];
+      const mediaOnly = !memo && isMediaOnlyBatch(batch);
 
       const turnState: ActiveOwnerTurn = {
         memo,
@@ -750,6 +778,7 @@ export class OwnerSessionBridge {
         turnNumber: null,
         outputText: '',
         replied: false,
+        mediaOnly,
       };
       this.activeTurn = turnState;
 
@@ -900,11 +929,17 @@ export class OwnerSessionBridge {
     this.hub.clearTurnPrivateRead?.(sessionId);
     this.onTurnEnded?.({ sessionId, runId: turn.turnId });
 
+    const next = turn.mediaOnly ? this.pending.find((item) => 'messages' in item) : undefined;
+    const caption = next &&
+      next.messages.every((message) => message.session === turn.chatId && isSupplementalPlainTextMessage(message))
+      ? next : undefined;
     let result: WechatMemoNudgeResult = { status: 'failed', sessionId, detail: 'Owner reminder was not sent' };
     try {
       if (turn.memo && replyText.trim().toLowerCase() === 'ignore') {
         if (!this.disposed) this.db.setMeta(`owner_memo_reply:${turn.memo.input.memoId}`, '');
         result = { status: 'skipped', sessionId, detail: 'already_addressed' };
+      } else if (caption && replyText) {
+        caption.afterSuppressedMediaDraft = true;
       } else if (replyText) {
         if (turn.memo && !this.disposed) {
           this.db.setMeta(`owner_memo_reply:${turn.memo.input.memoId}`, replyText);

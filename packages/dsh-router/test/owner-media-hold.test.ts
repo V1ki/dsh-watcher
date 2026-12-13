@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
 import { apply as applyHub } from '@local/dsh-hub';
+import type { WechatSendInput, WechatSendResult } from '@local/dsh-hub/contracts';
 import {
   createRouterRuntime,
   formatOwnerMessage,
@@ -20,6 +21,8 @@ function createHarness(options: {
   ownerDebounceMs?: number;
   ownerMediaCaptionDebounceMs?: number;
   pendingMediaHoldMaxMs?: number;
+  onPrompt?: (input: Record<string, unknown>, text: string, count: number) => Promise<unknown> | unknown;
+  onSend?: (input: WechatSendInput) => Promise<WechatSendResult>;
 } = {}) {
   const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-media-hold-'));
   const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
@@ -32,6 +35,9 @@ function createHarness(options: {
   hub.registerWechatTransport({
     send: async (input) => {
       wechatSent.push({ chatId: input.chatId, text: input.text });
+      if (options.onSend) {
+        return options.onSend(input);
+      }
       return { status: 'sent', deliveryId: `del-${wechatSent.length}` };
     },
     recentMessages: async () => [],
@@ -88,9 +94,18 @@ function createHarness(options: {
         const content = (input.content ?? []) as Array<{ text?: string }>;
         const text = content.map((p) => p.text ?? '').join('\n');
         prompts.push({ sessionId: String(input.sessionId ?? ''), text });
+        if (options.onPrompt) {
+          return options.onPrompt(input, text, prompts.length);
+        }
         return { text: '收到' };
       },
     },
+  };
+
+  const emitSessionEvent = (sessionId: string, event: Record<string, unknown>): void => {
+    for (const listener of [...(listeners.get('session/event') ?? [])]) {
+      listener({ id: sessionId }, event);
+    }
   };
 
   const router = createRouterRuntime({
@@ -110,7 +125,7 @@ function createHarness(options: {
     fs.rmSync(homeDir, { recursive: true, force: true });
   };
 
-  return { hub, db, router, prompts, followups, wechatSent, cleanup };
+  return { hub, db, router, prompts, followups, wechatSent, emitSessionEvent, cleanup };
 }
 
 describe('OwnerSessionBridge pending media hold and formatting', () => {
@@ -439,5 +454,85 @@ describe('OwnerSessionBridge pending media hold and formatting', () => {
     } finally {
       h.cleanup();
     }
+  });
+
+  it('uses the existing photo session when a caption arrives before the streamed answer', async (t) => {
+    const h = createHarness({ onPrompt: () => ({}) });
+    t.after(h.cleanup);
+    const owner = 'wxid_owner';
+    const session = h.router.ownerSession;
+    session.enqueueMessage({ session: owner, senderId: owner, text: '[图片]', imagePath: '/tmp/photo.jpg' });
+    await session.flushPendingMessages();
+    const id = h.prompts[0]!.sessionId;
+    const finish = (turn: number, text: string) => {
+      h.emitSessionEvent(id, { type: 'turn/start', data: { turn } });
+      h.emitSessionEvent(id, {
+        type: 'assistant/message',
+        data: { turn, message: { content: [{ type: 'text', text }] } },
+      });
+      h.emitSessionEvent(id, { type: 'turn/end', data: { turn, reason: { kind: 'completed' } } });
+    };
+    session.enqueueMessage({ session: owner, senderId: owner, text: '拍的是昨天的活动' });
+    finish(1, '今天的活动？');
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(h.wechatSent.length, 0);
+    assert.equal(h.prompts[1]?.sessionId, id);
+    assert.match(h.prompts[1]!.text, /没有发出[\s\S]*昨天的活动/);
+    assert.doesNotMatch(h.prompts[1]!.text, /photo\.jpg/);
+    finish(2, '昨天的合影挺清楚。');
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.deepEqual(h.wechatSent.map((msg) => msg.text), ['昨天的合影挺清楚。']);
+  });
+
+  it('keeps the memo in order while attaching the unsent notice only to the caption', async (t) => {
+    const gate = Promise.withResolvers<{ text: string }>();
+    const started = Promise.withResolvers<void>();
+    const h = createHarness({
+      onPrompt: (_input, _text, count) => {
+        if (count === 1) {
+          started.resolve();
+          return gate.promise;
+        }
+        return { text: count === 2 ? '记得看清单' : '第二张更合适' };
+      },
+    });
+    t.after(h.cleanup);
+    const owner = 'wxid_owner';
+    const session = h.router.ownerSession;
+    session.enqueueMessage({ session: owner, senderId: owner, text: '[图片]', imagePath: '/tmp/photo.jpg' });
+    const processing = session.flushPendingMessages();
+    await started.promise;
+    const memo = session.enqueueMemo({ chatId: owner, memoId: 'list', title: '清单', basis: '核对' }, owner);
+    session.enqueueMessage({ session: owner, senderId: owner, text: '选哪张？' });
+    gate.resolve({ text: '需要选照片吗？' });
+    await processing;
+    assert.equal((await memo)?.status, 'queued');
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.doesNotMatch(h.prompts[1]!.text, /没有发出/);
+    assert.match(h.prompts[2]!.text, /没有发出[\s\S]*选哪张/);
+    assert.deepEqual(h.wechatSent.map((msg) => msg.text), ['记得看清单', '第二张更合适']);
+  });
+
+  it('keeps both turns when the transport is already sending the first reply', async (t) => {
+    const started = Promise.withResolvers<void>();
+    const sent = Promise.withResolvers<WechatSendResult>();
+    const h = createHarness({
+      onSend: async () => {
+        started.resolve();
+        return sent.promise;
+      },
+    });
+    t.after(h.cleanup);
+    const owner = 'wxid_owner';
+    const session = h.router.ownerSession;
+    session.enqueueMessage({ session: owner, senderId: owner, text: '[图片]', imagePath: '/tmp/photo.jpg' });
+    const processing = session.flushPendingMessages();
+    await started.promise;
+    session.enqueueMessage({ session: owner, senderId: owner, text: '这是昨天的' });
+    sent.resolve({ status: 'sent', deliveryId: 'one' });
+    await processing;
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(h.prompts[1]!.text, '这是昨天的');
+    assert.equal(h.wechatSent.length, 2);
   });
 });

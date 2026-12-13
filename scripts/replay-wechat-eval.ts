@@ -45,6 +45,7 @@ const hooks = registerHooks({
 const { AgentBridge } = await import(new URL('agent.js', src).href);
 const { Automation } = await import(new URL('automation.js', src).href);
 const { Store } = await import(new URL('core.js', src).href);
+const { Personas } = await import(new URL('personas.js', src).href);
 
 interface SpecimenMessage {
   sender: string;
@@ -71,7 +72,9 @@ interface Specimen {
   ownerId?: string;
   expect: 'reply' | 'ignore';
   expectWebSearch?: boolean;
-  priorExchange?: { message: SpecimenMessage; reply: string; delaySec: number };
+  priorExchange?: { earlier?: SpecimenMessage[]; message: SpecimenMessage; reply: string; delaySec: number };
+  personaId?: 'double';
+  interruptedAmbient?: SpecimenMessage;
   excludeContext?: string[];
   avoidRetry?: boolean;
   searchStub?: string;
@@ -121,6 +124,7 @@ const cases = loadFixtures(values.fixtures || new URL('../packages/dsh-connector
 if (Session && !values.fixtures) {
   cases.push(...loadFixtures(new URL('../packages/dsh-connector-wxarc/test/fixtures/wechat-context-replay.json', import.meta.url)));
   cases.push(...loadFixtures(new URL('../packages/dsh-connector-wxarc/test/fixtures/wechat-continuation-replay.json', import.meta.url)));
+  cases.push(...loadFixtures(new URL('../packages/dsh-connector-wxarc/test/fixtures/wechat-family-replay.json', import.meta.url)));
 }
 const dir = mkdtempSync(join(tmpdir(), 'wxarc-offline-replay-'));
 const store = new Store(dir);
@@ -179,7 +183,7 @@ async function complete(
   }
   if (mode === 'mock') {
     if (kind === 'gate') {
-      if (String(messages[0]?.content).includes('时效性核查器')) return JSON.stringify({ staleRisk: false });
+      if (String(messages[0]?.content).includes('时效性核查器')) return JSON.stringify({ identityRisk: false, staleRisk: false });
       return JSON.stringify({
         speak: Boolean(specimen.mock),
         reason: specimen.mock ? 'mock_speak' : 'mock_ignore',
@@ -308,9 +312,14 @@ const llm: LlmClient = {
   },
 };
 
+const personas = new Personas(store, llm);
+store.db.prepare('UPDATE personas SET style=? WHERE id=?').run('常用短句，熟人之间说话直接，偶尔开玩笑，少用正式措辞。', 'double');
+personas.getChatCircle = (chatId: string) => cases.some((entry) => entry.room === chatId && entry.personaId === 'double')
+  ? { chatId, circle: 'family' } : null;
 const auto = new Automation({
   directGroupDecision: Boolean(values.direct),
   store,
+  personas,
   llm,
   cua: null,
   wxarcHome: dir,
@@ -414,7 +423,7 @@ const ctx: AgentBridgeContextLike = {
 
 const bridge = new AgentBridge(ctx, store, {
   root: join(dir, 'work'),
-  personas: { context: () => null },
+  personas,
   settings: () => auto.settings(),
   images: { part: () => ({ type: 'text', text: '[图片]' }) },
 });
@@ -465,6 +474,14 @@ async function evaluate(entry: Specimen) {
   };
   if (entry.priorExchange) {
     const prior = entry.priorExchange;
+    for (const earlier of prior.earlier || []) {
+      await emitMessages([earlier]);
+      const row = store.db.prepare('SELECT id FROM automation_jobs ORDER BY id DESC LIMIT 1').get()!;
+      const previous = auto.job(Number(row.id));
+      if (previous.status !== 'queued' || previous.event.session !== entry.room) throw Error('无法载入前序群聊');
+      auto.state(previous.id, 'ignored', '离线历史记录');
+      clock += 5000;
+    }
     await emitMessages([prior.message]);
     const job = auto.job(Number(store.db.prepare('SELECT MAX(id) AS id FROM automation_jobs').get()!.id));
     if (job.status !== 'queued' || job.event.session !== entry.room) throw Error('无法载入回放前序对话');
@@ -474,7 +491,20 @@ async function evaluate(entry: Specimen) {
     clock += prior.delaySec * 1000;
   }
   let first = Number(store.db.prepare('SELECT COALESCE(MAX(id),0) AS id FROM automation_jobs').get()!.id);
-  if (entry.memo) {
+  if (entry.interruptedAmbient && entry.messages) {
+    await emitMessages([entry.interruptedAmbient]);
+    const row = store.db.prepare('SELECT id FROM automation_jobs ORDER BY id DESC LIMIT 1').get()!;
+    const pending = auto.job(Number(row.id));
+    if (pending.status !== 'queued' || pending.event.session !== entry.room) throw Error('无法载入未发送轮次');
+    pending.event.turnContract = { mode: 'contribute', freshness: 'none', ambient: true };
+    auto.state(pending.id, 'agent_running', '离线模拟生成中');
+    first = pending.id;
+    clock += 9000;
+    await emitMessages(entry.messages);
+    if (!await auto.batches.supersede(pending)) throw Error('未能复现生成中收到补充消息');
+    clock += 20_000;
+    await drain();
+  } else if (entry.memo) {
     const { messages } = await auto.recentSessionMessages({ session: entry.room, limit: 30 });
     const recentMessages = messages.map((m: { sender?: string; text: string; timestamp: number }) => ({
       sender: m.sender || '', text: m.text.slice(0, 500), ts: m.timestamp,
@@ -530,6 +560,7 @@ async function evaluate(entry: Specimen) {
     expected: entry.expect,
     action,
     text,
+    detail: jobs.at(-1)?.detail,
     path: pathUsed,
     calls,
     persistentTurns,
@@ -549,6 +580,7 @@ try {
   const rules = [...new Set(cases.map((c) => c.room))].map((sourceId) => {
     const withTopics = cases.find((c) => c.room === sourceId && c.topics);
     const withMode = cases.find((c) => c.room === sourceId && c.participationMode);
+    const withPersona = cases.find((c) => c.room === sourceId && c.personaId);
     return {
       kind: 'text',
       sourceId,
@@ -557,6 +589,7 @@ try {
       search: sourceId,
       ...(withTopics?.topics ? { interestTopics: withTopics.topics } : {}),
       ...(withMode?.participationMode ? { participationMode: withMode.participationMode } : {}),
+      ...(withPersona?.personaId ? { personaId: withPersona.personaId } : {}),
     };
   });
   auto.save({

@@ -114,7 +114,7 @@ export interface EventVideo {
 }
 
 export interface EventTurnContract {
-  mode: 'clarify' | 'contribute';
+  mode: 'clarify' | 'contribute' | 'correction';
   freshness: 'none' | 'web_required';
   ambient: boolean;
   reason?: string;

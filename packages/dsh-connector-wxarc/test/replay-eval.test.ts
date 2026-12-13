@@ -33,7 +33,7 @@ test('offline replay exercises batch skips, stateless decisions, native turns an
     assert.equal(rows.get(id)?.persistentTurns, 0);
   }
   for (const id of ['quote-member-ask-bot', 'quote-bot-question']) {
-    assert.equal(rows.get(id)?.path, 'session');
+    assert.equal(rows.get(id)?.path, 'session->audit');
     assert.equal(rows.get(id)?.action, 'reply');
     assert.equal(rows.get(id)?.persistentTurns, 1);
   }
@@ -84,4 +84,18 @@ test('live replay uses the actual session prompt and never includes the answer k
   assert.equal(report.returnedModel, 'test');
   assert.equal(report.passedCases, 1);
   assert.equal(report.results[0].text, '听见啦。');
+});
+
+test('family replay distinguishes an interrupted aside from a reaction to a confirmed reply', async () => {
+  const fixtures = fileURLToPath(new URL('../../test/fixtures/wechat-family-replay.json', import.meta.url));
+  const { stdout } = await promisify(execFile)(process.execPath, [
+    cli, '--mode=mock', '--json', '--fixtures=' + fixtures,
+  ]);
+  const result = JSON.parse(stdout);
+  const rows = new Map<string, Result>(result.results.map((r: Result) => [r.id, r]));
+  assert.equal(rows.get('family-clarification')?.path, 'gate');
+  assert.equal(rows.get('family-clarification')?.action, 'ignore');
+  assert.match(rows.get('family-correction')!.path, /^gate->session/);
+  assert.equal(rows.get('family-correction')?.action, 'reply');
+  assert.equal(result.passedCases, result.totalCases);
 });
