@@ -1089,12 +1089,6 @@ export class Automation {
     if (!jobColumns.some((c) => c.name === 'attempted_at')) {
       store.db.exec('ALTER TABLE automation_jobs ADD COLUMN attempted_at INTEGER');
     }
-    store.db.exec(
-      'CREATE TABLE IF NOT EXISTS automation_attempts (id INTEGER PRIMARY KEY AUTOINCREMENT,job_id INTEGER NOT NULL,at INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS automation_attempt_time ON automation_attempts(at)',
-    );
-    store.db.exec(
-      'INSERT INTO automation_attempts(job_id,at) SELECT id,attempted_at FROM automation_jobs WHERE attempted_at IS NOT NULL AND NOT EXISTS (SELECT 1 FROM automation_attempts a WHERE a.job_id=automation_jobs.id)',
-    );
     store.db
       .prepare('INSERT OR IGNORE INTO automation_config VALUES (1,0,?,?)')
       .run(JSON.stringify(DEFAULT), this.tail());
@@ -2121,9 +2115,6 @@ export class Automation {
         const run = await this.agentBridge.start({ event, rule, policy, preview: true }, signal);
         return { event, rule, run, sent: false };
       }
-      this.store.db
-        .prepare('INSERT INTO automation_attempts(job_id,at) VALUES (?,?)')
-        .run(0, this.now());
       const decision = await decide(
         this.llm,
         policy as any,
@@ -2286,9 +2277,6 @@ export class Automation {
       this.store.db
         .prepare('UPDATE automation_jobs SET attempted_at=? WHERE id=?')
         .run(this.now(), job.id);
-      this.store.db
-        .prepare('INSERT INTO automation_attempts(job_id,at) VALUES (?,?)')
-        .run(job.id, this.now());
       if ([3, 43, 47].includes(job.event.local_type % 4294967296)) {
         throw new Error('图片或视频消息需要 DSH 原生 Agent');
       }

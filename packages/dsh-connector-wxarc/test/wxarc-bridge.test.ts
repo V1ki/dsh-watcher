@@ -15,7 +15,6 @@ import type {
 } from '@local/dsh-hub/contracts';
 import { openWatcherDb } from '@local/dsh-hub';
 import {
-  GITHUB_TO_WECHAT_RULE_ID,
   WXARC_PROACTIVE_SEND_TOOL,
   WXARC_SEND_SINK_ID,
   WxarcBridgeHttpError,
@@ -630,25 +629,8 @@ describe('wxarc.send Sink, Safety Guards & wxarc_proactive_send Tool', () => {
 
       assert.ok(registeredTransport);
       assert.equal(sinks.has(WXARC_SEND_SINK_ID), true);
-      assert.equal(rules.has(GITHUB_TO_WECHAT_RULE_ID), true);
+      assert.equal(rules.size, 0);
       assert.equal(tools.has(WXARC_PROACTIVE_SEND_TOOL), true);
-
-      const rule = rules.get(GITHUB_TO_WECHAT_RULE_ID)!;
-      assert.equal(
-        rule.match.predicate?.({
-          id: 'ev-223',
-          source: 'github',
-          type: 'github.issue.comment',
-          dedupeKey: 'gh:223',
-          threadKey: 'gh:example-owner/dsh#223',
-          actor: { id: 'example-owner' },
-          trustLevel: 'owner',
-          occurredAt: new Date().toISOString(),
-          summary: 'Action required on #223',
-          payload: { verdict: 'ACTION_REQUIRED' },
-        }),
-        true,
-      );
 
       const tool = tools.get(WXARC_PROACTIVE_SEND_TOOL)!;
       await assert.rejects(
@@ -795,7 +777,7 @@ describe('wxarc.send Sink, Safety Guards & wxarc_proactive_send Tool', () => {
       assert.equal(st.mode, 'cordis');
       assert.equal(st.ok, true);
       assert.equal(sinks.has(WXARC_SEND_SINK_ID), true);
-      assert.equal(rules.has(GITHUB_TO_WECHAT_RULE_ID), true);
+      assert.equal(rules.size, 0);
       assert.equal(tools.has(WXARC_PROACTIVE_SEND_TOOL), true);
       assert.equal(tools.has('wxarc_status'), true);
       assert.equal(tools.has('wxarc_messages'), true);

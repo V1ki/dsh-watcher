@@ -121,29 +121,14 @@ test('mounted plugin exposes read-only HTTP and tools, reports unavailable sourc
     assert.equal(
       (await post('personas/fiction', { persona: { ...fiction, character: '' }, revision: 1 }, 'PUT'))
         .status,
-      200,
+      405,
     );
     assert.equal(
-      (await post('personas/fiction/activate', { revision: 0, personaRevision: 2 })).status,
-      409,
-    );
-    const original = people.personas.find((p) => p.id === 'original')!;
-    assert.equal(
-      (
-        await post(
-          'personas/original',
-          { persona: { ...original, name: '测试人物' }, revision: 1 },
-          'PUT',
-        )
-      ).status,
-      200,
-    );
-    assert.equal(
-      (await post('personas/original', { persona: original, revision: 1 }, 'PUT')).status,
+      (await post('personas/fiction/activate', { revision: 0, personaRevision: 999 })).status,
       409,
     );
     assert.equal(
-      (await post('personas/original/activate', { revision: 0, personaRevision: 2 })).status,
+      (await post('personas/original/activate', { revision: 0, personaRevision: 1 })).status,
       200,
     );
     assert.equal(
@@ -152,8 +137,8 @@ test('mounted plugin exposes read-only HTTP and tools, reports unavailable sourc
       'original',
     );
     assert.equal(
-      (await post('personas/original/preview', { text: '测试', kind: 'text', revision: 2 })).status,
-      409,
+      (await post('personas/original/preview', { text: '测试', kind: 'text', revision: 1 })).status,
+      405,
     );
     assert.deepEqual(
       definitions.map((d) => d.name),

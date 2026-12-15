@@ -637,7 +637,6 @@ export interface PersonaDb {
   transaction<T>(fn: () => T): T;
   getMeta(key: string, fallback?: string): string | undefined;
   setMeta(key: string, value: string): void;
-  listTables(): string[];
   close(): void;
 }
 
@@ -712,6 +711,5 @@ export interface PersonaWardrobe {
     includeRevoked?: boolean;
   }): ReferenceCardRecord[];
   deleteReferenceCard(cardId: string): boolean;
-  listEvidence(targetType: EvidenceTargetType, targetId: string): MemoryEvidenceRecord[];
   recallMultimodal(input: MultimodalRecallInput): MultimodalRecallResult;
 }

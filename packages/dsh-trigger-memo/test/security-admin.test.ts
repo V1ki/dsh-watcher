@@ -17,12 +17,21 @@ import {
   MemoStore,
   MemoTargetError,
   registerMemoTools,
-  type MemoCallerPrincipal,
   type MemoTargetBinding,
   type MemoTargetResolver,
   type MemoToolDefinition,
   type ToolExecutionContext,
 } from '../src/index.js';
+
+interface TestCallerPrincipal {
+  sessionId: string;
+  boundChatId: string | null;
+  roomKey: string | null;
+  isAdminDm: boolean;
+  adminId?: string | null;
+  delegationDepth: number;
+  allowCrossRoom: boolean;
+}
 
 interface TestHarness {
   hub: HubService;
@@ -185,7 +194,7 @@ function makeExec(
 
 function mountTools(
   engine: MemoEngine,
-  principals: Record<string, MemoCallerPrincipal>,
+  principals: Record<string, TestCallerPrincipal>,
   directory?: MemoTargetResolver,
 ): {
   add: MemoToolDefinition;
@@ -193,6 +202,59 @@ function mountTools(
   cancel: MemoToolDefinition;
 } {
   const registered = new Map<string, MemoToolDefinition>();
+  const principalMap = new Map(
+    Object.entries(principals).map(([sid, p]) => {
+      const isVerifiedAdmin = p.isAdminDm === true && p.allowCrossRoom === true;
+      const roomKey = p.roomKey ?? (p.boundChatId ? `wechat:${p.boundChatId}` : null);
+      return [
+        sid,
+        {
+          sessionId: sid,
+          role: isVerifiedAdmin ? ('owner_session' as const) : ('external_chat' as const),
+          tier: isVerifiedAdmin ? (3 as const) : (1 as const),
+          trustLevel: isVerifiedAdmin ? ('owner' as const) : ('untrusted' as const),
+          delegationDepth: p.delegationDepth,
+          isSubagent: p.delegationDepth > 0,
+          boundRoomKey: roomKey,
+          boundThreadKey: null,
+          boundRepo: null,
+          tainted: false,
+          taintReason: null,
+          registeredAt: new Date().toISOString(),
+        },
+      ];
+    }),
+  );
+  const hubMutable = engine.hub as unknown as Record<string, unknown>;
+  hubMutable.getSessionPrincipal = (sessionId: string) => principalMap.get(sessionId) ?? null;
+  hubMutable.resolveSessionPrincipal = (exec?: ToolExecutionContext) => {
+    const sid = typeof exec?.agent?.id === 'string' ? exec.agent.id.trim() : '';
+    const header = exec?.agent?.session?.header;
+    const delegationDepth = Number(header?.delegationDepth ?? 0);
+    const isSubagent = delegationDepth > 0 || header?.origin === 'subagent';
+    const registeredPrincipal = sid ? principalMap.get(sid) : undefined;
+    if (registeredPrincipal) {
+      return {
+        ...registeredPrincipal,
+        delegationDepth: Math.max(registeredPrincipal.delegationDepth, delegationDepth),
+        isSubagent: registeredPrincipal.isSubagent || isSubagent,
+      };
+    }
+    return {
+      sessionId: sid,
+      role: 'interactive' as const,
+      tier: 3 as const,
+      trustLevel: 'owner' as const,
+      delegationDepth,
+      isSubagent,
+      boundRoomKey: null,
+      boundThreadKey: null,
+      boundRepo: null,
+      tainted: false,
+      taintReason: null,
+      registeredAt: new Date().toISOString(),
+    };
+  };
   const services = new Map<string, unknown>([
     [
       'tools',
@@ -202,14 +264,6 @@ function mountTools(
           return () => registered.delete(def.name);
         },
       },
-    ],
-    [
-      'wxarcSessionChat',
-      (sessionId: string) => principals[sessionId]?.boundChatId ?? null,
-    ],
-    [
-      'wxarcMemoPrincipal',
-      (sessionId: string) => principals[sessionId] ?? null,
     ],
   ]);
   if (directory) {
@@ -231,7 +285,7 @@ describe('Redline #1: P0 cross-room cancel denied atomically with zero ownership
         hub: harness.hub,
         now: () => new Date('2026-11-26T08:00:00.000Z'),
       });
-      const principals: Record<string, MemoCallerPrincipal> = {
+      const principals: Record<string, TestCallerPrincipal> = {
         'sess-family': {
           sessionId: 'sess-family',
           boundChatId: 'family@chatroom',
@@ -407,7 +461,7 @@ describe('Redline #2: P1 explicit allRooms and strict denial for non-admin, owne
         hub: harness.hub,
         now: () => new Date('2026-11-26T08:00:00.000Z'),
       });
-      const principals: Record<string, MemoCallerPrincipal> = {
+      const principals: Record<string, TestCallerPrincipal> = {
         'sess-admin-dm': {
           sessionId: 'sess-admin-dm',
           boundChatId: 'wxid_owner',
@@ -601,7 +655,7 @@ describe('Redline #3: P1 admin cross-room add binding, idempotency, rejection on
         rng: () => 0.3,
       });
 
-      const principals: Record<string, MemoCallerPrincipal> = {
+      const principals: Record<string, TestCallerPrincipal> = {
         'sess-admin-dm': {
           sessionId: 'sess-admin-dm',
           boundChatId: 'wxid_owner',
@@ -761,7 +815,7 @@ describe('Redline #3: P1 admin cross-room add binding, idempotency, rejection on
         hub: harness.hub,
         now: () => new Date('2026-11-26T08:00:00.000Z'),
       });
-      const principals: Record<string, MemoCallerPrincipal> = {
+      const principals: Record<string, TestCallerPrincipal> = {
         'sess-admin-dm': {
           sessionId: 'sess-admin-dm',
           boundChatId: 'wxid_owner',

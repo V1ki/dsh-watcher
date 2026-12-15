@@ -15,21 +15,6 @@ import { isBareWechatChatId } from './store.js';
 
 export type { ToolExecutionContext };
 
-export interface MemoCallerPrincipal {
-  sessionId: string;
-  boundChatId: string | null;
-  roomKey: string | null;
-  isAdminDm: boolean;
-  adminId?: string | null;
-  delegationDepth: number;
-  allowCrossRoom: boolean;
-}
-
-export type MemoPrincipalResolver = (
-  sessionId: string,
-  exec?: ToolExecutionContext,
-) => MemoCallerPrincipal | null;
-
 export interface MemoTargetBinding {
   chatId: string;
   roomKey: string;
@@ -115,8 +100,6 @@ export interface MemoToolsContext {
   watcher?: HubService;
   controllerId?: string;
   tools?: ToolsRegistryLike;
-  wxarcSessionChat?: (sessionId: string) => string | null;
-  wxarcMemoPrincipal?: MemoPrincipalResolver;
   wxarcTargetDirectory?: MemoTargetResolver;
 }
 
@@ -256,35 +239,6 @@ async function resolveOwnerControllerId(
   return fromCtx;
 }
 
-function resolveBoundWechatChat(ctx: MemoToolsContext, sessionId: string): string | null {
-  try {
-    const resolver =
-      (typeof ctx.get === 'function'
-        ? (ctx.get('wxarcSessionChat') as ((sid: string) => string | null) | undefined)
-        : undefined) ?? ctx.wxarcSessionChat;
-    if (typeof resolver === 'function') {
-      const chatId = resolver(sessionId);
-      if (typeof chatId === 'string' && chatId.trim()) return chatId.trim();
-    }
-  } catch {
-  }
-  return null;
-}
-
-function resolvePrincipalResolver(ctx: MemoToolsContext): MemoPrincipalResolver | null {
-  try {
-    const resolver =
-      (typeof ctx.get === 'function'
-        ? (ctx.get('wxarcMemoPrincipal') as MemoPrincipalResolver | undefined)
-        : undefined) ?? ctx.wxarcMemoPrincipal;
-    if (typeof resolver === 'function') {
-      return resolver;
-    }
-  } catch {
-  }
-  return null;
-}
-
 function resolveTargetDirectory(ctx: MemoToolsContext): MemoTargetResolver | null {
   try {
     const resolver =
@@ -299,84 +253,8 @@ function resolveTargetDirectory(ctx: MemoToolsContext): MemoTargetResolver | nul
   return null;
 }
 
-function mapLegacyPrincipal(
-  ctx: MemoToolsContext,
-  sessionId: string,
-  principal: MemoCallerPrincipal,
-): ResolvedCallerAccess {
-  if (principal.delegationDepth > 0) {
-    throw new MemoAuthorizationError('Subagents are not permitted to invoke watcher_memo_* tools.');
-  }
-  const boundChatId =
-    asOptionalString(principal.boundChatId) ?? resolveBoundWechatChat(ctx, sessionId);
-  const currentRoomKey =
-    asOptionalString(principal.roomKey) ?? (boundChatId ? `wechat:${boundChatId}` : null);
-  const isVerifiedAdmin = principal.isAdminDm === true && principal.allowCrossRoom === true;
-  if (isVerifiedAdmin) {
-    return {
-      sessionId,
-      role: 'owner_session',
-      tier: 3,
-      trustLevel: 'owner',
-      delegationDepth: 0,
-      boundChatId,
-      currentRoomKey,
-      boundThreadKey: null,
-      canCrossRoom: true,
-      adminId: asOptionalString(principal.adminId) ?? boundChatId,
-    };
-  }
-  return {
-    sessionId,
-    role: 'external_chat',
-    tier: 1,
-    trustLevel: 'untrusted',
-    delegationDepth: 0,
-    boundChatId,
-    currentRoomKey,
-    boundThreadKey: null,
-    canCrossRoom: false,
-    adminId: null,
-  };
-}
-
-function resolveLegacyAccess(
-  ctx: MemoToolsContext,
-  sessionId: string,
-  exec?: ToolExecutionContext,
-): ResolvedCallerAccess | null {
-  const principalResolver = resolvePrincipalResolver(ctx);
-  let principal: MemoCallerPrincipal | null = null;
-  if (principalResolver) {
-    try {
-      principal = principalResolver(sessionId, exec);
-    } catch {
-      principal = null;
-    }
-  }
-  if (principal && principal.sessionId === sessionId) {
-    return mapLegacyPrincipal(ctx, sessionId, principal);
-  }
-  const boundChatId = resolveBoundWechatChat(ctx, sessionId);
-  if (boundChatId) {
-    return {
-      sessionId,
-      role: 'external_chat',
-      tier: 1,
-      trustLevel: 'untrusted',
-      delegationDepth: 0,
-      boundChatId,
-      currentRoomKey: `wechat:${boundChatId}`,
-      boundThreadKey: null,
-      canCrossRoom: false,
-      adminId: null,
-    };
-  }
-  return null;
-}
-
 function resolveCallerAccess(
-  ctx: MemoToolsContext,
+  _ctx: MemoToolsContext,
   hub: HubService,
   exec?: ToolExecutionContext,
 ): ResolvedCallerAccess {
@@ -386,12 +264,6 @@ function resolveCallerAccess(
     const hubPrincipal = hub.resolveSessionPrincipal(exec);
     if (hubPrincipal.isSubagent || hubPrincipal.delegationDepth > 0) {
       throw new MemoAuthorizationError('Subagents are not permitted to invoke watcher_memo_* tools.');
-    }
-    const explicitRegistered =
-      typeof hub.getSessionPrincipal === 'function' ? hub.getSessionPrincipal(sessionId) : null;
-    if (!explicitRegistered && hubPrincipal.role === 'interactive') {
-      const legacy = resolveLegacyAccess(ctx, sessionId, exec);
-      if (legacy) return legacy;
     }
     const boundRoomKey = canonicalizeRoomKey(asOptionalString(hubPrincipal.boundRoomKey));
     const boundThreadKey = canonicalizeRoomKey(asOptionalString(hubPrincipal.boundThreadKey));
@@ -416,9 +288,6 @@ function resolveCallerAccess(
       adminId: hubPrincipal.role === 'owner_session' ? boundChatId : null,
     };
   }
-
-  const legacy = resolveLegacyAccess(ctx, sessionId, exec);
-  if (legacy) return legacy;
 
   return {
     sessionId,

@@ -15,8 +15,6 @@ import type {
 
 export type { ToolExecutionContext } from './contracts.js';
 
-export const BUNDLED_SKILL_RANK = 600;
-
 export interface PosteriorToolDefinition {
   name: string;
   description: string;
@@ -337,22 +335,6 @@ export class PosteriorLayer {
   constructor(ctx: PosteriorContext, watcher: PosteriorWatcherHandle) {
     this.ctx = ctx ?? {};
     this.watcher = watcher;
-  }
-
-  matchRule(event: NormalizedEvent, rules: readonly RoutingRule[] = []): RoutingRule {
-    return matchRule(event, rules);
-  }
-
-  resolveEffectiveTier(
-    handler: PosteriorHandlerConfig | undefined,
-    event: NormalizedEvent,
-    resolvedEntity?: ResolvedEntityContext | null,
-  ): EffectiveTierResult {
-    return resolveEffectiveTier(handler, event, resolvedEntity);
-  }
-
-  buildWakeupPrompt(input: WakeupPromptInput): string {
-    return buildWakeupPrompt(input);
   }
 
   mount(): () => void {

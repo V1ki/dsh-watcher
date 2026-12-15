@@ -867,20 +867,6 @@ export class MemoStore {
     });
   }
 
-  deleteMemo(id: string): boolean {
-    const res = this.db.prepare('DELETE FROM memos WHERE id = ?').run(id);
-    return Number(res.changes) > 0;
-  }
-
-  hasSeenUrl(memoId: string, rawUrl: string): boolean {
-    const key = normalizeUrlKey(rawUrl);
-    if (!key) return false;
-    const row = this.db
-      .prepare('SELECT 1 AS found FROM memo_seen_urls WHERE memo_id = ? AND url = ?')
-      .get(memoId, key) as { found: number } | undefined;
-    return Boolean(row?.found);
-  }
-
   getSeenUrlSet(memoId: string): Set<string> {
     const rows = this.db
       .prepare('SELECT url FROM memo_seen_urls WHERE memo_id = ?')

@@ -17,7 +17,6 @@ import {
 } from './store.js';
 import {
   WebScout,
-  createWebScout,
   buildSearchQuery,
   extractDomain,
   getKnownFactsCutoffMs,
@@ -47,8 +46,6 @@ import {
   registerMemoTools,
   MemoAuthorizationError,
   MemoTargetError,
-  type MemoCallerPrincipal,
-  type MemoPrincipalResolver,
   type MemoTargetBinding,
   type MemoTargetErrorCode,
   type MemoTargetResolution,
@@ -205,7 +202,6 @@ export {
   createMemoStore,
   normalizeUrlKey,
   WebScout,
-  createWebScout,
   buildSearchQuery,
   extractDomain,
   getKnownFactsCutoffMs,
@@ -243,8 +239,6 @@ export type {
   MemoEngineOptions,
   MemoLogger,
   RawMemoEngineConfig,
-  MemoCallerPrincipal,
-  MemoPrincipalResolver,
   MemoTargetBinding,
   MemoTargetErrorCode,
   MemoTargetResolution,

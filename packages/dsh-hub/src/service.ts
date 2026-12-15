@@ -1032,10 +1032,6 @@ export class HubRuntime implements HubService {
     });
   }
 
-  getMemoEngine(): MemoEngineLike | null {
-    return this.memoEngineRef;
-  }
-
   registerGitHubAdmin(admin: GitHubAdminAdapter): () => void {
     this.githubAdminRef = admin;
     return this.bindCleanup(() => {

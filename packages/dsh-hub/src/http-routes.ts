@@ -1,8 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type {
-  GitHubAdminAdapter,
-  GitHubAdminConfigUpdate,
   HubService,
   InboxItem,
   MemoIntent,
@@ -89,7 +87,6 @@ export interface HubHttpOptions {
   resolveConnection?: () => ConnectionGate | undefined;
   requireAuth?: boolean;
   memoEngine?: MemoEngineLike;
-  githubAdmin?: GitHubAdminAdapter;
   pollSource?: (sourceId: string) => Promise<{ polled: number; events: number }>;
   maxBodyBytes?: number;
 }
@@ -480,13 +477,6 @@ function buildRoutes(watcher: HubHttpTarget, options: HubHttpOptions): RouteDef[
     }
     return wardrobe;
   };
-  const requireGitHubAdmin = (): GitHubAdminAdapter => {
-    const admin = watcher.getGitHubAdmin?.() ?? options.githubAdmin ?? null;
-    if (!admin) {
-      throw new HttpRouteError(503, 'github_adapter_unavailable');
-    }
-    return admin;
-  };
 
   return [
     {
@@ -848,139 +838,6 @@ function buildRoutes(watcher: HubHttpTarget, options: HubHttpOptions): RouteDef[
         }
         const result = await poller(params.id);
         return { body: { ok: true, sourceId: params.id, ...result } };
-      },
-    },
-    {
-      method: 'GET',
-      path: '/local-watcher/github/config',
-      handle: async () => {
-        const admin = requireGitHubAdmin();
-        const config = await admin.getConfig();
-        return { body: config };
-      },
-    },
-    {
-      method: 'PUT',
-      path: '/local-watcher/github/config',
-      handle: async (req) => {
-        const admin = requireGitHubAdmin();
-        const body = await readJsonBody(req, maxBodyBytes);
-        const updated = await admin.updateConfig(body as GitHubAdminConfigUpdate);
-        return { body: updated };
-      },
-    },
-    {
-      method: 'POST',
-      path: '/local-watcher/github/token',
-      handle: async (req) => {
-        const admin = requireGitHubAdmin();
-        const body = await readJsonBody(req, maxBodyBytes);
-        const slotRaw = body.slot === undefined ? 'read' : String(body.slot);
-        if (slotRaw !== 'read' && slotRaw !== 'act') {
-          throw new HttpRouteError(400, 'invalid_token_slot');
-        }
-        const token = typeof body.token === 'string' ? body.token.trim() : '';
-        if (!token) {
-          throw new HttpRouteError(400, 'token_required');
-        }
-        const result = await admin.saveToken({
-          slot: slotRaw,
-          token,
-          login: optionalString(body.login) ?? undefined,
-          isBot: typeof body.isBot === 'boolean' ? body.isBot : undefined,
-        });
-        return {
-          body: {
-            ok: result.ok,
-            slot: result.slot,
-            savedTo: result.savedTo,
-            verified: result.verified,
-            authStatus: result.authStatus,
-          },
-        };
-      },
-    },
-    {
-      method: 'POST',
-      path: '/local-watcher/github/app',
-      handle: async (req) => {
-        const admin = requireGitHubAdmin();
-        if (!admin.saveApp) {
-          throw new HttpRouteError(501, 'github_app_unsupported');
-        }
-        const body = await readJsonBody(req, maxBodyBytes);
-        const appId = Number(body.appId);
-        if (!Number.isInteger(appId) || appId <= 0) {
-          throw new HttpRouteError(400, 'invalid_app_id');
-        }
-        let installationId: number | undefined = undefined;
-        if (body.installationId !== undefined && body.installationId !== null && body.installationId !== '') {
-          const parsedInstallation = Number(body.installationId);
-          if (!Number.isInteger(parsedInstallation) || parsedInstallation <= 0) {
-            throw new HttpRouteError(400, 'invalid_installation_id');
-          }
-          installationId = parsedInstallation;
-        }
-        const privateKeyPem =
-          typeof body.privateKeyPem === 'string' && body.privateKeyPem.trim()
-            ? body.privateKeyPem
-            : undefined;
-        const result = await admin.saveApp({
-          appId,
-          slug: optionalString(body.slug) ?? undefined,
-          privateKeyPem,
-          installationId,
-          repo: optionalString(body.repo) ?? undefined,
-        });
-        return {
-          body: {
-            ok: result.ok,
-            savedTo: result.savedTo,
-            verified: result.verified,
-            authStatus: result.authStatus,
-          },
-        };
-      },
-    },
-    {
-      method: 'POST',
-      path: '/local-watcher/github/app/verify',
-      handle: async (req) => {
-        const admin = requireGitHubAdmin();
-        if (!admin.verifyApp) {
-          throw new HttpRouteError(501, 'github_app_unsupported');
-        }
-        const body = await readJsonBody(req, maxBodyBytes);
-        const result = await admin.verifyApp({
-          repo: optionalString(body.repo) ?? undefined,
-        });
-        return { body: result };
-      },
-    },
-    {
-      method: 'DELETE',
-      path: '/local-watcher/github/app',
-      handle: async () => {
-        const admin = requireGitHubAdmin();
-        if (!admin.deleteApp) {
-          throw new HttpRouteError(501, 'github_app_unsupported');
-        }
-        const result = await admin.deleteApp();
-        return {
-          body: {
-            ok: result.ok,
-            authStatus: result.authStatus,
-          },
-        };
-      },
-    },
-    {
-      method: 'POST',
-      path: '/local-watcher/github/poll',
-      handle: async () => {
-        const admin = requireGitHubAdmin();
-        const result = await admin.pollNow();
-        return { body: { ok: true, ...result } };
       },
     },
   ];

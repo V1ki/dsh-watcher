@@ -223,7 +223,7 @@ test('tool guard preserves denial and asks for commands or paths outside chat cw
   );
 });
 
-test('native steps continue beyond both former caps while preserving attempt counts', async (t) => {
+test('native steps continue beyond both former caps while preserving step counts', async (t) => {
   const f = setup(t);
   const r = await f.start();
   const agent = f.agents.get(r.session_id);
@@ -233,10 +233,6 @@ test('native steps continue beyond both former caps while preserving attempt cou
   }
   assert.equal(f.bridge.run(r.id)!.status, 'running');
   assert.equal(f.bridge.run(r.id)!.steps, 65);
-  assert.equal(
-    (f.store.db.prepare('SELECT COUNT(*) n FROM automation_attempts').get() as { n: number }).n,
-    65,
-  );
 });
 
 test('native admission proceeds after the former hourly allowance is consumed', async (t) => {
@@ -246,12 +242,13 @@ test('native admission proceeds after the former hourly allowance is consumed', 
     const s = settings();
     return { ...s, policy: { ...s.policy, maxPerHour: 1 } };
   };
-  f.store.db.prepare('INSERT INTO automation_attempts(job_id,at) VALUES (?,?)').run(0, Date.now());
   f.append(1);
+  f.append(2, 'another');
   await f.auto.collect();
   await f.auto.process();
-  assert.equal(f.prompts.length, 1);
-  assert.equal(f.auto.jobs()[0].status, 'agent_running');
+  await f.auto.process();
+  assert.equal(f.prompts.length, 2);
+  assert.equal(f.auto.jobs().filter((j) => j.status === 'agent_running').length, 2);
 });
 
 test('native waiting chat does not block other chat; successful completion sends once', async (t) => {
@@ -1005,7 +1002,6 @@ test('closing and pause controls still work with legacy hourly settings', async 
   const f = debounced(t);
   const cfg = f.auto.settings();
   f.auto.save({ ...cfg.policy, maxPerHour: 1 }, cfg.revision);
-  f.store.db.prepare('INSERT INTO automation_attempts(job_id,at) VALUES (?,?)').run(0, Date.now());
   f.push(1, 'a', '谢谢');
   await f.auto.collect();
   f.advance(10000);

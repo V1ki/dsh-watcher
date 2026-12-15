@@ -68,15 +68,6 @@ export function isSameChatId(
   return false;
 }
 
-export function isGroupChatId(chatId: string, scope?: string, explicit?: boolean): boolean {
-  if (explicit === true) return true;
-  if (explicit === false) return false;
-  const normalized = normalizeChatId(chatId);
-  if (normalized.endsWith('@chatroom')) return true;
-  if (scope && normalizeChatId(scope).endsWith('@chatroom')) return true;
-  return false;
-}
-
 export function extractSearchTokens(text: string): string[] {
   const normalized = text.trim().toLowerCase();
   if (!normalized) return [];

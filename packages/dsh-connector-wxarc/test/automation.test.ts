@@ -282,10 +282,6 @@ test('failed model attempts remain recorded without blocking subsequent messages
   await f.auto.process();
   assert.equal(attempts, 2);
   assert.equal(f.auto.jobs().filter((j) => j.status === 'failed').length, 2);
-  assert.equal(
-    (f.store.db.prepare('SELECT COUNT(*) n FROM automation_attempts').get() as { n: number }).n,
-    2,
-  );
 });
 
 test('only one automation owner can use a state directory', (t) => {
@@ -548,10 +544,6 @@ test('article read failure blocks without consuming model budget or sending a ti
   assert.match(f.auto.job(1).detail, /需要验证/);
   assert.equal(f.calls.length, 0);
   assert.equal(f.deliveries.length, 0);
-  assert.equal(
-    (f.store.db.prepare('SELECT COUNT(*) n FROM automation_attempts').get() as { n: number }).n,
-    0,
-  );
 });
 
 test('explicit old article preview never reopens an already sent job or sends again', async (t) => {

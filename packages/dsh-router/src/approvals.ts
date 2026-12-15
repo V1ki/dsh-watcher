@@ -318,11 +318,6 @@ export class RouterApprovals {
     return this.currentOwner;
   }
 
-  setCurrentOwner(owner: string | null | undefined): void {
-    this.latestAppliedOwnerSeq = ++this.ownerLookupSeq;
-    this.updateCurrentOwner(owner);
-  }
-
   private async syncOwnerWithFreshness(): Promise<{ owner: string; stale: boolean }> {
     const seq = ++this.ownerLookupSeq;
     let rawOwner = '';

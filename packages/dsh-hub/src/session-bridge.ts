@@ -260,10 +260,6 @@ export class SessionBridge {
     return this.wardrobeOverride ?? readService<PersonaWardrobe>(this.ctx, 'personaWardrobe') ?? null;
   }
 
-  setWardrobe(wardrobe: PersonaWardrobe | null): void {
-    this.wardrobeOverride = wardrobe;
-  }
-
   bindSessionPersona(sessionId: string, binding: { personaId: string; scope?: string; learningEnabled?: boolean; preview?: boolean }): void {
     if (!sessionId || !binding.personaId) return;
     this.sessionPersonas.set(sessionId, {
@@ -274,10 +270,6 @@ export class SessionBridge {
     });
   }
 
-  unbindSessionPersona(sessionId: string): void {
-    this.sessionPersonas.delete(sessionId);
-  }
-
   isTakenOver(sessionId: string): boolean {
     if (this.takenOverSessions.has(sessionId)) return true;
     const live = this.activeDeliveries.get(sessionId);
@@ -286,10 +278,6 @@ export class SessionBridge {
       if (entry.takenOver) return true;
     }
     return false;
-  }
-
-  clearTakeover(sessionId: string): void {
-    this.takenOverSessions.delete(sessionId);
   }
 
   mount(): void {

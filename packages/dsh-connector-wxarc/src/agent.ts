@@ -8,9 +8,9 @@ import type { AdminPolicyLike } from './admin.js';
 import {
   buildStaticAgentSystemPrompt,
   compareCodeUnits,
-  decisionPrompt,
   formatGroupMembersBlock,
   formatMemoryDiagnostic,
+  formatReadArticlePayload,
   parseReply,
 } from './ai.js';
 import { batchContent, messagesOf } from './batch.js';
@@ -989,9 +989,6 @@ export class AgentBridge {
             return next();
           }
           store.db
-            .prepare('INSERT INTO automation_attempts(job_id,at) VALUES (?,?)')
-            .run(run.job_id || 0, Date.now());
-          store.db
             .prepare('UPDATE dsh_runs SET steps=steps+1,updated_at=? WHERE id=?')
             .run(Date.now(), run.id);
           const history = this.initialHistory.get(run.id);
@@ -1278,12 +1275,11 @@ export class AgentBridge {
     const run = this.active(row.session_id);
     const runEvent = run?.event ? (JSON.parse(run.event) as Record<string, any>) : null;
     const memoTrigger = Boolean(runEvent?.memoTrigger);
-    const principal = this.memoPrincipalForSession(sessionId, exec);
     return {
       trusted: false,
       adminPrincipal: null,
       isOwnerDm: false,
-      delegationDepth: principal?.delegationDepth ?? this.delegationDepthOf(exec?.agent),
+      delegationDepth: this.delegationDepthOf(exec?.agent ?? this.ctx.agents.get(sessionId)),
       memoTrigger,
     };
   }
@@ -2463,9 +2459,7 @@ export class AgentBridge {
       this.clearOwnerGroupCrossRead(row.session_id);
     }
     try {
-      const payload = JSON.parse(
-        decisionPrompt(policy as any, event as any, [], persona as any).content,
-      ) as { article?: unknown };
+      const readArticle = formatReadArticlePayload(event as any);
       const memoTrigger = event.memoTrigger as
         | {
             title?: string;
@@ -2520,8 +2514,8 @@ export class AgentBridge {
                 : { status: 'missing', text: '原引用尚未读取到，不要猜测被引用内容' },
             )
           : '') +
-        (payload.article
-          ? '\n\n分享文章正文（引用材料）：\n' + JSON.stringify(payload.article)
+        (readArticle
+          ? '\n\n分享文章正文（引用材料）：\n' + JSON.stringify(readArticle)
           : '');
       const batchImageProvider =
         this.images || this.media

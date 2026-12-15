@@ -1,7 +1,12 @@
-import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  clampNativeTimeoutMs,
+  classifyNativeHelperError,
+  compactNativeText,
+  findLastNativeJsonRecord,
+  spawnNativeHelper,
+} from './native-helper-runner.js';
 import type { Rect } from './session-position.js';
 
 export type NativeUiAction = 'inspect' | 'open_chat' | 'focus_input' | 'read_input' | 'clear_refer';
@@ -76,10 +81,6 @@ const VALID_ACTIONS = new Set<NativeUiAction>([
   'clear_refer',
 ]);
 const SESSION_RE = /^[\w@.\-]{1,200}$/;
-const MAX_OUTPUT_BYTES = 65536;
-const FRIDA_UNAVAILABLE_RE =
-  /sudo:|a password is required|not allowed to execute|No module named ['"]?frida['"]?/i;
-const MISSING_FILE_RE = /No such file or directory/i;
 
 export function defaultNativeUiHelperPath(): string {
   return fileURLToPath(new URL('./native-ui-helper.py', import.meta.url));
@@ -112,11 +113,6 @@ function failResult(code: NativeUiCode | string, detail?: string): NativeUiResul
   };
 }
 
-function compactText(raw: string, maxLen = 200): string {
-  const cleaned = raw.replace(/\s+/g, ' ').trim();
-  return cleaned.length > maxLen ? `${cleaned.slice(0, maxLen - 3)}...` : cleaned;
-}
-
 function parseRect(value: unknown): Rect | null {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
   const r = value as Record<string, unknown>;
@@ -146,63 +142,44 @@ export function parseNativeUiOutput(
   stderr: string,
   exitCode: number | null,
 ): NativeUiResult {
-  const lines = stdout
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter(Boolean);
-  for (let i = lines.length - 1; i >= 0; i--) {
-    try {
-      const parsed = JSON.parse(lines[i]) as Record<string, unknown>;
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
-      if (typeof parsed.ok !== 'boolean' && typeof parsed.code !== 'string') continue;
-      const ok = parsed.ok === true;
-      const code =
-        typeof parsed.code === 'string' && parsed.code.trim()
-          ? parsed.code.trim()
-          : ok
-            ? 'ok'
-            : 'helper_error';
-      const rawDetail =
-        typeof parsed.error === 'string' && parsed.error.trim()
-          ? parsed.error
-          : typeof parsed.detail === 'string' && parsed.detail.trim()
-            ? parsed.detail
-            : '';
-      const detail = rawDetail ? compactText(rawDetail) : undefined;
-      return {
-        ok,
-        code,
-        windowBounds: parseRect(parsed.windowBounds),
-        sessionWxid: typeof parsed.sessionWxid === 'string' ? parsed.sessionWxid : '',
-        chatTitle: typeof parsed.chatTitle === 'string' ? parsed.chatTitle : '',
-        chatCount: typeof parsed.chatCount === 'string' ? parsed.chatCount : '',
-        inputVisible: parsed.inputVisible === true,
-        inputFocused: parsed.inputFocused === true,
-        draftText: typeof parsed.draftText === 'string' ? parsed.draftText : '',
-        hasRefer: parsed.hasRefer === true,
-        referText: typeof parsed.referText === 'string' ? parsed.referText : '',
-        referCloseRect: parseRect(parsed.referCloseRect),
-        inputRect: parseRect(parsed.inputRect),
-        sendButtonRect: parseRect(parsed.sendButtonRect),
-        sendButtonEnabled: parsed.sendButtonEnabled === true,
-        ...(typeof parsed.cleared === 'boolean' ? { cleared: parsed.cleared } : {}),
-        ...(detail ? { detail } : {}),
-      };
-    } catch {
-      continue;
-    }
+  const parsed = findLastNativeJsonRecord(stdout);
+  if (parsed) {
+    const ok = parsed.ok === true;
+    const code =
+      typeof parsed.code === 'string' && parsed.code.trim()
+        ? parsed.code.trim()
+        : ok
+          ? 'ok'
+          : 'helper_error';
+    const rawDetail =
+      typeof parsed.error === 'string' && parsed.error.trim()
+        ? parsed.error
+        : typeof parsed.detail === 'string' && parsed.detail.trim()
+          ? parsed.detail
+          : '';
+    const detail = rawDetail ? compactNativeText(rawDetail) : undefined;
+    return {
+      ok,
+      code,
+      windowBounds: parseRect(parsed.windowBounds),
+      sessionWxid: typeof parsed.sessionWxid === 'string' ? parsed.sessionWxid : '',
+      chatTitle: typeof parsed.chatTitle === 'string' ? parsed.chatTitle : '',
+      chatCount: typeof parsed.chatCount === 'string' ? parsed.chatCount : '',
+      inputVisible: parsed.inputVisible === true,
+      inputFocused: parsed.inputFocused === true,
+      draftText: typeof parsed.draftText === 'string' ? parsed.draftText : '',
+      hasRefer: parsed.hasRefer === true,
+      referText: typeof parsed.referText === 'string' ? parsed.referText : '',
+      referCloseRect: parseRect(parsed.referCloseRect),
+      inputRect: parseRect(parsed.inputRect),
+      sendButtonRect: parseRect(parsed.sendButtonRect),
+      sendButtonEnabled: parsed.sendButtonEnabled === true,
+      ...(typeof parsed.cleared === 'boolean' ? { cleared: parsed.cleared } : {}),
+      ...(detail ? { detail } : {}),
+    };
   }
-  const combinedErr = compactText(stderr || stdout);
-  if (FRIDA_UNAVAILABLE_RE.test(stderr)) {
-    return failResult('frida_unavailable', combinedErr || 'Frida helper unavailable');
-  }
-  if (MISSING_FILE_RE.test(stderr)) {
-    return failResult('not_configured', combinedErr || 'Native UI helper not found');
-  }
-  return failResult(
-    'helper_error',
-    combinedErr || `Native UI helper exited with code ${exitCode ?? 'unknown'}`,
-  );
+  const err = classifyNativeHelperError(stderr, stdout, exitCode, 'Native UI helper');
+  return failResult(err.code, err.detail);
 }
 
 function validateRequest(
@@ -218,11 +195,11 @@ function validateRequest(
   if (typeof action !== 'string' || !VALID_ACTIONS.has(action as NativeUiAction)) {
     return { ok: false, result: failResult('invalid_input', 'Missing or invalid action') };
   }
-  const rawTimeout = request.timeoutMs ?? defaultTimeoutMs;
-  const timeoutMs =
-    typeof rawTimeout === 'number' && Number.isFinite(rawTimeout)
-      ? Math.max(1000, Math.min(15000, Math.floor(rawTimeout)))
-      : DEFAULT_NATIVE_UI_TIMEOUT_MS;
+  const timeoutMs = clampNativeTimeoutMs(
+    request.timeoutMs,
+    defaultTimeoutMs,
+    DEFAULT_NATIVE_UI_TIMEOUT_MS,
+  );
   const payload: Record<string, unknown> & { action: NativeUiAction; timeoutMs: number } = {
     action,
     timeoutMs,
@@ -293,63 +270,17 @@ export function createNativeUiRunner(config: NativeUiConfig = {}): NativeUiFn {
     if (signal?.aborted) {
       return failResult('timeout', 'Native UI aborted before start');
     }
-    const command = useSudo ? '/usr/bin/sudo' : pythonPath;
-    const args = useSudo ? ['-n', pythonPath, helperPath] : [helperPath];
-    const outerTimeoutMs = validated.payload.timeoutMs + NATIVE_UI_OUTER_GRACE_MS;
-
-    return new Promise<NativeUiResult>((resolvePromise) => {
-      let settled = false;
-      let stdout = '';
-      let stderr = '';
-      const child = spawn(command, args, {
-        stdio: ['pipe', 'pipe', 'pipe'],
-        env: {
-          ...process.env,
-          PATH: `${dirname(pythonPath)}:/usr/local/bin:/opt/homebrew/bin:${process.env.PATH || '/usr/bin:/bin'}`,
-        },
-      });
-      const finish = (result: NativeUiResult): void => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(watchdog);
-        signal?.removeEventListener('abort', onAbort);
-        resolvePromise(result);
-      };
-      const onTimeout = (detail: string): void => {
-        if (settled) return;
-        child.unref();
-        finish(failResult('timeout', detail));
-      };
-      const onAbort = (): void => {
-        onTimeout('Native UI wait aborted; allowing helper graceful detach');
-      };
-      const watchdog = setTimeout(() => {
-        onTimeout('Native UI helper exceeded graceful wait window');
-      }, outerTimeoutMs);
-      watchdog.unref();
-      signal?.addEventListener('abort', onAbort, { once: true });
-
-      child.stdout?.setEncoding('utf8');
-      child.stdout?.on('data', (chunk: string) => {
-        if (stdout.length < MAX_OUTPUT_BYTES) {
-          stdout += chunk.slice(0, MAX_OUTPUT_BYTES - stdout.length);
-        }
-      });
-      child.stderr?.setEncoding('utf8');
-      child.stderr?.on('data', (chunk: string) => {
-        if (stderr.length < MAX_OUTPUT_BYTES) {
-          stderr += chunk.slice(0, MAX_OUTPUT_BYTES - stderr.length);
-        }
-      });
-      child.on('error', (error: NodeJS.ErrnoException) => {
-        const code = error.code === 'ENOENT' ? 'not_configured' : 'frida_unavailable';
-        finish(failResult(code, compactText(error.message)));
-      });
-      child.on('close', (exitCode) => {
-        finish(parseNativeUiOutput(stdout, stderr, exitCode));
-      });
-      child.stdin?.on('error', () => {});
-      child.stdin?.end(JSON.stringify(validated.payload));
+    return spawnNativeHelper({
+      pythonPath,
+      helperPath,
+      useSudo,
+      payload: validated.payload,
+      outerTimeoutMs: validated.payload.timeoutMs + NATIVE_UI_OUTER_GRACE_MS,
+      abortDetail: 'Native UI wait aborted; allowing helper graceful detach',
+      timeoutDetail: 'Native UI helper exceeded graceful wait window',
+      signal,
+      fail: failResult,
+      parseOutput: parseNativeUiOutput,
     });
   };
 }

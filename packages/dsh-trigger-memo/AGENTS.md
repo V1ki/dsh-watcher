@@ -21,7 +21,7 @@ Follow the repository-root [`AGENTS.md`](../../AGENTS.md) plus these package-lev
 
 - Authenticates via `hub.resolveSessionPrincipal(exec)`, hides `watcher_memo_*` from Workers and subagents at step assembly via `when` predicate (`!isSubagent && delegationDepth === 0 && role !== 'worker'`), and resolves target rooms uniquely via `hub.resolveTarget(...)` (`TargetDirectoryProvider`, keeping legacy `wxarcTargetDirectory` fallback). Missing or ambiguous targets are rejected (never silently falls back to DM). The legacy `currentRoomKey === null` bypass is permanently removed.
 - **Strict role/tier locks**:
-  - Subagents (`delegationDepth > 0`, `origin === 'subagent'`, `isSubagent`) and `unknown`/unauthenticated callers are always denied.
+  - Subagents (`delegationDepth > 0`, `origin === 'subagent'`, `isSubagent`) and `unknown`/unauthenticated callers are always denied; unregistered top-level local DSH sessions resolve via Hub as `interactive (tier=3)`, so every external connector session MUST register its `SessionPrincipal` on Hub.
   - `external_chat` (group / non-owner DM) is hard-pinned to `boundRoomKey` (canonicalizing bare `@chatroom`/`wxid_` keys to `wechat:<chatId>`, healing legacy bare SQLite rows on boot, forcibly overriding `roomKey`/`targetChatId`, and denying `allRooms: true` and cross-room reads/writes).
   - Trusted `worker` may operate only on its own `boundThreadKey`, with `notifyWechatChatId` restricted to empty or verified owner `controllerId` (group IDs rejected); `untrusted` Workers cannot add or cancel memos.
   - Only top-level `tier === 3` (`owner_session` / local `interactive`) may manage memos across rooms via `TargetDirectoryProvider` or pass `allRooms: true`.

@@ -200,7 +200,7 @@ export const pixelDigest = (
     child.stdin?.end(bytes);
   });
 
-function buildNativeImageState(
+export function buildNativeSendState(
   axState: CuaAppState,
   res: NativeUiResult,
   expectedSession: string,
@@ -261,7 +261,11 @@ function buildNativeImageState(
   return { st, nodes };
 }
 
-function findEnabledImageSendButton(nodes: CuaNode[], requireIndex: boolean): CuaNode {
+export function findEnabledSendButton(
+  nodes: CuaNode[],
+  requireIndex: boolean,
+  errorMessage = '图片发送按钮不可核实',
+): CuaNode {
   const buttons = nodes.filter(
     (n) =>
       n.role === 'AXButton' &&
@@ -270,14 +274,14 @@ function findEnabledImageSendButton(nodes: CuaNode[], requireIndex: boolean): Cu
       !n.states?.includes('disabled'),
   );
   if (buttons.length !== 1) {
-    throw Error('图片发送按钮不可核实');
+    throw new Error(errorMessage);
   }
   const button = buttons[0];
   if (requireIndex && !Number.isInteger(button.index)) {
-    throw Error('图片发送按钮不可核实');
+    throw new Error(errorMessage);
   }
   if (!requireIndex && (!button.frame || button.frame.width <= 0 || button.frame.height <= 0)) {
-    throw Error('图片发送按钮不可核实');
+    throw new Error(errorMessage);
   }
   return button;
 }
@@ -324,7 +328,7 @@ export async function prepareImage(
       ) {
         throw Error('图片发送前会话、焦点或草稿已改变');
       }
-      return buildNativeImageState(axState, res, nativeUiSession, title);
+      return buildNativeSendState(axState, res, nativeUiSession, title);
     }
     const st = await c.state(s);
     const { input: field, nodes } = c.chat(st, title);
@@ -381,7 +385,7 @@ export async function prepareImage(
       await c.pause(300, signal);
       const { nodes } = await input(signal, '\uFFFC');
       if (nativeUiSession) {
-        findEnabledImageSendButton(nodes, false);
+        findEnabledSendButton(nodes, false, '图片发送按钮不可核实');
       }
     } finally {
       if (own !== undefined) {
@@ -447,7 +451,7 @@ export async function prepareImage(
     const commit: PreparedCommit = async (s: AbortSignal) => {
       if (used) throw Error('图片已尝试发送');
       const { nodes, st } = await verify(s);
-      const sendButton = findEnabledImageSendButton(nodes, !nativeUiSession);
+      const sendButton = findEnabledSendButton(nodes, !nativeUiSession, '图片发送按钮不可核实');
       if (beforeClickHook) {
         const gate = await beforeClickHook({
           job: {

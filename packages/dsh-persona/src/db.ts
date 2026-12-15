@@ -409,15 +409,6 @@ export class PersonaDbImpl implements PersonaDbContract {
       .run(key, String(value), now);
   }
 
-  listTables(): string[] {
-    const rows = this.db
-      .prepare(
-        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
-      )
-      .all() as Array<{ name: string }>;
-    return rows.map((r) => r.name);
-  }
-
   close(): void {
     if (this.closed) return;
     this.closed = true;

@@ -74,7 +74,7 @@ export interface WxarcBridgeOptions {
   allowLanHost?: boolean;
 }
 
-function constantTimeTokenMatch(expected: string, actual: string): boolean {
+export function constantTimeTokenMatch(expected: string, actual: string): boolean {
   const expectedBuf = Buffer.from(expected, 'utf8');
   const actualBuf = Buffer.from(actual, 'utf8');
   if (expectedBuf.length !== actualBuf.length) {
@@ -83,7 +83,7 @@ function constantTimeTokenMatch(expected: string, actual: string): boolean {
   return timingSafeEqual(expectedBuf, actualBuf);
 }
 
-function extractHostname(hostHeader: string | undefined): string {
+export function extractHostname(hostHeader: string | undefined): string {
   if (!hostHeader) {
     return '';
   }
@@ -96,7 +96,7 @@ function extractHostname(hostHeader: string | undefined): string {
   return (colonIdx >= 0 ? trimmed.slice(0, colonIdx) : trimmed).toLowerCase();
 }
 
-function sendJson(res: ServerResponse, statusCode: number, body: unknown): void {
+export function sendJson(res: ServerResponse, statusCode: number, body: unknown): void {
   res.writeHead(statusCode, {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
@@ -105,7 +105,7 @@ function sendJson(res: ServerResponse, statusCode: number, body: unknown): void 
   res.end(JSON.stringify(body));
 }
 
-async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+export async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
   let total = 0;
   const chunks: Buffer[] = [];
   for await (const chunk of req) {

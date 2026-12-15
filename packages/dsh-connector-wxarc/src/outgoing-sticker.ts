@@ -12,7 +12,8 @@ import type {
   CuaRunner,
   PreparedCommit,
 } from './cua.js';
-import type { NativeUiFn, NativeUiResult } from './native-ui.js';
+import type { NativeUiFn } from './native-ui.js';
+import { buildNativeSendState, findEnabledSendButton } from './outgoing-image.js';
 import { sessionPoint } from './session-position.js';
 import type { DesktopLayout } from './session-position.js';
 import { validateAccount } from './source.js';
@@ -118,88 +119,6 @@ export function validateStickerGifFile(gifPath: string): ValidatedStickerGif {
   }
 }
 
-function buildNativeStickerState(
-  axState: CuaAppState,
-  res: NativeUiResult,
-  expectedSession: string,
-  title: string,
-): { st: CuaAppState; nodes: CuaNode[] } {
-  const nodes: CuaNode[] = [
-    { identifier: 'current_chat_name_label', value: title },
-    {
-      identifier: 'chat_input_field',
-      role: 'AXTextArea',
-      value: res.draftText,
-      ...(res.inputRect ? { frame: res.inputRect } : {}),
-      states: res.inputFocused ? ['focused'] : [],
-    },
-    ...(res.hasRefer
-      ? [
-          {
-            role: 'AXButton',
-            title: '删除引用消息',
-            ...(res.referCloseRect ? { frame: res.referCloseRect } : {}),
-          },
-        ]
-      : []),
-    ...(res.sendButtonRect
-      ? [
-          {
-            role: 'AXButton',
-            title: '发送',
-            frame: res.sendButtonRect,
-            states: res.sendButtonEnabled ? ['enabled'] : ['disabled'],
-          },
-        ]
-      : []),
-  ];
-  const st: CuaAppState = {
-    ...axState,
-    accessibility: {
-      ...axState.accessibility,
-      nodes,
-    },
-    nativeUi: {
-      session: expectedSession,
-      windowBounds: res.windowBounds,
-      sessionWxid: res.sessionWxid,
-      chatTitle: res.chatTitle,
-      chatCount: res.chatCount,
-      inputVisible: res.inputVisible,
-      inputFocused: res.inputFocused,
-      draftText: res.draftText,
-      hasRefer: res.hasRefer,
-      referText: res.referText,
-      referCloseRect: res.referCloseRect,
-      inputRect: res.inputRect,
-      sendButtonRect: res.sendButtonRect,
-      sendButtonEnabled: res.sendButtonEnabled,
-    },
-  };
-  return { st, nodes };
-}
-
-function findEnabledSendButton(nodes: CuaNode[], requireIndex = true): CuaNode {
-  const buttons = nodes.filter(
-    (n) =>
-      n.role === 'AXButton' &&
-      n.title === '发送' &&
-      Boolean(n.states?.includes('enabled')) &&
-      !n.states?.includes('disabled'),
-  );
-  if (buttons.length !== 1) {
-    throw new Error('表情发送按钮不可核实');
-  }
-  const button = buttons[0];
-  if (requireIndex && !Number.isInteger(button.index)) {
-    throw new Error('表情发送按钮不可核实');
-  }
-  if (!requireIndex && (!button.frame || button.frame.width <= 0 || button.frame.height <= 0)) {
-    throw new Error('表情发送按钮不可核实');
-  }
-  return button;
-}
-
 export class OutgoingStickerSender {
   private readonly cua: OutgoingStickerCua;
   private readonly confirm?: OutgoingStickerConfirmDeps;
@@ -258,7 +177,7 @@ export class OutgoingStickerSender {
           ) {
             throw new Error('表情发送前会话、焦点或草稿已改变');
           }
-          return buildNativeStickerState(axState, res, activeNativeUiSession, title);
+          return buildNativeSendState(axState, res, activeNativeUiSession, title);
         }
         const st = await cua.state(s);
         const { input: field, nodes } = cua.chat(st, title);
@@ -285,7 +204,7 @@ export class OutgoingStickerSender {
         await pressKey('Cmd+v', signal);
         await cua.pause(this.pastePauseMs, signal);
         const { nodes } = await assertInput(signal, '\uFFFC');
-        findEnabledSendButton(nodes, !activeNativeUiSession);
+        findEnabledSendButton(nodes, !activeNativeUiSession, '表情发送按钮不可核实');
       } finally {
         if (own !== undefined) {
           try {
@@ -299,7 +218,7 @@ export class OutgoingStickerSender {
       const commit: PreparedCommit = async (s: AbortSignal) => {
         if (used) throw new Error('表情已尝试发送');
         const { nodes, st } = await verifiedInput(s, '\uFFFC');
-        const sendButton = findEnabledSendButton(nodes, !activeNativeUiSession);
+        const sendButton = findEnabledSendButton(nodes, !activeNativeUiSession, '表情发送按钮不可核实');
         if (beforeClickHook) {
           const gate = await beforeClickHook({
             job: {

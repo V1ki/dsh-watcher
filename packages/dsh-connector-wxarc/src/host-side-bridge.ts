@@ -1,15 +1,20 @@
-import { randomUUID, timingSafeEqual } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { DatabaseSync } from 'node:sqlite';
 import { resolveEffectiveChatPolicy } from './admin.js';
 import type { AdminPolicyLike } from './admin.js';
 import { normalizeProactiveMentions, normalizeProactiveParts } from './automation.js';
 import type { MemoNudgeQueueInput, MemoNudgeQueueResult } from './automation.js';
-import { parseMemoNudgeBody } from './bridge.js';
+import {
+  constantTimeTokenMatch,
+  extractHostname,
+  parseMemoNudgeBody,
+  readJsonBody,
+  sendJson,
+} from './bridge.js';
 import { loadLocalImage } from './outgoing-image.js';
 
 const DEFAULT_FALLBACK_ORIGIN = 'http://localhost';
-const MAX_BODY_BYTES = 65_536;
 const DEFAULT_RECENT_LIMIT = 20;
 const MAX_RECENT_LIMIT = 200;
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
@@ -173,64 +178,6 @@ function normalizeTimestampMs(rawTs: unknown): number {
 function formatError(err: unknown): string {
   if (err instanceof Error) return err.message;
   return String(err);
-}
-
-function constantTimeTokenMatch(expected: string, actual: string): boolean {
-  const expectedBuf = Buffer.from(expected, 'utf8');
-  const actualBuf = Buffer.from(actual, 'utf8');
-  if (expectedBuf.length !== actualBuf.length) return false;
-  return timingSafeEqual(expectedBuf, actualBuf);
-}
-
-function extractHostname(hostHeader: string | undefined): string {
-  if (!hostHeader) return '';
-  const trimmed = hostHeader.trim();
-  if (trimmed.startsWith('[')) {
-    const closeIdx = trimmed.indexOf(']');
-    return closeIdx > 0 ? trimmed.slice(0, closeIdx + 1).toLowerCase() : '';
-  }
-  const colonIdx = trimmed.lastIndexOf(':');
-  return (colonIdx >= 0 ? trimmed.slice(0, colonIdx) : trimmed).toLowerCase();
-}
-
-function sendJson(res: ServerResponse, statusCode: number, body: unknown): void {
-  res.writeHead(statusCode, {
-    'Content-Type': 'application/json; charset=utf-8',
-    'Cache-Control': 'no-store',
-    'X-Content-Type-Options': 'nosniff',
-  });
-  res.end(JSON.stringify(body));
-}
-
-async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
-  let total = 0;
-  const chunks: Buffer[] = [];
-  for await (const chunk of req) {
-    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-    total += buf.length;
-    if (total > MAX_BODY_BYTES) {
-      const err = new Error('Request payload too large') as Error & { statusCode?: number };
-      err.statusCode = 413;
-      throw err;
-    }
-    chunks.push(buf);
-  }
-  const raw = Buffer.concat(chunks).toString('utf8').trim();
-  if (!raw) return {};
-  try {
-    const parsed = JSON.parse(raw) as unknown;
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      const err = new Error('JSON body must be an object') as Error & { statusCode?: number };
-      err.statusCode = 400;
-      throw err;
-    }
-    return parsed as Record<string, unknown>;
-  } catch (err) {
-    if (err instanceof Error && 'statusCode' in err) throw err;
-    const parseErr = new Error('Invalid JSON body') as Error & { statusCode?: number };
-    parseErr.statusCode = 400;
-    throw parseErr;
-  }
 }
 
 export class WxarcHostBridge {

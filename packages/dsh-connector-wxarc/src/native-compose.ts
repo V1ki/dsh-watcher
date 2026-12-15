@@ -1,6 +1,11 @@
-import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { dirname } from 'node:path';
+import {
+  clampNativeTimeoutMs,
+  classifyNativeHelperError,
+  compactNativeText,
+  findLastNativeJsonRecord,
+  spawnNativeHelper,
+} from './native-helper-runner.js';
 
 export interface NativeComposeMention {
   wxid: string;
@@ -57,11 +62,7 @@ export const MAX_NATIVE_COMPOSE_MENTIONS = 5;
 const UINT64_MAX = 18446744073709551615n;
 const SERVER_ID_RE = /^[1-9]\d{0,19}$/;
 const WXID_RE = /^[\w@.\-]{1,200}$/;
-const MAX_OUTPUT_BYTES = 65536;
 const FALLBACK_CODES = new Set(['not_configured', 'unsupported_build', 'frida_unavailable']);
-const FRIDA_UNAVAILABLE_RE =
-  /sudo:|a password is required|not allowed to execute|No module named ['"]?frida['"]?/i;
-const MISSING_FILE_RE = /No such file or directory/i;
 
 export function isNotifyAllMention(value: unknown): boolean {
   if (typeof value !== 'string') return false;
@@ -90,64 +91,40 @@ function failResult(code: NativeComposeCode | string, detail?: string): NativeCo
   };
 }
 
-function compactText(raw: string, maxLen = 200): string {
-  const cleaned = raw.replace(/\s+/g, ' ').trim();
-  return cleaned.length > maxLen ? `${cleaned.slice(0, maxLen - 3)}...` : cleaned;
-}
-
 export function parseNativeComposeOutput(
   stdout: string,
   stderr: string,
   exitCode: number | null,
 ): NativeComposeResult {
-  const lines = stdout
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter(Boolean);
-  for (let i = lines.length - 1; i >= 0; i--) {
-    try {
-      const parsed = JSON.parse(lines[i]) as Record<string, unknown>;
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
-      if (typeof parsed.ok !== 'boolean' && typeof parsed.code !== 'string') continue;
-      const ok = parsed.ok === true;
-      const code =
-        typeof parsed.code === 'string' && parsed.code.trim()
-          ? parsed.code.trim()
-          : ok
-            ? 'ok'
-            : 'helper_error';
-      const quoteApplied = parsed.quoteApplied === true;
-      const rawMentions = parsed.mentionsApplied;
-      const mentionsApplied =
-        typeof rawMentions === 'number' && Number.isInteger(rawMentions) && rawMentions >= 0
-          ? rawMentions
-          : 0;
-      const detail =
-        typeof parsed.detail === 'string' && parsed.detail.trim()
-          ? compactText(parsed.detail)
-          : undefined;
-      return {
-        ok,
-        code,
-        quoteApplied,
-        mentionsApplied,
-        ...(detail ? { detail } : {}),
-      };
-    } catch {
-      continue;
-    }
+  const parsed = findLastNativeJsonRecord(stdout);
+  if (parsed) {
+    const ok = parsed.ok === true;
+    const code =
+      typeof parsed.code === 'string' && parsed.code.trim()
+        ? parsed.code.trim()
+        : ok
+          ? 'ok'
+          : 'helper_error';
+    const quoteApplied = parsed.quoteApplied === true;
+    const rawMentions = parsed.mentionsApplied;
+    const mentionsApplied =
+      typeof rawMentions === 'number' && Number.isInteger(rawMentions) && rawMentions >= 0
+        ? rawMentions
+        : 0;
+    const detail =
+      typeof parsed.detail === 'string' && parsed.detail.trim()
+        ? compactNativeText(parsed.detail)
+        : undefined;
+    return {
+      ok,
+      code,
+      quoteApplied,
+      mentionsApplied,
+      ...(detail ? { detail } : {}),
+    };
   }
-  const combinedErr = compactText(stderr || stdout);
-  if (FRIDA_UNAVAILABLE_RE.test(stderr)) {
-    return failResult('frida_unavailable', combinedErr || 'Frida helper unavailable');
-  }
-  if (MISSING_FILE_RE.test(stderr)) {
-    return failResult('not_configured', combinedErr || 'Native compose helper not found');
-  }
-  return failResult(
-    'helper_error',
-    combinedErr || `Native compose helper exited with code ${exitCode ?? 'unknown'}`,
-  );
+  const err = classifyNativeHelperError(stderr, stdout, exitCode, 'Native compose helper');
+  return failResult(err.code, err.detail);
 }
 
 function validateRequest(
@@ -197,11 +174,11 @@ function validateRequest(
       mentions = cleaned;
     }
   }
-  const rawTimeout = request.timeoutMs ?? defaultTimeoutMs;
-  const timeoutMs =
-    typeof rawTimeout === 'number' && Number.isFinite(rawTimeout)
-      ? Math.max(1000, Math.min(15000, Math.floor(rawTimeout)))
-      : DEFAULT_NATIVE_COMPOSE_TIMEOUT_MS;
+  const timeoutMs = clampNativeTimeoutMs(
+    request.timeoutMs,
+    defaultTimeoutMs,
+    DEFAULT_NATIVE_COMPOSE_TIMEOUT_MS,
+  );
   return {
     ok: true,
     isEmpty: !quoteServerId && !mentions?.length,
@@ -247,63 +224,17 @@ export function createNativeCompose(config: NativeComposeConfig = {}): NativeCom
     if (signal?.aborted) {
       return failResult('timeout', 'Native compose aborted before start');
     }
-    const command = useSudo ? '/usr/bin/sudo' : pythonPath;
-    const args = useSudo ? ['-n', pythonPath, helperPath] : [helperPath];
-    const outerTimeoutMs = validated.payload.timeoutMs + NATIVE_COMPOSE_OUTER_GRACE_MS;
-
-    return new Promise<NativeComposeResult>((resolvePromise) => {
-      let settled = false;
-      let stdout = '';
-      let stderr = '';
-      const child = spawn(command, args, {
-        stdio: ['pipe', 'pipe', 'pipe'],
-        env: {
-          ...process.env,
-          PATH: `${dirname(pythonPath)}:/usr/local/bin:/opt/homebrew/bin:${process.env.PATH || '/usr/bin:/bin'}`,
-        },
-      });
-      const finish = (result: NativeComposeResult): void => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(watchdog);
-        signal?.removeEventListener('abort', onAbort);
-        resolvePromise(result);
-      };
-      const onTimeout = (detail: string): void => {
-        if (settled) return;
-        child.unref();
-        finish(failResult('timeout', detail));
-      };
-      const onAbort = (): void => {
-        onTimeout('Native compose wait aborted; allowing helper graceful detach');
-      };
-      const watchdog = setTimeout(() => {
-        onTimeout('Native compose helper exceeded graceful wait window');
-      }, outerTimeoutMs);
-      watchdog.unref();
-      signal?.addEventListener('abort', onAbort, { once: true });
-
-      child.stdout?.setEncoding('utf8');
-      child.stdout?.on('data', (chunk: string) => {
-        if (stdout.length < MAX_OUTPUT_BYTES) {
-          stdout += chunk.slice(0, MAX_OUTPUT_BYTES - stdout.length);
-        }
-      });
-      child.stderr?.setEncoding('utf8');
-      child.stderr?.on('data', (chunk: string) => {
-        if (stderr.length < MAX_OUTPUT_BYTES) {
-          stderr += chunk.slice(0, MAX_OUTPUT_BYTES - stderr.length);
-        }
-      });
-      child.on('error', (error: NodeJS.ErrnoException) => {
-        const code = error.code === 'ENOENT' ? 'not_configured' : 'frida_unavailable';
-        finish(failResult(code, compactText(error.message)));
-      });
-      child.on('close', (exitCode) => {
-        finish(parseNativeComposeOutput(stdout, stderr, exitCode));
-      });
-      child.stdin?.on('error', () => {});
-      child.stdin?.end(JSON.stringify(validated.payload));
+    return spawnNativeHelper({
+      pythonPath,
+      helperPath,
+      useSudo,
+      payload: validated.payload,
+      outerTimeoutMs: validated.payload.timeoutMs + NATIVE_COMPOSE_OUTER_GRACE_MS,
+      abortDetail: 'Native compose wait aborted; allowing helper graceful detach',
+      timeoutDetail: 'Native compose helper exceeded graceful wait window',
+      signal,
+      fail: failResult,
+      parseOutput: parseNativeComposeOutput,
     });
   };
 }

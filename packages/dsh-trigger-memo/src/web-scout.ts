@@ -710,7 +710,3 @@ export class WebScout {
     };
   }
 }
-
-export function createWebScout(options: WebScoutOptions): WebScout {
-  return new WebScout(options);
-}

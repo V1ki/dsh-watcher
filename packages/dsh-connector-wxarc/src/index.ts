@@ -6,9 +6,7 @@ import s from '@deepseek-ai/schemastery';
 import type {
   ActionSink,
   HubService,
-  NormalizedEvent,
   PersonaWardrobe,
-  RoutingRule,
   VaultVisibility,
   WatcherService,
 } from '@local/dsh-hub/contracts';
@@ -287,8 +285,6 @@ export const inject = [
   'attachments',
 ] as const;
 
-export const GITHUB_TO_WECHAT_RULE_ID = 'wxarc.cross-channel.github-action-required';
-
 export const Config = s.object({
   directGroupDecision: s.boolean().default(false).description('草稿实验中由主模型直接决定是否参与未点名群聊'),
   url: s.string().default('http://127.0.0.1:28765').description('本机 wxarc 服务地址'),
@@ -344,10 +340,6 @@ export const Config = s.object({
     .boolean()
     .default(true)
     .description('主动发送前默认需要确认草稿'),
-  enableGithubToWechatRule: s
-    .boolean()
-    .default(true)
-    .description('是否启用 GitHub ACTION_REQUIRED 到微信的路由规则'),
   nasArchiveUrl: s
     .string()
     .default(DEFAULT_NAS_ARCHIVE_URL)
@@ -431,7 +423,6 @@ export interface WechatBridgeConfig extends WechatTransportConfig, WechatSendSin
   defaultNotifyTarget: string;
   allowedTargets: string[];
   requireApprovalByDefault: boolean;
-  enableGithubToWechatRule: boolean;
 }
 
 export interface RawWechatBridgeConfig {
@@ -446,7 +437,6 @@ export interface RawWechatBridgeConfig {
   defaultNotifyTarget?: string;
   allowedTargets?: string[];
   requireApprovalByDefault?: boolean;
-  enableGithubToWechatRule?: boolean;
   defaultQuietSeconds?: number;
   httpTimeoutMs?: number;
   controllerId?: string;
@@ -471,7 +461,6 @@ export interface WatcherBridgeHandle {
   config: WechatBridgeConfig;
   transport: DualModeWechatTransport;
   sink: ActionSink;
-  rule: RoutingRule;
 }
 
 export interface WxarcPluginConfig extends RawWechatBridgeConfig {
@@ -543,7 +532,6 @@ export function normalizeConfig(raw: RawWechatBridgeConfig = {}): WechatBridgeCo
     defaultNotifyTarget,
     allowedTargets,
     requireApprovalByDefault: raw.requireApprovalByDefault !== false,
-    enableGithubToWechatRule: raw.enableGithubToWechatRule !== false,
     defaultQuietSeconds: raw.defaultQuietSeconds,
     httpTimeoutMs: raw.httpTimeoutMs,
     controllerId,
@@ -552,38 +540,6 @@ export function normalizeConfig(raw: RawWechatBridgeConfig = {}): WechatBridgeCo
     validateImagePath: raw.validateImagePath,
     resolveTargetCircle: raw.resolveTargetCircle,
     resolveSticker: raw.resolveSticker,
-  };
-}
-
-function isGithubActionRequiredEvent(event: NormalizedEvent): boolean {
-  if (event.source !== 'github') return false;
-  if (event.type === 'github.triage.action_required') return true;
-  const verdict = String(event.payload?.verdict || '').toUpperCase();
-  if (verdict === 'ACTION_REQUIRED') return true;
-  if (event.payload?.actionRequired === true) return true;
-  return false;
-}
-
-export function createGithubToWechatRule(config: WechatBridgeConfig): RoutingRule {
-  return {
-    id: GITHUB_TO_WECHAT_RULE_ID,
-    name: 'GitHub ACTION_REQUIRED -> WeChat notify',
-    enabled: config.enableGithubToWechatRule,
-    priority: 250,
-    match: {
-      source: 'github',
-      excludeBots: true,
-      predicate: isGithubActionRequiredEvent,
-    },
-    handler: {
-      tier: 'triage',
-      sessionPolicy: 'reuse-or-spawn',
-      deliveryMode: 'followup',
-      allowedTools: [WXARC_PROACTIVE_SEND_TOOL],
-      allowedSinks: [WXARC_SEND_SINK_ID],
-      cooldownSeconds: 900,
-      maxWakeups: 3,
-    },
   };
 }
 
@@ -606,7 +562,6 @@ export function attachWatcherBridge(
     config,
     db: hub.db ?? null,
   });
-  const rule = createGithubToWechatRule(config);
 
   let sendToolDisposers: Array<() => void> = [];
   try {
@@ -651,10 +606,6 @@ export function attachWatcherBridge(
     }
   }
 
-  if (config.enableGithubToWechatRule) {
-    disposers.push(hub.registerRule(rule));
-  }
-
   let disposed = false;
   const cleanup = (): void => {
     if (disposed) return;
@@ -674,7 +625,7 @@ export function attachWatcherBridge(
     targetCtx.on?.('dispose', cleanup);
   }
 
-  return { config, transport, sink, rule };
+  return { config, transport, sink };
 }
 
 export function applyBridge(
@@ -1002,7 +953,13 @@ export function resolvePersonas(ctx: Record<string, any>, store: Store): any {
     typeof shared.create === 'function' &&
     typeof shared.save === 'function'
   ) {
-    const localFallback = new Personas(store, ctx.llm);
+    let localFallbackInstance: Personas | null = null;
+    const getLocalFallback = (): Personas => {
+      if (!localFallbackInstance) {
+        localFallbackInstance = new Personas(store, ctx.llm);
+      }
+      return localFallbackInstance;
+    };
     return {
       list: () => shared.list(),
       get: (id: string) => shared.get(id),
@@ -1093,24 +1050,24 @@ export function resolvePersonas(ctx: Record<string, any>, store: Store): any {
               : {}),
           };
         }
-        return localFallback.context(id, event, policy, ownerPreview);
+        return getLocalFallback().context(id, event, policy, ownerPreview);
       },
       memories: (id: string) =>
         typeof shared.memories === 'function'
           ? shared.memories(id)
           : typeof shared.listMemories === 'function'
             ? shared.listMemories(id)
-            : localFallback.memories(id),
+            : getLocalFallback().memories(id),
       editMemory: (id: string, memoryId: number, note: string) =>
         typeof shared.editMemory === 'function'
           ? shared.editMemory(id, memoryId, note)
-          : localFallback.editMemory(id, memoryId, note),
+          : getLocalFallback().editMemory(id, memoryId, note),
       clear: (id: string) =>
         typeof shared.clear === 'function'
           ? shared.clear(id)
           : typeof shared.clearMemories === 'function'
             ? shared.clearMemories(id)
-            : localFallback.clear(id),
+            : getLocalFallback().clear(id),
       remember: (id: string, event: any, decision: any) => {
         if (typeof shared.remember === 'function') {
           return shared.remember(id, event, decision);
@@ -1135,7 +1092,7 @@ export function resolvePersonas(ctx: Record<string, any>, store: Store): any {
             memories: decision?.memory || [],
           });
         }
-        return localFallback.remember(id, event, decision);
+        return getLocalFallback().remember(id, event, decision);
       },
       getChatCircle: (chatId: string) =>
         typeof shared.getChatCircle === 'function' ? shared.getChatCircle(chatId) : null,
@@ -1156,15 +1113,15 @@ export function resolvePersonas(ctx: Record<string, any>, store: Store): any {
           ? shared.recordVisualObservation(input)
           : null,
       sample: () =>
-        typeof shared.sample === 'function' ? shared.sample() : localFallback.sample(),
+        typeof shared.sample === 'function' ? shared.sample() : getLocalFallback().sample(),
       sampleInfo: () =>
-        typeof shared.sampleInfo === 'function' ? shared.sampleInfo() : localFallback.sampleInfo(),
+        typeof shared.sampleInfo === 'function' ? shared.sampleInfo() : getLocalFallback().sampleInfo(),
       learnStyle: (id: string, revision: number, policy: any, signal: AbortSignal) =>
         typeof shared.learnStyle === 'function'
           ? shared.learnStyle(id, revision, policy, signal)
           : typeof shared.learnStyleFromSamples === 'function'
             ? shared.learnStyleFromSamples(id, revision, { policy }, signal)
-            : localFallback.learnStyle(id, revision, policy, signal),
+            : getLocalFallback().learnStyle(id, revision, policy, signal),
     };
   }
   return new Personas(store, ctx.llm);
@@ -1398,10 +1355,6 @@ export function apply(
   });
   ctx.provide?.('wxarcBridge', wxarcBridge);
   ctx.provide?.('wxarcStickerLibrary', stickerLibrary);
-  ctx.provide?.('wxarcSessionChat', (sessionId: string) => bridge.chatIdForSession(sessionId));
-  ctx.provide?.('wxarcMemoPrincipal', (sessionId: string, exec?: any) =>
-    bridge.memoPrincipalForSession(sessionId, exec),
-  );
   ctx.provide?.('wxarcTargetDirectory', (query: MemoTargetQuery) =>
     resolveMemoTarget(targetDirectorySource(), query),
   );
@@ -1492,8 +1445,8 @@ export function apply(
             return json(res, 409, { error: e instanceof Error ? e.message : String(e) });
           }
         }
-        const personaRoute = url.pathname.match(
-          /^\/wxarc\/personas\/([a-zA-Z0-9_-]+)(?:\/(activate|memories|learn-style|preview))?$/,
+        const personaActivate = url.pathname.match(
+          /^\/wxarc\/personas\/([a-zA-Z0-9_-]+)\/activate$/,
         );
         if (url.pathname === '/wxarc/personas' && req.method === 'GET') {
           return json(res, 200, {
@@ -1503,130 +1456,19 @@ export function apply(
             sample: personas.sampleInfo(),
           });
         }
-        if (url.pathname === '/wxarc/personas' && req.method === 'POST') {
-          try {
-            return json(res, 200, { persona: personas.create((await body(req)).kind) });
-          } catch (e) {
-            return json(res, 400, { error: e instanceof Error ? e.message : String(e) });
-          }
-        }
-        if (personaRoute) {
-          const [, id, action] = personaRoute;
-          const invalidateActive = (): void => {
-            const current = automation.settings();
-            if (current.policy.personaId === id) {
-              automation.save(current.policy, current.revision);
-            }
-          };
-          try {
-            if (!action && req.method === 'PUT') {
-              const input = await body(req);
-              if (input.persona?.id !== id) {
-                throw new Error('人物 ID 不一致');
-              }
-              const current = automation.settings();
-              if (
-                current.policy.personaId === id &&
-                input.persona.kind === 'fiction' &&
-                (!input.persona.work?.trim() || !input.persona.character?.trim())
-              ) {
-                throw new Error('使用中的作品角色不能清空作品和角色名');
-              }
-              const persona = personas.save(input.persona, input.revision);
-              invalidateActive();
-              return json(res, 200, { persona });
-            }
-            if (action === 'activate' && req.method === 'POST') {
-              const input = await body(req);
-              const p = personas.ready(id);
-              if (p.revision !== input.personaRevision) {
-                throw new Error('人物已更新，请刷新');
-              }
-              const current = automation.settings();
-              return json(res, 200, automation.save({ ...current.policy, personaId: id }, input.revision));
-            }
-            if (action === 'memories' && req.method === 'PUT') {
-              const input = await body(req);
-              personas.editMemory(id, input.memoryId, input.note);
-              invalidateActive();
-              return json(res, 200, { ok: true });
-            }
-            if (action === 'memories' && req.method === 'GET') {
-              return json(res, 200, { memories: personas.memories(id) });
-            }
-            if (action === 'memories' && req.method === 'DELETE') {
-              personas.clear(id);
-              invalidateActive();
-              return json(res, 200, { ok: true });
-            }
-            if (action && ['learn-style', 'preview'].includes(action) && req.method === 'POST') {
-              if (modelTests.size) {
-                throw new Error('已有模型试聊或学习任务，请稍后');
-              }
-              const input = await body(req);
-              const policy = automation.settings().policy;
-              if (modelTests.size) {
-                throw new Error('已有模型试聊或学习任务，请稍后');
-              }
-              if (!policy.provider || !policy.model) {
-                throw new Error('请先配置 DSH 模型');
-              }
-              const p = action === 'preview' ? personas.ready(id) : personas.get(id);
-              if (p.revision !== input.revision) {
-                throw new Error('人物已更新，请刷新');
-              }
-              const signal = AbortSignal.any([lifetime.signal, AbortSignal.timeout(180000)]);
-              if (
-                action === 'preview' &&
-                (typeof input.text !== 'string' ||
-                  !input.text.trim() ||
-                  input.text.length > 2000 ||
-                  !['text', 'sns'].includes(input.kind))
-              ) {
-                throw new Error('请输入 1 到 2000 字的试聊消息');
-              }
-              if (action === 'learn-style') {
-                if (p.kind !== 'double') {
-                  throw new Error('仅分身使用本人历史表达样本');
-                }
-                personas.sample();
-              }
-              if (action === 'preview') {
-                const event = {
-                  kind: input.kind,
-                  text: input.text,
-                  sender: '面板试聊',
-                  session: `preview-${id}`,
-                  user_name: `preview-${id}`,
-                  ts: Math.floor(Date.now() / 1000),
-                  ...(input.kind === 'text' ? { local_type: 1 } : {}),
-                };
-                const run = await bridge.start(
-                  {
-                    event,
-                    rule: { title: `${p.name}试聊` },
-                    policy: { ...policy, personaId: id },
-                    preview: true,
-                  },
-                  signal,
-                );
-                return json(res, 200, { run, sent: false });
-              }
-              store.db
-                .prepare('INSERT INTO automation_attempts(job_id,at) VALUES (0,?)')
-                .run(Date.now());
-              const request = personas.learnStyle(id, input.revision, policy, signal);
-              modelTests.add(request);
-              let result: unknown;
-              try {
-                result = await request;
-              } finally {
-                modelTests.delete(request);
-              }
-              invalidateActive();
-              return json(res, 200, { persona: result });
-            }
+        if (personaActivate) {
+          const [, id] = personaActivate;
+          if (req.method !== 'POST') {
             return json(res, 405, { error: '不支持此操作' });
+          }
+          try {
+            const input = await body(req);
+            const p = personas.ready(id);
+            if (p.revision !== input.personaRevision) {
+              throw new Error('人物已更新，请刷新');
+            }
+            const current = automation.settings();
+            return json(res, 200, automation.save({ ...current.policy, personaId: id }, input.revision));
           } catch (e) {
             return json(res, 409, { error: e instanceof Error ? e.message : String(e) });
           }

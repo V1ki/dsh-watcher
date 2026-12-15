@@ -14,7 +14,6 @@ import type {
   DynamicPersonaMemoryItem,
   EventFactInput,
   EventFactRecord,
-  EvidenceTargetType,
   FoundationBundle,
   FoundationImportResult,
   FoundationSource,
@@ -23,7 +22,6 @@ import type {
   LegacyMigrationResult,
   MediaAssetInput,
   MediaAssetRecord,
-  MemoryEvidenceRecord,
   MemoryVisibility,
   MultimodalRecallInput,
   MultimodalRecallResult,
@@ -65,7 +63,6 @@ import { importFoundationHardened } from './wardrobe-import.js';
 import {
   deleteReferenceCardOp,
   listEventFactsOp,
-  listEvidenceOp,
   listReferenceCardsOp,
   listVisualObservationsOp,
   promoteObservationToFactOp,
@@ -1306,10 +1303,6 @@ export class PersonaWardrobeImpl implements PersonaWardrobe {
 
   deleteReferenceCard(cardId: string): boolean {
     return deleteReferenceCardOp(this.store, cardId, this.now());
-  }
-
-  listEvidence(targetType: EvidenceTargetType, targetId: string): MemoryEvidenceRecord[] {
-    return listEvidenceOp(this.store, targetType, targetId);
   }
 
   recallMultimodal(input: MultimodalRecallInput): MultimodalRecallResult {

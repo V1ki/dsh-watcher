@@ -291,11 +291,6 @@ export function parseDecision(
 export const LEGACY_BUILTIN_INSTRUCTIONS_PREFIX =
   '按照当前人物和关系自然接话。先看对方是在分享、吐槽、玩笑还是认真求助';
 
-export interface DecisionPromptOptions {
-  agentMode?: boolean;
-  hasArticle?: boolean;
-}
-
 export function compareCodeUnits(a: string, b: string): number {
   if (a < b) return -1;
   if (a > b) return 1;
@@ -354,49 +349,26 @@ export function buildStaticAgentSystemPrompt(
   return blocks.filter(Boolean).join('\n');
 }
 
+export function formatReadArticlePayload(
+  event: Partial<WxarcEvent>,
+): Record<string, unknown> | null {
+  if (event.article?.status !== 'read') return null;
+  return {
+    title: event.article.title,
+    url: event.article.url,
+    text: event.article.text,
+    complete: true,
+    snapshot: Boolean(event.article.snapshot),
+    fetchedAt: event.article.fetched_at,
+  };
+}
+
 export function decisionPrompt(
   policy: DecisionPolicy,
   event: Partial<WxarcEvent> & { kind: StreamKind },
   context: unknown[],
   persona: PersonaPromptContext | null = null,
-  options?: DecisionPromptOptions,
 ): { system: string; content: string } {
-  if (options?.agentMode) {
-    const targetCtx = replyTargetContext(event);
-    const content = JSON.stringify({
-      kind: event.kind,
-      chatType:
-        event.kind === 'sns' ? '朋友圈' : event.session?.endsWith('@chatroom') ? '群聊' : '私聊',
-      ...(targetCtx ? { nativeMentionTargets: targetCtx } : {}),
-      newMessage: {
-        ...(targetCtx ? { messageId: 'message:1' } : {}),
-        sender: event.sender,
-        text: messageBody(event),
-        time: event.ts,
-        ...(isQuote(event) ? { quote: event.quote || { status: 'missing' } } : {}),
-      },
-      recentMessages: context,
-      ...(event.article?.status === 'read'
-        ? {
-            article: {
-              title: event.article.title,
-              author: event.article.author,
-              publishedAt: event.article.publishedAt,
-              url: event.article.url,
-              text: event.article.text,
-              truncated: Boolean(event.article.truncated),
-              ...(event.article.snapshot
-                ? { snapshot: true, fetchedAt: event.article.fetchedAt }
-                : {}),
-            },
-          }
-        : {}),
-    });
-    return {
-      system: buildStaticAgentSystemPrompt(policy, event, persona),
-      content,
-    };
-  }
   const system = [
     buildStaticAgentSystemPrompt(policy, event, persona),
     '人物记忆仅供参考，计划不等于完成。' + JSON.stringify({
@@ -409,6 +381,7 @@ export function decisionPrompt(
     event.kind === 'text' && event.session?.endsWith('@chatroom') && formatGroupMembersBlock(event.groupMembers),
   ].filter(Boolean).join('\n');
   const targetCtx = replyTargetContext(event);
+  const article = formatReadArticlePayload(event);
   const content = JSON.stringify({
     kind: event.kind,
     chatType:
@@ -422,18 +395,7 @@ export function decisionPrompt(
       ...(isQuote(event) ? { quote: event.quote || { status: 'missing' } } : {}),
     },
     recentMessages: context,
-    ...(event.article?.status === 'read'
-      ? {
-          article: {
-            title: event.article.title,
-            url: event.article.url,
-            text: event.article.text,
-            complete: true,
-            snapshot: Boolean(event.article.snapshot),
-            fetchedAt: event.article.fetched_at,
-          },
-        }
-      : {}),
+    ...(article ? { article } : {}),
   });
   return { system, content };
 }

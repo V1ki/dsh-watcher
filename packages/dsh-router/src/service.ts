@@ -1122,22 +1122,7 @@ export class RouterRuntime {
               ...(current.imagePath?.trim() ? { imagePath: current.imagePath.trim() } : {}),
             };
           }
-          const canReopen =
-            target.status === 'deferred' ||
-            target.status === 'filtered' ||
-            (target.status === 'resolved' && Boolean(target.workerSessionId));
-          if (canReopen) {
-            current = this.db.upsertDecision({
-              ...target,
-              destination: 'wechat',
-              status: 'notified',
-              updatedAt: nowIso,
-            });
-          }
-          if (target.status !== 'resolved' || Boolean(target.workerSessionId)) {
-            this.markDecisionDeferredNotifications(current.id, 'delivered', nowIso, 'wechat', wechatTarget);
-          }
-          return this.forwardAdminReplyToWorker(current, prefixRef.rest, msg);
+          return this.reopenAndForwardAdminReply(target, prefixRef.rest, msg, nowIso, wechatTarget);
         }
       }
 
@@ -1147,29 +1132,39 @@ export class RouterRuntime {
         if (target) {
           const nowIso = this.nowFn().toISOString();
           const wechatTarget = await this.resolveWechatTarget();
-          let current = target;
-          const canReopen =
-            target.status === 'deferred' ||
-            target.status === 'filtered' ||
-            (target.status === 'resolved' && Boolean(target.workerSessionId));
-          if (canReopen) {
-            current = this.db.upsertDecision({
-              ...target,
-              destination: 'wechat',
-              status: 'notified',
-              updatedAt: nowIso,
-            });
-          }
-          if (target.status !== 'resolved' || Boolean(target.workerSessionId)) {
-            this.markDecisionDeferredNotifications(current.id, 'delivered', nowIso, 'wechat', wechatTarget);
-          }
-          return this.forwardAdminReplyToWorker(current, rawText, msg);
+          return this.reopenAndForwardAdminReply(target, rawText, msg, nowIso, wechatTarget);
         }
       }
     }
 
     this.ownerSession.enqueueMessage(msg);
     return { handled: true };
+  }
+
+  private reopenAndForwardAdminReply(
+    target: RouterDecisionRecord,
+    replyText: string,
+    msg: AdminWechatMessage,
+    nowIso: string,
+    wechatTarget: string | undefined,
+  ): Promise<AdminWechatHandleResult> {
+    let current = target;
+    const canReopen =
+      target.status === 'deferred' ||
+      target.status === 'filtered' ||
+      (target.status === 'resolved' && Boolean(target.workerSessionId));
+    if (canReopen) {
+      current = this.db.upsertDecision({
+        ...target,
+        destination: 'wechat',
+        status: 'notified',
+        updatedAt: nowIso,
+      });
+    }
+    if (target.status !== 'resolved' || Boolean(target.workerSessionId)) {
+      this.markDecisionDeferredNotifications(current.id, 'delivered', nowIso, 'wechat', wechatTarget);
+    }
+    return this.forwardAdminReplyToWorker(current, replyText, msg);
   }
 
   private formatNotificationText(decision: RouterDecisionRecord): string {
@@ -1966,20 +1961,7 @@ export class RouterRuntime {
             ),
           );
         } else {
-          for (const notif of allNotifs) {
-            const failReason = notif.reason.includes('wechat_delivery_failed')
-              ? notif.reason
-              : `${notif.reason};wechat_delivery_failed`;
-            this.db.upsertNotification({
-              ...notif,
-              channel: 'wechat',
-              target,
-              reason: failReason,
-              status: 'deferred',
-              dueAt: retryDueIso,
-              updatedAt: nowIso,
-            });
-          }
+          this.deferFailedWechatNotifications(allNotifs, target, retryDueIso, nowIso);
         }
       } else {
         for (const group of wechatGroups) {
@@ -2016,26 +1998,35 @@ export class RouterRuntime {
             }
             await this.ownerSession.injectPushReceipt(group.decision);
           } else {
-            for (const notif of group.notifs) {
-              const failReason = notif.reason.includes('wechat_delivery_failed')
-                ? notif.reason
-                : `${notif.reason};wechat_delivery_failed`;
-              this.db.upsertNotification({
-                ...notif,
-                channel: 'wechat',
-                target,
-                reason: failReason,
-                status: 'deferred',
-                dueAt: retryDueIso,
-                updatedAt: nowIso,
-              });
-            }
+            this.deferFailedWechatNotifications(group.notifs, target, retryDueIso, nowIso);
           }
         }
       }
     }
 
     return { processed, delivered };
+  }
+
+  private deferFailedWechatNotifications(
+    notifs: RouterNotificationRecord[],
+    target: string,
+    retryDueIso: string,
+    nowIso: string,
+  ): void {
+    for (const notif of notifs) {
+      const failReason = notif.reason.includes('wechat_delivery_failed')
+        ? notif.reason
+        : `${notif.reason};wechat_delivery_failed`;
+      this.db.upsertNotification({
+        ...notif,
+        channel: 'wechat',
+        target,
+        reason: failReason,
+        status: 'deferred',
+        dueAt: retryDueIso,
+        updatedAt: nowIso,
+      });
+    }
   }
 
   getStats(days = 7): RouterStatsView {
