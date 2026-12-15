@@ -916,3 +916,119 @@ test('HTTP routes normalize /local-hub/* and /local-watcher/*, serve connectors 
     db.close();
   }
 });
+
+test('dsh 0.3.0-rc.2 peer auth, legacy 0.2.x fallback, and fail-closed mountHttpRoutes behavior', async () => {
+  const { watcher, db } = createStubWatcher();
+  const mounted: Array<{
+    path: string;
+    auth?: string;
+    handler: (
+      req: http.IncomingMessage,
+      res: http.ServerResponse,
+      peer?: { principal?: { kind?: string }; signal?: { aborted?: boolean } },
+    ) => unknown;
+  }> = [];
+  let admitThrowCalls = 0;
+  let currentConnection:
+    | {
+        requestRejection?: (req: http.IncomingMessage) => unknown;
+        admit?: (req: http.IncomingMessage) => unknown;
+      }
+    | undefined = {
+    admit: () => {
+      admitThrowCalls += 1;
+      throw new Error('cannot get property "connection.authentication" without inject');
+    },
+  };
+
+  const webServer = {
+    register: (route: (typeof mounted)[number]) => {
+      mounted.push(route);
+      return () => {};
+    },
+  };
+
+  const dispose = mountHttpRoutes(
+    {
+      get: (name: string) => {
+        if (name === 'webServer') return webServer;
+        if (name === 'connection') return currentConnection;
+        return undefined;
+      },
+    },
+    watcher,
+  );
+
+  assert.equal(mounted.length, 2);
+  assert.equal(mounted[0].path, '/local-hub');
+  assert.equal(mounted[0].auth, 'required');
+  assert.equal(mounted[1].path, '/local-watcher');
+  assert.equal(mounted[1].auth, 'required');
+
+  let activePeer: { principal?: { kind?: string }; signal?: { aborted?: boolean } } | undefined = {
+    principal: { kind: 'owner' },
+    signal: { aborted: false },
+  };
+  const server = http.createServer((req, res) => {
+    void mounted[0].handler(req, res, activePeer);
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address() as AddressInfo;
+
+  try {
+    const ownerRes = await sendRawRequest(port, 'GET', '/local-hub/status');
+    assert.equal(ownerRes.status, 200);
+    assert.equal(admitThrowCalls, 0);
+
+    const wrongOriginRes = await sendRawRequest(port, 'GET', '/local-hub/status', {
+      origin: 'http://evil.example',
+    });
+    assert.equal(wrongOriginRes.status, 403);
+    assert.equal(wrongOriginRes.json.error, 'origin_not_loopback');
+
+    activePeer = { principal: { kind: 'guest' }, signal: { aborted: false } };
+    const guestRes = await sendRawRequest(port, 'GET', '/local-hub/status');
+    assert.equal(guestRes.status, 403);
+    assert.equal(guestRes.json.error, 'owner_required');
+
+    activePeer = { principal: { kind: 'owner' }, signal: { aborted: true } };
+    const abortedRes = await sendRawRequest(port, 'GET', '/local-hub/status');
+    assert.equal(abortedRes.status, 401);
+    assert.equal(abortedRes.json.error, 'peer_aborted');
+
+    activePeer = undefined;
+    const throwingAdmitRes = await sendRawRequest(port, 'GET', '/local-hub/status');
+    assert.equal(throwingAdmitRes.status, 401);
+    assert.equal(throwingAdmitRes.json.error, 'connection_auth_failed');
+    assert.equal(admitThrowCalls, 1);
+
+    currentConnection = { admit: () => ({ rejection: 401 }) };
+    const rejectedAdmitRes = await sendRawRequest(port, 'GET', '/local-hub/status');
+    assert.equal(rejectedAdmitRes.status, 401);
+    assert.equal(rejectedAdmitRes.json.error, 'connection_rejected');
+
+    currentConnection = {};
+    const emptyConnRes = await sendRawRequest(port, 'GET', '/local-hub/status');
+    assert.equal(emptyConnRes.status, 401);
+    assert.equal(emptyConnRes.json.error, 'connection_auth_unavailable');
+
+    currentConnection = undefined;
+    const missingConnRes = await sendRawRequest(port, 'GET', '/local-hub/status');
+    assert.equal(missingConnRes.status, 401);
+    assert.equal(missingConnRes.json.error, 'connection_auth_unavailable');
+
+    currentConnection = {
+      requestRejection: (req) => (req.headers.cookie === 'ok=1' ? undefined : 401),
+    };
+    const legacyDenied = await sendRawRequest(port, 'GET', '/local-hub/status');
+    assert.equal(legacyDenied.status, 401);
+    const legacyAllowed = await sendRawRequest(port, 'GET', '/local-hub/status', {
+      cookie: 'ok=1',
+    });
+    assert.equal(legacyAllowed.status, 200);
+  } finally {
+    dispose();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    db.close();
+  }
+});

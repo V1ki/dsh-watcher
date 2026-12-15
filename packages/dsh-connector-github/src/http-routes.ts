@@ -11,15 +11,31 @@ const DEFAULT_MAX_BODY_BYTES = 1024 * 1024;
 const LOOPBACK_IPS = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
 
+export interface PeerLike {
+  principal?: { kind?: string };
+  signal?: { aborted?: boolean };
+}
+
+export type ConnectionAdmissionLike =
+  | { peer?: PeerLike }
+  | { rejection: number };
+
 export interface ConnectionGate {
   requestRejection?: (req: IncomingMessage) => unknown | Promise<unknown>;
-  admit?: (req: IncomingMessage) => Promise<{ peer?: { principal?: { kind?: string } } } | null | undefined>;
+  admit?: (
+    req: IncomingMessage,
+  ) =>
+    | ConnectionAdmissionLike
+    | null
+    | undefined
+    | Promise<ConnectionAdmissionLike | null | undefined>;
 }
 
 export interface WebServerRouteRegistration {
   kind: 'prefix' | 'exact';
   path: string;
-  handler: (req: IncomingMessage, res: ServerResponse) => unknown;
+  auth?: 'anonymous' | 'required' | 'deny';
+  handler: (req: IncomingMessage, res: ServerResponse, peer?: PeerLike) => unknown;
 }
 
 export type WebServerPrefixRegister = (route: WebServerRouteRegistration) => (() => void) | void;
@@ -45,6 +61,8 @@ export interface GitHubConnectorHttpContext {
 
 export interface GitHubConnectorHttpOptions {
   connection?: ConnectionGate;
+  resolveConnection?: () => ConnectionGate | undefined;
+  requireAuth?: boolean;
   getWardrobe?: () => PersonaWardrobe | null;
   maxBodyBytes?: number;
 }
@@ -92,6 +110,8 @@ function parseHostname(hostHeader: string): string {
 export async function checkLocalOwnerRequest(
   req: IncomingMessage,
   connection?: ConnectionGate,
+  peer?: PeerLike,
+  requireAuth = false,
 ): Promise<OwnerGateResult> {
   const remote = req.socket?.remoteAddress ?? '';
   if (!LOOPBACK_IPS.has(remote)) {
@@ -123,19 +143,67 @@ export async function checkLocalOwnerRequest(
     return { ok: false, status: 403, error: 'cross_site_blocked' };
   }
 
-  if (connection?.requestRejection) {
-    const rejected = await connection.requestRejection(req);
-    if (rejected) {
-      const status = typeof rejected === 'number' && rejected >= 400 && rejected < 600 ? rejected : 403;
-      return { ok: false, status, error: 'connection_rejected' };
+  if (peer !== undefined) {
+    if (!peer || typeof peer !== 'object') {
+      return { ok: false, status: 401, error: 'unauthorized' };
     }
-  }
-
-  if (connection?.admit) {
-    const admission = await connection.admit(req);
-    if (admission?.peer?.principal?.kind !== 'owner') {
+    if (peer.signal?.aborted === true) {
+      return { ok: false, status: 401, error: 'peer_aborted' };
+    }
+    if (peer.principal?.kind !== 'owner') {
       return { ok: false, status: 403, error: 'owner_required' };
     }
+    return { ok: true, status: 200 };
+  }
+
+  if (connection !== undefined) {
+    const hasRequestRejection = typeof connection.requestRejection === 'function';
+    const hasAdmit = typeof connection.admit === 'function';
+    if (!hasRequestRejection && !hasAdmit) {
+      return { ok: false, status: 401, error: 'connection_auth_unavailable' };
+    }
+
+    if (hasRequestRejection) {
+      try {
+        const rejected = await connection.requestRejection!(req);
+        if (rejected) {
+          const status =
+            typeof rejected === 'number' && rejected >= 400 && rejected < 600 ? rejected : 403;
+          return { ok: false, status, error: 'connection_rejected' };
+        }
+      } catch {
+        return { ok: false, status: 401, error: 'connection_auth_failed' };
+      }
+    }
+
+    if (hasAdmit) {
+      try {
+        const admission = await connection.admit!(req);
+        if (!admission || typeof admission !== 'object') {
+          return { ok: false, status: 401, error: 'connection_rejected' };
+        }
+        if ('rejection' in admission && typeof admission.rejection === 'number') {
+          const status =
+            admission.rejection >= 400 && admission.rejection < 600 ? admission.rejection : 401;
+          return { ok: false, status, error: 'connection_rejected' };
+        }
+        const admittedPeer = 'peer' in admission ? admission.peer : undefined;
+        if (admittedPeer?.signal?.aborted === true) {
+          return { ok: false, status: 401, error: 'peer_aborted' };
+        }
+        if (admittedPeer?.principal?.kind !== 'owner') {
+          return { ok: false, status: 403, error: 'owner_required' };
+        }
+      } catch {
+        return { ok: false, status: 401, error: 'connection_auth_failed' };
+      }
+    }
+
+    return { ok: true, status: 200 };
+  }
+
+  if (requireAuth) {
+    return { ok: false, status: 401, error: 'connection_auth_unavailable' };
   }
 
   return { ok: true, status: 200 };
@@ -363,14 +431,24 @@ function normalizeErrorStatus(err: unknown): { status: number; message: string }
 export function createGitHubConnectorHttpHandler(
   admin: GitHubAdminAdapter,
   options: GitHubConnectorHttpOptions = {},
-): (req: IncomingMessage, res: ServerResponse) => Promise<void> {
+): (req: IncomingMessage, res: ServerResponse, peer?: PeerLike) => Promise<void> {
   const compiled = buildRoutes(admin, options).map((route) => ({
     route,
     ...compileRoutePattern(route.path),
   }));
 
-  return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
-    const gate = await checkLocalOwnerRequest(req, options.connection);
+  return async (
+    req: IncomingMessage,
+    res: ServerResponse,
+    peer?: PeerLike,
+  ): Promise<void> => {
+    const connection =
+      peer !== undefined
+        ? undefined
+        : options.resolveConnection
+          ? options.resolveConnection()
+          : options.connection;
+    const gate = await checkLocalOwnerRequest(req, connection, peer, options.requireAuth === true);
     if (!gate.ok) {
       sendJson(res, gate.status, { error: gate.error ?? 'forbidden' });
       return;
@@ -432,22 +510,25 @@ export function mountGitHubConnectorHttpRoutes(
     return bus?.getWardrobe?.() ?? bus?.wardrobe ?? null;
   };
 
+  const requireAuth =
+    options.requireAuth ??
+    (typeof ctx.get === 'function' ||
+      options.connection !== undefined ||
+      ctx.connection !== undefined);
+
   if (webServer.register.length <= 1) {
     const handler = createGitHubConnectorHttpHandler(admin, {
       ...options,
+      connection: undefined,
+      resolveConnection,
+      requireAuth,
       getWardrobe: resolveWardrobe,
-      connection: {
-        requestRejection: async (req) => resolveConnection()?.requestRejection?.(req),
-        admit: async (req) => {
-          const conn = resolveConnection();
-          if (!conn?.admit) return { peer: { principal: { kind: 'owner' } } };
-          return conn.admit(req);
-        },
-      },
     });
-    const off = (webServer.register as WebServerPrefixRegister)({
+    const registerPrefix = (webServer.register as WebServerPrefixRegister).bind(webServer);
+    const off = registerPrefix({
       kind: 'prefix',
       path: '/connector/github',
+      auth: 'required',
       handler,
     });
     return typeof off === 'function' ? off : () => {};
@@ -456,14 +537,16 @@ export function mountGitHubConnectorHttpRoutes(
   const routes = buildRoutes(admin, {
     ...options,
     getWardrobe: resolveWardrobe,
-    connection: resolveConnection(),
+    connection: undefined,
+    resolveConnection,
+    requireAuth,
   });
   const disposers: Array<() => void> = [];
   const registerMethod = (webServer.register as WebServerMethodRegister).bind(webServer);
 
   for (const route of routes) {
     const off = registerMethod(route.method, route.path, async (req, res, params) => {
-      const gate = await checkLocalOwnerRequest(req, resolveConnection());
+      const gate = await checkLocalOwnerRequest(req, resolveConnection(), undefined, requireAuth);
       if (!gate.ok) {
         sendJson(res, gate.status, { error: gate.error ?? 'forbidden' });
         return;

@@ -5511,4 +5511,117 @@ describe('@local/dsh-router backend', () => {
       db.close();
     }
   });
+
+  it('supports dsh 0.3.0-rc.2 peer auth, legacy 0.2.x fallback, and fail-closed rejection on /local-router/*', async () => {
+    const { router, cleanup } = createHarness({
+      initialPolicy: { presenceMode: 'auto' },
+    });
+    const mounted: WebServerRouteRegistration[] = [];
+    let admitThrowCalls = 0;
+    let currentConnection:
+      | {
+          requestRejection?: (req: http.IncomingMessage) => unknown;
+          admit?: (req: http.IncomingMessage) => unknown;
+        }
+      | undefined = {
+      admit: () => {
+        admitThrowCalls += 1;
+        throw new Error('cannot get property "connection.authentication" without inject');
+      },
+    };
+
+    const webServer = {
+      register(route: WebServerRouteRegistration): () => void {
+        mounted.push(route);
+        return () => {};
+      },
+    };
+
+    const unmount = mountRouterHttpRoutes(
+      {
+        get: (name: string) => {
+          if (name === 'webServer') return webServer;
+          if (name === 'connection') return currentConnection;
+          return undefined;
+        },
+      },
+      router,
+    );
+
+    assert.equal(mounted.length, 1);
+    assert.equal(mounted[0].path, '/local-router');
+    assert.equal(mounted[0].auth, 'required');
+
+    let activePeer: { principal?: { kind?: string }; signal?: { aborted?: boolean } } | undefined =
+      {
+        principal: { kind: 'owner' },
+        signal: { aborted: false },
+      };
+
+    const server = http.createServer((req, res) => {
+      void mounted[0].handler(req, res, activePeer);
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    const address = server.address();
+    assert.ok(address && typeof address === 'object');
+    const port = address.port;
+
+    try {
+      const ownerOk = await httpRequest(port, 'GET', '/local-router/status');
+      assert.equal(ownerOk.status, 200);
+      assert.equal(ownerOk.json.ok, true);
+      assert.equal(admitThrowCalls, 0);
+
+      const badOrigin = await httpRequest(port, 'GET', '/local-router/status', undefined, {
+        origin: 'http://evil.example',
+      });
+      assert.equal(badOrigin.status, 403);
+      assert.equal(badOrigin.json.error, 'origin_not_loopback');
+
+      activePeer = { principal: { kind: 'guest' }, signal: { aborted: false } };
+      const guestDenied = await httpRequest(port, 'GET', '/local-router/status');
+      assert.equal(guestDenied.status, 403);
+      assert.equal(guestDenied.json.error, 'owner_required');
+
+      activePeer = { principal: { kind: 'owner' }, signal: { aborted: true } };
+      const abortedDenied = await httpRequest(port, 'GET', '/local-router/status');
+      assert.equal(abortedDenied.status, 401);
+      assert.equal(abortedDenied.json.error, 'peer_aborted');
+
+      activePeer = undefined;
+      const throwingAdmit = await httpRequest(port, 'GET', '/local-router/status');
+      assert.equal(throwingAdmit.status, 401);
+      assert.equal(throwingAdmit.json.error, 'connection_auth_failed');
+      assert.equal(admitThrowCalls, 1);
+
+      currentConnection = { admit: () => ({ rejection: 403 }) };
+      const rejectedAdmit = await httpRequest(port, 'GET', '/local-router/status');
+      assert.equal(rejectedAdmit.status, 403);
+      assert.equal(rejectedAdmit.json.error, 'connection_rejected');
+
+      currentConnection = {};
+      const emptyConn = await httpRequest(port, 'GET', '/local-router/status');
+      assert.equal(emptyConn.status, 401);
+      assert.equal(emptyConn.json.error, 'connection_auth_unavailable');
+
+      currentConnection = undefined;
+      const missingConn = await httpRequest(port, 'GET', '/local-router/status');
+      assert.equal(missingConn.status, 401);
+      assert.equal(missingConn.json.error, 'connection_auth_unavailable');
+
+      currentConnection = {
+        requestRejection: (req) => (req.headers.cookie === 'ok=1' ? undefined : 401),
+      };
+      const legacyUnauth = await httpRequest(port, 'GET', '/local-router/status');
+      assert.equal(legacyUnauth.status, 401);
+      const legacyAuth = await httpRequest(port, 'GET', '/local-router/status', undefined, {
+        cookie: 'ok=1',
+      });
+      assert.equal(legacyAuth.status, 200);
+    } finally {
+      unmount();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      cleanup();
+    }
+  });
 });

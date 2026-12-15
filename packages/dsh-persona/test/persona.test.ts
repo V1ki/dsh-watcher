@@ -10,9 +10,11 @@ import {
   PersonaNotFoundError,
   PersonaRevisionConflictError,
   apply,
+  checkLocalOwnerRequest,
   createPersonaHttpHandler,
   createPersonaWardrobe,
   inject,
+  mountPersonaHttpRoutes,
   name,
   openPersonaDb,
   type FoundationBundle,
@@ -709,5 +711,119 @@ test('HTTP routes enforce loopback owner gate and expose full /local-persona API
   assert.equal(provided.get('personaWardrobe'), runtime.wardrobe);
   assert.equal(registeredRoutes.length, 1);
   assert.equal(registeredRoutes[0]?.path, '/local-persona');
+  assert.equal(registeredRoutes[0]?.auth, 'required');
   for (const cleanup of effects) cleanup();
+});
+
+test('persona HTTP routes support dsh 0.3.0-rc.2 peer auth, legacy 0.2.x fallback, and fail closed', async () => {
+  const db = openPersonaDb({ inMemory: true });
+  const wardrobe = createPersonaWardrobe(db);
+  const registered: WebServerRouteRegistration[] = [];
+  let admitThrowCalls = 0;
+  let currentConnection:
+    | {
+        requestRejection?: (req: IncomingMessage) => unknown;
+        admit?: (req: IncomingMessage) => unknown;
+      }
+    | undefined = {
+    admit: () => {
+      admitThrowCalls += 1;
+      throw new Error('cannot get property "connection.authentication" without inject');
+    },
+  };
+
+  const webServer = {
+    register(route: WebServerRouteRegistration): () => void {
+      registered.push(route);
+      return () => {};
+    },
+  };
+
+  const unmount = mountPersonaHttpRoutes(
+    {
+      get: (key: string) => {
+        if (key === 'webServer') return webServer;
+        if (key === 'connection') return currentConnection;
+        return undefined;
+      },
+    },
+    wardrobe,
+  );
+
+  assert.equal(registered.length, 1);
+  assert.equal(registered[0].path, '/local-persona');
+  assert.equal(registered[0].auth, 'required');
+
+  const invoke = async (
+    reqOpts: Parameters<typeof makeMockRequest>[0],
+    peer?: { principal?: { kind?: string }; signal?: { aborted?: boolean } },
+  ) => {
+    const req = makeMockRequest(reqOpts);
+    const mockRes = makeMockResponse();
+    await registered[0].handler(req, mockRes.res, peer);
+    const out = mockRes.result();
+    return { status: out.status, json: out.body };
+  };
+
+  try {
+    const ownerRes = await invoke(
+      { url: '/local-persona/personas' },
+      { principal: { kind: 'owner' }, signal: { aborted: false } },
+    );
+    assert.equal(ownerRes.status, 200);
+    assert.equal(admitThrowCalls, 0);
+
+    const wrongOrigin = await invoke(
+      { url: '/local-persona/personas', origin: 'http://evil.example' },
+      { principal: { kind: 'owner' }, signal: { aborted: false } },
+    );
+    assert.equal(wrongOrigin.status, 403);
+    assert.equal(wrongOrigin.json.error, 'origin_not_loopback');
+
+    const guestRes = await invoke(
+      { url: '/local-persona/personas' },
+      { principal: { kind: 'guest' }, signal: { aborted: false } },
+    );
+    assert.equal(guestRes.status, 403);
+    assert.equal(guestRes.json.error, 'owner_required');
+
+    const abortedRes = await invoke(
+      { url: '/local-persona/personas' },
+      { principal: { kind: 'owner' }, signal: { aborted: true } },
+    );
+    assert.equal(abortedRes.status, 401);
+    assert.equal(abortedRes.json.error, 'peer_aborted');
+
+    const throwingAdmit = await invoke({ url: '/local-persona/personas' });
+    assert.equal(throwingAdmit.status, 401);
+    assert.equal(throwingAdmit.json.error, 'connection_auth_failed');
+    assert.equal(admitThrowCalls, 1);
+
+    currentConnection = {};
+    const emptyConn = await invoke({ url: '/local-persona/personas' });
+    assert.equal(emptyConn.status, 401);
+    assert.equal(emptyConn.json.error, 'connection_auth_unavailable');
+
+    currentConnection = undefined;
+    const missingConn = await invoke({ url: '/local-persona/personas' });
+    assert.equal(missingConn.status, 401);
+    assert.equal(missingConn.json.error, 'connection_auth_unavailable');
+
+    currentConnection = { requestRejection: () => 401 };
+    const legacyDenied = await invoke({ url: '/local-persona/personas' });
+    assert.equal(legacyDenied.status, 401);
+
+    currentConnection = { requestRejection: () => undefined };
+    const legacyAllowed = await invoke({ url: '/local-persona/personas' });
+    assert.equal(legacyAllowed.status, 200);
+
+    const directAdmitReject = await checkLocalOwnerRequest(makeMockRequest({}), {
+      admit: () => ({ rejection: 403 }),
+    });
+    assert.equal(directAdmitReject.ok, false);
+    assert.equal(directAdmitReject.status, 403);
+  } finally {
+    unmount();
+    db.close();
+  }
 });

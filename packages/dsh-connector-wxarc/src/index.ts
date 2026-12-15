@@ -699,14 +699,34 @@ export interface AllowedRequestLike {
   headers: Record<string, string | string[] | undefined>;
 }
 
-export function allowed(req: AllowedRequestLike, port: number): boolean {
+export interface WxarcPeerLike {
+  principal?: { kind?: string };
+  signal?: { aborted?: boolean };
+}
+
+export type WxarcConnectionAdmissionLike =
+  | { peer?: WxarcPeerLike }
+  | { rejection: number };
+
+export interface WxarcConnectionGate {
+  requestRejection?: (req: IncomingMessage) => unknown | Promise<unknown>;
+  admit?: (
+    req: IncomingMessage,
+  ) =>
+    | WxarcConnectionAdmissionLike
+    | null
+    | undefined
+    | Promise<WxarcConnectionAdmissionLike | null | undefined>;
+}
+
+export function allowed(req: AllowedRequestLike, port: number, protocol = 'http:'): boolean {
   const host = typeof req.headers.host === 'string' ? req.headers.host : '';
   const hosts = new Set([`127.0.0.1:${port}`, `localhost:${port}`, `[::1]:${port}`]);
   if (!hosts.has(host)) {
     return false;
   }
   const origin = typeof req.headers.origin === 'string' ? req.headers.origin : '';
-  if (origin && origin !== `http://${host}`) {
+  if (origin && origin !== `${protocol}//${host}`) {
     return false;
   }
   const secFetchSite =
@@ -715,6 +735,66 @@ export function allowed(req: AllowedRequestLike, port: number): boolean {
     return false;
   }
   return true;
+}
+
+export async function checkWxarcRequestAuth(
+  req: IncomingMessage,
+  connection: WxarcConnectionGate | undefined,
+  peer?: WxarcPeerLike,
+): Promise<{ status: number; error: string } | null> {
+  if (peer !== undefined) {
+    if (!peer || typeof peer !== 'object' || peer.signal?.aborted === true) {
+      return { status: 401, error: '请先通过 DSH 启动链接登录' };
+    }
+    if (peer.principal?.kind !== 'owner') {
+      return { status: 403, error: '仅允许主人访问' };
+    }
+    return null;
+  }
+
+  const hasRequestRejection = typeof connection?.requestRejection === 'function';
+  const hasAdmit = typeof connection?.admit === 'function';
+  if (!hasRequestRejection && !hasAdmit) {
+    return { status: 401, error: '请先通过 DSH 启动链接登录' };
+  }
+
+  if (hasRequestRejection) {
+    try {
+      const rejected = await connection!.requestRejection!(req);
+      if (rejected) {
+        const status =
+          typeof rejected === 'number' && rejected >= 400 && rejected < 600 ? rejected : 401;
+        return { status, error: '请先通过 DSH 启动链接登录' };
+      }
+    } catch {
+      return { status: 401, error: '请先通过 DSH 启动链接登录' };
+    }
+  }
+
+  if (hasAdmit) {
+    try {
+      const admission = await connection!.admit!(req);
+      if (!admission || typeof admission !== 'object') {
+        return { status: 401, error: '请先通过 DSH 启动链接登录' };
+      }
+      if ('rejection' in admission && typeof admission.rejection === 'number') {
+        const status =
+          admission.rejection >= 400 && admission.rejection < 600 ? admission.rejection : 401;
+        return { status, error: '请先通过 DSH 启动链接登录' };
+      }
+      const admittedPeer = 'peer' in admission ? admission.peer : undefined;
+      if (!admittedPeer || admittedPeer.signal?.aborted === true) {
+        return { status: 401, error: '请先通过 DSH 启动链接登录' };
+      }
+      if (admittedPeer.principal?.kind !== 'owner') {
+        return { status: 403, error: '仅允许主人访问' };
+      }
+    } catch {
+      return { status: 401, error: '请先通过 DSH 启动链接登录' };
+    }
+  }
+
+  return null;
 }
 
 function json(res: ServerResponse, code: number, bodyValue: unknown): void {
@@ -1382,7 +1462,15 @@ export function apply(
     ctx.webServer.register({
       kind: 'prefix',
       path: '/wxarc',
-      handler: async (req: IncomingMessage, res: ServerResponse) => {
+      auth: (request: { url?: URL }) =>
+        request?.url?.pathname?.startsWith('/wxarc/bridge/') && config.bridgeToken?.trim()
+          ? 'anonymous'
+          : 'required',
+      handler: async (
+        req: IncomingMessage,
+        res: ServerResponse,
+        peer?: WxarcPeerLike,
+      ) => {
         const url = new URL(req.url || '/', 'http://localhost');
         if (url.pathname.startsWith('/wxarc/bridge/')) {
           if (!config.bridgeToken?.trim()) {
@@ -1391,12 +1479,17 @@ export function apply(
           await wxarcBridge.handleHttpRequest(req, res);
           return;
         }
-        if (!allowed(req, ctx.webServer.port)) {
+        const protocol = ctx.webServer.protocol === 'https:' ? 'https:' : 'http:';
+        if (!allowed(req, ctx.webServer.port, protocol)) {
           return json(res, 403, { error: '仅允许本机同源访问' });
         }
-        const rejected = ctx.connection.requestRejection(req);
-        if (rejected) {
-          return json(res, rejected, { error: '请先通过 DSH 启动链接登录' });
+        const authFailure = await checkWxarcRequestAuth(
+          req,
+          peer !== undefined ? undefined : (ctx.connection as WxarcConnectionGate | undefined),
+          peer,
+        );
+        if (authFailure) {
+          return json(res, authFailure.status, { error: authFailure.error });
         }
         if (
           await handleStickerHttpRequest(

@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
-import { allowed, apply } from '../src/index.js';
+import { allowed, apply, checkWxarcRequestAuth, type WxarcPeerLike } from '../src/index.js';
 
 test('browser trust fence accepts same origin, rejects foreign Origin, Host and fetch metadata', () => {
   const req = (headers: Record<string, string | undefined>) => ({ headers });
@@ -647,6 +647,155 @@ test('/wxarc/stickers* HTTP endpoints support import, browse, search, image, pat
       assert.equal(batchBody.failed, 0);
       assert.ok(batchBody.items.some((it: Record<string, any>) => it.id === blankImport.item.id));
     }
+  } finally {
+    for (const dispose of disposers.reverse()) {
+      await dispose();
+    }
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('dsh 0.3.0-rc.2 peer auth, dynamic bridge auth rule, and fail-closed fallback on /wxarc/*', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wxarc-http-v03-'));
+  const disposers: Array<() => unknown> = [];
+  let registeredRoute!: {
+    kind: string;
+    path: string;
+    auth?: (req: { url?: URL }) => string;
+    handler: (
+      req: IncomingMessage,
+      res: ServerResponse,
+      peer?: WxarcPeerLike,
+    ) => Promise<void> | void;
+  };
+  let nextPeer: WxarcPeerLike | undefined = {
+    principal: { kind: 'owner' },
+    signal: { aborted: false },
+  };
+  let admitThrowCalls = 0;
+
+  const server = createServer((req, res) => {
+    void registeredRoute.handler(req, res, nextPeer);
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = (server.address() as AddressInfo).port;
+
+  const ctx = {
+    on: () => () => {},
+    systemPrompt: { section: () => () => {} },
+    agents: { get: () => undefined },
+    attachments: { saveImage: async () => ({ id: 'att-1' }) },
+    llm: {
+      listProviders: () => [],
+      listModels: async () => [],
+    },
+    connection: {
+      admit: () => {
+        admitThrowCalls += 1;
+        throw new Error('cannot get property "connection.authentication" without inject');
+      },
+    },
+    webServer: {
+      host: '127.0.0.1',
+      port,
+      protocol: 'http:',
+      register: (route: typeof registeredRoute) => {
+        registeredRoute = route;
+        return () => {};
+      },
+    },
+    effect: (fn: () => () => unknown) => disposers.push(fn()),
+    inject: (_keys: string[], fn: (child: any) => void) =>
+      fn({
+        effect: (effectFn: () => () => unknown) => disposers.push(effectFn()),
+        tools: { register: () => () => {} },
+      }),
+    logger: { info() {} },
+  };
+
+  try {
+    apply(ctx, {
+      stateDir: dir,
+      url: 'http://127.0.0.1:1',
+      pollMs: 3000,
+      retain: 1000,
+      bridgeToken: 'bridge-secret-token',
+    });
+
+    assert.equal(typeof registeredRoute.auth, 'function');
+    assert.equal(
+      registeredRoute.auth!({ url: new URL('http://127.0.0.1/wxarc/status') }),
+      'required',
+    );
+    assert.equal(
+      registeredRoute.auth!({ url: new URL('http://127.0.0.1/wxarc/bridge/status') }),
+      'anonymous',
+    );
+
+    const ownerOk = await fetch(`http://127.0.0.1:${port}/wxarc/status`);
+    assert.equal(ownerOk.status, 200);
+    assert.equal(admitThrowCalls, 0);
+
+    const foreignOrigin = await fetch(`http://127.0.0.1:${port}/wxarc/status`, {
+      headers: { Origin: 'http://evil.test' },
+    });
+    assert.equal(foreignOrigin.status, 403);
+
+    nextPeer = { principal: { kind: 'guest' }, signal: { aborted: false } };
+    const guestRes = await fetch(`http://127.0.0.1:${port}/wxarc/status`);
+    assert.equal(guestRes.status, 403);
+
+    nextPeer = { principal: { kind: 'owner' }, signal: { aborted: true } };
+    const abortedRes = await fetch(`http://127.0.0.1:${port}/wxarc/status`);
+    assert.equal(abortedRes.status, 401);
+
+    nextPeer = undefined;
+    const noPeerThrowingAdmit = await fetch(`http://127.0.0.1:${port}/wxarc/status`);
+    assert.equal(noPeerThrowingAdmit.status, 401);
+    assert.equal(admitThrowCalls, 1);
+
+    const bridgeUnauth = await fetch(`http://127.0.0.1:${port}/wxarc/bridge/status`);
+    assert.equal(bridgeUnauth.status, 401);
+    const bridgeAuth = await fetch(`http://127.0.0.1:${port}/wxarc/bridge/status`, {
+      headers: { Authorization: 'Bearer bridge-secret-token' },
+    });
+    assert.equal(bridgeAuth.status, 200);
+
+    const fakeReq = { headers: { host: `127.0.0.1:${port}` } } as unknown as IncomingMessage;
+    assert.equal(
+      (await checkWxarcRequestAuth(fakeReq, undefined, undefined))?.status,
+      401,
+    );
+    assert.equal(
+      (await checkWxarcRequestAuth(fakeReq, {}, undefined))?.status,
+      401,
+    );
+    assert.equal(
+      (await checkWxarcRequestAuth(fakeReq, { admit: () => ({ rejection: 403 }) }, undefined))
+        ?.status,
+      403,
+    );
+    assert.equal(
+      await checkWxarcRequestAuth(
+        fakeReq,
+        { admit: () => ({ peer: { principal: { kind: 'owner' }, signal: { aborted: false } } }) },
+        undefined,
+      ),
+      null,
+    );
+    assert.equal(
+      await checkWxarcRequestAuth(
+        fakeReq,
+        { requestRejection: () => undefined },
+        undefined,
+      ),
+      null,
+    );
+    assert.equal(
+      (await checkWxarcRequestAuth(fakeReq, { requestRejection: () => 401 }, undefined))?.status,
+      401,
+    );
   } finally {
     for (const dispose of disposers.reverse()) {
       await dispose();

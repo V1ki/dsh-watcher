@@ -24,9 +24,24 @@ const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
 const VALID_MEMO_KINDS = new Set<MemoKind>(['time_nudge', 'news_followup', 'long_watch']);
 const VALID_PERSONA_KINDS = new Set<PersonaKind>(['double', 'original', 'fiction']);
 
+export interface PeerLike {
+  principal?: { kind?: string };
+  signal?: { aborted?: boolean };
+}
+
+export type ConnectionAdmissionLike =
+  | { peer?: PeerLike }
+  | { rejection: number };
+
 export interface ConnectionGate {
   requestRejection?: (req: IncomingMessage) => unknown | Promise<unknown>;
-  admit?: (req: IncomingMessage) => Promise<{ peer?: { principal?: { kind?: string } } } | null | undefined>;
+  admit?: (
+    req: IncomingMessage,
+  ) =>
+    | ConnectionAdmissionLike
+    | null
+    | undefined
+    | Promise<ConnectionAdmissionLike | null | undefined>;
 }
 
 export interface MemoEngineLike {
@@ -36,7 +51,8 @@ export interface MemoEngineLike {
 export interface WebServerRouteRegistration {
   kind: 'prefix' | 'exact';
   path: string;
-  handler: (req: IncomingMessage, res: ServerResponse) => unknown;
+  auth?: 'anonymous' | 'required' | 'deny';
+  handler: (req: IncomingMessage, res: ServerResponse, peer?: PeerLike) => unknown;
 }
 
 export type WebServerPrefixRegister = (route: WebServerRouteRegistration) => (() => void) | void;
@@ -70,6 +86,8 @@ export type WatcherHttpTarget = HubHttpTarget;
 
 export interface HubHttpOptions {
   connection?: ConnectionGate;
+  resolveConnection?: () => ConnectionGate | undefined;
+  requireAuth?: boolean;
   memoEngine?: MemoEngineLike;
   githubAdmin?: GitHubAdminAdapter;
   pollSource?: (sourceId: string) => Promise<{ polled: number; events: number }>;
@@ -149,6 +167,8 @@ function parseHostname(hostHeader: string): string {
 export async function checkLocalOwnerRequest(
   req: IncomingMessage,
   connection?: ConnectionGate,
+  peer?: PeerLike,
+  requireAuth = false,
 ): Promise<OwnerGateResult> {
   const remote = req.socket?.remoteAddress ?? '';
   if (!LOOPBACK_IPS.has(remote)) {
@@ -180,19 +200,67 @@ export async function checkLocalOwnerRequest(
     return { ok: false, status: 403, error: 'cross_site_blocked' };
   }
 
-  if (connection?.requestRejection) {
-    const rejected = await connection.requestRejection(req);
-    if (rejected) {
-      const status = typeof rejected === 'number' && rejected >= 400 && rejected < 600 ? rejected : 403;
-      return { ok: false, status, error: 'connection_rejected' };
+  if (peer !== undefined) {
+    if (!peer || typeof peer !== 'object') {
+      return { ok: false, status: 401, error: 'unauthorized' };
     }
-  }
-
-  if (connection?.admit) {
-    const admission = await connection.admit(req);
-    if (admission?.peer?.principal?.kind !== 'owner') {
+    if (peer.signal?.aborted === true) {
+      return { ok: false, status: 401, error: 'peer_aborted' };
+    }
+    if (peer.principal?.kind !== 'owner') {
       return { ok: false, status: 403, error: 'owner_required' };
     }
+    return { ok: true, status: 200 };
+  }
+
+  if (connection !== undefined) {
+    const hasRequestRejection = typeof connection.requestRejection === 'function';
+    const hasAdmit = typeof connection.admit === 'function';
+    if (!hasRequestRejection && !hasAdmit) {
+      return { ok: false, status: 401, error: 'connection_auth_unavailable' };
+    }
+
+    if (hasRequestRejection) {
+      try {
+        const rejected = await connection.requestRejection!(req);
+        if (rejected) {
+          const status =
+            typeof rejected === 'number' && rejected >= 400 && rejected < 600 ? rejected : 403;
+          return { ok: false, status, error: 'connection_rejected' };
+        }
+      } catch {
+        return { ok: false, status: 401, error: 'connection_auth_failed' };
+      }
+    }
+
+    if (hasAdmit) {
+      try {
+        const admission = await connection.admit!(req);
+        if (!admission || typeof admission !== 'object') {
+          return { ok: false, status: 401, error: 'connection_rejected' };
+        }
+        if ('rejection' in admission && typeof admission.rejection === 'number') {
+          const status =
+            admission.rejection >= 400 && admission.rejection < 600 ? admission.rejection : 401;
+          return { ok: false, status, error: 'connection_rejected' };
+        }
+        const admittedPeer = 'peer' in admission ? admission.peer : undefined;
+        if (admittedPeer?.signal?.aborted === true) {
+          return { ok: false, status: 401, error: 'peer_aborted' };
+        }
+        if (admittedPeer?.principal?.kind !== 'owner') {
+          return { ok: false, status: 403, error: 'owner_required' };
+        }
+      } catch {
+        return { ok: false, status: 401, error: 'connection_auth_failed' };
+      }
+    }
+
+    return { ok: true, status: 200 };
+  }
+
+  if (requireAuth) {
+    return { ok: false, status: 401, error: 'connection_auth_unavailable' };
   }
 
   return { ok: true, status: 200 };
@@ -950,14 +1018,24 @@ function normalizeRoutePathname(pathname: string): string {
 export function createHubHttpHandler(
   watcher: HubHttpTarget,
   options: HubHttpOptions = {},
-): (req: IncomingMessage, res: ServerResponse) => Promise<void> {
+): (req: IncomingMessage, res: ServerResponse, peer?: PeerLike) => Promise<void> {
   const compiled = buildRoutes(watcher, options).map((route) => ({
     route,
     ...compileRoutePattern(route.path),
   }));
 
-  return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
-    const gate = await checkLocalOwnerRequest(req, options.connection);
+  return async (
+    req: IncomingMessage,
+    res: ServerResponse,
+    peer?: PeerLike,
+  ): Promise<void> => {
+    const connection =
+      peer !== undefined
+        ? undefined
+        : options.resolveConnection
+          ? options.resolveConnection()
+          : options.connection;
+    const gate = await checkLocalOwnerRequest(req, connection, peer, options.requireAuth === true);
     if (!gate.ok) {
       sendJson(res, gate.status, { error: gate.error ?? 'forbidden' });
       return;
@@ -1010,33 +1088,32 @@ export function mountHttpRoutes(
     typeof ctx.get === 'function'
       ? (ctx.get('memoEngine') as MemoEngineLike | undefined)
       : ctx.memoEngine;
+  const requireAuth =
+    options.requireAuth ??
+    (typeof ctx.get === 'function' ||
+      options.connection !== undefined ||
+      ctx.connection !== undefined);
   const mergedOptions: HubHttpOptions = {
     ...options,
-    connection: resolveConnection(),
+    connection: undefined,
+    resolveConnection,
+    requireAuth,
     memoEngine: options.memoEngine ?? ctxMemoEngine ?? watcher.memoEngine,
   };
 
   if (webServer.register.length <= 1) {
-    const handler = createHubHttpHandler(watcher, {
-      ...mergedOptions,
-      connection: {
-        requestRejection: async (req) => resolveConnection()?.requestRejection?.(req),
-        admit: async (req) => {
-          const conn = resolveConnection();
-          if (!conn?.admit) return { peer: { principal: { kind: 'owner' } } };
-          return conn.admit(req);
-        },
-      },
-    });
+    const handler = createHubHttpHandler(watcher, mergedOptions);
     const registerPrefix = (webServer.register as WebServerPrefixRegister).bind(webServer);
     const offHub = registerPrefix({
       kind: 'prefix',
       path: '/local-hub',
+      auth: 'required',
       handler,
     });
     const offWatcher = registerPrefix({
       kind: 'prefix',
       path: '/local-watcher',
+      auth: 'required',
       handler,
     });
     return () => {
@@ -1055,7 +1132,7 @@ export function mountHttpRoutes(
       res: ServerResponse,
       params?: Record<string, string>,
     ): Promise<void> => {
-      const gate = await checkLocalOwnerRequest(req, resolveConnection());
+      const gate = await checkLocalOwnerRequest(req, resolveConnection(), undefined, requireAuth);
       if (!gate.ok) {
         sendJson(res, gate.status, { error: gate.error ?? 'forbidden' });
         return;

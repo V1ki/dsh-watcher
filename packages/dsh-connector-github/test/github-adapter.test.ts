@@ -2,8 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { generateKeyPairSync, verify } from 'node:crypto';
 import fs from 'node:fs';
+import type { IncomingMessage, ServerResponse } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { Readable } from 'node:stream';
 import type {
   GitHubAdminAdapter,
   NormalizedEvent,
@@ -17,6 +19,10 @@ import {
   createGitHubAuth,
   createGitHubSink,
 } from '../src/index.js';
+import {
+  mountGitHubConnectorHttpRoutes,
+  type WebServerRouteRegistration,
+} from '../src/http-routes.js';
 import type { FetchResponseLike } from '../src/sink.js';
 
 function makeResponse(
@@ -638,5 +644,182 @@ test('github-app auth: parses multi-line double-quoted and literal block private
     }
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('github connector HTTP routes support dsh 0.3.0-rc.2 peer auth, legacy 0.2.x fallback, and fail closed', async () => {
+  const registered: WebServerRouteRegistration[] = [];
+  let admitThrowCalls = 0;
+  let currentConnection:
+    | {
+        requestRejection?: (req: IncomingMessage) => unknown;
+        admit?: (req: IncomingMessage) => unknown;
+      }
+    | undefined = {
+    admit: () => {
+      admitThrowCalls += 1;
+      throw new Error('cannot get property "connection.authentication" without inject');
+    },
+  };
+
+  const authStatus = {
+    configured: false,
+    source: 'none' as const,
+    login: null,
+    scopes: [],
+    notificationsScopeMissing: false,
+    hasBotToken: false,
+  };
+  const verified = {
+    ok: true,
+    login: null,
+    scopes: [],
+    notificationsScopeMissing: false,
+  };
+  const configView = {
+    authStatus,
+    enableNotifications: true,
+    pollIntervalMs: 60_000,
+    pinnedPollIntervalMs: 30_000,
+    autoSendOwners: [],
+    repos: [],
+    pinnedItems: [],
+  };
+  const admin: GitHubAdminAdapter = {
+    getConfig: () => configView,
+    updateConfig: () => configView,
+    saveToken: async () => ({
+      ok: true,
+      slot: 'read',
+      savedTo: 'file',
+      verified,
+      authStatus,
+    }),
+    verifyToken: async () => verified,
+    saveApp: async () => ({
+      ok: true,
+      savedTo: 'file',
+      verified: { ok: true },
+      authStatus,
+    }),
+    verifyApp: async () => ({ ok: true }),
+    deleteApp: async () => ({ ok: true, authStatus }),
+    pollNow: async () => ({ polled: 0, events: 0 }),
+  };
+
+  const webServer = {
+    register(route: WebServerRouteRegistration): () => void {
+      registered.push(route);
+      return () => {};
+    },
+  };
+
+  const unmount = mountGitHubConnectorHttpRoutes(
+    {
+      get: (key: string) => {
+        if (key === 'webServer') return webServer;
+        if (key === 'connection') return currentConnection;
+        return undefined;
+      },
+    },
+    admin,
+  );
+
+  assert.equal(registered.length, 1);
+  assert.equal(registered[0].path, '/connector/github');
+  assert.equal(registered[0].auth, 'required');
+
+  const invoke = async (
+    opts: { url?: string; origin?: string; secFetchSite?: string; cookie?: string },
+    peer?: { principal?: { kind?: string }; signal?: { aborted?: boolean } },
+  ) => {
+    const req = Readable.from([]) as unknown as IncomingMessage;
+    req.method = 'GET';
+    req.url = opts.url ?? '/connector/github/config';
+    req.headers = {
+      host: '127.0.0.1:33080',
+      ...(opts.origin ? { origin: opts.origin } : {}),
+      ...(opts.secFetchSite ? { 'sec-fetch-site': opts.secFetchSite } : {}),
+      ...(opts.cookie ? { cookie: opts.cookie } : {}),
+    };
+    (req as { socket: { remoteAddress: string } }).socket = { remoteAddress: '127.0.0.1' };
+    let status = 200;
+    let body = '';
+    const res = {
+      set statusCode(code: number) {
+        status = code;
+      },
+      get statusCode() {
+        return status;
+      },
+      setHeader() {},
+      writeHead(code: number) {
+        status = code;
+        return this;
+      },
+      end(chunk?: string) {
+        if (chunk) body += chunk;
+      },
+    } as unknown as ServerResponse;
+    await registered[0].handler(req, res, peer);
+    return { status, json: JSON.parse(body) as Record<string, unknown> };
+  };
+
+  try {
+    const ownerOk = await invoke(
+      {},
+      { principal: { kind: 'owner' }, signal: { aborted: false } },
+    );
+    assert.equal(ownerOk.status, 200);
+    assert.equal(admitThrowCalls, 0);
+
+    const wrongOrigin = await invoke(
+      { origin: 'http://evil.example' },
+      { principal: { kind: 'owner' }, signal: { aborted: false } },
+    );
+    assert.equal(wrongOrigin.status, 403);
+    assert.equal(wrongOrigin.json.error, 'origin_not_loopback');
+
+    const guestDenied = await invoke(
+      {},
+      { principal: { kind: 'guest' }, signal: { aborted: false } },
+    );
+    assert.equal(guestDenied.status, 403);
+    assert.equal(guestDenied.json.error, 'owner_required');
+
+    const abortedDenied = await invoke(
+      {},
+      { principal: { kind: 'owner' }, signal: { aborted: true } },
+    );
+    assert.equal(abortedDenied.status, 401);
+    assert.equal(abortedDenied.json.error, 'peer_aborted');
+
+    const throwingAdmit = await invoke({});
+    assert.equal(throwingAdmit.status, 401);
+    assert.equal(throwingAdmit.json.error, 'connection_auth_failed');
+    assert.equal(admitThrowCalls, 1);
+
+    currentConnection = { admit: () => ({ rejection: 401 }) };
+    const rejectedAdmit = await invoke({});
+    assert.equal(rejectedAdmit.status, 401);
+    assert.equal(rejectedAdmit.json.error, 'connection_rejected');
+
+    currentConnection = {};
+    const emptyConn = await invoke({});
+    assert.equal(emptyConn.status, 401);
+    assert.equal(emptyConn.json.error, 'connection_auth_unavailable');
+
+    currentConnection = undefined;
+    const missingConn = await invoke({});
+    assert.equal(missingConn.status, 401);
+    assert.equal(missingConn.json.error, 'connection_auth_unavailable');
+
+    currentConnection = {
+      requestRejection: (req) => (req.headers.cookie === 'ok=1' ? undefined : 401),
+    };
+    assert.equal((await invoke({})).status, 401);
+    assert.equal((await invoke({ cookie: 'ok=1' })).status, 200);
+  } finally {
+    unmount();
   }
 });

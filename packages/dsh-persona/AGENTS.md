@@ -45,7 +45,8 @@ Follow the repository-root [`AGENTS.md`](../../AGENTS.md) plus these package-lev
 ## Public Exports & `/local-persona/*` Routes
 
 - **Exports (`src/index.ts`)**: `apply`, `name`, `inject`, `contracts.ts`, `db.ts`, `wardrobe.ts` (`createPersonaWardrobe`, `PersonaWardrobeImpl` / `PersonaWardrobeStore`), `http-routes.ts`, `foundation.ts`, `multimodal.ts`.
-- **Local-owner HTTP routes (`src/http-routes.ts`, `src/http-routes-ext.ts`)**:
+- **Local-owner HTTP routes (`src/http-routes.ts`, `src/http-routes-ext.ts`, mounted under `/local-persona/*` with `auth: 'required'`)**:
+  - Auth: `checkLocalOwnerRequest` enforces loopback + Host/Origin/`Sec-Fetch-Site` fences and dual fail-closed auth (`0.3.0-rc.2` `peer` verification `!peer.signal?.aborted && peer.principal?.kind === 'owner'`, or legacy `0.2.x` `connection.requestRejection` / `connection.admit` with fail-closed `401`/`403` on missing/throwing auth).
   - UI & meta: `GET /local-persona`, `GET /local-persona/version`, `GET /local-persona/sample-info`
   - Personas & learning: `GET|POST /local-persona/personas`, `POST /local-persona/personas/import-foundation`, `POST /local-persona/personas/import-wxarc`, `GET|PUT|DELETE /local-persona/personas/:id`, `POST /local-persona/personas/:id/learn-style`, `POST /local-persona/personas/:id/preview`
   - Memories: `GET|DELETE /local-persona/personas/:id/memories`, `PUT|DELETE /local-persona/personas/:id/memories/:memId`, `POST /local-persona/personas/:id/memories/:memId/revoke`

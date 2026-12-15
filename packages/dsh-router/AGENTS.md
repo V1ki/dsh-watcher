@@ -65,7 +65,7 @@ Follow the repository-root [`AGENTS.md`](../../AGENTS.md) plus these package-lev
 - **Tools (all require `delegationDepth === 0` and enforce step-time `when` predicates)**:
   - `router_report_result`: `when` admits only top-level `role === 'worker'` sessions (`conclusion ≤ 200` chars, never appends `changes`, optional `imagePath` PNG/JPEG ≤ 8MB, `draftText`, `blindspot`, `mode`; unique suffix `report:<ts>:<rand>`).
   - `router_tasks`, `router_send_to_task`: `when` admits only top-level `owner_session` / `interactive` sessions.
-- **Routes**: `GET /local-router`, `GET /local-router/status`, `GET /local-router/decisions`, `POST /local-router/decisions/:id/(restore|dispatch|answer)`, `GET /local-router/notifications`, `POST /local-router/notifications/:id/read`, `GET|PUT /local-router/policy`, `POST /local-router/preview`, `GET /local-router/stats`, `GET|DELETE /local-router/subscriptions`, `POST /local-router/simulate-event`.
+- **Routes** (mounted under `/local-router/*` with `auth: 'required'`): `GET /local-router`, `GET /local-router/status`, `GET /local-router/decisions`, `POST /local-router/decisions/:id/(restore|dispatch|answer)`, `GET /local-router/notifications`, `POST /local-router/notifications/:id/read`, `GET|PUT /local-router/policy`, `POST /local-router/preview`, `GET /local-router/stats`, `GET|DELETE /local-router/subscriptions`, `POST /local-router/simulate-event`. `checkLocalOwnerRequest` enforces loopback + Host/Origin/`Sec-Fetch-Site` fences and dual fail-closed auth (`0.3.0-rc.2` `peer` verification `!peer.signal?.aborted && peer.principal?.kind === 'owner'`, or legacy `0.2.x` `connection.requestRejection` / `connection.admit` catching proxy throws and rejecting unavailable auth with `401`/`403`).
 
 ## Standards & Commands
 
