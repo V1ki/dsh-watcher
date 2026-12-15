@@ -7,7 +7,6 @@ import { createDoorGuard, createHubService, openHubDb } from '@local/dsh-hub';
 import {
   AgentBridge,
   nativeReply,
-  needsOperationConfirmation,
   withinWorkspace,
 } from '../src/agent.js';
 import { Automation } from '../src/automation.js';
@@ -378,6 +377,16 @@ test('controller notification recipient alone has ordinary tool permissions', as
   );
   assert.equal(
     (await gate({ agent, name: 'bash', arguments: {} }, async () => ({ kind: 'ask' }))).kind,
+    'deny',
+  );
+  assert.equal(
+    (await gate({ agent, name: 'write', arguments: { file_path: '../escape.txt' } }, async () => ({ kind: 'ask' })))
+      .kind,
+    'deny',
+  );
+  assert.equal(
+    (await gate({ agent, name: 'write', arguments: { file_path: 'ok.txt' } }, async () => ({ kind: 'ask' })))
+      .kind,
     'ask',
   );
   f.done(r);
@@ -409,65 +418,6 @@ test('controller configuration does not let another sender claim the private ses
   );
 });
 
-test('destructive commands still ask even for the controller, while ordinary diagnosis does not', () => {
-  assert.equal(
-    needsOperationConfirmation({
-      name: 'bash',
-      arguments: { command: 'ls -d /Applications/Steam.app 2>/dev/null; pgrep -x Steam' },
-    }),
-    false,
-  );
-  for (const command of [
-    'rm -rf /Applications/Steam.app',
-    '/bin/rm -f x',
-    'brew uninstall steam',
-    'osascript -e anything',
-    'sudo installer test',
-    'git reset --hard',
-  ]) {
-    assert.equal(needsOperationConfirmation({ name: 'bash', arguments: { command } }), true);
-  }
-});
-
-test('approval notification is sent once and an owner token is consumed without an AI job', async (t) => {
-  const { WechatApprovals } = await import('../src/approvals.js');
-  const f = setup(t);
-  const cfg = f.auto.settings();
-  f.auto.save({ ...cfg.policy, controllerId: 'peer' }, cfg.revision);
-  const broker = (f.auto.approvals = new WechatApprovals(f.store, () => f.auto.settings()));
-  t.after(() => broker.close());
-  f.append(1);
-  await f.auto.collect();
-  await f.auto.process();
-  const j = f.auto.jobs()[0];
-  const run = f.bridge.run(j.event.dshRunId)!;
-  const agent = f.agents.get(run.session_id);
-  const abort = new AbortController();
-  broker.capture({ agent, callId: 'call', name: 'bash', arguments: { command: 'rm specified-app' } });
-  const pending = broker.request(
-    { agent, callId: 'call', toolName: 'bash', signal: abort.signal },
-    async () => 'unavailable',
-    run,
-  );
-  await f.auto.sendApprovalNotices(signal());
-  await f.auto.sendApprovalNotices(signal());
-  assert.equal(f.sent.length, 1);
-  const row = f.store.db.prepare('SELECT * FROM wechat_approvals').get() as {
-    notice_status: string;
-    code: string;
-  };
-  assert.equal(row.notice_status, 'sent');
-  f.store.commit(
-    'text',
-    f.store.cursor('text').id,
-    [{ ...f.event(), id: 2, local_type: 1, text: `确认 ${row.code}` }],
-    1000,
-  );
-  await f.auto.collect();
-  assert.equal(await pending, 'allowed-once');
-  assert.equal(f.auto.jobs().length, 1);
-});
-
 test('explicit owner continuation preserves prior run and refuses concurrent or sent retries', async (t) => {
   const f = setup(t);
   const cfg = f.auto.settings();
@@ -488,31 +438,19 @@ test('explicit owner continuation preserves prior run and refuses concurrent or 
   await assert.rejects(f.auto.resumeJob(before.id, f.auto.settings().revision));
 });
 
-test('delivery anchor must be the verified owner approval for this run, not arbitrary new chat', async (t) => {
-  const { WechatApprovals } = await import('../src/approvals.js');
+test('completed reply delivers cleanly without legacy approvalAnchor', async (t) => {
   const f = setup(t);
   const cfg = f.auto.settings();
   f.auto.save({ ...cfg.policy, controllerId: 'peer' }, cfg.revision);
-  const broker = (f.auto.approvals = new WechatApprovals(f.store, () => f.auto.settings()));
-  t.after(() => broker.close());
   f.append(1);
   await f.auto.collect();
   await f.auto.process();
   const j = f.auto.jobs()[0];
-  const run = f.bridge.run(j.event.dshRunId)!;
-  const agent = f.agents.get(run.session_id);
-  const abort = new AbortController();
-  broker.capture({ agent, callId: 'call', name: 'bash', arguments: { command: 'rm specified-app' } });
-  const p = broker.request({ agent, callId: 'call', signal: abort.signal }, async () => 'unavailable', run);
-  const row = broker.notices()[0];
-  broker.notice(row.code, 'sent');
-  f.store.commit('text', f.store.cursor('text').id, [{ ...f.event(), id: 2, local_type: 1, text: '确认' }], 1000);
-  await f.auto.collect();
-  assert.equal(await p, 'allowed-once');
-  f.append(3);
-  assert.equal(f.auto.approvalAnchor(j)!.id, 2);
-  assert.equal(f.auto.approvalAnchor({ ...j, event: { ...j.event, dshRunId: 'different-run' } }), null);
-  assert.equal(f.auto.approvalAnchor({ ...j, event: { ...j.event, session: 'group@chatroom' } }), null);
+  f.done(f.bridge.run(j.event.dshRunId)!);
+  await f.auto.process();
+  assert.equal(f.sent.length, 1);
+  assert.equal(f.auto.jobs()[0].status, 'sent');
+  assert.equal('deliveryAnchor' in f.sent[0], false);
 });
 
 test('missing-trigger delivery can retry its completed result without rerunning the agent', async (t) => {
@@ -1515,60 +1453,23 @@ test('cancellation after first array bubble stops the remaining bubbles', async 
   assert.equal(f.auto.batches.state(j.event as any).pending_reply, 0);
 });
 
-test('task grants skip only plugin prompts, retain native restrictions and end with the run', async (t) => {
-  const { WechatApprovals } = await import('../src/approvals.js');
-  const f = setup(t);
-  const cfg = f.auto.settings();
-  f.auto.save({ ...cfg.policy, controllerId: 'owner' }, cfg.revision);
-  const broker = new WechatApprovals(f.store, () => f.auto.settings(), async () => 'unavailable');
-  f.bridge.approvals = broker;
-  t.after(() => broker.close());
-  const r = await f.start(f.event('group@chatroom'));
-  const agent = f.agents.get(r.session_id);
-  const gate = f.hooks['tools/pre-execute'];
-  const exec = { agent, callId: 'first', name: 'bash', arguments: { command: 'ls /Applications' } };
-  assert.equal((await gate(exec, async () => ({ kind: 'allow' }))).kind, 'deny');
-  const pending = broker.request(
-    { agent, callId: exec.callId, signal: signal() },
-    async () => 'unavailable',
-    r,
-  );
-  const row = broker.notices()[0];
-  assert.equal(row.task_eligible, 1);
-  broker.decide(row.code, 'allowed-task');
-  await pending;
-  const later = { ...exec, callId: 'next', arguments: { command: 'pwd' } };
-  assert.equal((await gate(later, async () => ({ kind: 'allow' }))).kind, 'allow');
-  assert.equal((await gate({ ...later, callId: 'denied' }, async () => ({ kind: 'deny' }))).kind, 'deny');
-  assert.equal((await gate({ ...later, callId: 'native-ask' }, async () => ({ kind: 'ask' }))).kind, 'ask');
-  for (const command of ['rm -f temp', 'brew install x', 'defaults write domain key value']) {
-    assert.equal(
-      (await gate({ ...later, callId: command, arguments: { command } }, async () => ({ kind: 'allow' })))
-        .kind,
-      'deny',
-    );
-  }
-  f.done(r);
-  assert.equal(broker.grants.has(r.id), false);
-  const next = await f.start(f.event('group@chatroom'));
-  assert.equal(
-    (
-      await gate(
-        { ...later, agent: f.agents.get(next.session_id), callId: 'new-round' },
-        async () => ({ kind: 'allow' }),
-      )
-    ).kind,
-    'deny',
-  );
-});
-
-test('verified admin gets full access only in private chat and reuses the ordinary group session', async (t) => {
+test('owner DM never locally elevates to danger-full-access without Router, downgrades legacy wxarc_admin_sessions, and shares ordinary group session', async (t) => {
   const f = setup(t);
   const admin = 'wxid_member_one';
   const other = 'wxid_other';
   const proof = 'a'.repeat(64);
   const knobs = new Map<unknown, string>();
-  f.ctx.permissionPresets.set = (s: unknown, mode: string) => knobs.set(s, mode);
+  const approvalPolicies = new Map<unknown, string>();
+  f.ctx.permissionPresets.set = (s: unknown, mode: string) => {
+    knobs.set(s, mode);
+  };
+  f.ctx.permissionPresets.permissionState = (s: unknown) => ({
+    sandbox: knobs.get(s),
+    approval: approvalPolicies.get(s),
+  });
+  f.ctx.approval.setPolicy = (agent: { session?: unknown }, policy: string) => {
+    approvalPolicies.set(agent.session, policy);
+  };
   const e = (session: string, senderId: string) => ({
     ...f.event(session),
     sourceKey: proof,
@@ -1585,7 +1486,26 @@ test('verified admin gets full access only in private chat and reuses the ordina
   };
   save([admin]);
   const a = f.agents.get(priv.session_id);
-  assert.equal(knobs.get(a.session), 'danger-full-access');
+  assert.equal(knobs.get(a.session), 'workspace-write');
+  knobs.set(a.session, 'danger-full-access');
+  f.store.db.prepare('INSERT INTO wxarc_admin_sessions VALUES (?)').run(priv.session_id);
+  await f.bridge.downgradeLegacyAdminSessions();
+  assert.equal(knobs.get(a.session), 'workspace-write');
+  assert.equal(
+    f.store.db.prepare('SELECT 1 FROM wxarc_admin_sessions WHERE session_id=?').get(priv.session_id),
+    undefined,
+  );
+  const privAgain = await f.start(e(admin, admin));
+  assert.equal(
+    (
+      await f.hooks['tools/pre-execute'](
+        { agent: f.agents.get(privAgain.session_id), name: 'bash', arguments: { command: 'pwd' } },
+        async () => ({ kind: 'allow' }),
+      )
+    ).kind,
+    'deny',
+  );
+  f.done(privAgain);
   const isolated = await f.start(e(room, admin));
   const g = f.agents.get(isolated.session_id);
   assert.equal(isolated.session_id, group.session_id);
@@ -1648,60 +1568,6 @@ test('idle next-step context admits a new WeChat turn, but never jumps a user or
   assert.equal(run.session_id, r.session_id);
   assert.equal(f.prompts.length, 2);
   assert.deepEqual(state.queue, [{ placement: 'context' }]);
-});
-
-test('protected admin operation reaches owner chat through the native hook, exactly once', async (t) => {
-  const { WechatApprovals } = await import('../src/approvals.js');
-  const f = setup(t);
-  const cfg = f.auto.settings();
-  const owner = 'wxid_manager';
-  f.auto.save({ ...cfg.policy, controllerId: owner, adminIds: [owner] }, cfg.revision);
-  const broker = (f.bridge.approvals = f.auto.approvals = new WechatApprovals(
-    f.store,
-    () => f.auto.settings(),
-  ));
-  t.after(() => broker.close());
-  f.append(1, owner);
-  f.auto.resolveSource = (_h, e) => ({
-    ...e,
-    senderId: owner,
-    sourceKey: 'a'.repeat(64),
-    account: '/data/wxid_me_abcd/db_storage',
-  });
-  await f.auto.collect();
-  await f.auto.process();
-  const job = f.auto.jobs()[0];
-  const agent = f.agents.get(job.event.dshSessionId);
-  const exec = {
-    agent,
-    callId: 'admin-op',
-    name: 'bash',
-    arguments: { command: 'pkill -x ExampleApp' },
-  };
-  const gate = await f.hooks['tools/pre-execute'](exec, async () => ({ kind: 'allow' }));
-  assert.equal(gate.kind, 'ask');
-  assert.match(gate.reason, /管理员/);
-  const abort = new AbortController();
-  const pending = f.hooks['approval/request'](
-    { agent, callId: exec.callId, toolName: 'bash', signal: abort.signal },
-    async () => 'unavailable',
-  );
-  await f.auto.sendApprovalNotices(signal());
-  await f.auto.sendApprovalNotices(signal());
-  assert.equal(f.sent.length, 1);
-  const row = f.store.db.prepare('SELECT * FROM wechat_approvals').get() as {
-    owner_id: string;
-    notice_status: string;
-    task_eligible: number;
-    code: string;
-  };
-  assert.equal(row.owner_id, owner);
-  assert.equal(row.notice_status, 'sent');
-  assert.equal(row.task_eligible, 0);
-  assert.match(f.sent[0].decision.text, /pkill -x ExampleApp/);
-  assert.throws(() => broker.decide(row.code, 'allowed-task'));
-  abort.abort();
-  assert.equal(await pending, 'cancelled');
 });
 
 async function blockedReply(t: TestContext, parts?: string[]) {
@@ -2262,17 +2128,11 @@ test('silence-gate passes reasoning-safe maxTokens >= 1500 and surfaces concise 
   assert.match(decision.reason, /预筛异常（.+），保持静默/);
 });
 
-test('WechatApprovals resolves pending wxarc approval even when Router admin handler is mounted, while passing unknown codes through', async (t) => {
-  const { WechatApprovals } = await import('../src/approvals.js');
+test('owner DM confirmation messages always route straight to Router adminWechatHandler with zero local approval contention', async (t) => {
   const f = setup(t);
   const owner = 'wxid_owner_router';
   const cfg = f.auto.settings();
   f.auto.save({ ...cfg.policy, controllerId: owner, adminIds: [owner] }, cfg.revision);
-  const broker = (f.bridge.approvals = f.auto.approvals = new WechatApprovals(
-    f.store,
-    () => f.auto.settings(),
-  ));
-  t.after(() => broker.close());
 
   const routerReceived: string[] = [];
   f.auto.setAdminWechatHandler(async (msg) => {
@@ -2280,38 +2140,13 @@ test('WechatApprovals resolves pending wxarc approval even when Router admin han
     return { handled: true, replyText: 'router-ok' };
   });
 
-  const groupRun = await f.start();
-  const groupAgent = f.agents.get(groupRun.session_id);
-  const abort = new AbortController();
-  const exec = { agent: groupAgent, callId: 'c-router-approve', name: 'bash', arguments: { command: 'echo 1' } };
-  broker.capture(exec);
-  const approvalPromise = f.hooks['approval/request'](
-    { agent: groupAgent, callId: exec.callId, toolName: 'bash', signal: abort.signal },
-    async () => 'unavailable',
-  );
-  const row = f.store.db.prepare('SELECT code, created_at FROM wechat_approvals').get() as {
-    code: string;
-    created_at: number;
-  };
-  broker.notice(row.code, 'sent', '确认请求已发到本人微信');
-
-  assert.equal(
-    broker.consume({
-      kind: 'text',
-      session: owner,
-      senderId: owner,
-      local_type: 1,
-      text: '确认 DEADBEEF',
-      ts: Math.floor(row.created_at / 1000) + 5,
-      sourceKey: 'unknown-code-key',
-    }),
-    false,
-  );
-
   f.store.commit(
     'text',
     f.store.cursor('text').id,
-    [{ ...f.event(owner), id: 2, local_type: 1, text: '确认', ts: Math.floor(row.created_at / 1000) + 10 }],
+    [
+      { ...f.event(owner), id: 2, local_type: 1, text: '确认 DEADBEEF' },
+      { ...f.event(owner), id: 3, local_type: 1, text: '确认' },
+    ],
     1000,
   );
   f.auto.resolveSource = (_h, e) => ({
@@ -2322,8 +2157,8 @@ test('WechatApprovals resolves pending wxarc approval even when Router admin han
   });
   await f.auto.collect();
 
-  assert.equal(await approvalPromise, 'allowed-once');
-  assert.deepEqual(routerReceived, []);
+  assert.deepEqual(routerReceived, ['确认 DEADBEEF', '确认']);
+  assert.equal(f.auto.jobs().length, 0);
 });
 
 test('Hub room history replaces old prompts, keeps silent messages and only carries delivered reminder text into follow-ups', async (t) => {

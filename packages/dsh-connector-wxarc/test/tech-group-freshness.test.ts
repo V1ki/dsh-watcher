@@ -20,7 +20,6 @@ function createHarness(
     gateResponder?: (system: string, user: string) => string;
     directGroupDecision?: boolean;
     ownerId?: string;
-    isRouterManagedAdmin?: () => boolean;
   },
 ) {
   const dir = mkdtempSync(join(tmpdir(), 'wxarc-freshness-'));
@@ -128,7 +127,6 @@ function createHarness(
     root: join(dir, 'work'),
     personas: { context: () => null },
     settings: () => auto.settings(),
-    isRouterManagedAdmin: options?.isRouterManagedAdmin,
     images: { part: () => ({ type: 'text', text: '[图片]' }) },
   });
   auto.agentBridge = bridge;
@@ -493,10 +491,9 @@ test('addressed @AI reply >=60 chars with zero search triggers Track-3 auditStal
   assert.equal(h.sent.length, 2);
 });
 
-test('post-ambient follow-up routes to participation gate with the chronological room history instead of time hard-block, zombie pending_reply expires after 3min, and router-managed approvals bypass WechatApprovals', async (t) => {
+test('post-ambient follow-up routes to participation gate with the chronological room history instead of time hard-block, zombie pending_reply expires after 3min, and wxarc registers no local approval/request interceptor', async (t) => {
   const gateInputs: Array<Record<string, any>> = [];
   const h = createHarness(t, {
-    isRouterManagedAdmin: () => true,
     gateResponder: (system, user) => {
       if (system.includes('时效性核查器')) {
         return JSON.stringify({ identityRisk: false, staleRisk: false, reason: '泛泛谈感受' });
@@ -551,11 +548,7 @@ test('post-ambient follow-up routes to participation gate with the chronological
     true,
   );
 
-  const res = await h.hooks['approval/request'](
-    { agent: h.agents.get(firstJob.event.dshSessionId), callId: 'c1', toolName: 'bash' },
-    async () => 'router-next',
-  );
-  assert.equal(res, 'router-next');
+  assert.equal(h.hooks['approval/request'], undefined);
 });
 
 test('L1 prompt stays under 1800 chars, includes anti-leak and freshness rules, gate omits web_required, and clarify cooldown downgrades repeat clarify to silent', async () => {

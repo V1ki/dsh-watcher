@@ -453,7 +453,7 @@ test('owner DM 100-turn chaos alternation keeps L1 and L2 byte-identical while r
       baselineL1 = l1;
       assert.ok(l1.length <= 1800, String(l1.length));
       baselineL2 = l2;
-      assert.match(baselineL1, /管理员总控模式/);
+      assert.doesNotMatch(baselineL1, /管理员总控模式/);
       assert.doesNotMatch(baselineL1, /BASELINE_CITY_SHANGHAI/);
       assert.match(baselineL2, /BASELINE_CITY_SHANGHAI/);
       assert.doesNotMatch(baselineL2, /TOPIC_ALPHA_QUANTUM_COMPILER/);
@@ -472,12 +472,10 @@ test('owner DM 100-turn chaos alternation keeps L1 and L2 byte-identical while r
       assert.doesNotMatch(turnPayload, /BASELINE_CITY_SHANGHAI/);
       seenBeta += 1;
     } else if (mode === 7) {
-      assert.match(turnPayload, /本轮为系统定时便签触发/);
       assert.doesNotMatch(turnPayload, /TOPIC_ALPHA_QUANTUM_COMPILER/);
-      assert.equal(
-        bridge.verifiedAdminPrincipal(agents.get(sessionId), bridge.conversation(sessionId)!, bridge.active(sessionId)),
-        null,
-      );
+      const nasPrincipal = bridge.nasPrincipalForSession(sessionId, { agent: agents.get(sessionId) });
+      assert.equal(nasPrincipal.trusted, false);
+      assert.equal(nasPrincipal.memoTrigger, true);
       seenMemoDowngrade += 1;
     }
 

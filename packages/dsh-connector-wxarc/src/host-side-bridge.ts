@@ -66,6 +66,7 @@ export interface HostBridgeStatusResponse {
   healthy: boolean;
   ownId?: string;
   controllerId?: string;
+  ownerRevision?: number;
   queueDepth: number;
   activeDeliveryId: string | null;
   detail?: string;
@@ -79,7 +80,7 @@ export interface HostBridgeListenerLike {
 export interface HostBridgeAutomationLike {
   queueMemoNudge?(input: MemoNudgeQueueInput): Promise<MemoNudgeQueueResult>;
   active?: unknown;
-  settings?: () => { policy?: AdminPolicyLike };
+  settings?: () => { policy?: AdminPolicyLike; revision?: number };
   stickers?: { lease?: unknown; hasActiveLease?: () => boolean };
 }
 
@@ -100,6 +101,7 @@ export interface HostBridgeOptions {
   token?: string | (() => string | null | undefined);
   ownId?: string | (() => string | null | undefined);
   controllerId?: string | (() => string | null | undefined);
+  ownerRevision?: number | (() => number | null | undefined);
   personaId?: string | (() => string | null | undefined);
   listener?: HostBridgeListenerLike;
   automation?: HostBridgeAutomationLike;
@@ -236,6 +238,7 @@ export class WxarcHostBridge {
   private readonly tokenProvider?: string | (() => string | null | undefined);
   private readonly ownIdProvider?: string | (() => string | null | undefined);
   private readonly controllerIdProvider?: string | (() => string | null | undefined);
+  private readonly ownerRevisionProvider?: number | (() => number | null | undefined);
   private readonly personaIdProvider?: string | (() => string | null | undefined);
   private readonly listener?: HostBridgeListenerLike;
   private readonly automation?: HostBridgeAutomationLike;
@@ -254,6 +257,7 @@ export class WxarcHostBridge {
     this.tokenProvider = options.token;
     this.ownIdProvider = options.ownId;
     this.controllerIdProvider = options.controllerId;
+    this.ownerRevisionProvider = options.ownerRevision;
     this.personaIdProvider = options.personaId;
     this.listener = options.listener;
     this.automation = options.automation;
@@ -305,6 +309,14 @@ export class WxarcHostBridge {
     return typeof raw === 'string' ? raw.trim() : '';
   }
 
+  getOwnerRevision(): number | undefined {
+    const raw =
+      typeof this.ownerRevisionProvider === 'function'
+        ? this.ownerRevisionProvider()
+        : this.ownerRevisionProvider ?? this.automation?.settings?.().revision;
+    return typeof raw === 'number' && Number.isFinite(raw) ? raw : undefined;
+  }
+
   private getPersonaId(session: string): string {
     const policy = this.automation?.settings?.().policy ?? {};
     const raw =
@@ -348,11 +360,13 @@ export class WxarcHostBridge {
     const healthy = this.isHealthy();
     const ownId = this.getOwnId();
     const controllerId = this.getControllerId();
+    const ownerRevision = this.getOwnerRevision();
     return {
       ok: true,
       healthy,
       ownId: ownId || undefined,
       controllerId: controllerId || undefined,
+      ownerRevision,
       queueDepth: this.queueDepth,
       activeDeliveryId: this.activeDeliveryId,
       detail: healthy ? 'ready' : 'listener_unhealthy',

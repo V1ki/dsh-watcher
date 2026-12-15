@@ -41,7 +41,11 @@ export function apply(ctx: CordisPluginContext, config: HubPluginConfig = {}): H
   const guard = createDoorGuard();
   const sessionBridge = createSessionBridge(ctx, db, null);
   sessionBridge.mount();
-  void sessionBridge.recoverOutstandingDeliveries().catch(() => {});
+  const logger =
+    (typeof ctx.logger === 'function' ? ctx.logger('hub') : ctx.logger) ?? console;
+  void sessionBridge.recoverOutstandingDeliveries().catch((err) => {
+    logger?.warn?.('[dsh-hub] recoverOutstandingDeliveries failed', err);
+  });
 
   const service = createHubService(ctx, {
     db,

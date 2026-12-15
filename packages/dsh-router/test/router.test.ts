@@ -29,6 +29,7 @@ import {
   triageEvent,
   unwrapResolvedAgent,
   DEFAULT_ATTENTION_POLICY,
+  RouterApprovals,
   OWNER_SESSION_META_KEY,
   ROUTER_OWNER_PRESET_ID,
   ROUTER_WORKER_ACT_PRESET_ID,
@@ -2076,10 +2077,12 @@ describe('@local/dsh-router backend', () => {
     legacyDb.close();
 
     const sentWechat: WechatSendInput[] = [];
+    let harnessNowMs = Date.parse('2026-06-10T06:00:00.000Z');
     const { hub, router, env, cleanup } = createHarness({
       homeDir: tmpDir,
       legacyWxarcDbPath: legacyDbPath,
       preserveSessionId: true,
+      now: () => new Date(harnessNowMs),
       initialPolicy: { presenceMode: 'away' },
       controllerId: 'wxid_admin_demo',
       wechatSend: async (input) => {
@@ -2358,19 +2361,25 @@ describe('@local/dsh-router backend', () => {
         session: 'wxid_admin_demo',
         senderId: 'wxid_admin_demo',
         text: `批准本轮任务 ${code1}`,
+        localType: 1,
+        timestamp: harnessNowMs,
       });
       assert.equal(taskReject.handled, true);
       assert.match(taskReject.replyText ?? '', /必须单次确认/);
 
+      harnessNowMs += 1000;
       const confirmRes = await hub.dispatchAdminWechatMessage!({
         session: 'wxid_admin_demo',
         senderId: 'wxid_admin_demo',
         text: `确认 ${code1}`,
+        localType: 1,
+        timestamp: harnessNowMs,
       });
       assert.equal(confirmRes.handled, true);
       assert.match(confirmRes.replyText ?? '', /已确认执行/);
       assert.equal(await approvalPromise, 'allowed-once');
 
+      harnessNowMs += 1000;
       const rejectPromise = env.runMiddleware(
         'approval/request',
         {
@@ -2388,6 +2397,8 @@ describe('@local/dsh-router backend', () => {
         session: 'wxid_admin_demo',
         senderId: 'wxid_admin_demo',
         text: `拒绝 ${pending[0].code}`,
+        localType: 1,
+        timestamp: harnessNowMs,
       });
       assert.equal(rejectRes.handled, true);
       assert.match(rejectRes.replyText ?? '', /已拒绝该操作/);
@@ -3296,11 +3307,13 @@ describe('@local/dsh-router backend', () => {
     }
   });
 
-  it('allows owner wxarc_proactive_send directly across all targets while keeping RouterApprovals single-use Hub grants and non-WeChat gates intact', async () => {
+  it('allows owner wxarc_proactive_send directly across all targets while keeping non-WeChat gates and scoped task reuse intact', async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-proactive-grant-'));
     const sentWechat: WechatSendInput[] = [];
+    let testNowMs = Date.parse('2026-06-10T06:00:00.000Z');
     const { hub, router, env, cleanup } = createHarness({
       homeDir: tmpDir,
+      now: () => new Date(testNowMs),
       controllerId: 'wxid_admin_demo',
       wechatSend: async (input) => {
         sentWechat.push(input);
@@ -3422,37 +3435,11 @@ describe('@local/dsh-router backend', () => {
         session: 'wxid_admin_demo',
         senderId: 'wxid_admin_demo',
         text: '确认',
+        localType: 1,
+        timestamp: testNowMs,
       });
       assert.equal(confirmRm.handled, true);
       assert.equal(await rmPromise, 'allowed-once');
-
-      assert.equal(
-        hub.consumeToolCallApproval!({
-          sessionId: ownerSid,
-          callId: 'p-1',
-          toolName: 'bash',
-          args: { command: 'rm -rf /tmp/tampered' },
-        }),
-        false,
-      );
-      assert.equal(
-        hub.consumeToolCallApproval!({
-          sessionId: ownerSid,
-          callId: 'p-1',
-          toolName: 'bash',
-          args: rmArgs,
-        }),
-        true,
-      );
-      assert.equal(
-        hub.consumeToolCallApproval!({
-          sessionId: ownerSid,
-          callId: 'p-1',
-          toolName: 'bash',
-          args: rmArgs,
-        }),
-        false,
-      );
 
       const reenteredRm = await env.runMiddleware(
         'approval/request',
@@ -3460,63 +3447,96 @@ describe('@local/dsh-router backend', () => {
         async () => 'unavailable',
       );
       assert.equal(reenteredRm, 'allowed-once');
-      assert.equal(
-        hub.consumeToolCallApproval!({
-          sessionId: ownerSid,
-          callId: 'p-1',
-          toolName: 'bash',
-          args: rmArgs,
-        }),
-        false,
-      );
 
       sentWechat.length = 0;
-      const taskArgs = { command: 'node -e "1"' };
-      const preTask = await env.runMiddleware(
-        'tools/pre-execute',
-        { agent: { id: ownerSid }, callId: 'p-task-1', name: 'bash', arguments: taskArgs },
-        async () => ({ kind: 'ask', reason: 'ordinary_bash' }),
-      );
-      assert.equal(preTask.kind, 'ask');
-      const taskPromise = env.runMiddleware(
+      const mutatedAbort = new AbortController();
+      const mutatedRmPromise = env.runMiddleware(
         'approval/request',
-        { agent: { id: ownerSid }, callId: 'p-task-1', toolName: 'bash', arguments: taskArgs },
+        {
+          agent: { id: ownerSid },
+          callId: 'p-1',
+          toolName: 'bash',
+          arguments: { command: 'rm -rf /tmp/different-file' },
+          signal: mutatedAbort.signal,
+        },
         async () => 'unavailable',
       );
       await new Promise((resolve) => setTimeout(resolve, 20));
-      const confirmTask = await hub.dispatchAdminWechatMessage!({
+      assert.equal(router.approvals.listPending('wxid_admin_demo').length, 1);
+      mutatedAbort.abort();
+      assert.equal(await mutatedRmPromise, 'cancelled');
+
+      sentWechat.length = 0;
+      const nonReadBashArgs = { command: 'node -e "1"' };
+      const preNonReadBash = await env.runMiddleware(
+        'tools/pre-execute',
+        { agent: { id: ownerSid }, callId: 'p-nonro-bash', name: 'bash', arguments: nonReadBashArgs },
+        async () => ({ kind: 'ask', reason: 'ordinary_bash' }),
+      );
+      assert.equal(preNonReadBash.kind, 'ask');
+      const nonReadBashPromise = env.runMiddleware(
+        'approval/request',
+        { agent: { id: ownerSid }, callId: 'p-nonro-bash', toolName: 'bash', arguments: nonReadBashArgs },
+        async () => 'unavailable',
+      );
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      testNowMs += 1000;
+      const rejectTaskOnBash = await hub.dispatchAdminWechatMessage!({
         session: 'wxid_admin_demo',
         senderId: 'wxid_admin_demo',
         text: '批准本轮任务',
+        localType: 1,
+        timestamp: testNowMs,
       });
-      assert.equal(confirmTask.handled, true);
-      assert.equal(await taskPromise, 'allowed-once');
-      assert.equal(
-        hub.consumeToolCallApproval!({
-          sessionId: ownerSid,
-          callId: 'p-task-1',
-          toolName: 'bash',
-          args: taskArgs,
-        }),
-        false,
-      );
-      const reenteredTask = await env.runMiddleware(
-        'approval/request',
-        { agent: { id: ownerSid }, callId: 'p-task-1', toolName: 'bash', arguments: taskArgs },
-        async () => 'unavailable',
-      );
-      assert.equal(reenteredTask, 'allowed-once');
-      assert.equal(
-        hub.consumeToolCallApproval!({
-          sessionId: ownerSid,
-          callId: 'p-task-1',
-          toolName: 'bash',
-          args: taskArgs,
-        }),
-        false,
-      );
+      assert.equal(rejectTaskOnBash.handled, true);
+      assert.match(rejectTaskOnBash.replyText ?? '', /必须单次确认/);
+      testNowMs += 1000;
+      const confirmBashOnce = await hub.dispatchAdminWechatMessage!({
+        session: 'wxid_admin_demo',
+        senderId: 'wxid_admin_demo',
+        text: '确认',
+        localType: 1,
+        timestamp: testNowMs,
+      });
+      assert.equal(confirmBashOnce.handled, true);
+      assert.equal(await nonReadBashPromise, 'allowed-once');
 
       sentWechat.length = 0;
+      const fetchArgsNoRun = { url: 'https://example.com/no-active-run' };
+      const preFetchNoRun = await env.runMiddleware(
+        'tools/pre-execute',
+        { agent: { id: ownerSid }, callId: 'p-no-run-fetch', name: 'web_fetch', arguments: fetchArgsNoRun },
+        async () => ({ kind: 'ask', reason: 'ask_fetch' }),
+      );
+      assert.equal(preFetchNoRun.kind, 'ask');
+      const noRunAbort = new AbortController();
+      const noRunFetchPromise = env.runMiddleware(
+        'approval/request',
+        {
+          agent: { id: ownerSid },
+          callId: 'p-no-run-fetch',
+          toolName: 'web_fetch',
+          arguments: fetchArgsNoRun,
+          signal: noRunAbort.signal,
+        },
+        async () => 'unavailable',
+      );
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      testNowMs += 1000;
+      const rejectTaskNoRun = await hub.dispatchAdminWechatMessage!({
+        session: 'wxid_admin_demo',
+        senderId: 'wxid_admin_demo',
+        text: '批准本轮任务',
+        localType: 1,
+        timestamp: testNowMs,
+      });
+      assert.equal(rejectTaskNoRun.handled, true);
+      assert.match(rejectTaskNoRun.replyText ?? '', /必须单次确认/);
+      noRunAbort.abort();
+      assert.equal(await noRunFetchPromise, 'cancelled');
+
+      sentWechat.length = 0;
+      router.updatePolicy({ wechatTarget: 'team@chatroom' });
       const outsideArgs = { file_path: '/etc/hosts' };
       const preOutside = await env.runMiddleware(
         'tools/pre-execute',
@@ -3532,25 +3552,1963 @@ describe('@local/dsh-router backend', () => {
       await new Promise((resolve) => setTimeout(resolve, 20));
       const outsideNotice = sentWechat.find((m) => String(m.idempotencyKey ?? '').startsWith('router-approval:'));
       assert.ok(outsideNotice);
+      assert.equal(outsideNotice.chatId, 'wxid_admin_demo');
 
+      testNowMs += 1000;
       await hub.dispatchAdminWechatMessage!({
         session: 'wxid_admin_demo',
         senderId: 'wxid_admin_demo',
         text: '拒绝',
+        localType: 1,
+        timestamp: testNowMs,
       });
       assert.equal(await outsidePromise, 'rejected');
-      assert.equal(
-        hub.consumeToolCallApproval!({
-          sessionId: ownerSid,
-          callId: 'p-2',
-          toolName: 'edit',
-          args: outsideArgs,
-        }),
-        false,
-      );
     } finally {
       cleanup();
       fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('hardens RouterApprovals notice delivery, localType, timestamp ordering, identity, anti-replay, expiry, and task grants', async () => {
+    const db = openRouterDb({ inMemory: true });
+    let clockMs = 1_710_000_000_000;
+    let currentOwner = 'wxid_owner_1';
+    let sendStatus: 'sent' | 'staged' | 'failed' = 'staged';
+    const sentMessages: WechatSendInput[] = [];
+
+    const hub = {
+      getWechatTransport: () => ({
+        send: async (input: WechatSendInput) => {
+          sentMessages.push(input);
+          return { status: sendStatus, detail: sendStatus };
+        },
+        recentMessages: async () => [],
+        getAtmosphere: async () => ({
+          chatId: currentOwner,
+          healthy: true,
+          paused: false,
+          messageCount: 0,
+          lastMessageAt: null,
+          secondsSinceLastMessage: null,
+          ownSpokeSince: false,
+          quiet: true,
+          recentMessages: [],
+        }),
+        status: async () => ({ ok: true, mode: 'cordis' as const, healthy: true, controllerId: currentOwner }),
+      }),
+    } as unknown as HubService;
+
+    const approvals = new RouterApprovals({
+      db,
+      hub,
+      resolveOwnerId: async () => currentOwner,
+      getCurrentOwnerId: () => currentOwner,
+      now: () => clockMs,
+      ttlMs: 15 * 60_000,
+      taskGrantTtlMs: 30 * 60_000,
+    });
+
+    try {
+      const abort1 = new AbortController();
+      const exec1 = {
+        agent: { id: 'owner-sess-1' },
+        callId: 'call-staged-1',
+        name: 'bash',
+        arguments: { command: 'rm -rf /tmp/demo' },
+      };
+      const run1 = { id: 'run-1' };
+      approvals.capture(exec1);
+      const stagedReq = approvals.request(
+        { agent: exec1.agent, callId: exec1.callId, toolName: exec1.name, signal: abort1.signal },
+        async () => 'unavailable',
+        run1,
+      );
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      const stagedRow = approvals.listPending()[0]!;
+      assert.equal(stagedRow.notice_status, 'staged');
+      assert.equal(stagedRow.notified_at, null);
+      assert.equal(
+        approvals.consume({
+          session: currentOwner,
+          senderId: currentOwner,
+          text: '确认',
+          localType: 1,
+          timestamp: Math.floor(clockMs / 1000),
+          sourceKey: 'msg-staged-plain',
+        }).matched,
+        false,
+      );
+      const stagedCodeAttempt = approvals.consume({
+        session: currentOwner,
+        senderId: currentOwner,
+        text: `确认 ${stagedRow.code}`,
+        localType: 1,
+        timestamp: Math.floor(clockMs / 1000),
+        sourceKey: 'msg-staged-code',
+      });
+      assert.equal(stagedCodeAttempt.matched, true);
+      assert.equal(stagedCodeAttempt.decided, false);
+      assert.equal(approvals.hasPending('run-1'), true);
+      abort1.abort();
+      assert.equal(await stagedReq, 'cancelled');
+
+      sendStatus = 'sent';
+      const abort2 = new AbortController();
+      const exec2 = {
+        agent: { id: 'owner-sess-1' },
+        callId: 'call-strict-1',
+        name: 'bash',
+        arguments: { command: 'rm -rf /tmp/demo-2' },
+      };
+      approvals.capture(exec2);
+      const strictReq = approvals.request(
+        { agent: exec2.agent, callId: exec2.callId, toolName: exec2.name, signal: abort2.signal },
+        async () => 'unavailable',
+        run1,
+      );
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      const sentRow = approvals.listPending()[0]!;
+      assert.equal(sentRow.notice_status, 'sent');
+      assert.equal(sentRow.notified_at, clockMs);
+
+      assert.equal(
+        approvals.consume({
+          session: currentOwner,
+          senderId: currentOwner,
+          text: `确认 ${sentRow.code}`,
+          timestamp: Math.floor(clockMs / 1000),
+        }).matched,
+        false,
+      );
+      assert.equal(
+        approvals.consume({
+          session: currentOwner,
+          senderId: currentOwner,
+          text: `确认 ${sentRow.code}`,
+          localType: 1,
+        }).decided,
+        false,
+      );
+      assert.equal(
+        approvals.consume({
+          session: '',
+          senderId: currentOwner,
+          text: `确认 ${sentRow.code}`,
+          localType: 1,
+          timestamp: Math.floor(clockMs / 1000),
+        }).decided,
+        false,
+      );
+      assert.equal(
+        approvals.consume({
+          session: currentOwner,
+          senderId: currentOwner,
+          text: `确认 ${sentRow.code}`,
+          localType: 1,
+          timestamp: Math.floor(clockMs / 1000) - 1,
+        }).decided,
+        false,
+      );
+      assert.equal(
+        approvals.consume({
+          session: currentOwner,
+          senderId: currentOwner,
+          text: `确认 ${sentRow.code}`,
+          localType: 1,
+          timestamp: clockMs - 1,
+        }).decided,
+        false,
+      );
+      assert.equal(
+        approvals.consume({
+          session: currentOwner,
+          senderId: currentOwner,
+          text: `确认 ${sentRow.code}`,
+          localType: 1.5,
+          timestamp: Math.floor(clockMs / 1000),
+        }).matched,
+        false,
+      );
+      assert.equal(
+        approvals.consume({
+          session: currentOwner,
+          senderId: currentOwner,
+          text: `确认 ${sentRow.code}`,
+          localType: 1,
+          timestamp: clockMs + 1,
+        }).decided,
+        false,
+      );
+      db.db
+        .prepare('UPDATE router_approvals SET notified_at = ? WHERE code = ?')
+        .run(clockMs + 500, sentRow.code);
+      assert.equal(
+        approvals.consume({
+          session: currentOwner,
+          senderId: currentOwner,
+          text: `确认 ${sentRow.code}`,
+          localType: 1,
+          timestamp: Math.floor(clockMs / 1000),
+        }).decided,
+        false,
+      );
+      db.db
+        .prepare('UPDATE router_approvals SET notified_at = ? WHERE code = ?')
+        .run(clockMs, sentRow.code);
+      assert.equal(
+        approvals.consume({
+          session: currentOwner,
+          senderId: currentOwner,
+          text: `确认 ${sentRow.code}`,
+          localType: 3,
+          timestamp: Math.floor(clockMs / 1000),
+        }).matched,
+        false,
+      );
+      assert.equal(
+        approvals.consume({
+          session: currentOwner,
+          senderId: currentOwner,
+          text: `确认 ${sentRow.code}`,
+          localType: 49,
+          timestamp: Math.floor(clockMs / 1000),
+        }).matched,
+        false,
+      );
+
+      const wrongSender = approvals.consume({
+        session: currentOwner,
+        senderId: 'wxid_impostor',
+        text: `确认 ${sentRow.code}`,
+        localType: 1,
+        timestamp: Math.floor(clockMs / 1000),
+      });
+      assert.equal(wrongSender.decided, false);
+
+      const groupSession = approvals.consume({
+        session: 'team@chatroom',
+        senderId: currentOwner,
+        text: `确认 ${sentRow.code}`,
+        localType: 1,
+        timestamp: Math.floor(clockMs / 1000),
+      });
+      assert.equal(groupSession.decided, false);
+
+      const wrongSession = approvals.consume({
+        session: 'wxid_other_dm',
+        senderId: currentOwner,
+        text: `确认 ${sentRow.code}`,
+        localType: 1,
+        timestamp: Math.floor(clockMs / 1000),
+      });
+      assert.equal(wrongSession.decided, false);
+
+      const emptySender = approvals.consume({
+        session: currentOwner,
+        senderId: '',
+        text: `确认 ${sentRow.code}`,
+        localType: 1,
+        timestamp: Math.floor(clockMs / 1000),
+      });
+      assert.equal(emptySender.decided, false);
+
+      const tooOldSec = approvals.consume({
+        session: currentOwner,
+        senderId: currentOwner,
+        text: `确认 ${sentRow.code}`,
+        localType: 1,
+        timestamp: Math.floor((clockMs - 5000) / 1000),
+      });
+      assert.equal(tooOldSec.decided, false);
+
+      const tooOldMs = approvals.consume({
+        session: currentOwner,
+        senderId: currentOwner,
+        text: `确认 ${sentRow.code}`,
+        localType: 1,
+        timestamp: clockMs - 5000,
+      });
+      assert.equal(tooOldMs.decided, false);
+
+      db.db
+        .prepare('UPDATE router_approvals SET notified_at = ? WHERE code = ?')
+        .run(clockMs + 10_000, sentRow.code);
+      const beforeDelayedNotice = approvals.consume({
+        session: currentOwner,
+        senderId: currentOwner,
+        text: `确认 ${sentRow.code}`,
+        localType: 1,
+        timestamp: Math.floor(clockMs / 1000),
+      });
+      assert.equal(beforeDelayedNotice.decided, false);
+      db.db
+        .prepare('UPDATE router_approvals SET notified_at = ? WHERE code = ?')
+        .run(clockMs, sentRow.code);
+
+      const validConfirm = approvals.consume({
+        session: currentOwner,
+        senderId: currentOwner,
+        text: '确认。',
+        localType: 4294967297,
+        timestamp: Math.floor(clockMs / 1000),
+        sourceKey: 'wx-src-unique-1',
+      });
+      assert.equal(validConfirm.matched, true);
+      assert.equal(validConfirm.decided, true);
+      assert.equal(await strictReq, 'allowed-once');
+
+      assert.equal(
+        await approvals.request(
+          { agent: exec2.agent, callId: exec2.callId, toolName: exec2.name, signal: abort2.signal },
+          async () => 'unavailable',
+          run1,
+        ),
+        'allowed-once',
+      );
+
+      const abortMutatedReq = new AbortController();
+      const mutatedToolReq = approvals.request(
+        {
+          agent: exec2.agent,
+          callId: exec2.callId,
+          toolName: 'edit',
+          arguments: { file_path: '/etc/shadow' },
+          signal: abortMutatedReq.signal,
+        },
+        async () => 'unavailable',
+        run1,
+      );
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      assert.equal(approvals.hasPending('run-1'), true);
+      abortMutatedReq.abort();
+      assert.equal(await mutatedToolReq, 'cancelled');
+
+      approvals.release(exec2);
+
+      const exec3 = {
+        agent: { id: 'owner-sess-1' },
+        callId: 'call-replay-2',
+        name: 'bash',
+        arguments: { command: 'rm -rf /tmp/demo-3' },
+      };
+      approvals.capture(exec3);
+      const abort3 = new AbortController();
+      const replayReq = approvals.request(
+        { agent: exec3.agent, callId: exec3.callId, toolName: exec3.name, signal: abort3.signal },
+        async () => 'unavailable',
+        run1,
+      );
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      const replayAttempt = approvals.consume({
+        session: currentOwner,
+        senderId: currentOwner,
+        text: '确认。',
+        localType: 1,
+        timestamp: Math.floor(clockMs / 1000),
+        sourceKey: 'wx-src-unique-1',
+      });
+      assert.equal(replayAttempt.matched, true);
+      assert.equal(replayAttempt.decided, false);
+      assert.equal(approvals.hasPending('run-1'), true);
+
+      const exec4 = {
+        agent: { id: 'owner-sess-1' },
+        callId: 'call-multi-3',
+        name: 'bash',
+        arguments: { command: 'rm -rf /tmp/demo-4' },
+      };
+      approvals.capture(exec4);
+      const multiReq = approvals.request(
+        { agent: exec4.agent, callId: exec4.callId, toolName: exec4.name, signal: abort3.signal },
+        async () => 'unavailable',
+        run1,
+      );
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      const ambiguous = approvals.consume({
+        session: currentOwner,
+        senderId: currentOwner,
+        text: '确认',
+        localType: 1,
+        timestamp: Math.floor(clockMs / 1000),
+        sourceKey: 'wx-src-ambiguous',
+      });
+      assert.equal(ambiguous.matched, true);
+      assert.equal(ambiguous.decided, false);
+      assert.match(ambiguous.replyText ?? '', /附带 8 位确认码/);
+      abort3.abort();
+      assert.deepEqual(await Promise.all([replayReq, multiReq]), ['cancelled', 'cancelled']);
+
+      clockMs += 1000;
+      const execUi = {
+        agent: { id: 'owner-sess-1' },
+        callId: 'call-ui-reject',
+        name: 'bash',
+        arguments: { command: 'rm -rf /tmp/ui-reject' },
+      };
+      approvals.capture(execUi);
+      const uiReq = approvals.request(
+        { agent: execUi.agent, callId: execUi.callId, toolName: execUi.name },
+        async () => 'rejected',
+        run1,
+      );
+      assert.equal(await uiReq, 'rejected');
+      const uiRow = approvals.listRecent(10).find((r) => r.call_id === 'call-ui-reject')!;
+      assert.equal(uiRow.status, 'rejected');
+      const afterUiReject = approvals.consume({
+        session: currentOwner,
+        senderId: currentOwner,
+        text: `确认 ${uiRow.code}`,
+        localType: 1,
+        timestamp: Math.floor(clockMs / 1000),
+        sourceKey: 'wx-after-ui',
+      });
+      assert.equal(afterUiReject.decided, false);
+
+      const execMutate = {
+        agent: { id: 'owner-sess-1' },
+        callId: 'call-mutate',
+        name: 'bash',
+        arguments: { command: 'rm -rf /tmp/v1' },
+      };
+      approvals.capture(execMutate);
+      const mutateReq = approvals.request(
+        { agent: execMutate.agent, callId: execMutate.callId, toolName: execMutate.name },
+        async () => 'unavailable',
+        run1,
+      );
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      approvals.capture({ ...execMutate, arguments: { command: 'rm -rf /tmp/v2' } });
+      assert.equal(await mutateReq, 'cancelled');
+
+      const execConcurrent = {
+        agent: { id: 'owner-sess-1' },
+        callId: 'call-concurrent',
+        name: 'web_fetch',
+        arguments: { url: 'https://example.com/shared' },
+      };
+      approvals.capture(execConcurrent);
+      const concA = approvals.request(
+        { agent: execConcurrent.agent, callId: execConcurrent.callId, toolName: execConcurrent.name },
+        async () => 'unavailable',
+        run1,
+      );
+      const concB = approvals.request(
+        { agent: execConcurrent.agent, callId: execConcurrent.callId, toolName: execConcurrent.name },
+        async () => 'unavailable',
+        run1,
+      );
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      const concPending = approvals.listPending();
+      assert.equal(concPending.length, 1);
+      approvals.decide(concPending[0]!.code, 'allowed-once', 'test-ui');
+      assert.deepEqual(await Promise.all([concA, concB]), ['allowed-once', 'allowed-once']);
+
+      const execExpire = {
+        agent: { id: 'owner-sess-1' },
+        callId: 'call-expire',
+        name: 'bash',
+        arguments: { command: 'rm -rf /tmp/expire' },
+      };
+      approvals.capture(execExpire);
+      const abortExpire = new AbortController();
+      const expireReq = approvals.request(
+        { agent: execExpire.agent, callId: execExpire.callId, toolName: execExpire.name, signal: abortExpire.signal },
+        async () => 'unavailable',
+        run1,
+      );
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      const expireRow = approvals.listPending()[0]!;
+      clockMs += 16 * 60_000;
+      assert.equal(
+        approvals.consume({
+          session: currentOwner,
+          senderId: currentOwner,
+          text: `确认 ${expireRow.code}`,
+          localType: 1,
+          timestamp: Math.floor(clockMs / 1000),
+        }).decided,
+        false,
+      );
+      assert.throws(() => approvals.decide(expireRow.code, 'allowed-once'), /失效/);
+      abortExpire.abort();
+      assert.equal(await expireReq, 'cancelled');
+
+      const taskRun = { id: 'run-task-grant' };
+      const taskExec1 = {
+        agent: { id: 'owner-sess-1' },
+        callId: 'call-task-1',
+        name: 'web_fetch',
+        arguments: { url: 'https://example.com/1' },
+      };
+      approvals.capture(taskExec1);
+      approvals.eligible(taskExec1, true);
+      const taskReq = approvals.request(
+        { agent: taskExec1.agent, callId: taskExec1.callId, toolName: taskExec1.name },
+        async () => 'unavailable',
+        taskRun,
+      );
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      const taskRow = approvals.listPending()[0]!;
+      assert.match(approvals.message(taskRow), /批准本轮任务/);
+      const taskRes = approvals.consume({
+        session: currentOwner,
+        senderId: currentOwner,
+        text: '批准本轮任务',
+        localType: 1,
+        timestamp: Math.floor(clockMs / 1000),
+        sourceKey: 'wx-task-grant-1',
+      });
+      assert.equal(taskRes.decided, true);
+      assert.equal(taskRes.outcome, 'allowed-task');
+      assert.equal(await taskReq, 'allowed-once');
+
+      const taskExec2 = {
+        agent: { id: 'owner-sess-1' },
+        callId: 'call-task-2',
+        name: 'web_fetch',
+        arguments: { url: 'https://example.com/2' },
+      };
+      approvals.capture(taskExec2);
+      approvals.eligible(taskExec2, true);
+      assert.equal(approvals.allows(taskExec2, taskRun), true);
+      assert.equal(approvals.allows(taskExec2, { id: 'other-run' }), false);
+      assert.equal(approvals.allows(taskExec2, { ...taskRun, manual: true }), false);
+      assert.equal(approvals.allows(taskExec2, { ...taskRun, preview: true }), false);
+      assert.equal(approvals.allows({ ...taskExec2, agent: { id: 'other-sess' } }, taskRun), false);
+      approvals.eligible(taskExec2, false);
+      assert.equal(approvals.allows(taskExec2, taskRun), false);
+      approvals.eligible(taskExec2, true);
+      assert.equal(
+        (db.db.prepare('SELECT COUNT(*) AS n FROM router_task_uses').get() as { n: number }).n,
+        1,
+      );
+
+      currentOwner = 'wxid_owner_2';
+      assert.equal(approvals.allows(taskExec2, taskRun), false);
+      currentOwner = 'wxid_owner_1';
+      assert.equal(approvals.allows(taskExec2, taskRun), false);
+
+      const taskExec3 = {
+        agent: { id: 'owner-sess-1' },
+        callId: 'call-task-3',
+        name: 'web_fetch',
+        arguments: { url: 'https://example.com/3' },
+      };
+      approvals.capture(taskExec3);
+      approvals.eligible(taskExec3, true);
+      const taskReq2 = approvals.request(
+        { agent: taskExec3.agent, callId: taskExec3.callId, toolName: taskExec3.name },
+        async () => 'unavailable',
+        taskRun,
+      );
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      const taskRow2 = approvals.listPending()[0]!;
+      currentOwner = 'wxid_owner_3';
+      const newOwnerUncoded = approvals.consume({
+        session: 'wxid_owner_3',
+        senderId: 'wxid_owner_3',
+        text: '确认',
+        localType: 1,
+        timestamp: Math.floor(clockMs / 1000),
+      });
+      assert.equal(newOwnerUncoded.matched, false);
+      assert.equal(newOwnerUncoded.replyText, undefined);
+      assert.throws(() => approvals.decide(taskRow2.code, 'allowed-task'), /审批人已改变/);
+      const ownerChangedConsume = approvals.consume({
+        session: 'wxid_owner_1',
+        senderId: 'wxid_owner_1',
+        text: `确认 ${taskRow2.code}`,
+        localType: 1,
+        timestamp: Math.floor(clockMs / 1000),
+      });
+      assert.equal(ownerChangedConsume.decided, false);
+      assert.equal(await taskReq2, 'cancelled');
+
+      currentOwner = 'filehelper';
+      const invalidOwnerFallback = await approvals.request(
+        {
+          agent: { id: 'owner-sess-1' },
+          callId: 'call-filehelper-disabled',
+          toolName: 'bash',
+          arguments: { command: 'rm -rf /tmp/fh' },
+        },
+        async () => 'unavailable',
+        taskRun,
+      );
+      assert.equal(invalidOwnerFallback, 'unavailable');
+
+      currentOwner = 'group@chatroom';
+      const groupOwnerFallback = await approvals.request(
+        {
+          agent: { id: 'owner-sess-1' },
+          callId: 'call-group-disabled',
+          toolName: 'bash',
+          arguments: { command: 'rm -rf /tmp/grp' },
+        },
+        async () => 'unavailable',
+        taskRun,
+      );
+      assert.equal(groupOwnerFallback, 'unavailable');
+
+      currentOwner = 'wxid_owner_3';
+      const taskExec4 = {
+        agent: { id: 'owner-sess-1' },
+        callId: 'call-task-4',
+        name: 'web_fetch',
+        arguments: { url: 'https://example.com/4' },
+      };
+      approvals.capture(taskExec4);
+      approvals.eligible(taskExec4, true);
+      const taskReq3 = approvals.request(
+        { agent: taskExec4.agent, callId: taskExec4.callId, toolName: taskExec4.name },
+        async () => 'unavailable',
+        taskRun,
+      );
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      approvals.decide(approvals.listPending()[0]!.code, 'allowed-task', 'ui');
+      assert.equal(await taskReq3, 'allowed-once');
+      clockMs += 31 * 60_000;
+      assert.equal(approvals.allows(taskExec4, taskRun), false);
+    } finally {
+      approvals.close();
+      db.close();
+    }
+  });
+
+  it('does not mark legacy_approvals_migrated when reading legacy DB fails and retries cleanly once readable', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-legacy-retry-'));
+    const stateDir = path.join(tmpDir, 'router-state');
+    const legacyDbPath = path.join(tmpDir, 'events.sqlite');
+    try {
+      fs.writeFileSync(legacyDbPath, 'not-a-valid-sqlite-database');
+      const firstBoot = openRouterDb({ stateDir, legacyWxarcDbPath: legacyDbPath });
+      assert.equal(firstBoot.getMeta('legacy_approvals_migrated'), undefined);
+      firstBoot.close();
+
+      fs.rmSync(legacyDbPath, { force: true });
+      const legacyDb = new DatabaseSync(legacyDbPath);
+      legacyDb.exec(`
+        CREATE TABLE wechat_approvals (
+          code TEXT PRIMARY KEY,
+          run_id TEXT NOT NULL,
+          session_id TEXT NOT NULL,
+          call_id TEXT NOT NULL,
+          tool TEXT NOT NULL,
+          args TEXT NOT NULL,
+          owner_id TEXT NOT NULL,
+          status TEXT NOT NULL,
+          notice_status TEXT NOT NULL,
+          created_at INTEGER NOT NULL,
+          expires_at INTEGER NOT NULL,
+          decision_source TEXT,
+          detail TEXT NOT NULL,
+          notified_at INTEGER,
+          task_eligible INTEGER NOT NULL,
+          scope TEXT NOT NULL
+        );
+      `);
+      legacyDb
+        .prepare('INSERT INTO wechat_approvals VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+        .run(
+          'CCCC3333',
+          'old-run',
+          'old-sess',
+          'old-call',
+          'bash',
+          '{"command":"rm -rf /tmp/z"}',
+          'wxid_admin_demo',
+          'pending',
+          'sent',
+          1000,
+          2000,
+          null,
+          '',
+          1001,
+          0,
+          'once',
+        );
+      legacyDb.close();
+
+      const secondBoot = openRouterDb({ stateDir, legacyWxarcDbPath: legacyDbPath });
+      assert.equal(secondBoot.getMeta('legacy_approvals_migrated'), '1');
+      const row = secondBoot.db
+        .prepare("SELECT status FROM router_approvals WHERE code = 'CCCC3333'")
+        .get() as { status: string } | undefined;
+      assert.equal(row?.status, 'cancelled');
+      secondBoot.close();
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('guards async request/revoke races, clears cached approvals on revoke, syncs owner before native approval, blocks sourceless replays, and handles missing callId', async () => {
+    const db = openRouterDb({ inMemory: true });
+    let clockMs = 1_715_000_000_000;
+    let currentOwner = 'wxid_owner_a';
+    let activeRunId: string | null = 'run-async-race';
+    let holdOwnerResolve: (() => void) | null = null;
+
+    const hub = {
+      getWechatTransport: () => ({
+        send: async () => ({ status: 'sent' as const }),
+        recentMessages: async () => [],
+        getAtmosphere: async () => ({
+          chatId: currentOwner,
+          healthy: true,
+          paused: false,
+          messageCount: 0,
+          lastMessageAt: null,
+          secondsSinceLastMessage: null,
+          ownSpokeSince: false,
+          quiet: true,
+          recentMessages: [],
+        }),
+        status: async () => ({ ok: true, mode: 'cordis' as const, healthy: true, controllerId: currentOwner }),
+      }),
+    } as unknown as HubService;
+
+    const approvals = new RouterApprovals({
+      db,
+      hub,
+      resolveOwnerId: async () => {
+        if (holdOwnerResolve) {
+          await new Promise<void>((resolve) => {
+            holdOwnerResolve = resolve;
+          });
+        }
+        return currentOwner;
+      },
+      isRunActive: (runId) => activeRunId === runId,
+      now: () => clockMs,
+    });
+
+    try {
+      const noCallIdRes = await approvals.request(
+        { agent: { id: 'owner-sess-race' }, toolName: 'bash', arguments: { command: 'rm -rf /tmp/x' } },
+        async () => 'unavailable',
+        { id: 'run-async-race' },
+      );
+      assert.equal(noCallIdRes, 'unavailable');
+
+      holdOwnerResolve = () => {};
+      const raceExec = {
+        agent: { id: 'owner-sess-race' },
+        callId: 'call-race-1',
+        name: 'web_fetch',
+        arguments: { url: 'https://example.com/race' },
+      };
+      approvals.capture(raceExec);
+      approvals.eligible(raceExec, true);
+      const raceReq = approvals.request(
+        { agent: raceExec.agent, callId: raceExec.callId, toolName: raceExec.name, arguments: raceExec.arguments },
+        async () => 'unavailable',
+        { id: 'run-async-race' },
+      );
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      approvals.revoke('run-async-race');
+      activeRunId = null;
+      const resumeOwnerLookup = holdOwnerResolve as (() => void) | null;
+      holdOwnerResolve = null;
+      resumeOwnerLookup?.();
+      assert.equal(await raceReq, 'cancelled');
+      assert.equal(approvals.listRecent(10).length, 0);
+
+      activeRunId = 'run-native-sync';
+      let resolveNativeUi: (outcome: string) => void = () => {};
+      const nativeExec = {
+        agent: { id: 'owner-sess-race' },
+        callId: 'call-native-1',
+        name: 'bash',
+        arguments: { command: 'rm -rf /tmp/native' },
+      };
+      approvals.capture(nativeExec);
+      const nativeReq = approvals.request(
+        { agent: nativeExec.agent, callId: nativeExec.callId, toolName: nativeExec.name, arguments: nativeExec.arguments },
+        () =>
+          new Promise<string>((resolve) => {
+            resolveNativeUi = resolve;
+          }),
+        { id: 'run-native-sync' },
+      );
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      currentOwner = 'wxid_owner_b';
+      resolveNativeUi('allowed-once');
+      assert.equal(await nativeReq, 'cancelled');
+
+      activeRunId = 'run-revoke-cache';
+      const cacheExec = {
+        agent: { id: 'owner-sess-race' },
+        callId: 'call-cache-1',
+        name: 'bash',
+        arguments: { command: 'rm -rf /tmp/cache' },
+      };
+      approvals.capture(cacheExec);
+      const cacheReq = approvals.request(
+        { agent: cacheExec.agent, callId: cacheExec.callId, toolName: cacheExec.name, arguments: cacheExec.arguments },
+        async () => 'unavailable',
+        { id: 'run-revoke-cache' },
+      );
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      const sourceless1 = approvals.consume({
+        session: 'wxid_owner_b',
+        senderId: 'wxid_owner_b',
+        text: '确认',
+        localType: 1,
+        timestamp: clockMs,
+      });
+      assert.equal(sourceless1.decided, true);
+      assert.equal(await cacheReq, 'allowed-once');
+
+      const cacheExec2 = {
+        agent: { id: 'owner-sess-race' },
+        callId: 'call-cache-2',
+        name: 'bash',
+        arguments: { command: 'rm -rf /tmp/cache-2' },
+      };
+      approvals.capture(cacheExec2);
+      const abortSourceless = new AbortController();
+      const cacheReq2 = approvals.request(
+        {
+          agent: cacheExec2.agent,
+          callId: cacheExec2.callId,
+          toolName: cacheExec2.name,
+          arguments: cacheExec2.arguments,
+          signal: abortSourceless.signal,
+        },
+        async () => 'unavailable',
+        { id: 'run-revoke-cache' },
+      );
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      const sourcelessReplay = approvals.consume({
+        session: 'wxid_owner_b',
+        senderId: 'wxid_owner_b',
+        text: '确认',
+        localType: 1,
+        timestamp: clockMs,
+      });
+      assert.equal(sourcelessReplay.matched, true);
+      assert.equal(sourcelessReplay.decided, false);
+      assert.equal(approvals.hasPending('run-revoke-cache'), true);
+      abortSourceless.abort();
+      assert.equal(await cacheReq2, 'cancelled');
+
+      approvals.revoke('run-revoke-cache');
+      const afterRevoke = await approvals.request(
+        { agent: cacheExec.agent, callId: cacheExec.callId, toolName: cacheExec.name, arguments: cacheExec.arguments },
+        async () => 'unavailable',
+        { id: 'run-revoke-cache' },
+      );
+      assert.equal(afterRevoke, 'cancelled');
+    } finally {
+      approvals.close();
+      db.close();
+    }
+  });
+
+  it('closes revoke/owner-switch races during notice dispatch, out-of-order owner lookups, A->B->A cache reuse, and mixed sourceKey replays', async () => {
+    const db = openRouterDb({ inMemory: true });
+    let clockMs = 1_716_000_000_000;
+    let currentOwner = 'wxid_owner_a';
+    let activeRunId: string | null = 'run-empty-owner-revoke';
+    const sentTargets: string[] = [];
+    let holdSend: (() => void) | null = null;
+    const ownerLookupResolvers: Array<(owner: string) => void> = [];
+    let queueOwnerLookups = false;
+
+    const hub = {
+      getWechatTransport: () => ({
+        send: async (input: WechatSendInput) => {
+          sentTargets.push(input.chatId);
+          if (holdSend) {
+            await new Promise<void>((resolve) => {
+              holdSend = resolve;
+            });
+          }
+          return { status: 'sent' as const };
+        },
+        recentMessages: async () => [],
+        getAtmosphere: async () => ({
+          chatId: currentOwner,
+          healthy: true,
+          paused: false,
+          messageCount: 0,
+          lastMessageAt: null,
+          secondsSinceLastMessage: null,
+          ownSpokeSince: false,
+          quiet: true,
+          recentMessages: [],
+        }),
+        status: async () => ({ ok: true, mode: 'cordis' as const, healthy: true, controllerId: currentOwner }),
+      }),
+    } as unknown as HubService;
+
+    const approvals = new RouterApprovals({
+      db,
+      hub,
+      resolveOwnerId: async () => {
+        if (queueOwnerLookups) {
+          return await new Promise<string>((resolve) => {
+            ownerLookupResolvers.push(resolve);
+          });
+        }
+        return currentOwner;
+      },
+      isRunActive: (runId) => activeRunId === runId,
+      now: () => clockMs,
+    });
+
+    try {
+      queueOwnerLookups = true;
+      let nextCalled = false;
+      const emptyOwnerRace = approvals.request(
+        {
+          agent: { id: 'owner-sess-r3' },
+          callId: 'call-r3-empty-revoke',
+          toolName: 'bash',
+          arguments: { command: 'rm -rf /tmp/r3-1' },
+        },
+        async () => {
+          nextCalled = true;
+          return 'allowed-once';
+        },
+        { id: 'run-empty-owner-revoke' },
+      );
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      approvals.revoke('run-empty-owner-revoke');
+      ownerLookupResolvers.shift()?.('');
+      assert.equal(await emptyOwnerRace, 'cancelled');
+      assert.equal(nextCalled, false);
+
+      activeRunId = 'run-ooo-owner';
+      sentTargets.length = 0;
+      const oooReq = approvals.request(
+        {
+          agent: { id: 'owner-sess-r3' },
+          callId: 'call-r3-ooo',
+          toolName: 'bash',
+          arguments: { command: 'rm -rf /tmp/r3-ooo' },
+        },
+        async () => 'unavailable',
+        { id: 'run-ooo-owner' },
+      );
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      const newerSync = approvals.syncCurrentOwner();
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      assert.equal(ownerLookupResolvers.length, 2);
+      const firstSlowLookup = ownerLookupResolvers.shift()!;
+      const secondFastLookup = ownerLookupResolvers.shift()!;
+      secondFastLookup('wxid_owner_b');
+      assert.equal(await newerSync, 'wxid_owner_b');
+      firstSlowLookup('wxid_owner_a');
+      assert.equal(await oooReq, 'cancelled');
+      assert.equal(sentTargets.includes('wxid_owner_a'), false);
+      queueOwnerLookups = false;
+
+      currentOwner = 'wxid_owner_a';
+      activeRunId = 'run-dispatch-revoke';
+      holdSend = () => {};
+      const dispatchRevokeReq = approvals.request(
+        {
+          agent: { id: 'owner-sess-r3' },
+          callId: 'call-r3-dispatch-revoke',
+          toolName: 'bash',
+          arguments: { command: 'rm -rf /tmp/r3-dr' },
+        },
+        async () => 'allowed-once',
+        { id: 'run-dispatch-revoke' },
+      );
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      approvals.revoke('run-dispatch-revoke');
+      const resumeSend1 = holdSend as (() => void) | null;
+      holdSend = null;
+      resumeSend1?.();
+      assert.equal(await dispatchRevokeReq, 'cancelled');
+      const drRow = approvals.listRecent(10).find((r) => r.call_id === 'call-r3-dispatch-revoke');
+      assert.equal(drRow?.status, 'cancelled');
+
+      currentOwner = 'wxid_owner_a';
+      activeRunId = 'run-dispatch-switch';
+      holdSend = () => {};
+      const dispatchSwitchReq = approvals.request(
+        {
+          agent: { id: 'owner-sess-r3' },
+          callId: 'call-r3-dispatch-switch',
+          toolName: 'bash',
+          arguments: { command: 'rm -rf /tmp/r3-ds' },
+        },
+        async () => 'allowed-once',
+        { id: 'run-dispatch-switch' },
+      );
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      currentOwner = 'wxid_owner_b';
+      await approvals.syncCurrentOwner();
+      const resumeSend2 = holdSend as (() => void) | null;
+      holdSend = null;
+      resumeSend2?.();
+      assert.equal(await dispatchSwitchReq, 'cancelled');
+
+      currentOwner = 'wxid_owner_a';
+      activeRunId = 'run-aba';
+      const abaExec = {
+        agent: { id: 'owner-sess-r3' },
+        callId: 'call-r3-aba',
+        name: 'bash',
+        arguments: { command: 'rm -rf /tmp/r3-aba' },
+      };
+      approvals.capture(abaExec);
+      const abaReq1 = approvals.request(
+        { agent: abaExec.agent, callId: abaExec.callId, toolName: abaExec.name, arguments: abaExec.arguments },
+        async () => 'unavailable',
+        { id: 'run-aba' },
+      );
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      const abaConfirm = approvals.consume({
+        session: 'wxid_owner_a',
+        senderId: 'wxid_owner_a',
+        text: '确认',
+        localType: 1,
+        timestamp: clockMs,
+        sourceKey: 'src-aba-1',
+      });
+      assert.equal(abaConfirm.decided, true);
+      assert.equal(await abaReq1, 'allowed-once');
+
+      currentOwner = 'wxid_owner_b';
+      await approvals.syncCurrentOwner();
+      currentOwner = 'wxid_owner_a';
+      await approvals.syncCurrentOwner();
+
+      const abaAbort2 = new AbortController();
+      const abaReq2 = approvals.request(
+        {
+          agent: abaExec.agent,
+          callId: abaExec.callId,
+          toolName: abaExec.name,
+          arguments: abaExec.arguments,
+          signal: abaAbort2.signal,
+        },
+        async () => 'unavailable',
+        { id: 'run-aba' },
+      );
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      assert.equal(approvals.hasPending('run-aba'), true);
+      abaAbort2.abort();
+      assert.equal(await abaReq2, 'cancelled');
+
+      activeRunId = 'run-mixed-replay';
+      clockMs += 1000;
+      const mix1Req = approvals.request(
+        {
+          agent: { id: 'owner-sess-r3' },
+          callId: 'call-r3-mix-1',
+          toolName: 'bash',
+          arguments: { command: 'rm -rf /tmp/mix-1' },
+        },
+        async () => 'unavailable',
+        { id: 'run-mixed-replay' },
+      );
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      assert.equal(
+        approvals.consume({
+          session: 'wxid_owner_a',
+          senderId: 'wxid_owner_a',
+          text: '确认',
+          localType: 1,
+          timestamp: clockMs,
+          sourceKey: 'src-mix-1',
+        }).decided,
+        true,
+      );
+      assert.equal(await mix1Req, 'allowed-once');
+
+      const mix2Abort = new AbortController();
+      const mix2Req = approvals.request(
+        {
+          agent: { id: 'owner-sess-r3' },
+          callId: 'call-r3-mix-2',
+          toolName: 'bash',
+          arguments: { command: 'rm -rf /tmp/mix-2' },
+          signal: mix2Abort.signal,
+        },
+        async () => 'unavailable',
+        { id: 'run-mixed-replay' },
+      );
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      assert.equal(
+        approvals.consume({
+          session: 'wxid_owner_a',
+          senderId: 'wxid_owner_a',
+          text: '确认',
+          localType: 1,
+          timestamp: clockMs,
+        }).decided,
+        false,
+      );
+      clockMs += 1000;
+      assert.equal(
+        approvals.consume({
+          session: 'wxid_owner_a',
+          senderId: 'wxid_owner_a',
+          text: '确认',
+          localType: 1,
+          timestamp: clockMs,
+        }).decided,
+        true,
+      );
+      assert.equal(await mix2Req, 'allowed-once');
+
+      const mix3Abort = new AbortController();
+      const mix3Req = approvals.request(
+        {
+          agent: { id: 'owner-sess-r3' },
+          callId: 'call-r3-mix-3',
+          toolName: 'bash',
+          arguments: { command: 'rm -rf /tmp/mix-3' },
+          signal: mix3Abort.signal,
+        },
+        async () => 'unavailable',
+        { id: 'run-mixed-replay' },
+      );
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      assert.equal(
+        approvals.consume({
+          session: 'wxid_owner_a',
+          senderId: 'wxid_owner_a',
+          text: '确认',
+          localType: 1,
+          timestamp: clockMs,
+          sourceKey: 'src-mix-different-key',
+        }).decided,
+        false,
+      );
+      mix3Abort.abort();
+      assert.equal(await mix3Req, 'cancelled');
+
+      currentOwner = '';
+      activeRunId = 'run-empty-next-revoke';
+      let resolveEmptyNext: (v: string) => void = () => {};
+      const emptyNextReq = approvals.request(
+        {
+          agent: { id: 'owner-sess-r4' },
+          callId: 'call-r4-empty-next',
+          toolName: 'bash',
+          arguments: { command: 'rm -rf /tmp/r4-en' },
+        },
+        () =>
+          new Promise<string>((resolve) => {
+            resolveEmptyNext = resolve;
+          }),
+        { id: 'run-empty-next-revoke' },
+      );
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      approvals.revoke('run-empty-next-revoke');
+      resolveEmptyNext('allowed-once');
+      assert.equal(await emptyNextReq, 'cancelled');
+
+      const earlyCapExec = {
+        agent: { id: 'owner-sess-r4' },
+        callId: 'call-r4-early-cap',
+        name: 'web_fetch',
+        arguments: { url: 'https://example.com/early' },
+      };
+      approvals.capture(earlyCapExec, 'run-early-revoke');
+      approvals.eligible(earlyCapExec, true);
+      approvals.revoke('run-early-revoke');
+      assert.equal(
+        (approvals as unknown as { executions: Map<string, unknown> }).executions.has(
+          'owner-sess-r4:call-r4-early-cap',
+        ),
+        false,
+      );
+
+      currentOwner = 'wxid_owner_a';
+      activeRunId = 'run-unsynced-switch';
+      holdSend = () => {};
+      const unsyncedSwitchReq = approvals.request(
+        {
+          agent: { id: 'owner-sess-r4' },
+          callId: 'call-r4-unsynced',
+          toolName: 'bash',
+          arguments: { command: 'rm -rf /tmp/r4-unsynced' },
+        },
+        async () => 'allowed-once',
+        { id: 'run-unsynced-switch' },
+      );
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      currentOwner = 'wxid_owner_b';
+      const resumeSend3 = holdSend as (() => void) | null;
+      holdSend = null;
+      resumeSend3?.();
+      assert.equal(await unsyncedSwitchReq, 'cancelled');
+
+      currentOwner = 'wxid_owner_a';
+      activeRunId = 'run-aba-notice';
+      holdSend = () => {};
+      const abaNoticeReq = approvals.request(
+        {
+          agent: { id: 'owner-sess-r4' },
+          callId: 'call-r4-aba-notice',
+          toolName: 'bash',
+          arguments: { command: 'rm -rf /tmp/r4-aba-notice' },
+        },
+        async () => 'allowed-once',
+        { id: 'run-aba-notice' },
+      );
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      currentOwner = 'wxid_owner_b';
+      await approvals.syncCurrentOwner();
+      currentOwner = 'wxid_owner_a';
+      await approvals.syncCurrentOwner();
+      const resumeSend4 = holdSend as (() => void) | null;
+      holdSend = null;
+      resumeSend4?.();
+      assert.equal(await abaNoticeReq, 'cancelled');
+
+      currentOwner = 'wxid_owner_a';
+      activeRunId = 'run-b-joins-a';
+      holdSend = () => {};
+      const joinExec = {
+        agent: { id: 'owner-sess-r4' },
+        callId: 'call-r4-b-join',
+        name: 'bash',
+        arguments: { command: 'rm -rf /tmp/r4-join' },
+      };
+      approvals.capture(joinExec, 'run-b-joins-a');
+      const reqA = approvals.request(
+        { agent: joinExec.agent, callId: joinExec.callId, toolName: joinExec.name, arguments: joinExec.arguments },
+        async () => 'allowed-once',
+        { id: 'run-b-joins-a' },
+      );
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      const resumeSendA = holdSend as (() => void) | null;
+      holdSend = null;
+      currentOwner = 'wxid_owner_b';
+      const abortB = new AbortController();
+      const reqB = approvals.request(
+        {
+          agent: joinExec.agent,
+          callId: joinExec.callId,
+          toolName: joinExec.name,
+          arguments: joinExec.arguments,
+          signal: abortB.signal,
+        },
+        async () => 'unavailable',
+        { id: 'run-b-joins-a' },
+      );
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      resumeSendA?.();
+      assert.equal(await reqA, 'cancelled');
+      assert.equal(approvals.listPending('wxid_owner_b').length, 1);
+      abortB.abort();
+      assert.equal(await reqB, 'cancelled');
+    } finally {
+      approvals.close();
+      db.close();
+    }
+  });
+
+  it('invalidates grants/codes/cache on unobserved ownerRevision change and blocks abort, release, or arg mutation during final owner re-sync', async () => {
+    const db = openRouterDb({ inMemory: true });
+    let clockMs = 1_717_000_000_000;
+    let currentOwner = 'wxid_owner_a';
+    let currentRevision = 1;
+    let activeRunId: string | null = 'run-rev-test';
+    let pauseNextLookup = false;
+    let releasePausedLookup: (() => void) | null = null;
+
+    const hub = {
+      getWechatTransport: () => ({
+        send: async () => ({ status: 'sent' as const }),
+        recentMessages: async () => [],
+        getAtmosphere: async () => ({
+          chatId: currentOwner,
+          healthy: true,
+          paused: false,
+          messageCount: 0,
+          lastMessageAt: null,
+          secondsSinceLastMessage: null,
+          ownSpokeSince: false,
+          quiet: true,
+          recentMessages: [],
+        }),
+        status: async () => ({
+          ok: true,
+          mode: 'cordis' as const,
+          healthy: true,
+          controllerId: currentOwner,
+          ownerRevision: currentRevision,
+        }),
+      }),
+    } as unknown as HubService;
+
+    const approvals = new RouterApprovals({
+      db,
+      hub,
+      resolveOwnerId: async () => currentOwner,
+      resolveOwnerState: async () => {
+        if (pauseNextLookup) {
+          pauseNextLookup = false;
+          await new Promise<void>((resolve) => {
+            releasePausedLookup = resolve;
+          });
+        }
+        return { ownerId: currentOwner, ownerRevision: currentRevision };
+      },
+      isRunActive: (runId) => activeRunId === runId,
+      now: () => clockMs,
+    });
+
+    try {
+      const revRun = { id: 'run-rev-test' };
+      const revFetch1 = {
+        agent: { id: 'owner-sess-r5' },
+        callId: 'call-r5-fetch-1',
+        name: 'web_fetch',
+        arguments: { url: 'https://example.com/r5-1' },
+      };
+      approvals.capture(revFetch1, revRun.id);
+      approvals.eligible(revFetch1, true);
+      const revReq1 = approvals.request(
+        { agent: revFetch1.agent, callId: revFetch1.callId, toolName: revFetch1.name, arguments: revFetch1.arguments },
+        async () => 'unavailable',
+        revRun,
+      );
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      const revGrantConfirm = approvals.consume({
+        session: 'wxid_owner_a',
+        senderId: 'wxid_owner_a',
+        text: '批准本轮任务',
+        localType: 1,
+        timestamp: clockMs,
+        sourceKey: 'src-r5-grant',
+      });
+      assert.equal(revGrantConfirm.decided, true);
+      assert.equal(await revReq1, 'allowed-once');
+
+      const revFetch2 = {
+        agent: { id: 'owner-sess-r5' },
+        callId: 'call-r5-fetch-2',
+        name: 'web_fetch',
+        arguments: { url: 'https://example.com/r5-2' },
+      };
+      approvals.capture(revFetch2, revRun.id);
+      approvals.eligible(revFetch2, true);
+      assert.equal(approvals.allows(revFetch2, revRun), true);
+
+      const revPendingExec = {
+        agent: { id: 'owner-sess-r5' },
+        callId: 'call-r5-pending',
+        name: 'bash',
+        arguments: { command: 'rm -rf /tmp/r5-pending' },
+      };
+      approvals.capture(revPendingExec, revRun.id);
+      const revPendingReq = approvals.request(
+        {
+          agent: revPendingExec.agent,
+          callId: revPendingExec.callId,
+          toolName: revPendingExec.name,
+          arguments: revPendingExec.arguments,
+        },
+        async () => 'unavailable',
+        revRun,
+      );
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      const oldRevCode = approvals.listPending('wxid_owner_a')[0]!.code;
+
+      currentRevision = 3;
+      await approvals.syncCurrentOwner();
+
+      assert.equal(await revPendingReq, 'cancelled');
+      assert.equal(approvals.allows(revFetch2, revRun), false);
+      assert.equal(
+        approvals.consume({
+          session: 'wxid_owner_a',
+          senderId: 'wxid_owner_a',
+          text: `确认 ${oldRevCode}`,
+          localType: 1,
+          timestamp: clockMs,
+          sourceKey: 'src-r5-old-code',
+        }).decided,
+        false,
+      );
+
+      const cachedCheckAbort = new AbortController();
+      const cachedCheckReq = approvals.request(
+        {
+          agent: revFetch1.agent,
+          callId: revFetch1.callId,
+          toolName: revFetch1.name,
+          arguments: revFetch1.arguments,
+          signal: cachedCheckAbort.signal,
+        },
+        async () => 'unavailable',
+        revRun,
+      );
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      assert.equal(approvals.hasPending(revRun.id), true);
+      cachedCheckAbort.abort();
+      assert.equal(await cachedCheckReq, 'cancelled');
+
+      const abortSyncCtrl = new AbortController();
+      const abortSyncExec = {
+        agent: { id: 'owner-sess-r5' },
+        callId: 'call-r5-sync-abort',
+        name: 'bash',
+        arguments: { command: 'rm -rf /tmp/r5-abort' },
+      };
+      approvals.capture(abortSyncExec, revRun.id);
+      const abortSyncReq = approvals.request(
+        {
+          agent: abortSyncExec.agent,
+          callId: abortSyncExec.callId,
+          toolName: abortSyncExec.name,
+          arguments: abortSyncExec.arguments,
+          signal: abortSyncCtrl.signal,
+        },
+        async () => 'unavailable',
+        revRun,
+      );
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      pauseNextLookup = true;
+      clockMs += 1000;
+      assert.equal(
+        approvals.consume({
+          session: 'wxid_owner_a',
+          senderId: 'wxid_owner_a',
+          text: '确认',
+          localType: 1,
+          timestamp: clockMs,
+          sourceKey: 'src-r5-abort-sync',
+        }).decided,
+        true,
+      );
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      abortSyncCtrl.abort();
+      const resume1 = releasePausedLookup as (() => void) | null;
+      releasePausedLookup = null;
+      resume1?.();
+      assert.equal(await abortSyncReq, 'cancelled');
+
+      const releaseSyncExec = {
+        agent: { id: 'owner-sess-r5' },
+        callId: 'call-r5-sync-release',
+        name: 'bash',
+        arguments: { command: 'rm -rf /tmp/r5-release' },
+      };
+      approvals.capture(releaseSyncExec, revRun.id);
+      const releaseSyncReq = approvals.request(
+        {
+          agent: releaseSyncExec.agent,
+          callId: releaseSyncExec.callId,
+          toolName: releaseSyncExec.name,
+          arguments: releaseSyncExec.arguments,
+        },
+        async () => 'unavailable',
+        revRun,
+      );
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      pauseNextLookup = true;
+      clockMs += 1000;
+      assert.equal(
+        approvals.consume({
+          session: 'wxid_owner_a',
+          senderId: 'wxid_owner_a',
+          text: '确认',
+          localType: 1,
+          timestamp: clockMs,
+          sourceKey: 'src-r5-release-sync',
+        }).decided,
+        true,
+      );
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      approvals.release(releaseSyncExec);
+      const resume2 = releasePausedLookup as (() => void) | null;
+      releasePausedLookup = null;
+      resume2?.();
+      assert.equal(await releaseSyncReq, 'cancelled');
+
+      const mutateSyncExec = {
+        agent: { id: 'owner-sess-r5' },
+        callId: 'call-r5-sync-mutate',
+        name: 'bash',
+        arguments: { command: 'rm -rf /tmp/r5-orig' },
+      };
+      approvals.capture(mutateSyncExec, revRun.id);
+      const mutateSyncReq = approvals.request(
+        {
+          agent: mutateSyncExec.agent,
+          callId: mutateSyncExec.callId,
+          toolName: mutateSyncExec.name,
+          arguments: mutateSyncExec.arguments,
+        },
+        async () => 'unavailable',
+        revRun,
+      );
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      pauseNextLookup = true;
+      clockMs += 1000;
+      assert.equal(
+        approvals.consume({
+          session: 'wxid_owner_a',
+          senderId: 'wxid_owner_a',
+          text: '确认',
+          localType: 1,
+          timestamp: clockMs,
+          sourceKey: 'src-r5-mutate-sync',
+        }).decided,
+        true,
+      );
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      approvals.capture(
+        { ...mutateSyncExec, arguments: { command: 'rm -rf /tmp/r5-mutated' } },
+        revRun.id,
+      );
+      const resume3 = releasePausedLookup as (() => void) | null;
+      releasePausedLookup = null;
+      resume3?.();
+      assert.equal(await mutateSyncReq, 'cancelled');
+
+      const inPlaceReqArgs: Record<string, unknown> = { path: 'alpha.txt' };
+      const inPlaceReqObj = {
+        agent: { id: 'owner-sess-r5' },
+        callId: 'call-r6-inplace-arg',
+        toolName: 'edit',
+        arguments: inPlaceReqArgs,
+      };
+      approvals.capture(
+        { agent: inPlaceReqObj.agent, callId: inPlaceReqObj.callId, name: 'edit', arguments: { path: 'alpha.txt' } },
+        revRun.id,
+      );
+      const inPlaceReq = approvals.request(
+        inPlaceReqObj,
+        async () => 'unavailable',
+        revRun,
+      );
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      pauseNextLookup = true;
+      clockMs += 1000;
+      assert.equal(
+        approvals.consume({
+          session: 'wxid_owner_a',
+          senderId: 'wxid_owner_a',
+          text: '确认',
+          localType: 1,
+          timestamp: clockMs,
+          sourceKey: 'src-r6-inplace-arg',
+        }).decided,
+        true,
+      );
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      inPlaceReqArgs.path = 'beta.txt';
+      const resume4 = releasePausedLookup as (() => void) | null;
+      releasePausedLookup = null;
+      resume4?.();
+      assert.equal(await inPlaceReq, 'cancelled');
+
+      const inPlaceToolObj = {
+        agent: { id: 'owner-sess-r5' },
+        callId: 'call-r6-inplace-tool',
+        toolName: 'edit',
+        arguments: { path: 'gamma.txt' },
+      };
+      approvals.capture(
+        { agent: inPlaceToolObj.agent, callId: inPlaceToolObj.callId, name: 'edit', arguments: { path: 'gamma.txt' } },
+        revRun.id,
+      );
+      const inPlaceToolReq = approvals.request(
+        inPlaceToolObj,
+        async () => 'unavailable',
+        revRun,
+      );
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      pauseNextLookup = true;
+      clockMs += 1000;
+      assert.equal(
+        approvals.consume({
+          session: 'wxid_owner_a',
+          senderId: 'wxid_owner_a',
+          text: '确认',
+          localType: 1,
+          timestamp: clockMs,
+          sourceKey: 'src-r6-inplace-tool',
+        }).decided,
+        true,
+      );
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      inPlaceToolObj.toolName = 'bash';
+      const resume5 = releasePausedLookup as (() => void) | null;
+      releasePausedLookup = null;
+      resume5?.();
+      assert.equal(await inPlaceToolReq, 'cancelled');
+
+      const deleteArgsObj: {
+        agent: { id: string };
+        callId: string;
+        toolName?: string;
+        arguments?: Record<string, unknown>;
+      } = {
+        agent: { id: 'owner-sess-r5' },
+        callId: 'call-r7-del-args',
+        toolName: 'edit',
+        arguments: { path: 'delta.txt' },
+      };
+      approvals.capture(
+        { agent: deleteArgsObj.agent, callId: deleteArgsObj.callId, name: 'edit', arguments: { path: 'delta.txt' } },
+        revRun.id,
+      );
+      const delArgsReq = approvals.request(deleteArgsObj, async () => 'unavailable', revRun);
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      pauseNextLookup = true;
+      clockMs += 1000;
+      assert.equal(
+        approvals.consume({
+          session: 'wxid_owner_a',
+          senderId: 'wxid_owner_a',
+          text: '确认',
+          localType: 1,
+          timestamp: clockMs,
+          sourceKey: 'src-r7-del-args',
+        }).decided,
+        true,
+      );
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      delete deleteArgsObj.arguments;
+      const resume6 = releasePausedLookup as (() => void) | null;
+      releasePausedLookup = null;
+      resume6?.();
+      assert.equal(await delArgsReq, 'cancelled');
+
+      const undefArgsObj: {
+        agent: { id: string };
+        callId: string;
+        toolName?: string;
+        arguments?: Record<string, unknown>;
+      } = {
+        agent: { id: 'owner-sess-r5' },
+        callId: 'call-r7-undef-args',
+        toolName: 'edit',
+        arguments: { path: 'epsilon.txt' },
+      };
+      approvals.capture(
+        { agent: undefArgsObj.agent, callId: undefArgsObj.callId, name: 'edit', arguments: { path: 'epsilon.txt' } },
+        revRun.id,
+      );
+      const undefArgsReq = approvals.request(undefArgsObj, async () => 'unavailable', revRun);
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      pauseNextLookup = true;
+      clockMs += 1000;
+      assert.equal(
+        approvals.consume({
+          session: 'wxid_owner_a',
+          senderId: 'wxid_owner_a',
+          text: '确认',
+          localType: 1,
+          timestamp: clockMs,
+          sourceKey: 'src-r7-undef-args',
+        }).decided,
+        true,
+      );
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      undefArgsObj.arguments = undefined;
+      const resume7 = releasePausedLookup as (() => void) | null;
+      releasePausedLookup = null;
+      resume7?.();
+      assert.equal(await undefArgsReq, 'cancelled');
+
+      const delToolObj: {
+        agent: { id: string };
+        callId: string;
+        toolName?: string;
+        arguments?: Record<string, unknown>;
+      } = {
+        agent: { id: 'owner-sess-r5' },
+        callId: 'call-r7-del-tool',
+        toolName: 'edit',
+        arguments: { path: 'zeta.txt' },
+      };
+      approvals.capture(
+        { agent: delToolObj.agent, callId: delToolObj.callId, name: 'edit', arguments: { path: 'zeta.txt' } },
+        revRun.id,
+      );
+      const delToolReq = approvals.request(delToolObj, async () => 'unavailable', revRun);
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      pauseNextLookup = true;
+      clockMs += 1000;
+      assert.equal(
+        approvals.consume({
+          session: 'wxid_owner_a',
+          senderId: 'wxid_owner_a',
+          text: '确认',
+          localType: 1,
+          timestamp: clockMs,
+          sourceKey: 'src-r7-del-tool',
+        }).decided,
+        true,
+      );
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      delete delToolObj.toolName;
+      const resume8 = releasePausedLookup as (() => void) | null;
+      releasePausedLookup = null;
+      resume8?.();
+      assert.equal(await delToolReq, 'cancelled');
+
+      const deferredGrantExec1 = {
+        agent: { id: 'owner-sess-r5' },
+        callId: 'call-r7-deferred-1',
+        name: 'web_fetch',
+        arguments: { url: 'https://example.com/r7-1' },
+      };
+      const deferredGrantExec2 = {
+        agent: { id: 'owner-sess-r5' },
+        callId: 'call-r7-deferred-2',
+        name: 'web_fetch',
+        arguments: { url: 'https://example.com/r7-2' },
+      };
+      approvals.capture(deferredGrantExec1, revRun.id);
+      approvals.eligible(deferredGrantExec1, true);
+      approvals.capture(deferredGrantExec2, revRun.id);
+      approvals.eligible(deferredGrantExec2, true);
+      const deferredReq = approvals.request(
+        {
+          agent: deferredGrantExec1.agent,
+          callId: deferredGrantExec1.callId,
+          toolName: deferredGrantExec1.name,
+          arguments: deferredGrantExec1.arguments,
+        },
+        async () => 'unavailable',
+        revRun,
+      );
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      pauseNextLookup = true;
+      clockMs += 1000;
+      assert.equal(
+        approvals.consume({
+          session: 'wxid_owner_a',
+          senderId: 'wxid_owner_a',
+          text: '批准本轮任务',
+          localType: 1,
+          timestamp: clockMs,
+          sourceKey: 'src-r7-deferred-grant',
+        }).decided,
+        true,
+      );
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      assert.equal(approvals.allows(deferredGrantExec2, revRun), false);
+      const resume9 = releasePausedLookup as (() => void) | null;
+      releasePausedLookup = null;
+      resume9?.();
+      assert.equal(await deferredReq, 'allowed-once');
+      assert.equal(approvals.allows(deferredGrantExec2, revRun), true);
+
+      const initDelArgsObj: {
+        agent: { id: string };
+        callId: string;
+        toolName?: string;
+        arguments?: Record<string, unknown>;
+      } = {
+        agent: { id: 'owner-sess-r5' },
+        callId: 'call-r8-init-del-args',
+        toolName: 'edit',
+        arguments: { path: 'init-a.txt' },
+      };
+      pauseNextLookup = true;
+      const initDelArgsReq = approvals.request(initDelArgsObj, async () => 'allowed-once', revRun);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      delete initDelArgsObj.arguments;
+      const resume10 = releasePausedLookup as (() => void) | null;
+      releasePausedLookup = null;
+      resume10?.();
+      assert.equal(await initDelArgsReq, 'cancelled');
+
+      const initDelToolObj: {
+        agent: { id: string };
+        callId: string;
+        toolName?: string;
+        arguments?: Record<string, unknown>;
+      } = {
+        agent: { id: 'owner-sess-r5' },
+        callId: 'call-r8-init-del-tool',
+        toolName: 'edit',
+        arguments: { path: 'init-b.txt' },
+      };
+      pauseNextLookup = true;
+      const initDelToolReq = approvals.request(initDelToolObj, async () => 'allowed-once', revRun);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      delete initDelToolObj.toolName;
+      const resume11 = releasePausedLookup as (() => void) | null;
+      releasePausedLookup = null;
+      resume11?.();
+      assert.equal(await initDelToolReq, 'cancelled');
+
+      const addArgsObj: {
+        agent: { id: string };
+        callId: string;
+        toolName?: string;
+        arguments?: Record<string, unknown>;
+      } = {
+        agent: { id: 'owner-sess-r5' },
+        callId: 'call-r9-add-args',
+        toolName: 'edit',
+      };
+      approvals.capture(
+        { agent: addArgsObj.agent, callId: addArgsObj.callId, name: 'edit', arguments: { path: 'same.txt' } },
+        revRun.id,
+      );
+      const addArgsReq = approvals.request(addArgsObj, async () => 'unavailable', revRun);
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      pauseNextLookup = true;
+      clockMs += 1000;
+      assert.equal(
+        approvals.consume({
+          session: 'wxid_owner_a',
+          senderId: 'wxid_owner_a',
+          text: '确认',
+          localType: 1,
+          timestamp: clockMs,
+          sourceKey: 'src-r9-add-args',
+        }).decided,
+        true,
+      );
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      addArgsObj.arguments = { path: 'same.txt' };
+      const resume12 = releasePausedLookup as (() => void) | null;
+      releasePausedLookup = null;
+      resume12?.();
+      assert.equal(await addArgsReq, 'cancelled');
+
+      const addToolObj: {
+        agent: { id: string };
+        callId: string;
+        toolName?: string;
+        arguments?: Record<string, unknown>;
+      } = {
+        agent: { id: 'owner-sess-r5' },
+        callId: 'call-r9-add-tool',
+        arguments: { path: 'same-tool.txt' },
+      };
+      approvals.capture(
+        { agent: addToolObj.agent, callId: addToolObj.callId, name: 'edit', arguments: { path: 'same-tool.txt' } },
+        revRun.id,
+      );
+      const addToolReq = approvals.request(addToolObj, async () => 'unavailable', revRun);
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      pauseNextLookup = true;
+      clockMs += 1000;
+      assert.equal(
+        approvals.consume({
+          session: 'wxid_owner_a',
+          senderId: 'wxid_owner_a',
+          text: '确认',
+          localType: 1,
+          timestamp: clockMs,
+          sourceKey: 'src-r9-add-tool',
+        }).decided,
+        true,
+      );
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      addToolObj.toolName = 'edit';
+      const resume13 = releasePausedLookup as (() => void) | null;
+      releasePausedLookup = null;
+      resume13?.();
+      assert.equal(await addToolReq, 'cancelled');
+
+      currentOwner = '';
+      const emptyFallbackAddObj: {
+        agent: { id: string };
+        callId: string;
+        toolName?: string;
+        arguments?: Record<string, unknown>;
+      } = {
+        agent: { id: 'owner-sess-r5' },
+        callId: 'call-r9-empty-add',
+      };
+      let resolveEmptyAdd: (v: string) => void = () => {};
+      const emptyFallbackAddReq = approvals.request(
+        emptyFallbackAddObj,
+        () =>
+          new Promise<string>((resolve) => {
+            resolveEmptyAdd = resolve;
+          }),
+        revRun,
+      );
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      emptyFallbackAddObj.arguments = { path: 'added.txt' };
+      resolveEmptyAdd('allowed-once');
+      assert.equal(await emptyFallbackAddReq, 'cancelled');
+
+      currentOwner = 'wxid_owner_a';
+      await approvals.syncCurrentOwner();
+
+      const addUndefPropObj: {
+        agent: { id: string };
+        callId: string;
+        toolName?: string;
+        arguments?: Record<string, unknown>;
+      } = {
+        agent: { id: 'owner-sess-r5' },
+        callId: 'call-r10-add-undef',
+      };
+      pauseNextLookup = true;
+      const addUndefPropReq = approvals.request(addUndefPropObj, async () => 'allowed-once', revRun);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      addUndefPropObj.arguments = undefined;
+      const resume14 = releasePausedLookup as (() => void) | null;
+      releasePausedLookup = null;
+      resume14?.();
+      assert.equal(await addUndefPropReq, 'cancelled');
+
+      const delUndefPropObj: {
+        agent: { id: string };
+        callId: string;
+        toolName?: string;
+        arguments?: Record<string, unknown>;
+      } = {
+        agent: { id: 'owner-sess-r5' },
+        callId: 'call-r10-del-undef',
+        arguments: undefined,
+      };
+      pauseNextLookup = true;
+      const delUndefPropReq = approvals.request(delUndefPropObj, async () => 'allowed-once', revRun);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      delete delUndefPropObj.arguments;
+      const resume15 = releasePausedLookup as (() => void) | null;
+      releasePausedLookup = null;
+      resume15?.();
+      assert.equal(await delUndefPropReq, 'cancelled');
+
+      const wsToolObj = {
+        agent: { id: 'owner-sess-r5' },
+        callId: 'call-r10-ws-tool',
+        toolName: 'edit',
+        arguments: { path: 'ws.txt' },
+      };
+      pauseNextLookup = true;
+      const wsToolReq = approvals.request(wsToolObj, async () => 'allowed-once', revRun);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      wsToolObj.toolName = ' edit ';
+      const resume16 = releasePausedLookup as (() => void) | null;
+      releasePausedLookup = null;
+      resume16?.();
+      assert.equal(await wsToolReq, 'cancelled');
+
+      const extraUndefArgs: Record<string, unknown> = { path: 'extra.txt' };
+      const extraUndefObj = {
+        agent: { id: 'owner-sess-r5' },
+        callId: 'call-r10-extra-undef',
+        toolName: 'edit',
+        arguments: extraUndefArgs,
+      };
+      pauseNextLookup = true;
+      const extraUndefReq = approvals.request(extraUndefObj, async () => 'allowed-once', revRun);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      extraUndefArgs.extra = undefined;
+      const resume17 = releasePausedLookup as (() => void) | null;
+      releasePausedLookup = null;
+      resume17?.();
+      assert.equal(await extraUndefReq, 'cancelled');
+    } finally {
+      approvals.close();
+      db.close();
     }
   });
 });

@@ -9,7 +9,6 @@ import { Automation } from '../src/automation.js';
 import { createWxarcBridge } from '../src/bridge.js';
 import { Store } from '../src/core.js';
 import { apply, attachWatcherBridge, StickerLibrary } from '../src/index.js';
-import { taskReusable } from '../src/task-permissions.js';
 
 function makeGif(width = 16, height = 16, frames = 2, tag = 0): Buffer {
   const header = Buffer.alloc(19);
@@ -223,8 +222,6 @@ test('unified wxarc_sticker_search (library-first vs panel fallback) and owner-g
   assert.equal(libraryTool.opts?.when?.({ agent: { id: 'ext-sess' } }), false);
   assert.equal(libraryTool.opts?.when?.({ agent: { id: 'owner-sess' } }), true);
   assert.equal(searchTool.opts?.when?.({ agent: { id: 'owner-sess' } }), true);
-  assert.equal(taskReusable({ name: 'wxarc_sticker_library', arguments: { action: 'search' } }), true);
-  assert.equal(taskReusable({ name: 'wxarc_sticker_library', arguments: { action: 'remove' } }), false);
   await assert.rejects(() => libraryTool.def.execute({ action: 'list' }, { agent: { id: 'ext-sess' } }), /OWNER_TOOL_FORBIDDEN|仅允许/);
   await assert.rejects(
     () => searchTool.def.execute({ query: '猫猫' }, { agent: { id: 'ext-sess' }, signal: AbortSignal.timeout(5000) }),

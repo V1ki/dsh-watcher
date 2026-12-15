@@ -785,6 +785,7 @@ export interface WechatTransportStatus {
   endpoint?: string;
   ownId?: string;
   controllerId?: string;
+  ownerRevision?: number;
   detail?: string;
 }
 
@@ -1082,20 +1083,6 @@ export interface HubService {
   onAdminMediaPending?(listener: (id: string, pending: boolean) => void): () => void;
   registerGitHubAdmin?(admin: GitHubAdminAdapter): () => void;
   getGitHubAdmin?(): GitHubAdminAdapter | null;
-
-  grantToolCallApproval?(input: {
-    sessionId: string;
-    callId: string;
-    toolName: string;
-    args: unknown;
-    ttlMs?: number;
-  }): void;
-  consumeToolCallApproval?(input: {
-    sessionId: string;
-    callId: string;
-    toolName: string;
-    args: unknown;
-  }): boolean;
 
   ingest(event: NormalizedEvent): Promise<IngestResult>;
   invokeSink(sinkId: string, input: SinkInvokeInput, signal?: AbortSignal): Promise<SinkInvokeResult>;

@@ -46,8 +46,6 @@ export interface CreateWechatSendSinkOptions {
 
 export interface ExtendedWechatSinkInput extends SinkInvokeInput {
   workstreamId?: string;
-  previewText?: string;
-  approved?: boolean;
 }
 
 export interface ToolExecutionContext {
@@ -98,7 +96,7 @@ export type WechatToolHubLike = Pick<HubService, 'invokeSink'> &
   Partial<
     Pick<
       HubService,
-      'resolveSessionPrincipal' | 'isSessionTainted' | 'guard' | 'consumeToolCallApproval'
+      'resolveSessionPrincipal' | 'isSessionTainted' | 'guard'
     >
   >;
 

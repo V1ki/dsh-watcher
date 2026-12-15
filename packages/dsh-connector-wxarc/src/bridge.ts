@@ -59,6 +59,7 @@ export interface WxarcBridgeStatus {
   healthy: boolean;
   ownId?: string;
   controllerId?: string;
+  ownerRevision?: number;
   queueDepth: number;
   activeDeliveryId: string | null;
   detail: string;
@@ -165,7 +166,7 @@ export class WxarcBridge {
     } catch {
       healthy = false;
     }
-    const policy = this.automation.settings().policy;
+    const { policy, revision } = this.automation.settings();
     const ownId = (policy.ownId || '').trim();
     const controllerId = resolveOwnerId(policy);
     const { queueDepth, activeDeliveryId } = this.automation.proactiveStatus();
@@ -174,6 +175,8 @@ export class WxarcBridge {
       healthy,
       ownId: ownId || undefined,
       controllerId: controllerId || undefined,
+      ownerRevision:
+        typeof revision === 'number' && Number.isFinite(revision) ? revision : undefined,
       queueDepth,
       activeDeliveryId,
       detail: healthy ? 'ready' : 'listener_unhealthy',

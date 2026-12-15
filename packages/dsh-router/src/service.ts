@@ -212,7 +212,9 @@ export class RouterRuntime {
     this.approvals = new RouterApprovals({
       db: this.db,
       hub: this.hub,
-      resolveOwnerId: () => this.resolveWechatTarget(),
+      resolveOwnerId: () => this.resolveApprovalOwnerId(),
+      resolveOwnerState: () => this.resolveApprovalOwnerState(),
+      isRunActive: (runId) => this.ownerSession.getActiveRunId() === runId,
       now: () => this.nowFn().getTime(),
       ttlMs: options.approvalTtlMs,
     });
@@ -367,6 +369,31 @@ export class RouterRuntime {
       if (fromGet) return fromGet;
     }
     return this.ctx.logger ?? null;
+  }
+
+  private async resolveApprovalOwnerState(): Promise<{
+    ownerId: string;
+    ownerRevision: number | null;
+  }> {
+    try {
+      const status = await this.hub.getWechatTransport?.()?.status();
+      const controllerId = status?.controllerId?.trim() ?? '';
+      const ownerRevision =
+        typeof status?.ownerRevision === 'number' && Number.isFinite(status.ownerRevision)
+          ? status.ownerRevision
+          : null;
+      if (!controllerId || controllerId === 'filehelper' || controllerId.endsWith('@chatroom')) {
+        return { ownerId: '', ownerRevision };
+      }
+      return { ownerId: controllerId, ownerRevision };
+    } catch {
+      return { ownerId: '', ownerRevision: null };
+    }
+  }
+
+  private async resolveApprovalOwnerId(): Promise<string> {
+    const state = await this.resolveApprovalOwnerState();
+    return state.ownerId;
   }
 
   private async resolveWechatTarget(): Promise<string> {
@@ -563,14 +590,18 @@ export class RouterRuntime {
     const offApproval = this.ctx.on(
       'approval/request',
       (req: RouterApprovalRequestLike, next: () => Promise<string>) => {
-        if (!req?.agent?.id) return next();
+        if (!req?.agent?.id || !req.callId?.trim()) return next();
         const principal = this.hub.resolveSessionPrincipal?.({ agent: req.agent });
         if (!principal || principal.role !== 'owner_session') {
           return next();
         }
         const rootId = principal.rootSessionId ?? principal.sessionId ?? req.agent.id;
-        const runId = this.ownerSession.getActiveRunId() ?? `owner:${rootId}`;
-        return this.approvals.request(req, next, { id: runId });
+        const activeRunId = this.ownerSession.getActiveRunId();
+        const runId = activeRunId ?? `owner:${rootId}:call:${req.callId.trim()}`;
+        return this.approvals.request(req, next, {
+          id: runId,
+          allowTaskGrant: Boolean(activeRunId),
+        });
       },
       { prepend: true },
     );
@@ -653,9 +684,10 @@ export class RouterRuntime {
       return next();
     }
 
-    this.approvals.capture(exec);
-    const runId = this.ownerSession.getActiveRunId() ?? `owner:${rootId}`;
-    const run = { id: runId };
+    const activeRunId = this.ownerSession.getActiveRunId();
+    const hasActiveRun = Boolean(activeRunId);
+    const run = activeRunId ? { id: activeRunId } : null;
+    this.approvals.capture(exec, activeRunId ?? undefined);
 
     if (exec.name === 'web_fetch') {
       const turnPrivateRead =
@@ -667,7 +699,21 @@ export class RouterRuntime {
           reason: '本轮已读取内部/私人记录，调用 web_fetch 访问外部链接需要主人微信确认码。',
         };
       }
-      return next();
+      const base = await next();
+      if (base.kind === 'allow') {
+        return base;
+      }
+      if (base.kind === 'ask') {
+        const reusable = hasActiveRun && taskReusable(exec);
+        this.approvals.eligible(exec, reusable);
+        if (reusable && run && this.approvals.hasGrant(run.id)) {
+          await this.approvals.syncCurrentOwner();
+          if (this.approvals.allows(exec, run)) {
+            return { kind: 'allow' };
+          }
+        }
+      }
+      return base;
     }
 
     if (exec.name === 'bash') {
@@ -690,9 +736,13 @@ export class RouterRuntime {
         return base;
       }
       if (base.kind === 'ask') {
-        this.approvals.eligible(exec, true);
-        if (this.approvals.allows(exec, run)) {
-          return { kind: 'allow' };
+        const reusable = hasActiveRun && taskReusable(exec);
+        this.approvals.eligible(exec, reusable);
+        if (reusable && run && this.approvals.hasGrant(run.id)) {
+          await this.approvals.syncCurrentOwner();
+          if (this.approvals.allows(exec, run)) {
+            return { kind: 'allow' };
+          }
         }
       }
       return base;
@@ -716,14 +766,8 @@ export class RouterRuntime {
     }
 
     const baseDecision = await next();
-    if (baseDecision.kind === 'allow') {
-      return baseDecision;
-    }
     if (baseDecision.kind === 'ask') {
-      this.approvals.eligible(exec, taskReusable(exec));
-      if (this.approvals.allows(exec, run)) {
-        return { kind: 'allow' };
-      }
+      this.approvals.eligible(exec, false);
     }
     return baseDecision;
   }
@@ -1001,6 +1045,9 @@ export class RouterRuntime {
     }
 
     if (rawText) {
+      if (this.approvals.hasPending()) {
+        await this.approvals.syncCurrentOwner();
+      }
       const approvalRes = this.approvals.consume(msg);
       if (approvalRes.matched) {
         return {

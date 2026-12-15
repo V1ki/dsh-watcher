@@ -91,7 +91,7 @@ function createFixture(
 
   auto.agentBridge = {
     cancelAll() {},
-    refreshLoadedAdmins() {},
+    syncLoadedConversations() {},
     ensure: async (event: Record<string, any>) => {
       ensuredEvents.push(event);
     },

@@ -324,7 +324,7 @@ describe('OwnerSessionBridge pending media hold and formatting', () => {
           arguments: { command: 'rm -rf /tmp/demo' },
         },
         () => new Promise<string>(() => {}),
-        { id: 'run-1' },
+        { id: 'run-1', allowTaskGrant: false },
       );
       await delay(20);
       const pending = h.router.approvals.listPending();
@@ -335,6 +335,8 @@ describe('OwnerSessionBridge pending media hold and formatting', () => {
         session: 'wxid_owner',
         senderId: 'wxid_owner',
         text: `确认 ${code}`,
+        localType: 1,
+        timestamp: Date.now(),
         seq: 305,
       });
       assert.equal(approveRes?.handled, true);

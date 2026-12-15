@@ -35,6 +35,8 @@ function createHarness() {
   const tools = new Map<string, AnyTool>();
   const delivered = new Map<string, string[]>();
   const agents = new Map<string, DshAgent>();
+  const sandboxModes = new Map<unknown, string>();
+  const approvalPolicies = new Map<unknown, string>();
   const registerTool = (def: AnyTool | PosteriorToolDefinition): (() => void) => {
     tools.set(def.name, def as AnyTool);
     return () => {
@@ -65,6 +67,24 @@ function createHarness() {
       resolveAgent: async (sessionId) => ({ agent: agents.get(sessionId) }),
     },
     sessions: { flush: async () => true },
+    permissionPresets: {
+      set: async (session: unknown, preset: string) => {
+        sandboxModes.set(session, preset);
+        return true;
+      },
+      permissionState: (session: unknown) => ({
+        sandbox: sandboxModes.get(session) ?? 'workspace-write',
+        approval: approvalPolicies.get(session) ?? 'ask',
+      }),
+    },
+    approval: {
+      setPolicy: async (agent: unknown, policy: string) => {
+        const session = (agent as { session?: unknown } | undefined)?.session ?? agent;
+        approvalPolicies.set(session, policy);
+        return true;
+      },
+      effectivePolicy: (session: unknown) => approvalPolicies.get(session) ?? 'ask',
+    },
     tools: { register: registerTool },
     effect: (fn) => {
       const off = fn();
@@ -160,7 +180,15 @@ describe('dsh-watcher-bundle cross-package E2E flows', () => {
     comments222.push({ id: Number(autoRes.receiptId), user: { login: 'example-owner' }, body: posted[0].body, updated_at: '2026-11-20T10:05:00Z' });
     assert.equal((await poller.pollOnce()).events, 0);
 
-    const staged = (await ghReply.execute({ repo: 'upstream/ext-repo', number: 88, body: 'External fix' }, rootExec)) as { status: string; draftId?: string };
+    await assert.rejects(
+      () => ghReply.execute({ repo: 'upstream/ext-repo', number: 88, body: 'Cross-repo worker blocked' }, rootExec),
+      /bound to "example-owner\/dsh-demo"/,
+    );
+
+    const interactiveExec: ToolExecutionContext = {
+      agent: { id: 'interactive-owner-e2e', session: { header: { delegationDepth: 0 } } },
+    };
+    const staged = (await ghReply.execute({ repo: 'upstream/ext-repo', number: 88, body: 'External fix' }, interactiveExec)) as { status: string; draftId?: string };
     assert.equal(staged.status, 'staged');
     assert.equal(watcher.listDrafts({ status: 'pending_approval' }).length, 1);
     assert.equal(posted.length, 1);

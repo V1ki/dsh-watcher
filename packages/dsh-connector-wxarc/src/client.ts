@@ -113,16 +113,6 @@
     rules: AutomationRule[];
   }
 
-  interface ApprovalItem {
-    code: string;
-    tool: string;
-    status: string;
-    notice_status: string;
-    detail?: string;
-    args: string;
-    task_eligible?: boolean | number;
-  }
-
   interface AutomationJob {
     id: number;
     event_seq: number;
@@ -154,7 +144,6 @@
     ownIdSuggestion?: string;
     providers?: Array<{ id: string; name?: string }>;
     targets: Array<{ id: string; title: string }>;
-    approvals?: ApprovalItem[];
     jobs?: AutomationJob[];
     status: {
       enabled: boolean;
@@ -1384,55 +1373,6 @@
                     articlePreview.run
                       ? h(NativeRun, { key: articlePreview.run.id, initial: articlePreview.run })
                       : h('p', { className: 'wxarc-text' }, replyText(articlePreview.decision?.text)),
-                  ),
-                (data?.approvals || []).length > 0 &&
-                  h(
-                    'div',
-                    null,
-                    h('h3', null, '操作确认'),
-                    ...(data?.approvals || []).map((a) =>
-                      h(
-                        'div',
-                        { key: a.code, className: 'wxarc-job' },
-                        h(
-                          'p',
-                          null,
-                          `${a.tool} · ${a.status === 'pending' ? '等待确认' : a.status === 'allowed-task' ? '已批准本轮任务' : a.status === 'allowed-once' ? '已允许一次' : a.status === 'rejected' ? '已拒绝' : '已结束'} · ${a.notice_status === 'sent' ? '已通知本人微信' : a.detail || a.notice_status}`,
-                        ),
-                        h('p', { className: 'wxarc-text' }, a.args),
-                        a.status === 'pending' &&
-                          h(
-                            'div',
-                            { className: 'wxarc-actions' },
-                            ...['allowed-once', ...(a.task_eligible ? ['allowed-task'] : []), 'rejected'].map(
-                              (outcome) =>
-                                h(
-                                  'button',
-                                  {
-                                    key: outcome,
-                                    disabled: busy,
-                                    onClick: async () => {
-                                      setBusy(true);
-                                      setError('');
-                                      try {
-                                        await write(`/wxarc/approvals/${a.code}`, 'POST', { outcome });
-                                      } catch (e) {
-                                        setError(errMessage(e));
-                                      } finally {
-                                        setBusy(false);
-                                      }
-                                    },
-                                  },
-                                  outcome === 'allowed-task'
-                                    ? '批准本轮任务'
-                                    : outcome === 'allowed-once'
-                                      ? '允许这一次'
-                                      : '拒绝',
-                                ),
-                            ),
-                          ),
-                      ),
-                    ),
                   ),
                 h('h3', null, '处理记录'),
                 (data?.jobs || []).length

@@ -260,7 +260,6 @@ test('agent.ts & index.ts: wxarc_read_media visibility, OWNER_GROUP_CROSS_READ_T
     root: join(dir, 'work'),
     personas: { context: () => ({ name: '小助手', memory: [] }) },
     hub,
-    isRouterManagedAdmin: () => true,
     settings: () => ({ revision: 1, policy }),
   });
   t.after(async () => {

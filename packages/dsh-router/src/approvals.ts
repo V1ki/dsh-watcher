@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import type { AdminWechatMessage, HubService } from '@local/dsh-hub/contracts';
 import type { RouterDb } from './db.js';
 
@@ -8,7 +9,7 @@ export interface RouterApprovalAgentLike {
 
 export interface RouterApprovalExecutionLike {
   agent?: RouterApprovalAgentLike;
-  callId: string;
+  callId?: string;
   name: string;
   arguments?: Record<string, unknown>;
 }
@@ -17,11 +18,12 @@ export interface RouterApprovalRunLike {
   id: string;
   preview?: boolean;
   manual?: boolean;
+  allowTaskGrant?: boolean;
 }
 
 export interface RouterApprovalRequestLike {
   agent?: RouterApprovalAgentLike;
-  callId: string;
+  callId?: string;
   toolName?: string;
   arguments?: Record<string, unknown>;
   signal?: AbortSignal;
@@ -41,6 +43,7 @@ export interface RouterApprovalRow {
   created_at: number;
   expires_at: number;
   decision_source: string | null;
+  decision_fingerprint?: string | null;
   detail: string;
   notified_at: number | null;
   task_eligible: number;
@@ -50,6 +53,7 @@ export interface RouterApprovalRow {
 export interface RouterTaskGrant {
   code: string;
   owner: string;
+  ownerEpoch: number;
   session: string;
   expires: number;
 }
@@ -62,10 +66,18 @@ export interface RouterApprovalConsumeResult {
   replyText?: string;
 }
 
+export interface RouterApprovalOwnerState {
+  ownerId: string;
+  ownerRevision?: number | null;
+}
+
 export interface RouterApprovalsOptions {
   db: RouterDb;
   hub: HubService;
   resolveOwnerId: () => Promise<string>;
+  resolveOwnerState?: () => Promise<RouterApprovalOwnerState>;
+  getCurrentOwnerId?: () => string | null | undefined;
+  isRunActive?: (runId: string) => boolean;
   now?: () => number;
   ttlMs?: number;
   taskGrantTtlMs?: number;
@@ -75,11 +87,17 @@ interface CapturedOperation {
   name: string;
   args: Record<string, unknown> | undefined;
   taskEligible?: boolean;
+  capturedRun?: string;
   approvedRun?: string;
+  approvedTool?: string;
   approvedArgs?: string;
   approvedOwner?: string;
+  approvedEpoch?: number;
   pendingRun?: string;
+  pendingTool?: string;
   pendingArgs?: string;
+  pendingOwner?: string;
+  pendingEpoch?: number;
   pending?: Promise<string>;
   cancel?: () => void;
 }
@@ -87,8 +105,7 @@ interface CapturedOperation {
 interface LivePendingApproval {
   finish: (outcome: string) => void;
   signal?: AbortSignal;
-  owner: string;
-  run: RouterApprovalRunLike;
+  ownerEpoch: number;
 }
 
 const APPROVAL_COMMAND_RE = /^(确认|拒绝|批准本轮任务)(?:\s+([A-Fa-f0-9]{8}))?[。.!！]?$/;
@@ -139,31 +156,233 @@ function formatOperationPreview(tool: string, rawArgs: string): { operation: str
   return { operation, reason };
 }
 
+function parseMessageTimestampMs(msg: AdminWechatMessage): number | null {
+  const legacyTs = (msg as AdminWechatMessage & { ts?: unknown }).ts;
+  const raw =
+    typeof msg.timestamp === 'number'
+      ? msg.timestamp
+      : typeof legacyTs === 'number'
+        ? legacyTs
+        : undefined;
+  if (raw === undefined || !Number.isFinite(raw)) {
+    return null;
+  }
+  return Math.abs(raw) < 1e11 ? raw * 1000 : raw;
+}
+
+function normalizeApprovalOwner(owner: string | null | undefined): string {
+  const trimmed = owner?.trim() ?? '';
+  if (!trimmed || trimmed === 'filehelper' || trimmed.endsWith('@chatroom')) {
+    return '';
+  }
+  return trimmed;
+}
+
+function normalizeOwnerRevision(rev: number | null | undefined): number | null {
+  return typeof rev === 'number' && Number.isFinite(rev) ? rev : null;
+}
+
 export class RouterApprovals {
   private readonly routerDb: RouterDb;
   private readonly hub: HubService;
   private readonly resolveOwnerId: () => Promise<string>;
+  private readonly resolveOwnerState?: () => Promise<RouterApprovalOwnerState>;
+  private readonly getCurrentOwnerId?: () => string | null | undefined;
+  private readonly isRunActive?: (runId: string) => boolean;
   private readonly nowFn: () => number;
   private readonly ttlMs: number;
   private readonly taskGrantTtlMs: number;
-  private readonly forwarded = new WeakSet<object>();
   private readonly live = new Map<string, LivePendingApproval>();
   private readonly executions = new Map<string, CapturedOperation>();
   private readonly grants = new Map<string, RouterTaskGrant>();
+  private readonly revokedRuns = new Set<string>();
+  private ownerLookupSeq = 0;
+  private latestAppliedOwnerSeq = 0;
+  private ownerEpoch = 0;
+  private currentOwner: string | null = null;
+  private currentOwnerRevision: number | null = null;
 
   constructor(options: RouterApprovalsOptions) {
     this.routerDb = options.db;
     this.hub = options.hub;
     this.resolveOwnerId = options.resolveOwnerId;
+    this.resolveOwnerState = options.resolveOwnerState;
+    this.getCurrentOwnerId = options.getCurrentOwnerId;
+    this.isRunActive = options.isRunActive;
     this.nowFn = options.now ?? (() => Date.now());
     this.ttlMs = options.ttlMs ?? 15 * 60_000;
     this.taskGrantTtlMs = options.taskGrantTtlMs ?? 30 * 60_000;
   }
 
-  capture(exec: RouterApprovalExecutionLike): void {
+  private isRunAllowed(run: RouterApprovalRunLike): boolean {
+    if (this.revokedRuns.has(run.id)) {
+      return false;
+    }
+    if (run.allowTaskGrant !== false && this.isRunActive && !this.isRunActive(run.id)) {
+      return false;
+    }
+    return true;
+  }
+
+  private invalidateMismatchedOwnerState(validOwner: string | null): void {
+    for (const [runId, grant] of this.grants.entries()) {
+      if (!validOwner || grant.owner !== validOwner || grant.ownerEpoch !== this.ownerEpoch) {
+        this.grants.delete(runId);
+      }
+    }
+    for (const [key, op] of [...this.executions.entries()]) {
+      if (
+        op.approvedOwner &&
+        (!validOwner || op.approvedOwner !== validOwner || op.approvedEpoch !== this.ownerEpoch)
+      ) {
+        delete op.approvedRun;
+        delete op.approvedTool;
+        delete op.approvedArgs;
+        delete op.approvedOwner;
+        delete op.approvedEpoch;
+        if (!op.pending) {
+          this.executions.delete(key);
+        }
+      }
+    }
+    for (const [code, pending] of [...this.live.entries()]) {
+      if (!validOwner || pending.ownerEpoch !== this.ownerEpoch) {
+        pending.finish('cancelled');
+      } else {
+        const row = this.routerDb.db
+          .prepare('SELECT owner_id FROM router_approvals WHERE code = ?')
+          .get(code) as { owner_id?: string } | undefined;
+        if (row && row.owner_id !== validOwner) {
+          pending.finish('cancelled');
+        }
+      }
+    }
+    const staleRows = validOwner
+      ? (this.routerDb.db
+          .prepare("SELECT code FROM router_approvals WHERE status = 'pending' AND owner_id != ?")
+          .all(validOwner) as Array<{ code: string }>)
+      : (this.routerDb.db
+          .prepare("SELECT code FROM router_approvals WHERE status = 'pending'")
+          .all() as Array<{ code: string }>);
+    for (const row of staleRows) {
+      const pending = this.live.get(row.code);
+      if (pending) {
+        pending.finish('cancelled');
+      } else {
+        this.routerDb.db
+          .prepare(
+            "UPDATE router_approvals SET status = 'cancelled', detail = '审批人已变更，旧确认码已失效' WHERE code = ? AND status = 'pending'",
+          )
+          .run(row.code);
+      }
+    }
+  }
+
+  private updateCurrentOwner(
+    owner: string | null | undefined,
+    revision?: number | null,
+  ): string | null {
+    const normalized = normalizeApprovalOwner(owner) || null;
+    const nextRevision =
+      revision === undefined ? this.currentOwnerRevision : normalizeOwnerRevision(revision);
+    const ownerChanged = this.currentOwner !== normalized;
+    const revisionChanged = revision !== undefined && this.currentOwnerRevision !== nextRevision;
+    if (ownerChanged || revisionChanged) {
+      const shouldInvalidate =
+        ownerChanged ||
+        this.currentOwnerRevision !== null ||
+        (this.currentOwner !== null && nextRevision !== null);
+      this.currentOwner = normalized;
+      if (revision !== undefined) {
+        this.currentOwnerRevision = nextRevision;
+      }
+      if (shouldInvalidate) {
+        this.ownerEpoch += 1;
+        this.invalidateMismatchedOwnerState(normalized);
+      }
+    }
+    return this.currentOwner;
+  }
+
+  private readLiveOwner(): string | null {
+    if (this.getCurrentOwnerId) {
+      const direct = this.getCurrentOwnerId();
+      if (direct !== undefined) {
+        const normalized = normalizeApprovalOwner(direct) || null;
+        if (normalized !== this.currentOwner) {
+          this.latestAppliedOwnerSeq = ++this.ownerLookupSeq;
+        }
+        return this.updateCurrentOwner(direct);
+      }
+    }
+    return this.currentOwner;
+  }
+
+  setCurrentOwner(owner: string | null | undefined): void {
+    this.latestAppliedOwnerSeq = ++this.ownerLookupSeq;
+    this.updateCurrentOwner(owner);
+  }
+
+  private async syncOwnerWithFreshness(): Promise<{ owner: string; stale: boolean }> {
+    const seq = ++this.ownerLookupSeq;
+    let rawOwner = '';
+    let rawRevision: number | null | undefined = undefined;
+    try {
+      if (this.resolveOwnerState) {
+        const state = await this.resolveOwnerState();
+        rawOwner = state?.ownerId ?? '';
+        rawRevision = normalizeOwnerRevision(state?.ownerRevision);
+      } else {
+        rawOwner = await this.resolveOwnerId();
+      }
+    } catch {
+      rawOwner = '';
+      rawRevision = this.resolveOwnerState ? null : undefined;
+    }
+    const resolved = normalizeApprovalOwner(rawOwner);
+    if (seq < this.latestAppliedOwnerSeq) {
+      const current = this.currentOwner ?? '';
+      const revisionDiffers =
+        rawRevision !== undefined && rawRevision !== this.currentOwnerRevision;
+      return { owner: current, stale: resolved !== current || revisionDiffers };
+    }
+    this.latestAppliedOwnerSeq = seq;
+    this.updateCurrentOwner(resolved || null, rawRevision);
+    return { owner: resolved, stale: false };
+  }
+
+  async syncCurrentOwner(): Promise<string> {
+    const { owner } = await this.syncOwnerWithFreshness();
+    return owner;
+  }
+
+  hasGrant(runId: string): boolean {
+    return this.grants.has(runId);
+  }
+
+  hasPending(runId?: string): boolean {
+    const now = this.nowFn();
+    if (runId) {
+      return Boolean(
+        this.routerDb.db
+          .prepare(
+            "SELECT 1 FROM router_approvals WHERE run_id = ? AND status = 'pending' AND expires_at > ? LIMIT 1",
+          )
+          .get(runId, now),
+      );
+    }
+    return Boolean(
+      this.routerDb.db
+        .prepare("SELECT 1 FROM router_approvals WHERE status = 'pending' AND expires_at > ? LIMIT 1")
+        .get(now),
+    );
+  }
+
+  capture(exec: RouterApprovalExecutionLike, runId?: string): void {
     const agentId = exec.agent?.id?.trim();
-    if (!agentId) return;
-    const key = `${agentId}:${exec.callId}`;
+    const callId = exec.callId?.trim();
+    if (!agentId || !callId) return;
+    const key = `${agentId}:${callId}`;
     const old = this.executions.get(key);
     const nextArgs = exec.arguments === undefined ? {} : structuredClone(exec.arguments);
     if (
@@ -171,19 +390,24 @@ export class RouterApprovals {
       old.name === exec.name &&
       JSON.stringify(old.args) === JSON.stringify(nextArgs)
     ) {
+      if (runId) {
+        old.capturedRun = runId;
+      }
       return;
     }
     old?.cancel?.();
     this.executions.set(key, {
       name: exec.name,
       args: nextArgs,
+      ...(runId ? { capturedRun: runId } : {}),
     });
   }
 
   eligible(exec: RouterApprovalExecutionLike, value: boolean): void {
     const agentId = exec.agent?.id?.trim();
-    if (!agentId) return;
-    const op = this.executions.get(`${agentId}:${exec.callId}`);
+    const callId = exec.callId?.trim();
+    if (!agentId || !callId) return;
+    const op = this.executions.get(`${agentId}:${callId}`);
     if (op) {
       op.taskEligible = value;
     }
@@ -191,72 +415,98 @@ export class RouterApprovals {
 
   release(exec: RouterApprovalExecutionLike): void {
     const agentId = exec.agent?.id?.trim();
-    if (!agentId) return;
-    const key = `${agentId}:${exec.callId}`;
+    const callId = exec.callId?.trim();
+    if (!agentId || !callId) return;
+    const key = `${agentId}:${callId}`;
     this.executions.get(key)?.cancel?.();
     this.executions.delete(key);
   }
 
   allows(exec: RouterApprovalExecutionLike, run: RouterApprovalRunLike): boolean {
     const agentId = exec.agent?.id?.trim();
-    if (!agentId) return false;
+    const callId = exec.callId?.trim();
+    if (!agentId || !callId) return false;
     const grant = this.grants.get(run.id);
-    const op = this.executions.get(`${agentId}:${exec.callId}`);
+    if (!grant) {
+      return false;
+    }
+    const now = this.nowFn();
+    const liveOwner = this.readLiveOwner();
     if (
-      !grant ||
+      !this.isRunAllowed(run) ||
+      !liveOwner ||
+      grant.expires <= now ||
+      grant.owner !== liveOwner ||
+      grant.ownerEpoch !== this.ownerEpoch
+    ) {
+      this.grants.delete(run.id);
+      return false;
+    }
+    const op = this.executions.get(`${agentId}:${callId}`);
+    if (
       !op?.taskEligible ||
       run.manual ||
       run.preview ||
-      grant.session !== agentId ||
-      grant.expires <= this.nowFn()
+      run.allowTaskGrant === false ||
+      grant.session !== agentId
     ) {
       return false;
     }
     this.routerDb.db
       .prepare('INSERT OR IGNORE INTO router_task_uses VALUES (?, ?, ?, ?, ?, ?)')
-      .run(run.id, exec.callId, agentId, exec.name, grant.code, this.nowFn());
+      .run(run.id, callId, agentId, exec.name, grant.code, now);
     return true;
   }
 
   revoke(runId: string): void {
+    this.revokedRuns.add(runId);
+    if (this.revokedRuns.size > 2000) {
+      const oldest = this.revokedRuns.values().next().value;
+      if (oldest !== undefined) {
+        this.revokedRuns.delete(oldest);
+      }
+    }
     this.grants.delete(runId);
+    for (const [key, op] of [...this.executions.entries()]) {
+      if (op.approvedRun === runId || op.pendingRun === runId || op.capturedRun === runId) {
+        op.cancel?.();
+        delete op.capturedRun;
+        delete op.approvedRun;
+        delete op.approvedTool;
+        delete op.approvedArgs;
+        delete op.approvedOwner;
+        delete op.approvedEpoch;
+        delete op.pendingRun;
+        delete op.pendingTool;
+        delete op.pendingArgs;
+        delete op.pendingOwner;
+        delete op.pendingEpoch;
+        this.executions.delete(key);
+      }
+    }
     const rows = this.routerDb.db
       .prepare("SELECT code FROM router_approvals WHERE run_id = ? AND status = 'pending'")
       .all(runId) as Array<{ code: string }>;
     for (const row of rows) {
-      this.live.get(row.code)?.finish('cancelled');
-    }
-  }
-
-  private taintWarningForRow(row: RouterApprovalRow): string {
-    if (row.tool !== 'wxarc_proactive_send') {
-      return '';
-    }
-    if (this.hub.isSessionTainted?.(row.session_id) !== true) {
-      return '';
-    }
-    let chatId = '';
-    try {
-      const parsed = JSON.parse(row.args) as Record<string, unknown>;
-      if (typeof parsed?.chatId === 'string') {
-        chatId = parsed.chatId.trim();
+      const pending = this.live.get(row.code);
+      if (pending) {
+        pending.finish('cancelled');
+      } else {
+        this.routerDb.db
+          .prepare(
+            "UPDATE router_approvals SET status = 'cancelled', detail = '任务已结束，确认码已失效' WHERE code = ? AND status = 'pending'",
+          )
+          .run(row.code);
       }
-    } catch {
     }
-    if (!chatId || chatId === row.owner_id || chatId === 'filehelper') {
-      return '';
-    }
-    return '⚠️ 本会话查过内部/私人记录，发送前请核对不含敏感信息';
   }
 
   message(row: RouterApprovalRow): string {
     const { operation, reason } = formatOperationPreview(row.tool, row.args);
-    const taintWarning = this.taintWarningForRow(row);
     const task = row.task_eligible
       ? '\n也可回复“批准本轮任务”，本轮后续常规操作沿用授权；危险操作仍逐项确认。'
       : '';
     return [
-      ...(taintWarning ? [taintWarning] : []),
       'DSH 有一项操作需要你确认：',
       `工具：${row.tool}`,
       `具体操作：${operation}${reason}`,
@@ -294,48 +544,156 @@ export class RouterApprovals {
     next: () => Promise<string> | string,
     run?: RouterApprovalRunLike | null,
   ): Promise<string> {
-    if (this.forwarded.has(req)) {
-      return next();
-    }
     const agentId = req.agent?.id?.trim();
-    if (!agentId || !run || run.preview || run.manual) {
+    const callId = req.callId?.trim();
+    if (!agentId || !callId || !run || run.preview || run.manual) {
       return next();
     }
+    const initialHasToolNameProp = Object.hasOwn(req, 'toolName');
+    const initialRawToolName = req.toolName;
+    const reqToolName =
+      typeof initialRawToolName === 'string' ? initialRawToolName.trim() || undefined : undefined;
+    const initialHasArgsProp = Object.hasOwn(req, 'arguments');
+    const initialHasArgs = req.arguments !== undefined;
+    let initialArgsSnapshot: Record<string, unknown> | undefined;
+    let reqArgsClone: Record<string, unknown> | undefined;
+    let reqArgsRaw: string | undefined;
+    if (initialHasArgsProp) {
+      try {
+        initialArgsSnapshot = structuredClone(req.arguments);
+        if (initialHasArgs) {
+          reqArgsClone = structuredClone(initialArgsSnapshot);
+          reqArgsRaw = JSON.stringify(reqArgsClone);
+        }
+      } catch {
+        return 'cancelled';
+      }
+    }
+    const isLiveRequestUnchanged = (): boolean => {
+      if (Object.hasOwn(req, 'toolName') !== initialHasToolNameProp) {
+        return false;
+      }
+      if (initialHasToolNameProp && !Object.is(req.toolName, initialRawToolName)) {
+        return false;
+      }
+      if (Object.hasOwn(req, 'arguments') !== initialHasArgsProp) {
+        return false;
+      }
+      if (initialHasArgsProp && !isDeepStrictEqual(req.arguments, initialArgsSnapshot)) {
+        return false;
+      }
+      return true;
+    };
+    if (!this.isRunAllowed(run) || req.signal?.aborted) {
+      return 'cancelled';
+    }
 
-    const owner = (await this.resolveOwnerId()).trim();
+    const { owner, stale } = await this.syncOwnerWithFreshness();
+    if (!this.isRunAllowed(run) || stale || req.signal?.aborted || !isLiveRequestUnchanged()) {
+      return 'cancelled';
+    }
     if (!owner) {
-      return next();
+      const fallbackOutcome = await next();
+      if (!this.isRunAllowed(run) || req.signal?.aborted || !isLiveRequestUnchanged()) {
+        return 'cancelled';
+      }
+      return fallbackOutcome;
     }
+    const requestOwnerEpoch = this.ownerEpoch;
 
-    const opKey = `${agentId}:${req.callId}`;
+    const opKey = `${agentId}:${callId}`;
+
     let operation = this.executions.get(opKey);
-    if (!operation) {
+    if (operation) {
+      const toolChanged = Boolean(reqToolName && reqToolName !== operation.name);
+      const argsChanged = Boolean(
+        reqArgsRaw !== undefined && reqArgsRaw !== JSON.stringify(operation.args ?? {}),
+      );
+      const pendingOwnerMismatch = Boolean(
+        operation.pending &&
+          (operation.pendingOwner !== owner || operation.pendingEpoch !== requestOwnerEpoch),
+      );
+      if (toolChanged || argsChanged || pendingOwnerMismatch) {
+        operation.cancel?.();
+        operation = {
+          name: reqToolName || operation.name,
+          args: initialHasArgs ? reqArgsClone : structuredClone(operation.args ?? {}),
+          taskEligible: false,
+          capturedRun: run.id,
+        };
+        this.executions.set(opKey, operation);
+      }
+    } else {
       operation = {
-        name: req.toolName?.trim() || 'unknown',
-        args: req.arguments === undefined ? {} : structuredClone(req.arguments),
+        name: reqToolName || 'unknown',
+        args: initialHasArgs ? reqArgsClone : {},
         taskEligible: false,
+        capturedRun: run.id,
       };
       this.executions.set(opKey, operation);
     }
 
+    const expectedTool = operation.name;
     const raw = JSON.stringify(operation.args ?? {});
-    if (req.signal?.aborted) {
+    const isOperationStillValid = (): boolean => {
+      if (
+        req.signal?.aborted ||
+        this.executions.get(opKey) !== operation ||
+        operation.name !== expectedTool ||
+        JSON.stringify(operation.args ?? {}) !== raw
+      ) {
+        return false;
+      }
+      return isLiveRequestUnchanged();
+    };
+    if (!isOperationStillValid()) {
       return 'cancelled';
     }
     if (
       operation.approvedRun === run.id &&
+      operation.approvedTool === expectedTool &&
       operation.approvedArgs === raw &&
-      operation.approvedOwner === owner
+      operation.approvedOwner === owner &&
+      operation.approvedEpoch === requestOwnerEpoch
     ) {
+      const liveNow = await this.syncCurrentOwner();
+      if (
+        !this.isRunAllowed(run) ||
+        liveNow !== owner ||
+        this.ownerEpoch !== requestOwnerEpoch ||
+        operation.approvedEpoch !== this.ownerEpoch ||
+        !isOperationStillValid()
+      ) {
+        return 'cancelled';
+      }
       return 'allowed-once';
     }
-    if (operation.pending && operation.pendingRun === run.id && operation.pendingArgs === raw) {
+    if (
+      operation.pending &&
+      operation.pendingRun === run.id &&
+      operation.pendingTool === expectedTool &&
+      operation.pendingArgs === raw &&
+      operation.pendingOwner === owner &&
+      operation.pendingEpoch === requestOwnerEpoch
+    ) {
       const cancel = (): void => {
         operation?.cancel?.();
       };
       req.signal?.addEventListener('abort', cancel, { once: true });
       try {
-        return await operation.pending;
+        const joinedOutcome = await operation.pending;
+        if (joinedOutcome === 'allowed-once' || joinedOutcome === 'allowed-task') {
+          const liveNow = await this.syncCurrentOwner();
+          if (
+            !this.isRunAllowed(run) ||
+            liveNow !== owner ||
+            this.ownerEpoch !== requestOwnerEpoch ||
+            !isOperationStillValid()
+          ) {
+            return 'cancelled';
+          }
+        }
+        return joinedOutcome;
       } finally {
         req.signal?.removeEventListener('abort', cancel);
       }
@@ -344,7 +702,8 @@ export class RouterApprovals {
     const code = randomBytes(4).toString('hex').toUpperCase();
     const created = this.nowFn();
     const expires = created + this.ttlMs;
-    const taskEligibleInt = operation.taskEligible ? 1 : 0;
+    const effectiveTaskEligible = Boolean(operation.taskEligible && run.allowTaskGrant !== false);
+    const taskEligibleInt = effectiveTaskEligible ? 1 : 0;
 
     this.routerDb.db
       .prepare(
@@ -358,7 +717,7 @@ export class RouterApprovals {
         code,
         run.id,
         agentId,
-        req.callId,
+        callId,
         operation.name,
         raw,
         owner,
@@ -372,83 +731,63 @@ export class RouterApprovals {
       .get(code) as unknown as RouterApprovalRow;
 
     operation.pendingRun = run.id;
+    operation.pendingTool = operation.name;
     operation.pendingArgs = raw;
+    operation.pendingOwner = owner;
+    operation.pendingEpoch = requestOwnerEpoch;
 
-    const pending = new Promise<string>((resolvePromise) => {
-      let settled = false;
-      const uiLifetime = new AbortController();
+    let isSettled = false;
+    const rawPending = new Promise<string>((resolvePromise) => {
       const finish = (initialOutcome: string): void => {
-        if (settled) return;
-        settled = true;
+        if (isSettled) return;
+        isSettled = true;
         let outcome = initialOutcome;
-        if (outcome === 'allowed-task' && !operation?.taskEligible) {
+        const liveOwner = this.readLiveOwner();
+        if (
+          (outcome === 'allowed-once' || outcome === 'allowed-task') &&
+          (!liveOwner ||
+            liveOwner !== owner ||
+            this.ownerEpoch !== requestOwnerEpoch ||
+            !this.isRunAllowed(run))
+        ) {
           outcome = 'cancelled';
         }
-        if (outcome === 'allowed-task') {
-          this.grants.set(run.id, {
-            code,
-            owner,
-            session: agentId,
-            expires: this.nowFn() + this.taskGrantTtlMs,
-          });
+        if (outcome === 'allowed-task' && !effectiveTaskEligible) {
+          outcome = 'cancelled';
         }
-        if (outcome === 'allowed-once' || outcome === 'allowed-task') {
-          Object.assign(operation!, {
-            approvedRun: run.id,
-            approvedArgs: raw,
-            approvedOwner: owner,
-          });
-        }
-        if (outcome === 'allowed-once') {
-          this.hub.grantToolCallApproval?.({
-            sessionId: agentId,
-            callId: req.callId,
-            toolName: operation!.name,
-            args: operation!.args ?? {},
-          });
-        }
-        uiLifetime.abort();
         clearTimeout(timer);
         req.signal?.removeEventListener('abort', onAbort);
         this.live.delete(code);
-        this.routerDb.db
-          .prepare("UPDATE router_approvals SET status = ?, detail = ? WHERE code = ? AND status = 'pending'")
-          .run(
-            outcome,
-            outcome === 'allowed-task'
-              ? '已批准本轮常规操作，危险操作仍逐项确认'
-              : outcome === 'allowed-once'
-                ? '已批准此单次调用'
-                : '此次操作未获批准',
-            code,
-          );
-        if (outcome === 'rejected' || outcome === 'cancelled') {
-          this.grants.delete(run.id);
+        if (outcome !== 'allowed-once' && outcome !== 'allowed-task') {
+          this.routerDb.db
+            .prepare("UPDATE router_approvals SET status = ?, detail = ? WHERE code = ? AND status = 'pending'")
+            .run(outcome, '此次操作未获批准', code);
+          if (outcome === 'rejected' || outcome === 'cancelled') {
+            this.grants.delete(run.id);
+          }
         }
-        resolvePromise(outcome === 'allowed-task' ? 'allowed-once' : outcome);
+        resolvePromise(outcome);
       };
 
       const onAbort = (): void => finish('cancelled');
       const timer = setTimeout(() => finish('cancelled'), this.ttlMs);
       timer.unref?.();
       operation!.cancel = (): void => finish('cancelled');
-      this.live.set(code, { finish, signal: req.signal, owner, run });
+      this.live.set(code, { finish, signal: req.signal, ownerEpoch: requestOwnerEpoch });
       req.signal?.addEventListener('abort', onAbort, { once: true });
       if (req.signal?.aborted) {
         onAbort();
         return;
       }
 
-      const uiRequest: RouterApprovalRequestLike = {
-        ...req,
-        signal: AbortSignal.any([uiLifetime.signal, ...(req.signal ? [req.signal] : [])]),
-      };
-      this.forwarded.add(uiRequest);
       Promise.resolve()
         .then(() => next())
         .then(
-          (outcome) => {
+          async (outcome) => {
             if (typeof outcome === 'string' && outcome !== 'unavailable') {
+              if (outcome === 'allowed-once' || outcome === 'allowed-task') {
+                await this.syncCurrentOwner();
+              }
               finish(outcome);
             }
           },
@@ -456,13 +795,69 @@ export class RouterApprovals {
         );
     });
 
-    operation.pending = pending;
-    await this.dispatchWechatNotice(insertedRow);
+    const noticeDone =
+      !isSettled &&
+      this.isRunAllowed(run) &&
+      this.readLiveOwner() === owner &&
+      this.ownerEpoch === requestOwnerEpoch
+        ? this.dispatchWechatNotice(insertedRow)
+        : Promise.resolve();
+
+    const committedPending = (async (): Promise<string> => {
+      const result = await rawPending;
+      if (result === 'allowed-once' || result === 'allowed-task') {
+        await noticeDone;
+        const liveNow = await this.syncCurrentOwner();
+        if (
+          !this.isRunAllowed(run) ||
+          liveNow !== owner ||
+          this.ownerEpoch !== requestOwnerEpoch ||
+          !isOperationStillValid()
+        ) {
+          this.grants.delete(run.id);
+          this.routerDb.db
+            .prepare(
+              "UPDATE router_approvals SET status = 'cancelled', detail = '任务已结束或审批人已变更' WHERE code = ?",
+            )
+            .run(code);
+          return 'cancelled';
+        }
+        if (result === 'allowed-task') {
+          this.grants.set(run.id, {
+            code,
+            owner,
+            ownerEpoch: requestOwnerEpoch,
+            session: agentId,
+            expires: this.nowFn() + this.taskGrantTtlMs,
+          });
+        }
+        Object.assign(operation!, {
+          approvedRun: run.id,
+          approvedTool: expectedTool,
+          approvedArgs: raw,
+          approvedOwner: owner,
+          approvedEpoch: requestOwnerEpoch,
+        });
+        this.routerDb.db
+          .prepare("UPDATE router_approvals SET status = ?, detail = ? WHERE code = ? AND status = 'pending'")
+          .run(
+            result,
+            result === 'allowed-task'
+              ? '已批准本轮常规操作，危险操作仍逐项确认'
+              : '已批准此单次调用',
+            code,
+          );
+        return 'allowed-once';
+      }
+      return result;
+    })();
+
+    operation.pending = committedPending;
 
     try {
-      return await pending;
+      return await committedPending;
     } finally {
-      if (operation.pending === pending) {
+      if (operation.pending === committedPending) {
         delete operation.pending;
         delete operation.cancel;
       }
@@ -484,10 +879,12 @@ export class RouterApprovals {
         reason: 'router_approval_request',
       });
       if (res.status === 'sent') {
-        await this.hub.injectOwnerReceipt?.(row.owner_id, '已发送操作确认请求。', `router-approval:${row.code}`).catch(() => false);
-      }
-      if (res.status === 'sent' || res.status === 'staged') {
         this.updateNoticeStatus(row.code, 'sent', '');
+        await this.hub
+          .injectOwnerReceipt?.(row.owner_id, '已发送操作确认请求。', `router-approval:${row.code}`)
+          .catch(() => false);
+      } else if (res.status === 'staged') {
+        this.updateNoticeStatus(row.code, 'staged', res.detail ?? 'staged');
       } else {
         this.updateNoticeStatus(row.code, 'failed', res.detail ?? res.status);
       }
@@ -508,12 +905,24 @@ export class RouterApprovals {
     code: string,
     outcome: 'allowed-once' | 'allowed-task' | 'rejected',
     source = 'wechat',
+    fingerprint?: string,
   ): void {
     const normalizedCode = code.trim().toUpperCase();
     const row = this.routerDb.db
       .prepare('SELECT * FROM router_approvals WHERE code = ?')
       .get(normalizedCode) as unknown as RouterApprovalRow | undefined;
+    const liveOwner = this.readLiveOwner();
+    const rowOwner = normalizeApprovalOwner(row?.owner_id);
     const pending = this.live.get(normalizedCode);
+    if (
+      row &&
+      (!rowOwner ||
+        !liveOwner ||
+        rowOwner !== liveOwner ||
+        (pending && pending.ownerEpoch !== this.ownerEpoch))
+    ) {
+      throw new Error('审批人已改变');
+    }
     if (
       !row ||
       row.status !== 'pending' ||
@@ -527,12 +936,29 @@ export class RouterApprovals {
       throw new Error('此操作必须单次确认，不能批准整轮');
     }
     this.routerDb.db
-      .prepare('UPDATE router_approvals SET decision_source = ?, scope = ? WHERE code = ?')
-      .run(source, outcome === 'allowed-task' ? 'task' : 'once', normalizedCode);
+      .prepare(
+        'UPDATE router_approvals SET decision_source = ?, decision_fingerprint = ?, scope = ? WHERE code = ?',
+      )
+      .run(source, fingerprint || null, outcome === 'allowed-task' ? 'task' : 'once', normalizedCode);
     pending.finish(outcome);
   }
 
   consume(msg: AdminWechatMessage): RouterApprovalConsumeResult {
+    const legacyLocalType = (msg as AdminWechatMessage & { local_type?: unknown }).local_type;
+    const rawLocalType =
+      typeof msg.localType === 'number'
+        ? msg.localType
+        : typeof legacyLocalType === 'number'
+          ? legacyLocalType
+          : undefined;
+    if (
+      rawLocalType === undefined ||
+      !Number.isInteger(rawLocalType) ||
+      ((rawLocalType % 4294967296) + 4294967296) % 4294967296 !== 1
+    ) {
+      return { matched: false };
+    }
+
     const text = (msg.text ?? '').trim();
     const match = APPROVAL_COMMAND_RE.exec(text);
     if (!match) {
@@ -541,23 +967,56 @@ export class RouterApprovals {
 
     const actionWord = match[1];
     const explicitCode = match[2]?.toUpperCase();
+    const now = this.nowFn();
+    const senderId = (msg.senderId ?? '').trim();
+    const session = (msg.session ?? '').trim();
+    const msgTsMs = parseMessageTimestampMs(msg);
+    const explicitSourceKey = msg.sourceKey?.trim() || '';
+    const syntheticFingerprint =
+      msgTsMs !== null ? `synthetic:${senderId}:${session}:${msgTsMs}:${text}` : '';
+
     if (
-      msg.sourceKey &&
-      this.routerDb.db
-        .prepare('SELECT 1 FROM router_approvals WHERE decision_source = ?')
-        .get(msg.sourceKey)
+      (explicitSourceKey &&
+        this.routerDb.db
+          .prepare(
+            'SELECT 1 FROM router_approvals WHERE decision_source = ? OR decision_fingerprint = ?',
+          )
+          .get(explicitSourceKey, explicitSourceKey)) ||
+      (syntheticFingerprint &&
+        this.routerDb.db
+          .prepare(
+            'SELECT 1 FROM router_approvals WHERE decision_fingerprint = ? OR decision_source = ?',
+          )
+          .get(syntheticFingerprint, syntheticFingerprint))
     ) {
-      return { matched: true };
+      return { matched: true, decided: false };
     }
 
-    const now = this.nowFn();
+    const liveOwner = this.readLiveOwner();
+
     let code = explicitCode;
     if (!code) {
-      const pendingRows = this.routerDb.db
-        .prepare(
-          "SELECT code, tool FROM router_approvals WHERE status = 'pending' AND expires_at > ? ORDER BY created_at ASC",
-        )
-        .all(now) as Array<{ code: string; tool: string }>;
+      const normalizedSender = normalizeApprovalOwner(senderId);
+      const normalizedSession = normalizeApprovalOwner(session);
+      if (
+        !normalizedSender ||
+        !normalizedSession ||
+        normalizedSender !== normalizedSession ||
+        !liveOwner ||
+        normalizedSender !== liveOwner
+      ) {
+        return { matched: false };
+      }
+      const pendingRows = (
+        this.routerDb.db
+          .prepare(
+            "SELECT code, tool FROM router_approvals WHERE owner_id = ? AND status = 'pending' AND notice_status = 'sent' AND notified_at IS NOT NULL AND expires_at > ? ORDER BY created_at ASC",
+          )
+          .all(liveOwner, now) as Array<{ code: string; tool: string }>
+      ).filter((r) => {
+        const liveEntry = this.live.get(r.code);
+        return Boolean(liveEntry && !liveEntry.signal?.aborted);
+      });
       if (pendingRows.length === 0) {
         return { matched: false };
       }
@@ -592,18 +1051,62 @@ export class RouterApprovals {
       };
     }
 
+    if (row.notice_status !== 'sent' || row.notified_at === null) {
+      return {
+        matched: true,
+        decided: false,
+        code,
+        replyText: `确认码 ${code} 的通知尚未送达，暂不能确认。`,
+      };
+    }
+
+    const rowOwner = normalizeApprovalOwner(row.owner_id);
+    if (!rowOwner || !liveOwner || rowOwner !== liveOwner || pending.ownerEpoch !== this.ownerEpoch) {
+      return {
+        matched: true,
+        decided: false,
+        code,
+        replyText: `确认码 ${code} 对应的审批人已变更，请重新发起确认。`,
+      };
+    }
+
     if (
-      msg.senderId &&
-      row.owner_id &&
-      row.owner_id !== 'filehelper' &&
-      msg.senderId !== row.owner_id &&
-      msg.session !== row.owner_id
+      !senderId ||
+      !session ||
+      session.endsWith('@chatroom') ||
+      senderId !== rowOwner ||
+      session !== rowOwner
     ) {
       return {
         matched: true,
         decided: false,
         code,
         replyText: `确认码 ${code} 与当前审批人不匹配。`,
+      };
+    }
+
+    if (msgTsMs === null) {
+      return {
+        matched: true,
+        decided: false,
+        code,
+        replyText: '确认消息缺少有效时间戳，未生效。',
+      };
+    }
+    if (msgTsMs > now) {
+      return {
+        matched: true,
+        decided: false,
+        code,
+        replyText: '确认消息时间戳异常，未生效。',
+      };
+    }
+    if (msgTsMs < row.notified_at) {
+      return {
+        matched: true,
+        decided: false,
+        code,
+        replyText: '确认消息时间早于审批通知，未生效。',
       };
     }
 
@@ -623,7 +1126,7 @@ export class RouterApprovals {
       };
     }
 
-    this.decide(code, outcome, msg.sourceKey || `wechat:${msg.senderId || msg.session || 'owner'}`);
+    this.decide(code, outcome, explicitSourceKey || syntheticFingerprint, syntheticFingerprint);
     const label =
       outcome === 'allowed-task'
         ? `已批准本轮常规操作（${code}）。`
@@ -647,5 +1150,6 @@ export class RouterApprovals {
     this.live.clear();
     this.executions.clear();
     this.grants.clear();
+    this.revokedRuns.clear();
   }
 }

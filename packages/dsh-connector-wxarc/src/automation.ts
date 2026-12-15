@@ -23,7 +23,6 @@ import {
   needsAmbientDecision,
 } from './silence-gate.js';
 import { outboundReceiptText } from './transport.js';
-import type { WechatApprovals } from './approvals.js';
 import type { AgentBridge, AgentRunRecord } from './agent.js';
 import type { WxarcEvent } from './core.js';
 import { ChatBatches, detectActiveHumanDyad, isClosing, messagesOf } from './batch.js';
@@ -941,7 +940,6 @@ export class Automation {
   archiveHistory: typeof archiveHistory;
   batches: ChatBatches;
   outgoingPython?: string;
-  approvals?: WechatApprovals;
   agentBridge?: AgentBridge;
   stickers?: any;
   stickerLibrary?: StickerLibrary;
@@ -1237,7 +1235,7 @@ export class Automation {
     }
     if (this.activeEvent && changed(this.activeEvent)) this.active?.abort();
     for (const id of cancelledRuns) this.agentBridge?.cancel(id, '本会话设置已改变');
-    this.agentBridge?.refreshLoadedAdmins?.();
+    this.agentBridge?.syncLoadedConversations?.();
     return this.settings();
   }
 
@@ -1819,9 +1817,6 @@ export class Automation {
               source.session === ownerId &&
               source.senderId === ownerId,
           );
-          if (this.approvals?.consume(source)) {
-            source = null;
-          }
           if (
             source?.senderId === policy.ownId &&
             !(rule?.testPrefix && event.text.startsWith(rule.testPrefix))
@@ -2428,9 +2423,6 @@ export class Automation {
     ]);
     try {
       await this.stickers?.reconcile(signal);
-      if (!this.hasActiveStickerPanelLease()) {
-        await this.sendApprovalNotices(signal);
-      }
       const previewRuns = this.store.db
         .prepare("SELECT id FROM dsh_runs WHERE preview=1 AND status IN ('admitting','running','waiting')")
         .all() as unknown as Array<{ id: string }>;
@@ -2938,120 +2930,6 @@ export class Automation {
       this.activeEvent = undefined;
       this.active = null;
     }
-  }
-
-  async sendApprovalNotices(signal: AbortSignal): Promise<void> {
-    for (const notice of this.approvals?.notices() || []) {
-      const current = this.settings();
-      const originRun = this.agentBridge!.run(notice.run_id)!;
-      const origin = this.job(originRun.job_id!);
-      try {
-        if (!this.listener.status().healthy || resolveOwnerId(current.policy) !== notice.owner_id) {
-          throw new Error('采集状态或控制者身份发生变化');
-        }
-        let source: Record<string, any> | undefined;
-        const rows = this.store.db
-          .prepare(
-            "SELECT seq,payload FROM events WHERE kind='text' AND json_extract(payload,'$.session')=? ORDER BY seq DESC LIMIT 30",
-          )
-          .all(notice.owner_id) as unknown as Array<{ seq: number; payload: string }>;
-        for (const row of rows) {
-          const event: Record<string, any> = {
-            ...(JSON.parse(row.payload) as Record<string, any>),
-            seq: row.seq,
-          };
-          if (![1, 49].includes(event.local_type % 4294967296)) {
-            continue;
-          }
-          try {
-            const value = this.resolveSource(this.wxarcHome, event);
-            validateAccount(value, current.policy.ownId, this.listener.wechatRoot as string);
-            if (value.senderId === notice.owner_id) {
-              delete value.account;
-              source = value;
-              break;
-            }
-          } catch {}
-        }
-        if (!source) {
-          throw new Error('未找到可核对的本人私聊，保留 DSH 审批');
-        }
-        const rule = await this.resolveTarget!(source, this.listener.wechatRoot, signal);
-        const text = this.approvals!.message(notice);
-        const commit = await this.cua.prepare(
-          { event: source, rule, decision: { action: 'reply', text } },
-          signal,
-        );
-        const latestPolicy = this.settings().policy;
-        if (!this.approvals!.live.has(notice.code) ||
-          chatPolicyChanged(current.policy, latestPolicy, origin.event) ||
-          chatPolicyChanged(current.policy, latestPolicy, source)) {
-          if (commit.discard && !this.stopped) {
-            try {
-              await commit.discard(AbortSignal.timeout(10000));
-            } catch {}
-          }
-          throw new Error('审批已结束或设置已改变');
-        }
-        this.approvals!.notice(notice.code, 'sending');
-        const receipt = await commit(signal);
-        if (!receipt.confirmed) {
-          throw new Error('微信通知发送结果未确认');
-        }
-        this.approvals!.notice(notice.code, 'sent', '确认请求已发到本人微信');
-        await this.ownerReceiptSink?.(notice.owner_id, '已发送操作确认请求。', `wxarc-approval:${notice.code}`).catch(() => false);
-      } catch (e) {
-        const msg = e instanceof Error ? e.message : String(e);
-        const row = this.store.db
-          .prepare('SELECT notice_status FROM wechat_approvals WHERE code=?')
-          .get(notice.code) as { notice_status: string };
-        this.approvals!.notice(
-          notice.code,
-          row.notice_status === 'sending' ? 'uncertain' : 'failed',
-          msg,
-        );
-        this.state(origin.id, 'agent_waiting', `${msg}；仍可在 DSH 审批`);
-      }
-    }
-  }
-
-  approvalAnchor(job: AutomationJob): Record<string, any> | null {
-    const owner = this.settings().policy.controllerId;
-    if (
-      !this.approvals ||
-      !owner ||
-      job.event.kind !== 'text' ||
-      job.event.session !== owner ||
-      job.event.senderId !== owner ||
-      !job.event.dshRunId
-    ) {
-      return null;
-    }
-    const grants = this.store.db
-      .prepare(
-        "SELECT decision_source FROM wechat_approvals WHERE run_id=? AND owner_id=? AND status IN ('allowed-once','allowed-task') AND notice_status='sent'",
-      )
-      .all(job.event.dshRunId, owner) as unknown as Array<{ decision_source: string | null }>;
-    const keys = new Set(grants.map((g) => g.decision_source).filter(Boolean));
-    const rows = this.store.db
-      .prepare(
-        "SELECT seq,payload FROM events WHERE kind='text' AND seq>? AND json_extract(payload,'$.session')=? ORDER BY seq DESC LIMIT 30",
-      )
-      .all(job.event.seq, owner) as unknown as Array<{ seq: number; payload: string }>;
-    for (const row of rows) {
-      try {
-        const source = this.resolveSource(this.wxarcHome, {
-          ...(JSON.parse(row.payload) as Record<string, any>),
-          seq: row.seq,
-        });
-        validateAccount(source, this.settings().policy.ownId, this.listener.wechatRoot as string);
-        if (source.session === owner && source.senderId === owner && keys.has(source.sourceKey)) {
-          delete source.account;
-          return source;
-        }
-      } catch {}
-    }
-    return null;
   }
 
   retryFresh(job: AutomationJob): boolean {
@@ -3819,7 +3697,7 @@ export class Automation {
     if (!commit) {
       while (!commit) {
         try {
-          commit = await this.cua.prepare({ ...job, deliveryAnchor: this.approvalAnchor(job) }, signal);
+          commit = await this.cua.prepare(job, signal);
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           const failedId = (err as { mentionId?: string } | null)?.mentionId;

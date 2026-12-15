@@ -123,6 +123,7 @@ CREATE TABLE IF NOT EXISTS router_approvals (
   created_at INTEGER NOT NULL,
   expires_at INTEGER NOT NULL,
   decision_source TEXT,
+  decision_fingerprint TEXT,
   detail TEXT NOT NULL DEFAULT '',
   notified_at INTEGER,
   task_eligible INTEGER NOT NULL DEFAULT 0,
@@ -241,6 +242,7 @@ export class RouterDb {
       this.db.exec('PRAGMA foreign_keys = ON;');
       this.db.exec(SCHEMA_SQL);
       this.ensureDecisionColumns();
+      this.ensureApprovalColumns();
       this.cleanupLegacyMeta();
       this.cancelStalePendingApprovals();
       if (options.legacyWxarcDbPath) {
@@ -259,6 +261,7 @@ export class RouterDb {
     this.db.exec('PRAGMA foreign_keys = ON;');
     this.db.exec(SCHEMA_SQL);
     this.ensureDecisionColumns();
+    this.ensureApprovalColumns();
     this.cleanupLegacyMeta();
     this.cancelStalePendingApprovals();
     const legacyPath =
@@ -294,6 +297,14 @@ export class RouterDb {
     }
     if (!existing.has('target_circle')) {
       this.db.exec('ALTER TABLE router_decisions ADD COLUMN target_circle TEXT');
+    }
+  }
+
+  private ensureApprovalColumns(): void {
+    const cols = this.db.prepare('PRAGMA table_info(router_approvals)').all() as Array<{ name?: string }>;
+    const existing = new Set(cols.map((c) => String(c.name ?? '')));
+    if (!existing.has('decision_fingerprint')) {
+      this.db.exec('ALTER TABLE router_approvals ADD COLUMN decision_fingerprint TEXT');
     }
   }
 
@@ -384,7 +395,6 @@ export class RouterDb {
         this.setMeta(LEGACY_APPROVALS_MIGRATED_KEY, '1');
       });
     } catch {
-      this.setMeta(LEGACY_APPROVALS_MIGRATED_KEY, '1');
     } finally {
       try {
         legacyDb?.close();

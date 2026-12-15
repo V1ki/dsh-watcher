@@ -23,6 +23,7 @@ Follow the repository-root [`AGENTS.md`](../../AGENTS.md) plus these package-lev
 
 | Test File | Coverage Scope |
 |---|---|
+| `test/approval-e2e.test.ts` | Multi-turn cross-package approval loop across Hub, Router, and WeChat transport: dangerous tool -> `ask` -> `RouterApprovals.request` WeChat notice -> owner `确认` -> unblock -> replay/impostor/staged-notice rejection -> clean follow-up turn in the same canonical owner session. |
 | `test/e2e.test.ts` | End-to-end 6-plugin lifecycle: WeChat/GitHub/Memo event ingestion, Hub `thread_subscriptions` fast path, Router 4-level triage & Worker dispatch, draft approval & anti-loop outbound flow, cross-package Cordis wiring, ambient budget recovery and WeChat bridge failure deferral. |
 | `test/owner-memo.test.ts` | Owner DM reminders and cross-channel ping receipts enter the Router session across a remote HTTP transport. Follow-up prompts observe the delivered text and the memo tool guard. |
 | `test/owner-caption.test.ts` | Route two photos and a late caption through Hub and Router during an in-flight turn. The isolated wxarc transport sees one reply and the next question stays in the same owner session. |

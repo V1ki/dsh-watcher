@@ -150,9 +150,11 @@ test('exposes controllerId across WxarcBridge, WxarcHostBridge, and DualModeWech
     token: 'bridge-secret-ctrl',
   });
 
+  const expectedRevision = f.auto.settings().revision;
   const bridgeStatus = wxarcBridge.status();
   assert.equal(bridgeStatus.ownId, 'wxid_bot');
   assert.equal(bridgeStatus.controllerId, 'wxid_admin_001');
+  assert.equal(bridgeStatus.ownerRevision, expectedRevision);
 
   const cordisTransport = createWechatTransport({
     config: { mode: 'cordis' },
@@ -162,6 +164,7 @@ test('exposes controllerId across WxarcBridge, WxarcHostBridge, and DualModeWech
   assert.equal(cordisStatus.mode, 'cordis');
   assert.equal(cordisStatus.ownId, 'wxid_bot');
   assert.equal(cordisStatus.controllerId, 'wxid_admin_001');
+  assert.equal(cordisStatus.ownerRevision, expectedRevision);
 
   const server = createServer((req, res) => {
     void wxarcBridge.handleHttpRequest(req, res);
@@ -183,6 +186,13 @@ test('exposes controllerId across WxarcBridge, WxarcHostBridge, and DualModeWech
   assert.equal(httpStatus.mode, 'http');
   assert.equal(httpStatus.ownId, 'wxid_bot');
   assert.equal(httpStatus.controllerId, 'wxid_admin_001');
+  assert.equal(httpStatus.ownerRevision, expectedRevision);
+
+  f.auto.save({ ...f.auto.settings().policy, controllerId: 'wxid_admin_002' }, expectedRevision);
+  const nextRevision = f.auto.settings().revision;
+  assert.ok(nextRevision > expectedRevision);
+  assert.equal((await cordisTransport.status()).ownerRevision, nextRevision);
+  assert.equal((await httpTransport.status()).ownerRevision, nextRevision);
 
   const hostDb = new DatabaseSync(':memory:');
   t.after(() => hostDb.close());
@@ -191,6 +201,7 @@ test('exposes controllerId across WxarcBridge, WxarcHostBridge, and DualModeWech
     token: 'host-secret',
     automation: {
       settings: () => ({
+        revision: 7,
         policy: { ownId: 'wxid_bot', controllerId: 'wxid_host_admin' },
       }),
     },
@@ -199,6 +210,7 @@ test('exposes controllerId across WxarcBridge, WxarcHostBridge, and DualModeWech
   const hostStatus = hostBridge.status();
   assert.equal(hostStatus.ownId, 'wxid_bot');
   assert.equal(hostStatus.controllerId, 'wxid_host_admin');
+  assert.equal(hostStatus.ownerRevision, 7);
 });
 
 test('sendProactive supports image-only, text+image, marks sending before commit, marks uncertain on mid-send failure, and rejects invalid imagePath', async (t) => {

@@ -23,7 +23,6 @@ import {
   type MemoCallerPrincipal,
 } from './agent.js';
 import { decide } from './ai.js';
-import { WechatApprovals } from './approvals.js';
 import { ArticleReader } from './article.js';
 import {
   Automation,
@@ -874,6 +873,7 @@ export function assertOwnerToolAuthorized(
     const principal = hub.resolveSessionPrincipal(exec);
     if (
       !principal.sessionId ||
+      principal.role === 'worker' ||
       principal.tier !== 3 ||
       principal.delegationDepth !== 0 ||
       principal.isSubagent
@@ -1302,34 +1302,18 @@ export function apply(
     throw e;
   }
   automation.outgoingPython = config.pythonPath;
-  const approvals = (automation.approvals = new WechatApprovals(
-    store as any,
-    () => automation.settings(),
-    async (req) => {
-      const scopeModule = '@deepseek-ai/dsh-scope';
-      const { scopeTarget } = (await import(scopeModule)) as any;
-      return ctx.waterfall(
-        scopeTarget(req.agent, req.agent),
-        'approval/request',
-        req,
-        () => Promise.resolve('unavailable'),
-      );
-    },
-  ));
   const bridge = (automation.agentBridge = new AgentBridge(ctx as any, store as any, {
     root: join(homedir(), 'DSH-WeChat'),
     personas,
     images: images as any,
     media,
-    approvals,
-    isRouterManagedAdmin: () => Boolean(automation.adminWechatHandler),
     settings: () => automation.settings(),
   }));
   bridge
-    .refreshAdminWorkspaces()
+    .syncConversationWorkspaces()
     .catch((e: unknown) =>
       ctx.logger?.warn?.(
-        '管理员会话权限同步失败：' + (e instanceof Error ? e.message : String(e)),
+        '微信会话权限同步失败：' + (e instanceof Error ? e.message : String(e)),
       ),
     );
   const stickers = (automation.stickers = new Stickers(automation as any, bridge as any));
@@ -1385,7 +1369,6 @@ export function apply(
   const modelTests = new Set<Promise<unknown>>();
   ctx.effect(() => async () => {
     lifetime.abort();
-    approvals.close();
     automation.stop();
     listener.stop();
     await Promise.allSettled([...modelTests, running, processing]);
@@ -1429,16 +1412,6 @@ export function apply(
         }
         if (url.pathname === '/wxarc/agent' && req.method === 'GET') {
           return json(res, 200, { conversations: bridge.list() });
-        }
-        const approvalRoute = url.pathname.match(/^\/wxarc\/approvals\/([A-F0-9]{8})$/);
-        if (approvalRoute && req.method === 'POST') {
-          try {
-            const input = await body(req);
-            approvals.decide(approvalRoute[1], input.outcome);
-            return json(res, 200, { ok: true });
-          } catch (e) {
-            return json(res, 409, { error: e instanceof Error ? e.message : String(e) });
-          }
         }
         const nativeRun = url.pathname.match(/^\/wxarc\/agent\/runs\/([a-f0-9-]+)$/);
         if (nativeRun && req.method === 'GET') {
@@ -1639,7 +1612,7 @@ export function apply(
           try {
             const input = await body(req);
             const saved = automation.save(input.policy, input.revision);
-            await bridge.refreshAdminWorkspaces();
+            await bridge.syncConversationWorkspaces();
             return json(res, 200, saved);
           } catch (e) {
             return json(res, 400, {
@@ -1727,11 +1700,6 @@ export function apply(
             ...automation.settings(),
             status: automation.status(),
             jobs: automation.jobs(),
-            approvals: store.db
-              .prepare(
-                'SELECT code,tool,args,status,scope,task_eligible,notice_status,detail,created_at FROM wechat_approvals ORDER BY created_at DESC LIMIT 20',
-              )
-              .all(),
             targets,
             ownIdSuggestion:
               (listener as any).wechatRoot?.split('/').at(-1)?.match(/^(.*)_[a-f0-9]{4}$/)?.[1] ||
@@ -2500,10 +2468,10 @@ export function apply(
     );
     bridge.setHub(hub);
     bridge
-      .refreshAdminWorkspaces()
+      .syncConversationWorkspaces()
       .catch((e: unknown) =>
         ctx.logger?.warn?.(
-          '管理员会话降权与权限同步失败：' + (e instanceof Error ? e.message : String(e)),
+          '历史管理员会话降权与权限同步失败：' + (e instanceof Error ? e.message : String(e)),
         ),
       );
     const getWardrobe = (): PersonaWardrobe | null =>

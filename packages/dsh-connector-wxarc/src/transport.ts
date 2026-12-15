@@ -84,6 +84,7 @@ export interface CordisWxarcBridgeLike {
         healthy?: boolean;
         ownId?: string;
         controllerId?: string;
+        ownerRevision?: number;
         detail?: string;
       }>
     | {
@@ -91,6 +92,7 @@ export interface CordisWxarcBridgeLike {
         healthy?: boolean;
         ownId?: string;
         controllerId?: string;
+        ownerRevision?: number;
         detail?: string;
       };
 }
@@ -568,6 +570,10 @@ export class DualModeWechatTransport implements WechatTransport {
             typeof result.controllerId === 'string' && result.controllerId.trim()
               ? result.controllerId.trim()
               : undefined,
+          ownerRevision:
+            typeof result.ownerRevision === 'number' && Number.isFinite(result.ownerRevision)
+              ? result.ownerRevision
+              : undefined,
           detail: result.detail,
         };
       } catch (err) {
@@ -604,6 +610,10 @@ export class DualModeWechatTransport implements WechatTransport {
           controllerId:
             typeof data.controllerId === 'string' && data.controllerId.trim()
               ? data.controllerId.trim()
+              : undefined,
+          ownerRevision:
+            typeof data.ownerRevision === 'number' && Number.isFinite(data.ownerRevision)
+              ? data.ownerRevision
               : undefined,
           detail: typeof data.detail === 'string' ? data.detail : undefined,
         };

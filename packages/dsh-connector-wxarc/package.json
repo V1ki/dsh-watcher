@@ -34,8 +34,8 @@
   "scripts": {
     "copy:assets": "node scripts/copy-assets.ts lib",
     "copy:test-assets": "node scripts/copy-assets.ts lib-test/src",
-    "build": "tsc -p tsconfig.json && tsc -p tsconfig.client.json && pnpm run copy:assets",
-    "test": "tsc -p tsconfig.client.json && tsc -p tsconfig.test.json && pnpm run copy:test-assets && node --test \"lib-test/test/**/*.test.js\""
+    "build": "node scripts/clean-dir.ts lib && tsc -p tsconfig.json && tsc -p tsconfig.client.json && pnpm run copy:assets",
+    "test": "node scripts/clean-dir.ts lib-test && tsc -p tsconfig.client.json && tsc -p tsconfig.test.json && pnpm run copy:test-assets && node --test \"lib-test/test/**/*.test.js\""
   },
   "engines": {
     "node": ">=24.9.0",

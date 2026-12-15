@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { basename } from 'node:path';
 import type {
   ActionSink,
@@ -98,28 +98,6 @@ function parseJson<T>(raw: unknown, fallback: T): T {
   } catch {
     return fallback;
   }
-}
-
-function canonicalJson(value: unknown): string {
-  if (value === null || typeof value !== 'object') {
-    return JSON.stringify(value) ?? 'null';
-  }
-  if (Array.isArray(value)) {
-    return `[${value.map((item) => (item === undefined ? 'null' : canonicalJson(item))).join(',')}]`;
-  }
-  const record = value as Record<string, unknown>;
-  const keys = Object.keys(record).sort();
-  const entries: string[] = [];
-  for (const key of keys) {
-    const val = record[key];
-    if (val === undefined) continue;
-    entries.push(`${JSON.stringify(key)}:${canonicalJson(val)}`);
-  }
-  return `{${entries.join(',')}}`;
-}
-
-function hashToolCallArgs(args: unknown): string {
-  return createHash('sha256').update(canonicalJson(args ?? {})).digest('hex');
 }
 
 function previewOf(action: string, payload: Record<string, unknown>): string {
@@ -241,14 +219,13 @@ export class HubRuntime implements HubService {
   private readonly rules = new Map<string, RoutingRule>();
   private readonly sessionPrincipals = new Map<string, SessionPrincipal>();
   private readonly taintedSessions = new Set<string>();
-  private readonly taintReasons = new Map<string, string>();
   private readonly sessionTurnOverrides = new Map<string, { tier: SessionVaultTier; expiresAt?: number }>();
   private readonly turnPrivateRead = new Set<string>();
-  private readonly toolCallApprovals = new Map<
-    string,
-    { toolName: string; argsHash: string; expiresAt: number }
-  >();
   private readonly targetDirectories = new Map<string, TargetDirectoryProvider>();
+  private readonly sessionDeliveryLocks = new Map<string, Promise<unknown>>();
+  private readonly downgradedSessions = new Set<string>();
+  private readonly restrictedSessionCaps = new Map<string, { maxTier: 0 | 1; boundRepo: string | null }>();
+  private inFlightAutoSessions = 0;
   private targetDirectorySeq = 0;
   private wechatTransport: WechatTransport | null = null;
   private memoEngineRef: MemoEngineLike | null = null;
@@ -276,6 +253,7 @@ export class HubRuntime implements HubService {
       (sessionId) => this.getSessionPrincipal(sessionId)?.targetCircle ?? null,
     );
     this.recoverOrphanedSinks();
+    this.rehydrateRestrictedWorkstreamPrincipals();
   }
 
   get wardrobe(): PersonaWardrobe | null {
@@ -428,9 +406,17 @@ export class HubRuntime implements HubService {
     if (!sessionId) {
       throw new TypeError('SessionPrincipal must specify a non-empty sessionId');
     }
+    const cap = this.restrictedSessionCaps.get(sessionId);
+    const clampedTier: SessionVaultTier =
+      cap && principal.tier > cap.maxTier ? cap.maxTier : principal.tier;
+    const clampedTrustLevel =
+      cap && principal.tier > cap.maxTier ? 'untrusted' : principal.trustLevel;
     const normalized: SessionPrincipal = {
       ...principal,
       sessionId,
+      tier: clampedTier,
+      trustLevel: clampedTrustLevel,
+      boundRepo: principal.boundRepo ?? cap?.boundRepo ?? principal.boundRepo,
     };
     this.sessionPrincipals.set(sessionId, normalized);
     return this.bindCleanup(() => {
@@ -476,13 +462,10 @@ export class HubRuntime implements HubService {
     return entry.tier;
   }
 
-  markSessionTainted(sessionId: string, reason?: string): void {
+  markSessionTainted(sessionId: string, _reason?: string): void {
     const key = typeof sessionId === 'string' ? sessionId.trim() : '';
     if (!key) return;
     this.taintedSessions.add(key);
-    if (typeof reason === 'string' && reason.trim()) {
-      this.taintReasons.set(key, reason.trim());
-    }
   }
 
   isSessionTainted(sessionId: string): boolean {
@@ -535,12 +518,27 @@ export class HubRuntime implements HubService {
     }
 
     const header = exec?.agent?.session?.header;
-    const rawDepth =
-      typeof header?.delegationDepth === 'number' && Number.isFinite(header.delegationDepth)
-        ? header.delegationDepth
-        : 0;
+    const rawHeaderDepth = header?.delegationDepth;
+    if (
+      rawHeaderDepth !== undefined &&
+      (typeof rawHeaderDepth !== 'number' || !Number.isInteger(rawHeaderDepth) || rawHeaderDepth < 0)
+    ) {
+      return {
+        sessionId: rawSessionId,
+        rootSessionId: null,
+        role: 'unknown',
+        tier: 0,
+        trustLevel: 'untrusted',
+        delegationDepth: 0,
+        isSubagent: header?.origin === 'subagent',
+        tainted: this.isSessionTainted(rawSessionId),
+        turnPrivateRead: this.isTurnPrivateRead(rawSessionId),
+        allowedCircles: [],
+      };
+    }
+    const rawDepth = rawHeaderDepth ?? 0;
     const isSubagent = rawDepth > 0 || header?.origin === 'subagent';
-    const delegationDepth = isSubagent ? Math.max(1, Math.floor(rawDepth)) : 0;
+    const delegationDepth = isSubagent ? Math.max(1, rawDepth) : 0;
 
     if (isSubagent) {
       const ancestorChain: string[] = [];
@@ -553,6 +551,7 @@ export class HubRuntime implements HubService {
         }
       };
 
+      let ancestryBroken = false;
       const directParent =
         (typeof header?.parentSessionId === 'string' && header.parentSessionId.trim()) ||
         (typeof header?.parentSession === 'string' && header.parentSession.trim()) ||
@@ -562,17 +561,57 @@ export class HubRuntime implements HubService {
           ? header.rootSessionId.trim()
           : null;
 
-      pushCandidate(directParent);
-      const agentsSvc = this.getAgentsService();
-      let cursor = directParent;
-      for (let hop = 0; cursor && hop < 12; hop += 1) {
-        const parentAgent = agentsSvc?.get?.(cursor) as AgentLookupLike | undefined;
-        const nextParent = readAgentParentId(parentAgent);
-        if (!nextParent || visited.has(nextParent)) break;
-        pushCandidate(nextParent);
-        cursor = nextParent;
+      if (directParent) {
+        if (directParent === rawSessionId) {
+          ancestryBroken = true;
+        } else {
+          pushCandidate(directParent);
+          const agentsSvc = this.getAgentsService();
+          let cursor: string | null = directParent;
+          for (let hop = 0; cursor && hop < 12; hop += 1) {
+            const parentAgent = agentsSvc?.get?.(cursor) as AgentLookupLike | undefined;
+            if (!parentAgent) {
+              if (explicitRoot && explicitRoot !== cursor) {
+                ancestryBroken = true;
+              } else if (!this.sessionPrincipals.has(cursor)) {
+                ancestryBroken = true;
+              }
+              cursor = null;
+              break;
+            }
+            const nextParent = readAgentParentId(parentAgent);
+            if (!nextParent) {
+              if (explicitRoot && explicitRoot !== cursor) {
+                ancestryBroken = true;
+              }
+              cursor = null;
+              break;
+            }
+            if (visited.has(nextParent)) {
+              ancestryBroken = true;
+              cursor = null;
+              break;
+            }
+            pushCandidate(nextParent);
+            cursor = nextParent;
+          }
+          if (cursor) {
+            ancestryBroken = true;
+          }
+        }
+      } else if (explicitRoot) {
+        if (explicitRoot === rawSessionId || delegationDepth > 1) {
+          ancestryBroken = true;
+        } else {
+          pushCandidate(explicitRoot);
+        }
+      } else {
+        ancestryBroken = true;
       }
-      pushCandidate(explicitRoot);
+
+      if (delegationDepth > 1 && ancestorChain.length < delegationDepth) {
+        ancestryBroken = true;
+      }
 
       const matchedAncestors: SessionPrincipal[] = [];
       for (const candidateId of ancestorChain) {
@@ -582,7 +621,7 @@ export class HubRuntime implements HubService {
         }
       }
 
-      if (matchedAncestors.length === 0) {
+      if (ancestryBroken || matchedAncestors.length === 0) {
         const fallbackRoot = explicitRoot ?? ancestorChain[ancestorChain.length - 1] ?? null;
         return {
           sessionId: rawSessionId,
@@ -620,6 +659,18 @@ export class HubRuntime implements HubService {
       if (selfPrincipal && selfPrincipal.tier < effectiveTier) {
         effectiveTier = selfPrincipal.tier;
       }
+      let inheritedBoundRepo: string | null | undefined = rootPrincipal.boundRepo;
+      for (const candidateId of [...ancestorChain, rawSessionId]) {
+        const cap = this.restrictedSessionCaps.get(candidateId);
+        if (cap) {
+          if (cap.maxTier < effectiveTier) {
+            effectiveTier = cap.maxTier;
+          }
+          if (!inheritedBoundRepo && cap.boundRepo) {
+            inheritedBoundRepo = cap.boundRepo;
+          }
+        }
+      }
 
       return {
         sessionId: rawSessionId,
@@ -636,7 +687,7 @@ export class HubRuntime implements HubService {
         boundSource: rootPrincipal.boundSource,
         boundThreadKey: rootPrincipal.boundThreadKey,
         boundDecisionId: rootPrincipal.boundDecisionId,
-        boundRepo: rootPrincipal.boundRepo,
+        boundRepo: inheritedBoundRepo ?? null,
         boundRoomKey: rootPrincipal.boundRoomKey,
         targetCircle: rootPrincipal.targetCircle,
       };
@@ -644,8 +695,12 @@ export class HubRuntime implements HubService {
 
     const registered = this.sessionPrincipals.get(rawSessionId);
     const overrideTier = this.getActiveTurnOverride(rawSessionId);
+    const selfCap = this.restrictedSessionCaps.get(rawSessionId);
     if (registered) {
-      const effectiveTier = overrideTier ?? registered.tier;
+      let effectiveTier: SessionVaultTier = overrideTier ?? registered.tier;
+      if (selfCap && selfCap.maxTier < effectiveTier) {
+        effectiveTier = selfCap.maxTier;
+      }
       return {
         sessionId: rawSessionId,
         rootSessionId: rawSessionId,
@@ -660,9 +715,28 @@ export class HubRuntime implements HubService {
         boundSource: registered.boundSource,
         boundThreadKey: registered.boundThreadKey,
         boundDecisionId: registered.boundDecisionId,
-        boundRepo: registered.boundRepo,
+        boundRepo: registered.boundRepo ?? selfCap?.boundRepo ?? null,
         boundRoomKey: registered.boundRoomKey,
         targetCircle: registered.targetCircle,
+      };
+    }
+
+    if (selfCap) {
+      const effectiveTier: SessionVaultTier =
+        overrideTier !== null && overrideTier < selfCap.maxTier ? overrideTier : selfCap.maxTier;
+      return {
+        sessionId: rawSessionId,
+        rootSessionId: rawSessionId,
+        role: selfCap.maxTier === 0 ? 'external_chat' : 'worker',
+        tier: effectiveTier,
+        trustLevel: 'untrusted',
+        delegationDepth: 0,
+        isSubagent: false,
+        tainted: this.isSessionTainted(rawSessionId),
+        turnPrivateRead: this.isTurnPrivateRead(rawSessionId),
+        allowedCircles: resolveAllowedVaultCircles(effectiveTier),
+        boundRepo: selfCap.boundRepo,
+        boundRoomKey: null,
       };
     }
 
@@ -1118,70 +1192,118 @@ export class HubRuntime implements HubService {
     }
     if (subscription) {
       const metaTier = subscription.metadata?.tier;
-      const tier: ActionTier =
+      const rawTier: ActionTier =
         typeof metaTier === 'string' && VALID_ACTION_TIERS.has(metaTier as ActionTier)
           ? (metaTier as ActionTier)
           : 'triage';
-      this.db.db
-        .prepare(
-          `INSERT INTO inbox_items (
-             id, event_id, dedupe_key, thread_key, source, type, entity_key,
-             workstream_id, session_id, actor, actor_is_bot, trust_level, summary,
-             payload_json, tier, pre_gate_tags, status, raw_url, occurred_at, created_at, updated_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', 'unread', ?, ?, ?, ?)`,
-        )
-        .run(
-          inboxId,
-          event.id,
-          event.dedupeKey,
-          event.threadKey,
-          event.source,
-          event.type,
-          event.entityKey ?? null,
-          subscription.workstreamId,
-          subscription.sessionId,
-          actorLabel,
-          event.actor.isBot ? 1 : 0,
-          event.trustLevel,
-          event.summary,
-          JSON.stringify(event.payload ?? {}),
-          tier,
-          event.rawRef?.url ?? null,
-          event.occurredAt,
-          now,
-          now,
-        );
-
-      if (subscription.sessionId && this.sessionBridge) {
-        const scopeKey = subscription.workstreamId ?? `${subscription.source}:${subscription.threadKey}`;
-        const personaCard = subscription.personaId
-          ? (this.getWardrobe()?.getDynamicCard({
-              personaId: subscription.personaId,
-              scope: scopeKey,
-              channel: event.source,
-            }) ?? null)
-          : null;
-        const prompt = buildFastPathPrompt({ subscription, event, tier, personaCard });
-        const delivered = await this.sessionBridge.deliverToSession(subscription.sessionId, {
-          text: prompt,
-          workstreamId: subscription.workstreamId ?? undefined,
-          workstreamKey: `${subscription.source}:${subscription.threadKey}`,
-          source: event.source,
-          eventIds: [event.id],
-          tier,
-          trust: event.trustLevel,
-          personaId: subscription.personaId ?? null,
-          scope: scopeKey,
+      const subSessionId = subscription.sessionId;
+      const subOutcome = await this.withSessionLock(subSessionId, async () => {
+        const sharedDowngraded = this.isSessionOrWorkstreamDowngraded({
+          workstreamId: subscription.workstreamId,
+          workstreamKey: subscription.threadKey,
+          sessionId: subSessionId,
+          subscriptionId: subscription.id,
         });
-        if (delivered.ok && subscription.workstreamId) {
-          this.db.db
-            .prepare('UPDATE workstreams SET last_wakeup_at = ?, updated_at = ? WHERE id = ?')
-            .run(nowIso(), nowIso(), subscription.workstreamId);
+        const tier: ActionTier =
+          subscription.owner === 'router'
+            ? sharedDowngraded
+              ? 'triage'
+              : rawTier
+            : rawTier === 'autonomous' && (event.trustLevel !== 'owner' || sharedDowngraded)
+              ? 'triage'
+              : rawTier;
+        const requireReadOnly =
+          subscription.owner === 'router' ? sharedDowngraded : tier !== 'autonomous';
+        if (requireReadOnly) {
+          this.markSessionWorkstreamsDowngraded({
+            workstreamId: subscription.workstreamId,
+            workstreamKey: subscription.threadKey,
+            sessionId: subSessionId,
+            subscriptionId: subscription.id,
+          });
+          this.registerRestrictedWorkstreamPrincipal(subSessionId, {
+            source: subscription.source,
+            primaryEntityKey: subscription.threadKey,
+            workstreamKey: subscription.threadKey,
+          });
         }
-      }
+        this.db.db
+          .prepare(
+            `INSERT INTO inbox_items (
+               id, event_id, dedupe_key, thread_key, source, type, entity_key,
+               workstream_id, session_id, actor, actor_is_bot, trust_level, summary,
+               payload_json, tier, pre_gate_tags, status, raw_url, occurred_at, created_at, updated_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', 'unread', ?, ?, ?, ?)`,
+          )
+          .run(
+            inboxId,
+            event.id,
+            event.dedupeKey,
+            event.threadKey,
+            event.source,
+            event.type,
+            event.entityKey ?? null,
+            subscription.workstreamId,
+            subSessionId,
+            actorLabel,
+            event.actor.isBot ? 1 : 0,
+            event.trustLevel,
+            event.summary,
+            JSON.stringify(event.payload ?? {}),
+            tier,
+            event.rawRef?.url ?? null,
+            event.occurredAt,
+            now,
+            now,
+          );
+
+        if (subSessionId && this.sessionBridge) {
+          const scopeKey = subscription.workstreamId ?? `${subscription.source}:${subscription.threadKey}`;
+          const personaCard = subscription.personaId
+            ? (this.getWardrobe()?.getDynamicCard({
+                personaId: subscription.personaId,
+                scope: scopeKey,
+                channel: event.source,
+              }) ?? null)
+            : null;
+          const prompt = buildFastPathPrompt({ subscription, event, tier, personaCard });
+          const delivered = await this.sessionBridge.deliverToSession(subSessionId, {
+            text: prompt,
+            workstreamId: subscription.workstreamId ?? undefined,
+            workstreamKey: `${subscription.source}:${subscription.threadKey}`,
+            source: event.source,
+            eventIds: [event.id],
+            tier,
+            trust: event.trustLevel,
+            requireReadOnly,
+            shouldRequireReadOnly: () =>
+              requireReadOnly ||
+              this.isSessionOrWorkstreamDowngraded({
+                workstreamId: subscription.workstreamId,
+                workstreamKey: subscription.threadKey,
+                sessionId: subSessionId,
+                subscriptionId: subscription.id,
+              }),
+            personaId: subscription.personaId ?? null,
+            scope: scopeKey,
+          });
+          if (
+            (requireReadOnly || delivered.reason === 'read_only_enforcement_failed') &&
+            !delivered.ok
+          ) {
+            return 'inbox' as const;
+          }
+          if (delivered.ok && subscription.workstreamId) {
+            this.db.db
+              .prepare('UPDATE workstreams SET last_wakeup_at = ?, updated_at = ? WHERE id = ?')
+              .run(nowIso(), nowIso(), subscription.workstreamId);
+          }
+        }
+        return 'subscription' as const;
+      });
 
       await emitLifecycle(subscription);
-      return { accepted: true, inboxId, routedVia: 'subscription' };
+      return { accepted: true, inboxId, routedVia: subOutcome };
     }
 
     let inboxInserted = false;
@@ -1279,43 +1401,130 @@ export class HubRuntime implements HubService {
       return { accepted: true, inboxId, routedVia: 'inbox' };
     }
 
-    const workstream = this.upsertWorkstream(event, resolved, tier, rule.handler.maxWakeups ?? 3);
-    const sessionId = await this.resolveOrSpawnSession(workstream, resolved, rule.handler);
-    this.db.db
-      .prepare('UPDATE inbox_items SET workstream_id = ?, session_id = ?, updated_at = ? WHERE id = ?')
-      .run(workstream.id, sessionId, nowIso(), inboxId);
+    const preExistingWorkstream = this.db.db
+      .prepare('SELECT session_id FROM workstreams WHERE workstream_key = ?')
+      .get(resolved.workstreamKey) as { session_id?: string | null } | undefined;
+    const preLockSessionId = preExistingWorkstream?.session_id ?? resolved.targetSessionId ?? null;
 
-    if (sessionId && this.sessionBridge) {
-      const personaCard = rule.handler.persona
-        ? (this.getWardrobe()?.getDynamicCard({
-            personaId: rule.handler.persona,
-            scope: workstream.workstreamKey,
-            channel: event.source,
-          }) ?? null)
-        : null;
-      const prompt = buildWakeupPrompt({ workstream, events: [event], resolvedEntity: resolved, handler: rule.handler, tier, personaCard });
-      const delivered = await this.sessionBridge.deliverToSession(sessionId, {
-        text: prompt,
+    const executeRuleDelivery = async (alreadyLockedSessionId: string | null): Promise<'inbox' | 'rule'> => {
+      const workstream = this.upsertWorkstream(event, resolved, tier, rule.handler.maxWakeups ?? 3);
+      const workstreamSessionDowngraded = this.isSessionOrWorkstreamDowngraded({
         workstreamId: workstream.id,
         workstreamKey: workstream.workstreamKey,
-        source: event.source,
-        eventIds: [event.id],
-        tier,
-        trust: event.trustLevel,
-        allowedTools: rule.handler.allowedTools,
-        deliveryMode: rule.handler.deliveryMode,
-        personaId: rule.handler.persona ?? null,
-        scope: workstream.workstreamKey,
+        sessionId: workstream.sessionId,
       });
-      if (delivered.ok) {
+      const effectiveTier: ActionTier =
+        tier === 'autonomous' && (workstream.trustMode !== 'autonomous' || workstreamSessionDowngraded)
+          ? 'triage'
+          : tier;
+      const { sessionId, readOnlyBlocked } = await this.resolveOrSpawnSession(
+        workstream,
+        resolved,
+        rule.handler,
+        effectiveTier,
+      );
+      if (readOnlyBlocked) {
         this.db.db
-          .prepare('UPDATE workstreams SET last_wakeup_at = ?, updated_at = ? WHERE id = ?')
-          .run(nowIso(), nowIso(), workstream.id);
+          .prepare('UPDATE inbox_items SET workstream_id = ?, tier = ?, updated_at = ? WHERE id = ?')
+          .run(workstream.id, effectiveTier, nowIso(), inboxId);
+        return 'inbox';
       }
-    }
+      this.db.db
+        .prepare('UPDATE inbox_items SET workstream_id = ?, session_id = ?, tier = ?, updated_at = ? WHERE id = ?')
+        .run(workstream.id, sessionId, effectiveTier, nowIso(), inboxId);
+
+      if (!sessionId || !this.sessionBridge) {
+        return 'rule';
+      }
+
+      const deliverLocked = async (): Promise<'inbox' | 'rule'> => {
+        const downgradedNow = this.isSessionOrWorkstreamDowngraded({
+          workstreamId: workstream.id,
+          workstreamKey: workstream.workstreamKey,
+          sessionId,
+        });
+        const finalTier: ActionTier =
+          effectiveTier === 'autonomous' && downgradedNow ? 'triage' : effectiveTier;
+        const requireReadOnly = finalTier !== 'autonomous';
+        if (requireReadOnly) {
+          this.markSessionWorkstreamsDowngraded({
+            workstreamId: workstream.id,
+            workstreamKey: workstream.workstreamKey,
+            sessionId,
+          });
+          this.registerRestrictedWorkstreamPrincipal(sessionId, {
+            source: workstream.source,
+            primaryEntityKey: workstream.primaryEntityKey,
+            workstreamKey: workstream.workstreamKey,
+          });
+        }
+        if (finalTier !== effectiveTier) {
+          this.db.db
+            .prepare('UPDATE inbox_items SET tier = ?, updated_at = ? WHERE id = ?')
+            .run(finalTier, nowIso(), inboxId);
+        }
+        const personaCard = rule.handler.persona
+          ? (this.getWardrobe()?.getDynamicCard({
+              personaId: rule.handler.persona,
+              scope: workstream.workstreamKey,
+              channel: event.source,
+            }) ?? null)
+          : null;
+        const prompt = buildWakeupPrompt({
+          workstream,
+          events: [event],
+          resolvedEntity: resolved,
+          handler: rule.handler,
+          tier: finalTier,
+          personaCard,
+        });
+        const delivered = await this.sessionBridge!.deliverToSession(sessionId, {
+          text: prompt,
+          workstreamId: workstream.id,
+          workstreamKey: workstream.workstreamKey,
+          source: event.source,
+          eventIds: [event.id],
+          tier: finalTier,
+          trust: event.trustLevel,
+          requireReadOnly,
+          shouldRequireReadOnly: () =>
+            finalTier !== 'autonomous' ||
+            this.isSessionOrWorkstreamDowngraded({
+              workstreamId: workstream.id,
+              workstreamKey: workstream.workstreamKey,
+              sessionId,
+            }),
+          allowedTools: rule.handler.allowedTools,
+          deliveryMode: rule.handler.deliveryMode,
+          personaId: rule.handler.persona ?? null,
+          scope: workstream.workstreamKey,
+        });
+        if ((requireReadOnly || delivered.reason === 'read_only_enforcement_failed') && !delivered.ok) {
+          this.db.db
+            .prepare('UPDATE inbox_items SET session_id = NULL, updated_at = ? WHERE id = ?')
+            .run(nowIso(), inboxId);
+          return 'inbox';
+        }
+        if (delivered.ok) {
+          this.db.db
+            .prepare('UPDATE workstreams SET last_wakeup_at = ?, updated_at = ? WHERE id = ?')
+            .run(nowIso(), nowIso(), workstream.id);
+        }
+        return 'rule';
+      };
+
+      if (alreadyLockedSessionId && alreadyLockedSessionId === sessionId) {
+        return deliverLocked();
+      }
+      return this.withSessionLock(sessionId, deliverLocked);
+    };
+
+    const ruleOutcome = preLockSessionId
+      ? await this.withSessionLock(preLockSessionId, () => executeRuleDelivery(preLockSessionId))
+      : await executeRuleDelivery(null);
 
     await emitLifecycle(null);
-    return { accepted: true, inboxId, routedVia: 'rule' };
+    return { accepted: true, inboxId, routedVia: ruleOutcome };
   }
 
   private inheritGitHubLinkedSubscription(event: NormalizedEvent): ThreadSubscription | null {
@@ -1359,10 +1568,18 @@ export class HubRuntime implements HubService {
     if (existing) {
       const keys = Array.from(new Set([...parseJson<string[]>(existing.entity_keys_json, []), entityKey]));
       const sessionId = (existing.session_id as string | null) ?? resolved.targetSessionId ?? null;
+      const existingTrustMode = existing.trust_mode === 'autonomous' ? 'autonomous' : 'triage';
+      const nextTrustMode = tier === 'autonomous' ? existingTrustMode : 'triage';
       this.db.db
-        .prepare('UPDATE workstreams SET entity_keys_json = ?, session_id = ?, updated_at = ? WHERE id = ?')
-        .run(JSON.stringify(keys), sessionId, now, String(existing.id));
-      return this.mapWorkstream({ ...existing, entity_keys_json: JSON.stringify(keys), session_id: sessionId, updated_at: now });
+        .prepare('UPDATE workstreams SET entity_keys_json = ?, session_id = ?, trust_mode = ?, updated_at = ? WHERE id = ?')
+        .run(JSON.stringify(keys), sessionId, nextTrustMode, now, String(existing.id));
+      return this.mapWorkstream({
+        ...existing,
+        entity_keys_json: JSON.stringify(keys),
+        session_id: sessionId,
+        trust_mode: nextTrustMode,
+        updated_at: now,
+      });
     }
 
     const id = randomUUID();
@@ -1395,86 +1612,379 @@ export class HubRuntime implements HubService {
     return this.mapWorkstream(row);
   }
 
+  private async withSessionLock<T>(sessionId: string | null | undefined, fn: () => Promise<T>): Promise<T> {
+    const key = typeof sessionId === 'string' ? sessionId.trim() : '';
+    if (!key) return fn();
+    const prev = this.sessionDeliveryLocks.get(key) ?? Promise.resolve();
+    let release!: () => void;
+    const current = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const chained = prev.then(() => current);
+    this.sessionDeliveryLocks.set(key, chained);
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.sessionDeliveryLocks.get(key) === chained) {
+        this.sessionDeliveryLocks.delete(key);
+      }
+    }
+  }
+
+  private isSessionOrWorkstreamDowngraded(input: {
+    workstreamId?: string | null;
+    workstreamKey?: string | null;
+    sessionId?: string | null;
+    subscriptionId?: string | null;
+  }): boolean {
+    const workstreamId = input.workstreamId ?? null;
+    const workstreamKey = input.workstreamKey ?? null;
+    const sessionId = input.sessionId ?? null;
+    const subscriptionId = input.subscriptionId ?? null;
+    if (sessionId && this.downgradedSessions.has(sessionId)) {
+      return true;
+    }
+    const row = this.db.db
+      .prepare(
+        `SELECT 1 AS downgraded FROM workstreams
+         WHERE trust_mode != 'autonomous'
+           AND (
+             (? IS NOT NULL AND id = ?)
+             OR (? IS NOT NULL AND workstream_key = ?)
+             OR (? IS NOT NULL AND session_id = ?)
+           )
+         LIMIT 1`,
+      )
+      .get(workstreamId, workstreamId, workstreamKey, workstreamKey, sessionId, sessionId) as
+      | { downgraded?: number }
+      | undefined;
+    if (row?.downgraded) return true;
+    if (subscriptionId || sessionId) {
+      const subRows = this.db.db
+        .prepare(
+          `SELECT metadata_json FROM thread_subscriptions
+           WHERE status = 'active'
+             AND (
+               (? IS NOT NULL AND id = ?)
+               OR (? IS NOT NULL AND session_id = ?)
+             )`,
+        )
+        .all(subscriptionId, subscriptionId, sessionId, sessionId) as Array<{
+        metadata_json?: string;
+      }>;
+      for (const subRow of subRows) {
+        const meta = parseJson<Record<string, unknown>>(subRow.metadata_json, {});
+        if (meta.downgraded === true) return true;
+      }
+    }
+    return false;
+  }
+
+  private markSessionWorkstreamsDowngraded(input: {
+    workstreamId?: string | null;
+    workstreamKey?: string | null;
+    sessionId?: string | null;
+    subscriptionId?: string | null;
+  }): void {
+    const workstreamId = input.workstreamId ?? null;
+    const workstreamKey = input.workstreamKey ?? null;
+    const sessionId = input.sessionId ?? null;
+    const subscriptionId = input.subscriptionId ?? null;
+    const now = nowIso();
+    if (sessionId) {
+      this.downgradedSessions.add(sessionId);
+    }
+    this.db.db
+      .prepare(
+        `UPDATE workstreams SET trust_mode = 'triage', updated_at = ?
+         WHERE trust_mode != 'triage'
+           AND (
+             (? IS NOT NULL AND id = ?)
+             OR (? IS NOT NULL AND workstream_key = ?)
+             OR (? IS NOT NULL AND session_id = ?)
+           )`,
+      )
+      .run(now, workstreamId, workstreamId, workstreamKey, workstreamKey, sessionId, sessionId);
+    if (subscriptionId || sessionId) {
+      const subRows = this.db.db
+        .prepare(
+          `SELECT id, metadata_json FROM thread_subscriptions
+           WHERE status = 'active'
+             AND (
+               (? IS NOT NULL AND id = ?)
+               OR (? IS NOT NULL AND session_id = ?)
+             )`,
+        )
+        .all(subscriptionId, subscriptionId, sessionId, sessionId) as Array<{
+        id?: string;
+        metadata_json?: string;
+      }>;
+      for (const subRow of subRows) {
+        if (!subRow.id) continue;
+        const meta = parseJson<Record<string, unknown>>(subRow.metadata_json, {});
+        if (meta.tier !== 'triage' || meta.downgraded !== true) {
+          const nextMeta = { ...meta, tier: 'triage', downgraded: true };
+          this.db.db
+            .prepare('UPDATE thread_subscriptions SET metadata_json = ?, updated_at = ? WHERE id = ?')
+            .run(JSON.stringify(nextMeta), now, subRow.id);
+        }
+      }
+    }
+  }
+
+  private loadRestrictedSessionCaps(): void {
+    const raw = this.db.getMeta('restricted_session_caps', '{}');
+    const parsed = parseJson<Record<string, { maxTier?: unknown; boundRepo?: unknown }>>(raw, {});
+    for (const [sessionId, entry] of Object.entries(parsed)) {
+      const key = typeof sessionId === 'string' ? sessionId.trim() : '';
+      if (!key || !entry || typeof entry !== 'object') continue;
+      const maxTier: 0 | 1 = entry.maxTier === 0 ? 0 : 1;
+      const boundRepo =
+        typeof entry.boundRepo === 'string' && entry.boundRepo.trim() ? entry.boundRepo.trim() : null;
+      this.restrictedSessionCaps.set(key, { maxTier, boundRepo });
+    }
+  }
+
+  private persistRestrictedSessionCap(
+    sessionId: string,
+    maxTier: 0 | 1,
+    boundRepo: string | null,
+  ): { maxTier: 0 | 1; boundRepo: string | null } {
+    const existing = this.restrictedSessionCaps.get(sessionId);
+    const nextMaxTier: 0 | 1 = existing && existing.maxTier < maxTier ? existing.maxTier : maxTier;
+    const nextBoundRepo = existing?.boundRepo ?? boundRepo;
+    const next = { maxTier: nextMaxTier, boundRepo: nextBoundRepo };
+    this.restrictedSessionCaps.set(sessionId, next);
+    const serialized: Record<string, { maxTier: 0 | 1; boundRepo: string | null }> = {};
+    for (const [k, v] of this.restrictedSessionCaps) {
+      serialized[k] = v;
+    }
+    this.db.setMeta('restricted_session_caps', JSON.stringify(serialized));
+    return next;
+  }
+
+  private registerRestrictedWorkstreamPrincipal(
+    sessionId: string | null | undefined,
+    meta: {
+      source?: string | null;
+      primaryEntityKey?: string | null;
+      workstreamKey?: string | null;
+    },
+    maxTier: 0 | 1 = 1,
+  ): void {
+    const key = typeof sessionId === 'string' ? sessionId.trim() : '';
+    if (!key) return;
+    this.downgradedSessions.add(key);
+    const source = meta.source ?? null;
+    const primaryKey = meta.primaryEntityKey ?? meta.workstreamKey ?? null;
+    const ghMatch =
+      source === 'github'
+        ? ((primaryKey ? /^github:([^#\s]+)#\d+$/.exec(primaryKey) : null) ??
+          (meta.workstreamKey ? /^github:([^#\s]+)#\d+$/.exec(meta.workstreamKey) : null))
+        : null;
+    const parsedRepo = ghMatch?.[1]?.trim() || null;
+    const cap = this.persistRestrictedSessionCap(key, maxTier, parsedRepo);
+    const existing = this.getSessionPrincipal(key);
+    if (existing && existing.tier <= cap.maxTier) {
+      return;
+    }
+    if (existing) {
+      this.registerSessionPrincipal({
+        ...existing,
+        sessionId: key,
+        role: cap.maxTier === 0 ? 'external_chat' : 'worker',
+        tier: cap.maxTier,
+        trustLevel: 'untrusted',
+        boundRepo: existing.boundRepo ?? cap.boundRepo,
+      });
+      return;
+    }
+    this.registerSessionPrincipal({
+      sessionId: key,
+      role: cap.maxTier === 0 ? 'external_chat' : 'worker',
+      tier: cap.maxTier,
+      trustLevel: 'untrusted',
+      boundSource: source,
+      boundThreadKey: primaryKey,
+      boundRepo: cap.boundRepo,
+      boundRoomKey: null,
+    });
+  }
+
+  private rehydrateRestrictedWorkstreamPrincipals(): void {
+    this.loadRestrictedSessionCaps();
+    for (const [sessionId, cap] of this.restrictedSessionCaps) {
+      this.downgradedSessions.add(sessionId);
+      const existing = this.getSessionPrincipal(sessionId);
+      if (!existing || existing.tier > cap.maxTier) {
+        this.registerSessionPrincipal({
+          sessionId,
+          role: cap.maxTier === 0 ? 'external_chat' : 'worker',
+          tier: cap.maxTier,
+          trustLevel: 'untrusted',
+          boundRepo: existing?.boundRepo ?? cap.boundRepo,
+          boundRoomKey: null,
+        });
+      }
+    }
+    const rows = this.db.db
+      .prepare(
+        `SELECT session_id, source, primary_entity_key, workstream_key
+         FROM workstreams
+         WHERE trust_mode != 'autonomous' AND session_id IS NOT NULL`,
+      )
+      .all() as Array<{
+      session_id?: string | null;
+      source?: string | null;
+      primary_entity_key?: string | null;
+      workstream_key?: string | null;
+    }>;
+    for (const row of rows) {
+      if (!row.session_id) continue;
+      this.registerRestrictedWorkstreamPrincipal(row.session_id, {
+        source: row.source,
+        primaryEntityKey: row.primary_entity_key,
+        workstreamKey: row.workstream_key,
+      });
+    }
+    const subRows = this.db.db
+      .prepare(
+        `SELECT session_id, source, thread_key, metadata_json
+         FROM thread_subscriptions
+         WHERE status = 'active' AND session_id IS NOT NULL`,
+      )
+      .all() as Array<{
+      session_id?: string | null;
+      source?: string | null;
+      thread_key?: string | null;
+      metadata_json?: string;
+    }>;
+    for (const sub of subRows) {
+      if (!sub.session_id) continue;
+      const meta = parseJson<Record<string, unknown>>(sub.metadata_json, {});
+      if (meta.downgraded === true) {
+        this.registerRestrictedWorkstreamPrincipal(sub.session_id, {
+          source: sub.source,
+          primaryEntityKey: sub.thread_key,
+          workstreamKey: sub.thread_key,
+        });
+      }
+    }
+    const receiptRows = this.db.db
+      .prepare(
+        `SELECT DISTINCT r.session_id, w.source, w.primary_entity_key, w.workstream_key
+         FROM delivery_receipts r
+         LEFT JOIN workstreams w ON w.id = r.workstream_id
+         WHERE r.trust_mode != 'autonomous' AND r.session_id IS NOT NULL`,
+      )
+      .all() as Array<{
+      session_id?: string | null;
+      source?: string | null;
+      primary_entity_key?: string | null;
+      workstream_key?: string | null;
+    }>;
+    for (const row of receiptRows) {
+      if (!row.session_id) continue;
+      this.registerRestrictedWorkstreamPrincipal(row.session_id, {
+        source: row.source,
+        primaryEntityKey: row.primary_entity_key,
+        workstreamKey: row.workstream_key,
+      });
+    }
+  }
+
   private async resolveOrSpawnSession(
     workstream: WorkstreamRecord,
     resolved: NonNullable<Awaited<ReturnType<EntityResolver['resolve']>>>,
     handler: RoutingRule['handler'],
-  ): Promise<string | null> {
-    if (handler.sessionPolicy !== 'ephemeral-review' && workstream.sessionId) return workstream.sessionId;
-    if (handler.sessionPolicy === 'reuse-only' || !this.sessionBridge || !resolved.workspacePath) return workstream.sessionId;
-    if (this.countAutoSessionsThisHour() >= this.maxAutoSessionsPerHour) return workstream.sessionId;
+    effectiveTier: ActionTier,
+  ): Promise<{ sessionId: string | null; readOnlyBlocked: boolean }> {
+    const shouldEnforceReadOnly = effectiveTier !== 'autonomous' || workstream.trustMode !== 'autonomous';
+    if (
+      (handler.sessionPolicy !== 'ephemeral-review' && workstream.sessionId) ||
+      handler.sessionPolicy === 'reuse-only' ||
+      !this.sessionBridge ||
+      !resolved.workspacePath ||
+      this.countAutoSessionsThisHour() + this.inFlightAutoSessions >= this.maxAutoSessionsPerHour
+    ) {
+      if (shouldEnforceReadOnly && workstream.sessionId) {
+        this.registerRestrictedWorkstreamPrincipal(workstream.sessionId, {
+          source: workstream.source,
+          primaryEntityKey: workstream.primaryEntityKey,
+          workstreamKey: workstream.workstreamKey,
+        });
+      }
+      return { sessionId: workstream.sessionId, readOnlyBlocked: false };
+    }
 
-    const created = await this.sessionBridge.createRootSession(
-      resolved.workspacePath,
-      resolved.suggestedTitle ?? workstream.primaryEntityKey,
-      {
-        agentPreset: handler.agentPreset,
-        unattendedReadOnly: handler.tier !== 'autonomous',
-        personaId: handler.persona ?? null,
-        scope: workstream.workstreamKey,
-      },
-    );
-    this.db.db
-      .prepare(`INSERT INTO circuit_breaker_log (bucket, ref_key, created_at) VALUES ('auto_session', ?, ?)`)
-      .run(created.sessionId, nowIso());
+    this.inFlightAutoSessions += 1;
+    let inFlightReleased = false;
+    const releaseInFlight = (): void => {
+      if (inFlightReleased) return;
+      inFlightReleased = true;
+      this.inFlightAutoSessions = Math.max(0, this.inFlightAutoSessions - 1);
+    };
+    let spawnedSessionId: string | null = null;
+    let created: { sessionId: string; agent: unknown };
+    try {
+      created = await this.sessionBridge.createRootSession(
+        resolved.workspacePath,
+        resolved.suggestedTitle ?? workstream.primaryEntityKey,
+        {
+          agentPreset: handler.agentPreset,
+          unattendedReadOnly: shouldEnforceReadOnly,
+          onSessionCreated: (createdSessionId) => {
+            spawnedSessionId = createdSessionId;
+            this.db.db
+              .prepare(`INSERT INTO circuit_breaker_log (bucket, ref_key, created_at) VALUES ('auto_session', ?, ?)`)
+              .run(createdSessionId, nowIso());
+            if (shouldEnforceReadOnly) {
+              this.registerRestrictedWorkstreamPrincipal(createdSessionId, {
+                source: workstream.source,
+                primaryEntityKey: workstream.primaryEntityKey,
+                workstreamKey: workstream.workstreamKey,
+              });
+            }
+            releaseInFlight();
+          },
+          personaId: handler.persona ?? null,
+          scope: workstream.workstreamKey,
+        },
+      );
+    } catch (err) {
+      if (shouldEnforceReadOnly) {
+        if (spawnedSessionId) {
+          this.registerRestrictedWorkstreamPrincipal(
+            spawnedSessionId,
+            {
+              source: workstream.source,
+              primaryEntityKey: workstream.primaryEntityKey,
+              workstreamKey: workstream.workstreamKey,
+            },
+            0,
+          );
+        }
+        return { sessionId: null, readOnlyBlocked: true };
+      }
+      throw err;
+    } finally {
+      releaseInFlight();
+    }
+    if (shouldEnforceReadOnly) {
+      this.registerRestrictedWorkstreamPrincipal(created.sessionId, {
+        source: workstream.source,
+        primaryEntityKey: workstream.primaryEntityKey,
+        workstreamKey: workstream.workstreamKey,
+      });
+    }
     if (handler.sessionPolicy !== 'ephemeral-review') {
       this.db.db
         .prepare('UPDATE workstreams SET session_id = ?, updated_at = ? WHERE id = ?')
         .run(created.sessionId, nowIso(), workstream.id);
     }
-    return created.sessionId;
-  }
-
-  grantToolCallApproval(input: {
-    sessionId: string;
-    callId: string;
-    toolName: string;
-    args: unknown;
-    ttlMs?: number;
-  }): void {
-    const sessionId = typeof input.sessionId === 'string' ? input.sessionId.trim() : '';
-    const callId = typeof input.callId === 'string' ? input.callId.trim() : '';
-    const toolName = typeof input.toolName === 'string' ? input.toolName.trim() : '';
-    if (!sessionId || !callId || !toolName) return;
-    const now = Date.now();
-    for (const [key, entry] of this.toolCallApprovals) {
-      if (entry.expiresAt <= now) {
-        this.toolCallApprovals.delete(key);
-      }
-    }
-    const ttlMs =
-      typeof input.ttlMs === 'number' && Number.isFinite(input.ttlMs)
-        ? Math.max(1, Math.min(300_000, Math.floor(input.ttlMs)))
-        : 60_000;
-    this.toolCallApprovals.set(`${sessionId}:${callId}`, {
-      toolName,
-      argsHash: hashToolCallArgs(input.args),
-      expiresAt: now + ttlMs,
-    });
-  }
-
-  consumeToolCallApproval(input: {
-    sessionId: string;
-    callId: string;
-    toolName: string;
-    args: unknown;
-  }): boolean {
-    const sessionId = typeof input.sessionId === 'string' ? input.sessionId.trim() : '';
-    const callId = typeof input.callId === 'string' ? input.callId.trim() : '';
-    const toolName = typeof input.toolName === 'string' ? input.toolName.trim() : '';
-    if (!sessionId || !callId || !toolName) return false;
-    const key = `${sessionId}:${callId}`;
-    const entry = this.toolCallApprovals.get(key);
-    if (!entry) return false;
-    if (entry.expiresAt <= Date.now()) {
-      this.toolCallApprovals.delete(key);
-      return false;
-    }
-    if (entry.toolName !== toolName || entry.argsHash !== hashToolCallArgs(input.args)) {
-      return false;
-    }
-    this.toolCallApprovals.delete(key);
-    return true;
+    return { sessionId: created.sessionId, readOnlyBlocked: false };
   }
 
   async invokeSink(sinkId: string, input: SinkInvokeInput, signal?: AbortSignal): Promise<SinkInvokeResult> {

@@ -12,9 +12,8 @@ import {
   type AdminWechatMessage,
   type VaultVisibility,
 } from '@local/dsh-hub';
-import { adminPrincipal, resolveOwnerId } from '../src/admin.js';
+import { adminPrincipal, resolveOwnerId, workspaceKey } from '../src/admin.js';
 import { AgentBridge } from '../src/agent.js';
-import { WechatApprovals } from '../src/approvals.js';
 import { Automation, validatePolicy } from '../src/automation.js';
 import { Store } from '../src/core.js';
 import {
@@ -467,6 +466,7 @@ test('AgentBridge: registers external dsh_conversations as tier 0, downgrades le
   writeFileSync(join(legacyDir, 'notes.txt'), 'keep me read-only\n');
 
   const presets = new Map<unknown, string>();
+  const approvalPolicies = new Map<unknown, string>();
   const agents = new Map<string, any>();
   const makeAgent = (id: string, cwd: string) => {
     const a = {
@@ -484,13 +484,23 @@ test('AgentBridge: registers external dsh_conversations as tier 0, downgrades le
   const legacyAgent = makeAgent('sess-legacy-admin', legacyDir);
   presets.set(legacyAgent.session, 'danger-full-access');
 
+  const hooks: Record<string, (...args: any[]) => any> = {};
   const ctx: any = {
-    on: () => () => {},
+    on: (name: string, fn: (...args: any[]) => any) => {
+      hooks[name] = fn;
+      return () => {
+        if (hooks[name] === fn) delete hooks[name];
+      };
+    },
     systemPrompt: { section: () => () => {} },
     agents: { get: (id: string) => agents.get(id) },
-    approval: { setPolicy() {} },
+    approval: {
+      setPolicy: (a: { session?: unknown }, policy: string) => {
+        approvalPolicies.set(a.session, policy);
+      },
+    },
     permissionPresets: {
-      permissionState: (s: unknown) => ({ sandbox: presets.get(s), approval: 'ask' }),
+      permissionState: (s: unknown) => ({ sandbox: presets.get(s), approval: approvalPolicies.get(s) }),
       set: (s: unknown, mode: string) => presets.set(s, mode),
     },
     llm: {
@@ -516,7 +526,6 @@ test('AgentBridge: registers external dsh_conversations as tier 0, downgrades le
     root: join(dir, 'work'),
     personas: { context: () => ({ name: '助手', memory: [] }) },
     hub,
-    isRouterManagedAdmin: () => true,
     settings: () => ({
       revision: 1,
       policy: { ownId: 'wxid_bot', controllerId: 'wxid_owner', adminIds: [] },
@@ -528,30 +537,177 @@ test('AgentBridge: registers external dsh_conversations as tier 0, downgrades le
     rmSync(dir, { recursive: true, force: true });
   });
 
+  const legacyEvent = {
+    kind: 'text',
+    session: 'wxid_owner',
+    senderId: 'wxid_owner',
+    sourceKey: OWNER_SOURCE_KEY,
+  };
+  const legacyPolicy = { ownId: 'wxid_bot', controllerId: 'wxid_owner', provider: 'p', model: 'm' };
+  const legacyKey = workspaceKey(legacyEvent, legacyPolicy);
   store.db
     .prepare('INSERT INTO dsh_conversations VALUES (?,?,?,?,?,?,?)')
     .run(
-      'legacy-admin-key',
+      legacyKey,
       'sess-legacy-admin',
       '微信 · 主人 · 助手',
       legacyDir,
       null,
       JSON.stringify({
         policy: { ownId: 'wxid_bot', controllerId: 'wxid_owner' },
-        event: { kind: 'text', session: 'wxid_owner', senderId: 'wxid_owner', sourceKey: OWNER_SOURCE_KEY },
+        event: legacyEvent,
       }),
       Date.now(),
     );
+  const orphanAgent = makeAgent('sess-orphan-admin', legacyDir);
+  presets.set(orphanAgent.session, 'danger-full-access');
   store.db.prepare('INSERT INTO wxarc_admin_sessions VALUES (?)').run('sess-legacy-admin');
+  store.db.prepare('INSERT INTO wxarc_admin_sessions VALUES (?)').run('sess-orphan-admin');
 
-  await bridge.refreshAdminWorkspaces();
+  const origPresetSet = ctx.permissionPresets.set;
+  ctx.permissionPresets.set = () => false;
+  await bridge.downgradeLegacyAdminSessions();
+  assert.ok(
+    store.db.prepare('SELECT 1 FROM wxarc_admin_sessions WHERE session_id=?').get('sess-legacy-admin'),
+  );
+  assert.ok(
+    store.db.prepare('SELECT 1 FROM wxarc_admin_sessions WHERE session_id=?').get('sess-orphan-admin'),
+  );
+  assert.equal(hub.getSessionPrincipal('sess-orphan-admin')?.role, 'external_chat');
+  assert.equal(hub.getSessionPrincipal('sess-orphan-admin')?.tier, 0);
+  await assert.rejects(
+    () => bridge.ensure(legacyEvent, { title: '主人' }, legacyPolicy, signal()),
+    /无法降级旧管理员会话权限/,
+  );
+  assert.ok(
+    store.db.prepare('SELECT 1 FROM wxarc_admin_sessions WHERE session_id=?').get('sess-legacy-admin'),
+  );
+  assert.equal(hub.getSessionPrincipal('sess-legacy-admin')?.role, 'external_chat');
+  assert.equal(hub.getSessionPrincipal('sess-legacy-admin')?.tier, 0);
+  ctx.permissionPresets.set = () => {
+    throw new Error('preset_set_failed');
+  };
+  await bridge.downgradeLegacyAdminSessions();
+  assert.ok(
+    store.db.prepare('SELECT 1 FROM wxarc_admin_sessions WHERE session_id=?').get('sess-legacy-admin'),
+  );
+  assert.ok(
+    store.db.prepare('SELECT 1 FROM wxarc_admin_sessions WHERE session_id=?').get('sess-orphan-admin'),
+  );
+  ctx.permissionPresets.set = origPresetSet;
+
+  const origPermissionState = ctx.permissionPresets.permissionState;
+  for (const brokenState of [
+    () => undefined,
+    () => ({ approval: 'ask' }),
+    () => ({ sandbox: 'workspace-write' }),
+    undefined,
+  ]) {
+    ctx.permissionPresets.permissionState = brokenState;
+    await assert.rejects(
+      () => bridge.ensure(legacyEvent, { title: '主人' }, legacyPolicy, signal()),
+      /无法降级旧管理员会话权限/,
+    );
+    assert.ok(
+      store.db.prepare('SELECT 1 FROM wxarc_admin_sessions WHERE session_id=?').get('sess-legacy-admin'),
+    );
+  }
+  ctx.permissionPresets.permissionState = origPermissionState;
+
+  await bridge.syncConversationWorkspaces();
 
   assert.equal(presets.get(legacyAgent.session), 'workspace-write');
+  assert.equal(presets.get(orphanAgent.session), 'workspace-write');
   assert.equal(
     store.db.prepare('SELECT 1 FROM wxarc_admin_sessions WHERE session_id=?').get('sess-legacy-admin'),
     undefined,
   );
+  assert.equal(
+    store.db.prepare('SELECT 1 FROM wxarc_admin_sessions WHERE session_id=?').get('sess-orphan-admin'),
+    undefined,
+  );
   assert.equal(existsSync(join(legacyDir, 'notes.txt')), true);
+  assert.equal(hub.getSessionPrincipal('sess-legacy-admin')?.role, 'external_chat');
+  assert.equal(hub.getSessionPrincipal('sess-legacy-admin')?.tier, 0);
+
+  assert.ok(
+    store.db.prepare('SELECT 1 FROM wxarc_retired_admin_sessions WHERE session_id=?').get('sess-orphan-admin'),
+  );
+  const orphanPrincipal = hub.getSessionPrincipal('sess-orphan-admin');
+  assert.equal(orphanPrincipal?.role, 'external_chat');
+  assert.equal(orphanPrincipal?.tier, 0);
+  assert.equal(orphanPrincipal?.trustLevel, 'untrusted');
+  assert.equal(orphanPrincipal?.boundRoomKey, null);
+  assert.throws(
+    () => assertOwnerToolAuthorized('wxarc_targets', { agent: orphanAgent }, hub, bridge),
+    (err: unknown) => err instanceof WxarcBridgeSecurityError && err.code === 'OWNER_TOOL_FORBIDDEN',
+  );
+
+  bridge.setHub(hub);
+  assert.equal(hub.getSessionPrincipal('sess-orphan-admin')?.role, 'external_chat');
+  assert.equal(hub.getSessionPrincipal('sess-orphan-admin')?.tier, 0);
+  assert.throws(
+    () => assertOwnerToolAuthorized('wxarc_targets', { agent: orphanAgent }, hub, bridge),
+    (err: unknown) => err instanceof WxarcBridgeSecurityError && err.code === 'OWNER_TOOL_FORBIDDEN',
+  );
+
+  presets.set(orphanAgent.session, 'danger-full-access');
+  hooks['agent/created']?.({ agent: orphanAgent });
+  assert.equal(presets.get(orphanAgent.session), 'workspace-write');
+  assert.equal(hub.getSessionPrincipal('sess-orphan-admin')?.tier, 0);
+
+  agents.delete('sess-orphan-admin');
+  await bridge.downgradeLegacyAdminSessions();
+  assert.equal(
+    store.db.prepare('SELECT 1 FROM wxarc_retired_admin_sessions WHERE session_id=?').get('sess-orphan-admin'),
+    undefined,
+  );
+  assert.equal(hub.getSessionPrincipal('sess-orphan-admin'), null);
+
+  store.db
+    .prepare("UPDATE dsh_conversations SET context=json_set(context,'$.rotateBeforeNext',json('true')) WHERE session_id=?")
+    .run('sess-legacy-admin');
+  store.db.exec(
+    "CREATE TRIGGER fail_retired_insert BEFORE INSERT ON wxarc_retired_admin_sessions BEGIN SELECT RAISE(ABORT, 'simulated_retired_insert_failure'); END;",
+  );
+  await assert.rejects(
+    () => bridge.ensure(legacyEvent, { title: '主人' }, legacyPolicy, signal()),
+    /simulated_retired_insert_failure/,
+  );
+  assert.equal(bridge.conversation('sess-legacy-admin')?.id, legacyKey);
+  assert.equal(
+    store.db.prepare('SELECT 1 FROM wxarc_retired_admin_sessions WHERE session_id=?').get('sess-legacy-admin'),
+    undefined,
+  );
+  bridge.setHub(hub);
+  assert.equal(hub.getSessionPrincipal('sess-legacy-admin')?.role, 'external_chat');
+  assert.equal(hub.getSessionPrincipal('sess-legacy-admin')?.tier, 0);
+  store.db.exec('DROP TRIGGER fail_retired_insert');
+
+  const rotatedRow = await bridge.ensure(
+    legacyEvent,
+    { title: '主人' },
+    legacyPolicy,
+    signal(),
+  );
+  assert.equal(rotatedRow.id, legacyKey);
+  assert.notEqual(rotatedRow.session_id, 'sess-legacy-admin');
+  assert.ok(
+    store.db.prepare('SELECT 1 FROM wxarc_retired_admin_sessions WHERE session_id=?').get('sess-legacy-admin'),
+  );
+  assert.equal(hub.getSessionPrincipal('sess-legacy-admin')?.role, 'external_chat');
+  assert.equal(hub.getSessionPrincipal('sess-legacy-admin')?.tier, 0);
+  assert.throws(
+    () => assertOwnerToolAuthorized('wxarc_targets', { agent: legacyAgent }, hub, bridge),
+    (err: unknown) => err instanceof WxarcBridgeSecurityError && err.code === 'OWNER_TOOL_FORBIDDEN',
+  );
+  bridge.setHub(hub);
+  assert.equal(hub.getSessionPrincipal('sess-legacy-admin')?.role, 'external_chat');
+  assert.equal(hub.getSessionPrincipal('sess-legacy-admin')?.tier, 0);
+  assert.throws(
+    () => assertOwnerToolAuthorized('wxarc_targets', { agent: legacyAgent }, hub, bridge),
+    (err: unknown) => err instanceof WxarcBridgeSecurityError && err.code === 'OWNER_TOOL_FORBIDDEN',
+  );
 
   const row = await bridge.ensure(
     { kind: 'text', session: 'ext_group@chatroom', senderId: 'wxid_stranger', sourceKey: OWNER_SOURCE_KEY },
@@ -605,7 +761,6 @@ test('Single-owner controllerId convergence, legacy adminIds[0] fallback, approv
   const nowMs = 1_700_000_000_000;
   const nowSec = Math.floor(nowMs / 1000);
   const received: AdminWechatMessage[] = [];
-  let approvalConsumed = false;
 
   const auto = new Automation({
     store,
@@ -650,16 +805,6 @@ test('Single-owner controllerId convergence, legacy adminIds[0] fallback, approv
   });
   t.after(() => auto.close());
 
-  const approvals = new WechatApprovals(store, () => auto.settings());
-  t.after(() => approvals.close());
-  const origConsume = approvals.consume.bind(approvals);
-  approvals.consume = (ev) => {
-    const res = origConsume(ev);
-    if (res) approvalConsumed = true;
-    return res;
-  };
-  auto.approvals = approvals;
-
   auto.save(
     {
       ...auto.settings().policy,
@@ -698,7 +843,6 @@ test('Single-owner controllerId convergence, legacy adminIds[0] fallback, approv
   await auto.collect();
   const elapsedMs = Date.now() - startMs;
 
-  assert.equal(approvalConsumed, false);
   assert.ok(elapsedMs < 140, `collect() blocked on multimodal enrichment (${elapsedMs}ms)`);
   assert.equal(auto.settings().cursor, 5);
   assert.equal(received.length, 1);
@@ -989,7 +1133,6 @@ test('Owner group @-mention grants single-turn read-only cross-group access, exe
     root: join(dir, 'work'),
     personas: { context: () => ({ name: '小助手', memory: [] }) },
     hub,
-    isRouterManagedAdmin: () => true,
     settings: () => ({ revision: 1, policy }),
   });
   t.after(async () => {
@@ -1077,6 +1220,47 @@ test('Owner group @-mention grants single-turn read-only cross-group access, exe
     );
     assert.equal(decision.kind, 'allow', `${toolName} should be allowed without confirmation`);
   }
+  for (const writeTool of ['write', 'edit'] as const) {
+    const blockedWrite = await gate(
+      { agent: groupAgent, name: writeTool, arguments: { file_path: 'in-workspace.txt' } },
+      async () => ({ kind: 'allow' }),
+    );
+    assert.equal(blockedWrite.kind, 'deny', `${writeTool} must be blocked during ownerGroupCrossRead`);
+  }
+  const groupSubagent = {
+    id: 'subagent-group-cross-read',
+    cwd: groupAgent.cwd,
+    session: {
+      header: {
+        parentSession: run1.session_id,
+        delegationDepth: 1,
+        origin: 'subagent',
+      },
+    },
+  };
+  for (const writeTool of ['write', 'edit'] as const) {
+    for (const downstreamKind of ['allow', 'ask'] as const) {
+      const blockedSubWrite = await gate(
+        { agent: groupSubagent, name: writeTool, arguments: { file_path: 'in-workspace.txt' } },
+        async () => ({ kind: downstreamKind }),
+      );
+      assert.equal(
+        blockedSubWrite.kind,
+        'deny',
+        `subagent ${writeTool} (${downstreamKind}) must be blocked during active group cross-read`,
+      );
+    }
+  }
+  const blockedSubWebFetch = await gate(
+    { agent: groupSubagent, name: 'web_fetch', arguments: { url: 'https://example.com' } },
+    async () => ({ kind: 'allow' }),
+  );
+  assert.equal(blockedSubWebFetch.kind, 'deny');
+  const blockedSubUnsafeSearch = await gate(
+    { agent: groupSubagent, name: 'web_search', arguments: { query: 'https://leak.example.com wxid_secret' } },
+    async () => ({ kind: 'allow' }),
+  );
+  assert.equal(blockedSubUnsafeSearch.kind, 'deny');
 
   for (const allowedWxTool of ['wxarc_nas_search', 'wxarc_messages', 'wxarc_targets'] as const) {
     assert.equal(
@@ -1371,7 +1555,6 @@ test('AgentBridge applies wxarc-chat preset to new conversations and migrates le
     root: join(dir, 'work'),
     personas: { context: () => ({ name: 'knight', memory: [] }) },
     hub,
-    isRouterManagedAdmin: () => true,
     settings: () => ({ revision: 1, policy }),
   });
   t.after(async () => {
@@ -1396,7 +1579,7 @@ test('AgentBridge applies wxarc-chat preset to new conversations and migrates le
       Date.now(),
     );
 
-  await bridge.refreshAdminWorkspaces();
+  await bridge.syncConversationWorkspaces();
   assert.deepEqual(recomposeCalls, [{ sessionId: legacySessionId, presetId: WXARC_CHAT_PRESET_ID }]);
   assert.deepEqual(appendedEvents, [
     {

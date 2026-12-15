@@ -7,7 +7,12 @@ import test, { type TestContext } from 'node:test';
 import { AgentBridge } from '../src/agent.js';
 import { Automation } from '../src/automation.js';
 import { Store } from '../src/core.js';
-import { computeIncludeOwnerMemory, resolvePersonas } from '../src/index.js';
+import {
+  assertOwnerToolAuthorized,
+  computeIncludeOwnerMemory,
+  isOwnerToolVisible,
+  resolvePersonas,
+} from '../src/index.js';
 import {
   DEFAULT_NAS_ARCHIVE_URL,
   MAX_NAS_SEARCH_LIMIT,
@@ -302,7 +307,7 @@ test('P0: dsh_conversations.context does not freeze stale persona memory and ref
   const prompt1 = f.bridge.prompt(run1.session_id);
   const sessionCtx1 = f.bridge.sessionContext(run1.session_id);
   assert.match(sessionCtx1, /记忆版本-1/);
-  assert.match(prompt1, /管理员总控模式/);
+  assert.doesNotMatch(prompt1, /管理员总控模式/);
 
   f.bridge.update(run1.id, { status: 'done' });
   f.agents.get(run1.session_id).busy = false;
@@ -332,22 +337,14 @@ test('P0: dsh_conversations.context does not freeze stale persona memory and ref
   const prompt2 = f.bridge.prompt(run2.session_id);
   const sessionCtx2 = f.bridge.sessionContext(run2.session_id);
   assert.match(prompt2, /第2版设定/);
-  assert.match(prompt2, /管理员总控模式/);
+  assert.doesNotMatch(prompt2, /管理员总控模式/);
   assert.match(sessionCtx2, /记忆版本-2/);
   assert.doesNotMatch(sessionCtx2, /记忆版本-1/);
-  assert.match(JSON.stringify(f.prompts[1].content), /本轮为系统定时便签触发/);
-  assert.equal(
-    f.bridge.verifiedAdminPrincipal(
-      f.agents.get(run2.session_id),
-      f.bridge.conversation(run2.session_id)!,
-      f.bridge.active(run2.session_id),
-    ),
-    null,
-  );
+  assert.equal(f.bridge.nasPrincipalForSession(run2.session_id, { agent: f.agents.get(run2.session_id) }).trusted, false);
   assert.ok(seenEvents.some((ev) => ev?.memoTrigger?.memoId === 'memo-1'));
 });
 
-test('P1: adminPrincipal, wxarcMemoPrincipal, wxarc_nas_search and wxarc_targets enforce strict unforgeable gating across DM, group, subagent, and memoTrigger', async (t) => {
+test('P1: wxarc never locally elevates DM/group/subagent/memoTrigger sessions and strictly gates owner tools', async (t) => {
   const f = createAgentFixture(t);
   const policy = f.auto.settings().policy;
 
@@ -371,29 +368,40 @@ test('P1: adminPrincipal, wxarcMemoPrincipal, wxarc_nas_search and wxarc_targets
   const adminPrincipalInfo = f.bridge.memoPrincipalForSession(adminRun.session_id, {
     agent: adminAgent,
   });
-  assert.equal(adminPrincipalInfo?.isAdminDm, true);
-  assert.equal(adminPrincipalInfo?.allowCrossRoom, true);
+  assert.equal(adminPrincipalInfo?.isAdminDm, false);
+  assert.equal(adminPrincipalInfo?.allowCrossRoom, false);
   assert.equal(adminPrincipalInfo?.delegationDepth, 0);
-  assert.equal(adminPrincipalInfo?.adminId, 'wxid_owner');
+  assert.equal(adminPrincipalInfo?.adminId, null);
 
-  const nasPrincipalOk = f.bridge.nasPrincipalForSession(adminRun.session_id, {
+  const nasPrincipalLocal = f.bridge.nasPrincipalForSession(adminRun.session_id, {
     agent: adminAgent,
   });
-  assert.equal(assertNasSearchAuthorized(nasPrincipalOk), 'wxid_owner');
+  assert.throws(
+    () => assertNasSearchAuthorized(nasPrincipalLocal),
+    (err: unknown) =>
+      err instanceof WxarcBridgeSecurityError && err.code === 'NAS_SEARCH_FORBIDDEN',
+  );
 
-  const preAllowNas = await f.hooks['tools/pre-execute'](
+  const preDenyNas = await f.hooks['tools/pre-execute'](
     { agent: adminAgent, name: 'wxarc_nas_search', arguments: { query: '合同' } },
     async () => ({ kind: 'allow' }),
   );
-  assert.equal(preAllowNas.kind, 'allow');
+  assert.equal(preDenyNas.kind, 'deny');
 
   const adminMemoArgs: Record<string, any> = { allRooms: true };
-  const preAllowMemo = await f.hooks['tools/pre-execute'](
+  const preDenyAllRoomsMemo = await f.hooks['tools/pre-execute'](
     { agent: adminAgent, name: 'watcher_memo_list', arguments: adminMemoArgs },
     async () => ({ kind: 'allow' }),
   );
-  assert.equal(preAllowMemo.kind, 'allow');
-  assert.equal(adminMemoArgs.roomKey, undefined);
+  assert.equal(preDenyAllRoomsMemo.kind, 'deny');
+
+  const ownRoomMemoArgs: Record<string, any> = {};
+  const preAllowOwnRoomMemo = await f.hooks['tools/pre-execute'](
+    { agent: adminAgent, name: 'watcher_memo_list', arguments: ownRoomMemoArgs },
+    async () => ({ kind: 'allow' }),
+  );
+  assert.equal(preAllowOwnRoomMemo.kind, 'allow');
+  assert.equal(ownRoomMemoArgs.roomKey, 'wechat:wxid_owner');
 
   const subagent = {
     id: 'subagent-child-1',
@@ -760,4 +768,61 @@ test('P1 Track A: wxarc_nas_search blocks port 8765, removes hardcoded LAN defau
     (err: unknown) =>
       err instanceof WxarcBridgeSecurityError && err.code === 'PERSONAL_WXARC_FORBIDDEN',
   );
+});
+
+test('P1: assertOwnerToolAuthorized and isOwnerToolVisible reject tier-3 worker sessions while allowing owner_session and interactive', async (t) => {
+  const f = createAgentFixture(t);
+  const workerHub = {
+    resolveSessionPrincipal: (exec?: { agent?: { id?: string } }) => {
+      const id = exec?.agent?.id || '';
+      if (id === 'worker-tier3') {
+        return {
+          sessionId: id,
+          role: 'worker',
+          tier: 3,
+          delegationDepth: 0,
+          isSubagent: false,
+          trustLevel: 'owner',
+        };
+      }
+      return {
+        sessionId: id,
+        role: id === 'owner-sess' ? 'owner_session' : 'interactive',
+        tier: 3,
+        delegationDepth: 0,
+        isSubagent: false,
+        trustLevel: 'owner',
+      };
+    },
+  } as any;
+
+  const ownerTools = [
+    'wxarc_nas_search',
+    'wxarc_read_media',
+    'wxarc_targets',
+    'wxarc_messages',
+    'wxarc_status',
+    'wxarc_sticker_library',
+  ];
+  for (const toolName of ownerTools) {
+    assert.equal(
+      isOwnerToolVisible(toolName, { id: 'worker-tier3' }, workerHub, f.bridge),
+      false,
+      `worker must not see ${toolName}`,
+    );
+    assert.throws(
+      () => assertOwnerToolAuthorized(toolName, { agent: { id: 'worker-tier3' } }, workerHub, f.bridge),
+      (err: unknown) => err instanceof WxarcBridgeSecurityError && err.code === 'OWNER_TOOL_FORBIDDEN',
+      `worker must not execute ${toolName}`,
+    );
+    assert.equal(
+      isOwnerToolVisible(toolName, { id: 'owner-sess' }, workerHub, f.bridge),
+      true,
+      `owner_session should see ${toolName}`,
+    );
+    assert.equal(
+      assertOwnerToolAuthorized(toolName, { agent: { id: 'owner-sess' } }, workerHub, f.bridge),
+      'owner-sess',
+    );
+  }
 });

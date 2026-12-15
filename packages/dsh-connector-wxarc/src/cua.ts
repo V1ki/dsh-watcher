@@ -153,7 +153,6 @@ export interface CuaJob {
   inputText?: string;
   mentionProof?: { axPrefix: string };
   deliveryDetail?: string;
-  deliveryAnchor?: unknown;
 }
 
 export interface CommitReceipt {
