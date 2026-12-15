@@ -15,6 +15,7 @@ import type {
 } from '@local/dsh-hub/contracts';
 import { PUBLIC_TAINT_WARNING_TEXT } from '@local/dsh-hub';
 import type { GitHubAuthAccessor, GitHubAuthToken } from './auth.js';
+import { resolveSqlite } from './utils.js';
 import { resolveGitHubOutboundTargetCircle } from './vault-provider.js';
 
 const GITHUB_API = 'https://api.github.com';
@@ -113,13 +114,6 @@ export interface StageToolsContext {
   personaWardrobe?: PersonaWardrobe;
   get?: (name: string) => unknown;
   tools?: ToolsRegistryLike;
-}
-
-function resolveSqlite(db: DbHandle): DatabaseSync | null {
-  if (!db) return null;
-  if ('prepare' in db && typeof db.prepare === 'function') return db;
-  if ('db' in db && db.db && typeof db.db.prepare === 'function') return db.db;
-  return null;
 }
 
 export function shouldAutoSend(repo: string, config: GitHubSinkConfig = {}): boolean {

@@ -77,6 +77,12 @@ import {
   upsertReferenceCardOp,
 } from './wardrobe-multimodal.js';
 import {
+  DEFAULT_MEMORY_CATEGORY,
+  FOUNDATION_FALLBACK_CATEGORY,
+  FOUNDATION_FALLBACK_LIMIT,
+  FOUNDATION_MATCH_LIMIT,
+  FOUNDATION_SOURCE_PREFIX,
+  OWNER_SCOPE_PREFIX,
   type PersonaMemoryFullRow,
   bumpMemoryVersion,
   coerceAudienceTag,
@@ -86,6 +92,7 @@ import {
   getChatCircleRecord,
   getMemoryVersion,
   listChatCircleRecords,
+  parseJsonObject,
   resolveCardAccess,
   resolveVaultVisibilityRecord,
   rowToFullMemoryRecord,
@@ -97,12 +104,8 @@ import { getVaultKnowledgeContextOp, searchVaultKnowledgeOp } from './wardrobe-v
 
 const DEFAULT_CARD_MEMORY_LIMIT = 16;
 const DEFAULT_MAX_MEMORIES_PER_SCOPE = 24;
-const DEFAULT_CATEGORY = '聊天偏好';
-const FOUNDATION_PREFIX = 'foundation:';
-const OWNER_SCOPE_PREFIX = 'owner:';
-const FOUNDATION_FALLBACK_CATEGORY = '基础事实';
-const FOUNDATION_MATCH_LIMIT = 6;
-const FOUNDATION_FALLBACK_LIMIT = 4;
+const DEFAULT_CATEGORY = DEFAULT_MEMORY_CATEGORY;
+const FOUNDATION_PREFIX = FOUNDATION_SOURCE_PREFIX;
 const SAMPLE_FILENAME = 'owner-style-sample.json';
 
 const DEFAULT_NAMES: Record<PersonaKind, string> = {
@@ -206,18 +209,6 @@ interface PersonaRow {
   style: string;
   style_meta: string;
   memory_count?: number;
-}
-
-function parseJsonObject(raw: string | null | undefined): Record<string, unknown> {
-  if (!raw) return {};
-  try {
-    const parsed = JSON.parse(raw) as unknown;
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-      ? (parsed as Record<string, unknown>)
-      : {};
-  } catch {
-    return {};
-  }
 }
 
 function normalizeKind(raw: unknown): PersonaKind {

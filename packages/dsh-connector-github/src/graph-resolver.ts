@@ -13,6 +13,7 @@ import type {
 import type { ExecFileLike, GitHubAuthAccessor } from './auth.js';
 import type { GitHubPinnedItem } from './poller.js';
 import type { DbHandle, GitHubRepoEntry } from './sink.js';
+import { resolveSqlite } from './utils.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -109,13 +110,6 @@ interface WorktreesServiceLike {
 
 interface SessionTitleServiceLike {
   rename?: (session: unknown, title: string) => Promise<unknown> | unknown;
-}
-
-function resolveSqlite(db: DbHandle): DatabaseSync | null {
-  if (!db) return null;
-  if ('prepare' in db && typeof db.prepare === 'function') return db;
-  if ('db' in db && db.db && typeof db.db.prepare === 'function') return db.db;
-  return null;
 }
 
 export class GitHubGraphResolver {

@@ -33,6 +33,7 @@ import {
   coerceChatCircle,
   coerceVisibility,
   getChatCircleRecord,
+  parseJsonObject,
 } from './wardrobe-policy.js';
 
 const VALID_MEDIA_TYPES = new Set<MediaType>(['image', 'voice', 'video']);
@@ -51,18 +52,6 @@ function parseStringArray(raw: string | null | undefined): string[] {
   }
 }
 
-function parseObjectJson(raw: string | null | undefined): Record<string, unknown> {
-  if (!raw) return {};
-  try {
-    const parsed = JSON.parse(raw) as unknown;
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-      ? (parsed as Record<string, unknown>)
-      : {};
-  } catch {
-    return {};
-  }
-}
-
 export function rowToMediaAsset(row: Record<string, unknown>): MediaAssetRecord {
   return {
     id: String(row.id),
@@ -77,7 +66,7 @@ export function rowToMediaAsset(row: Record<string, unknown>): MediaAssetRecord 
     circle: coerceChatCircle(row.circle, 'external'),
     visibility: coerceVisibility(row.visibility, 'room'),
     transcript: String(row.transcript ?? ''),
-    metadata: parseObjectJson(row.metadata as string | undefined),
+    metadata: parseJsonObject(row.metadata as string | undefined),
     createdAt: Number(row.created_at),
   };
 }

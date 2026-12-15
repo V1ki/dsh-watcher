@@ -142,7 +142,7 @@ function readService<T>(ctx: OwnerSessionContextLike | undefined, key: string): 
   return (ctx as Record<string, unknown>)[key] as T | undefined;
 }
 
-function extractShortId(decision: Pick<RouterDecisionRecord, 'id' | 'threadKey'>): string {
+export function extractShortId(decision: Pick<RouterDecisionRecord, 'id' | 'threadKey'>): string {
   const match = /#(\d+)\b/.exec(decision.threadKey);
   if (match) return match[1];
   return decision.id.slice(0, 6);

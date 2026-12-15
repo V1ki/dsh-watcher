@@ -296,7 +296,7 @@ export interface DecisionPromptOptions {
   hasArticle?: boolean;
 }
 
-function compareCodeUnits(a: string, b: string): number {
+export function compareCodeUnits(a: string, b: string): number {
   if (a < b) return -1;
   if (a > b) return 1;
   return 0;

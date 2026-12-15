@@ -74,7 +74,7 @@ export interface RenderGifStoryboardOptions {
   signal?: AbortSignal;
 }
 
-function skipSubBlocks(bytes: Buffer, start: number): number {
+export function skipSubBlocks(bytes: Buffer, start: number): number {
   let offset = start;
   while (offset < bytes.length) {
     const size = bytes[offset++];

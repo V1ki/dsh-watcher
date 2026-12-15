@@ -847,7 +847,7 @@ test('queueMemoNudge routes reminder into original WeChat conversation with grou
   assert.equal(automation.job(queued.jobId!).status, 'queued');
   agentBridge.update(firstRun.id, { status: 'completed' });
   const ensure = agentBridge.ensure.bind(agentBridge);
-  agentBridge.ensure = async (...args) => {
+  agentBridge.ensure = async () => {
     agentBridge.ensure = ensure;
     throw Object.assign(new Error('Session became busy during admission'), { code: 'WXARC_BUSY' });
   };

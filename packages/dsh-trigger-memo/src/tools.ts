@@ -11,6 +11,7 @@ import type {
   TrustLevel,
 } from '@local/dsh-hub/contracts';
 import type { MemoEngine } from './scheduler.js';
+import { isBareWechatChatId } from './store.js';
 
 export type { ToolExecutionContext };
 
@@ -185,11 +186,6 @@ function asOptionalNumber(value: unknown): number | null {
     if (Number.isFinite(parsed)) return parsed;
   }
   return null;
-}
-
-function isBareWechatChatId(value: string): boolean {
-  if (!value || value.includes(':') || /\s/.test(value)) return false;
-  return value.endsWith('@chatroom') || value.startsWith('wxid_');
 }
 
 function canonicalizeRoomKey(roomKey: string | null): string | null {

@@ -55,16 +55,20 @@ export interface CardAccessContext {
   version: number;
 }
 
-export function parseMetadataJson(raw: string | null | undefined): PersonaMemoryMetadata {
+export function parseJsonObject(raw: string | null | undefined): Record<string, unknown> {
   if (!raw) return {};
   try {
     const parsed = JSON.parse(raw) as unknown;
     return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-      ? (parsed as PersonaMemoryMetadata)
+      ? (parsed as Record<string, unknown>)
       : {};
   } catch {
     return {};
   }
+}
+
+export function parseMetadataJson(raw: string | null | undefined): PersonaMemoryMetadata {
+  return parseJsonObject(raw) as PersonaMemoryMetadata;
 }
 
 export function coerceVisibility(
@@ -386,28 +390,17 @@ export function selectDrawerMemories(
           : resolveScopeCircle(rec.scope);
       const isSameExactScope = Boolean(input.scope && rec.scope === input.scope);
       const ok =
-        rec.visibility === 'room'
-          ? isSameExactScope ||
-            isDrawerRecordAllowed({
-              recordVisibility: rec.visibility,
-              recordCircle,
-              recordRoomChatId,
-              recordSubjectWxid: rec.subjectWxid,
-              activeChatId: access.activeChatId,
-              activeCircle: access.circle,
-              isGroupChat: access.isGroup,
-              allowOwnerPrivate: access.allowOwnerPrivate,
-            })
-          : isDrawerRecordAllowed({
-              recordVisibility: rec.visibility,
-              recordCircle,
-              recordRoomChatId,
-              recordSubjectWxid: rec.subjectWxid,
-              activeChatId: access.activeChatId,
-              activeCircle: access.circle,
-              isGroupChat: access.isGroup,
-              allowOwnerPrivate: access.allowOwnerPrivate,
-            });
+        (rec.visibility === 'room' && isSameExactScope) ||
+        isDrawerRecordAllowed({
+          recordVisibility: rec.visibility,
+          recordCircle,
+          recordRoomChatId,
+          recordSubjectWxid: rec.subjectWxid,
+          activeChatId: access.activeChatId,
+          activeCircle: access.circle,
+          isGroupChat: access.isGroup,
+          allowOwnerPrivate: access.allowOwnerPrivate,
+        });
       if (ok) {
         allowed.push(rec);
         if (allowed.length >= limit) break;

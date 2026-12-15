@@ -7,6 +7,7 @@ import { resolveEffectiveChatPolicy, resolveOwnerId, workspaceKey } from './admi
 import type { AdminPolicyLike } from './admin.js';
 import {
   buildStaticAgentSystemPrompt,
+  compareCodeUnits,
   decisionPrompt,
   formatGroupMembersBlock,
   formatMemoryDiagnostic,
@@ -567,12 +568,6 @@ export function isOwnerGroupAtMentionTurn(
   return false;
 }
 
-function compareCodeUnits(a: string, b: string): number {
-  if (a < b) return -1;
-  if (a > b) return 1;
-  return 0;
-}
-
 function normalizeGroupMembers(members: unknown): GroupMemberIdentity[] {
   if (!Array.isArray(members) || members.length === 0) {
     return [];
@@ -663,7 +658,7 @@ function conversationEnvelope(
   });
 }
 
-function collectEventQueryText(event: Record<string, any>): string {
+export function collectEventQueryText(event: Record<string, any>): string {
   const parts: string[] = [];
   for (const item of messagesOf(event as any) as Array<Record<string, any>>) {
     if (typeof item.text === 'string' && item.text.trim()) {

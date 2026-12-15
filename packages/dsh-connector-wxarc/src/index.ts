@@ -17,6 +17,7 @@ import {
   AgentBridge,
   OWNER_GROUP_CROSS_READ_TOOLS,
   WXARC_CHAT_PRESET_ID,
+  collectEventQueryText,
   isOwnerGroupAtMentionTurn,
   isSafePublicWebSearchAfterCrossRead,
   type AgentBridgeHubLike,
@@ -29,7 +30,6 @@ import {
   MAX_PROACTIVE_MENTIONS,
   normalizeProactiveMentions,
 } from './automation.js';
-import { messagesOf } from './batch.js';
 import {
   WxarcBridge,
   createWxarcBridge,
@@ -344,10 +344,6 @@ export const Config = s.object({
     .boolean()
     .default(true)
     .description('主动发送前默认需要确认草稿'),
-  enableIngestTap: s
-    .boolean()
-    .default(false)
-    .description('是否启用微信事件接入 Watcher'),
   enableGithubToWechatRule: s
     .boolean()
     .default(true)
@@ -435,7 +431,6 @@ export interface WechatBridgeConfig extends WechatTransportConfig, WechatSendSin
   defaultNotifyTarget: string;
   allowedTargets: string[];
   requireApprovalByDefault: boolean;
-  enableIngestTap: boolean;
   enableGithubToWechatRule: boolean;
 }
 
@@ -451,7 +446,6 @@ export interface RawWechatBridgeConfig {
   defaultNotifyTarget?: string;
   allowedTargets?: string[];
   requireApprovalByDefault?: boolean;
-  enableIngestTap?: boolean;
   enableGithubToWechatRule?: boolean;
   defaultQuietSeconds?: number;
   httpTimeoutMs?: number;
@@ -549,7 +543,6 @@ export function normalizeConfig(raw: RawWechatBridgeConfig = {}): WechatBridgeCo
     defaultNotifyTarget,
     allowedTargets,
     requireApprovalByDefault: raw.requireApprovalByDefault !== false,
-    enableIngestTap: Boolean(raw.enableIngestTap),
     enableGithubToWechatRule: raw.enableGithubToWechatRule !== false,
     defaultQuietSeconds: raw.defaultQuietSeconds,
     httpTimeoutMs: raw.httpTimeoutMs,
@@ -821,22 +814,6 @@ async function body(req: IncomingMessage): Promise<Record<string, any>> {
   return JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, any>;
 }
 
-function extractEventQueryText(event: Record<string, any>): string {
-  const parts: string[] = [];
-  for (const item of messagesOf(event as any) as Array<Record<string, any>>) {
-    if (typeof item.text === 'string' && item.text.trim()) {
-      parts.push(item.text.trim());
-    }
-    if (typeof item.voice?.transcript === 'string' && item.voice.transcript.trim()) {
-      parts.push(item.voice.transcript.trim());
-    }
-    if (typeof item.video?.transcript === 'string' && item.video.transcript.trim()) {
-      parts.push(item.video.transcript.trim());
-    }
-  }
-  return parts.join('\n');
-}
-
 export function computeIncludeOwnerMemory(
   event: Record<string, any>,
   policy: Record<string, any> = {},
@@ -1081,7 +1058,7 @@ export function resolvePersonas(ctx: Record<string, any>, store: Store): any {
               : {}),
             ...(subjectWxids.length > 0 ? { subjectWxids } : {}),
             isGroup,
-            queryText: extractEventQueryText(event),
+            queryText: collectEventQueryText(event),
             ...(includeOwnerMemory && owner ? { ownerId: owner } : {}),
             includeOwnerMemory,
             ownerPreview: Boolean(ownerPreview && !isGroup),
@@ -1154,7 +1131,7 @@ export function resolvePersonas(ctx: Record<string, any>, store: Store): any {
             ...(senderWxid
               ? { senderWxid, speakerWxid: senderWxid, subjectWxid: senderWxid }
               : {}),
-            sourceText: extractEventQueryText(event),
+            sourceText: collectEventQueryText(event),
             memories: decision?.memory || [],
           });
         }

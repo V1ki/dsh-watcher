@@ -685,17 +685,6 @@ export class RouterDb {
     return rows.map(mapNotificationRow);
   }
 
-  listDueDeferredNotifications(nowIso: string): RouterNotificationRecord[] {
-    const rows = this.db
-      .prepare(
-        `SELECT * FROM router_notifications
-         WHERE status = 'deferred' AND (due_at IS NULL OR due_at <= ?)
-         ORDER BY created_at ASC, rowid ASC`,
-      )
-      .all(nowIso) as SqlRow[];
-    return rows.map(mapNotificationRow);
-  }
-
   countUnreadNotifications(): number {
     const row = this.db
       .prepare("SELECT COUNT(*) AS count FROM router_notifications WHERE channel IN ('web', 'wechat') AND status = 'delivered'")

@@ -326,7 +326,7 @@
       let openSession: (id: string) => void = () => {};
       const labels: Record<string, string> = { text: '微信消息', sns: '朋友圈', media: '媒体' };
       const css = `
-.wxarc-personas h2{font-size:20px;margin:0 0 4px}.wxarc-persona-select{display:flex;gap:12px;align-items:end;margin:18px 0}.wxarc-persona-select label{flex:1;min-width:0}.wxarc-persona-editor{border-top:1px solid #dee6e0;padding:14px 0}.wxarc-persona-editor summary{font-size:15px;margin-bottom:10px}.wxarc-preview{margin:14px 0;padding:14px 16px;border-left:3px solid #227455;background:#f3f6f4}.wxarc-personas label{min-width:0}.wxarc-personas select{max-width:100%}@media(max-width:600px){.wxarc-persona-select{align-items:stretch;flex-direction:column}}
+.wxarc-personas h2{font-size:20px;margin:0 0 4px}.wxarc-persona-select{display:flex;gap:12px;align-items:end;margin:18px 0}.wxarc-persona-select label{flex:1;min-width:0}.wxarc-preview{margin:14px 0;padding:14px 16px;border-left:3px solid #227455;background:#f3f6f4}.wxarc-personas label{min-width:0}.wxarc-personas select{max-width:100%}@media(max-width:600px){.wxarc-persona-select{align-items:stretch;flex-direction:column}}
 
 .wxarc-panel{height:100%;overflow:auto;background:#f3f6f4;color:#22342d;font-family:-apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;font-size:14px;line-height:1.6}
 .wxarc-wrap{max-width:1000px;margin:auto;padding:30px 32px 60px}.wxarc-head{display:flex;align-items:center;justify-content:space-between;gap:16px;margin-bottom:20px}.wxarc-head h1{font-size:26px;margin:0;font-weight:650;letter-spacing:-.5px}.wxarc-sub{color:#65776e;margin:4px 0 0}

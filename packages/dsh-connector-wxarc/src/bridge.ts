@@ -183,10 +183,6 @@ export class WxarcBridge {
     };
   }
 
-  listDeliveries(limit = 50): ProactiveDeliveryRow[] {
-    return this.automation.proactiveDeliveries(limit);
-  }
-
   async send(input: WxarcBridgeSendInput, signal?: AbortSignal): Promise<ProactiveSendResult> {
     const session = String(input?.chatId || input?.session || '').trim();
     return this.automation.sendProactive(

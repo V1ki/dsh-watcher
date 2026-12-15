@@ -610,10 +610,6 @@ export class SwiftCua {
     return typeof this.nativeCompose === 'function';
   }
 
-  hasNativeUi(): boolean {
-    return typeof this.nativeUi === 'function';
-  }
-
   private formatNativeUiError(actionLabel: string, res: NativeUiResult): Error {
     if (res.code === 'unsent_draft') {
       return new Error('微信中已有未发送草稿或引用，暂停自动操作');

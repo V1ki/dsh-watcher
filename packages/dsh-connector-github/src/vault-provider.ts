@@ -21,6 +21,7 @@ import {
 } from '@local/dsh-hub';
 import type { GitHubRecentEvent, IssueSnapshotState, RepoIssueSnapshotEntry } from './poller.js';
 import type { DbHandle, GitHubRepoEntry } from './sink.js';
+import { resolveSqlite, safeJsonParse } from './utils.js';
 
 const SOURCE_ID = 'github';
 const REPO_ISSUES_CURSOR_PREFIX = 'state:repo_issues:';
@@ -62,22 +63,6 @@ interface StoredEventRecord {
   state?: string;
   url: string | null;
   occurredAt: string;
-}
-
-function resolveSqlite(db: DbHandle): DatabaseSync | null {
-  if (!db) return null;
-  if ('prepare' in db && typeof db.prepare === 'function') return db;
-  if ('db' in db && db.db && typeof db.db.prepare === 'function') return db.db;
-  return null;
-}
-
-function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
-  if (!raw) return fallback;
-  try {
-    return JSON.parse(raw) as T;
-  } catch {
-    return fallback;
-  }
 }
 
 function isValidVaultVisibility(value: unknown): value is VaultVisibility {

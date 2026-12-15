@@ -14,6 +14,7 @@ import {
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { skipSubBlocks } from './gif-storyboard.js';
 
 export const STICKER_MAX_BYTES = 1_048_576;
 export const STICKER_MAX_DIM = 1024;
@@ -61,16 +62,6 @@ export interface StageStickerOptions {
 export interface StagedSticker {
   stagedPath: string;
   cleanup: () => void;
-}
-
-function skipSubBlocks(bytes: Buffer, start: number): number {
-  let offset = start;
-  while (offset < bytes.length) {
-    const size = bytes[offset++];
-    if (size === 0) return offset;
-    offset += size;
-  }
-  return bytes.length;
 }
 
 export function inspectGifHeader(bytes: Buffer): GifHeaderInfo {

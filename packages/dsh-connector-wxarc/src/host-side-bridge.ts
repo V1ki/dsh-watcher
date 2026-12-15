@@ -373,13 +373,6 @@ export class WxarcHostBridge {
     };
   }
 
-  listDeliveries(limit = 50): ProactiveDeliveryRow[] {
-    const safeLimit = Math.max(1, Math.min(200, Math.floor(limit)));
-    return this.db
-      .prepare('SELECT * FROM proactive_deliveries ORDER BY created_at DESC LIMIT ?')
-      .all(safeLimit) as unknown as ProactiveDeliveryRow[];
-  }
-
   async recentMessages(
     params: HostBridgeRecentParams,
     _signal?: AbortSignal,

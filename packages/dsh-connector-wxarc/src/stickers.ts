@@ -252,7 +252,6 @@ export interface StickerLease {
   target?: CuaRule;
   layout?: StickerLayout;
   windowId?: number;
-  hashes?: string[];
   stable?: number[];
   candidates?: number[];
   createdAt?: number;

@@ -14,6 +14,7 @@ import {
   type FetchResponseLike,
   type GitHubRepoEntry,
 } from './sink.js';
+import { resolveSqlite, safeJsonParse } from './utils.js';
 
 const GITHUB_API = 'https://api.github.com';
 const SOURCE_ID = 'github';
@@ -217,22 +218,6 @@ interface ConditionalGetResult {
   headers?: FetchResponseLike['headers'];
   bodyText?: string;
   pollIntervalMs: number | null;
-}
-
-function resolveSqlite(db: DbHandle): DatabaseSync | null {
-  if (!db) return null;
-  if ('prepare' in db && typeof db.prepare === 'function') return db;
-  if ('db' in db && db.db && typeof db.db.prepare === 'function') return db.db;
-  return null;
-}
-
-function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
-  if (!raw) return fallback;
-  try {
-    return JSON.parse(raw) as T;
-  } catch {
-    return fallback;
-  }
 }
 
 function extractReactions(obj: { reactions?: Record<string, unknown> } | null | undefined): ExtractedReactions | null {

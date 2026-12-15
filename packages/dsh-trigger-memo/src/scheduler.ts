@@ -11,6 +11,8 @@ import type {
 } from '@local/dsh-hub/contracts';
 import {
   MemoStore,
+  isBareWechatChatId,
+  resolveMemoIntent,
   type CreateMemoInput,
   type CreateMemoResult,
   type ProactiveBudgetMode,
@@ -157,9 +159,7 @@ export function pickRandomFireAt(
 }
 
 function memoIntent(memo: MemoRecord): MemoIntent {
-  const intent = memo.metadata?.intent;
-  if (intent === 'ambient' || intent === 'explicit') return intent;
-  return memo.kind === 'news_followup' ? 'ambient' : 'explicit';
+  return resolveMemoIntent(memo.kind, memo.metadata ?? {});
 }
 
 function quietHoursEnd(at: Date, jitter: number): Date | null {
@@ -172,18 +172,12 @@ function quietHoursEnd(at: Date, jitter: number): Date | null {
   return new Date(local.getTime() - shanghaiOffset);
 }
 
-function isBareWechatRoomKey(roomKey: string): boolean {
-  const trimmed = roomKey.trim();
-  if (!trimmed || trimmed.includes(':') || /\s/.test(trimmed)) return false;
-  return trimmed.endsWith('@chatroom') || trimmed.startsWith('wxid_');
-}
-
 function isWechatRoomKey(roomKey: string): boolean {
   const trimmed = roomKey.trim();
   return (
     trimmed.startsWith('wechat:') ||
     trimmed.startsWith('wxarc:') ||
-    isBareWechatRoomKey(trimmed)
+    isBareWechatChatId(trimmed)
   );
 }
 
@@ -196,7 +190,7 @@ function resolveWechatChatId(memo: MemoRecord): string | null {
   if (trimmed.startsWith('wxarc:')) {
     return trimmed.slice('wxarc:'.length).trim() || null;
   }
-  if (isBareWechatRoomKey(trimmed)) {
+  if (isBareWechatChatId(trimmed)) {
     return trimmed;
   }
   return null;
@@ -244,7 +238,6 @@ export class MemoEngine {
             web: options.web,
             store: this.store,
             maxResults: 8,
-            now: this.now,
           })
         : null);
     this.timer = null;

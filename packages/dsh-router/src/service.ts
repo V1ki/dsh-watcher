@@ -30,7 +30,11 @@ import type {
   WorkerReportInput,
 } from './contracts.js';
 import type { ListDecisionsFilter, ListNotificationsFilter, RouterDb } from './db.js';
-import { OwnerSessionBridge, type OwnerSessionContextLike } from './owner-session.js';
+import {
+  OwnerSessionBridge,
+  extractShortId,
+  type OwnerSessionContextLike,
+} from './owner-session.js';
 import {
   DEFAULT_ATTENTION_POLICY,
   isWebActive,
@@ -105,12 +109,6 @@ const OWNER_SAFE_READ_TOOLS = new Set([
   'todowrite',
   'skill',
 ]);
-
-function extractShortId(decision: Pick<RouterDecisionRecord, 'id' | 'threadKey'>): string {
-  const match = /#(\d+)\b/.exec(decision.threadKey);
-  if (match) return match[1];
-  return decision.id.slice(0, 6);
-}
 
 function shortLine(text: string, maxLen = 68): string {
   const compact = text.replace(/\s+/g, ' ').trim();

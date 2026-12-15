@@ -31,7 +31,7 @@
     "cordis.patch.yml"
   ],
   "scripts": {
-    "build": "sh -c 'if [ -d src ] && find src -name \"*.ts\" | grep -q .; then tsc -p tsconfig.json; fi'",
+    "build": "tsc -p tsconfig.json",
     "test": "sh -c 'if [ -d test ] && find test -name \"*.test.ts\" | grep -q .; then tsc -p tsconfig.test.json && node --test \"lib-test/test/**/*.test.js\"; fi'"
   },
   "engines": {

@@ -155,9 +155,6 @@ export interface WorkerDispatcherContext {
   sandboxPolicy?: {
     setMode?: (session: unknown, mode: string) => Promise<unknown> | unknown;
   };
-  approval?: {
-    setPolicy?: (target: unknown, policy: string) => Promise<unknown> | unknown;
-  };
   agents?: {
     get?: (sessionId: string) => SessionAgentLike | undefined;
   };
@@ -230,7 +227,6 @@ function readOptionalService<T>(
     | 'agentPresets'
     | 'permissionPresets'
     | 'sandboxPolicy'
-    | 'approval'
     | 'agents',
 ): T | undefined {
   if (!ctx) return undefined;

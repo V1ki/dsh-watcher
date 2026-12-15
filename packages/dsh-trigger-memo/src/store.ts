@@ -210,7 +210,7 @@ function safeParseRecord(raw: string): Record<string, unknown> {
   }
 }
 
-function isBareWechatChatId(value: string): boolean {
+export function isBareWechatChatId(value: string): boolean {
   if (!value || value.includes(':') || /\s/.test(value)) return false;
   return value.endsWith('@chatroom') || value.startsWith('wxid_');
 }
@@ -238,7 +238,7 @@ function normalizeStringList(items?: string[]): string[] {
   return out;
 }
 
-function resolveMemoIntent(kind: MemoKind, metadata: Record<string, unknown>): MemoIntent {
+export function resolveMemoIntent(kind: MemoKind, metadata: Record<string, unknown>): MemoIntent {
   const intent = metadata.intent;
   if (intent === 'explicit' || intent === 'ambient') return intent;
   return kind === 'news_followup' ? 'ambient' : 'explicit';

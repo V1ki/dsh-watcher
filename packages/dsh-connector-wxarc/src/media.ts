@@ -165,12 +165,6 @@ export function isVideoEvent(event: { kind?: string; local_type?: number } | nul
   return event?.kind === 'text' && normalizedLocalType(event) === VIDEO_LOCAL_TYPE;
 }
 
-export function isVoiceOrVideoEvent(
-  event: { kind?: string; local_type?: number } | null | undefined,
-): boolean {
-  return isVoiceEvent(event) || isVideoEvent(event);
-}
-
 function isSafeRelativeMediaUrl(url: string): boolean {
   return /^\/(?:preview|voice|audio|video|poster|media)\/[a-zA-Z0-9._/-]+$/.test(url) && !url.includes('..');
 }

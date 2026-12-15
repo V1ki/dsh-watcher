@@ -291,12 +291,6 @@ export class ChatBatches {
     return parseFloorState(this.state(e).floor_state);
   }
 
-  setFloorState(e: WxarcEvent, updater: Partial<FloorState> | ((prev: FloorState) => FloorState)): void {
-    const prev = this.floorState(e);
-    const next = typeof updater === 'function' ? updater(prev) : { ...prev, ...updater };
-    this.set(e, { floor_state: serializeFloorState(next) });
-  }
-
   set(e: WxarcEvent, values: Partial<Omit<ChatStateRow, 'scope'>>): void {
     const scope = this.scope(e);
     this.db.prepare('INSERT OR IGNORE INTO wxarc_chat_state(scope) VALUES (?)').run(scope);

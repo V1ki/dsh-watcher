@@ -75,7 +75,6 @@ export interface WebScoutOptions {
   web: WebSearchClient;
   store?: MemoStore;
   maxResults?: number;
-  now?: () => Date;
 }
 
 const CLICKBAIT_REHASH_PATTERNS: readonly string[] = [

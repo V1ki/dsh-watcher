@@ -1,5 +1,4 @@
 import { createHash } from 'node:crypto';
-import type { DatabaseSync } from 'node:sqlite';
 import type {
   GitHubAdminAdapter,
   GitHubAdminConfigUpdate,
@@ -38,6 +37,7 @@ import {
   type GitHubPinnedItem,
   type GitHubRecentEvent,
 } from './poller.js';
+import { resolveSqlite } from './utils.js';
 import { GitHubGraphResolver, MAX_CONTEXT_CARD_CHARS } from './graph-resolver.js';
 import {
   createGitHubSink,
@@ -146,13 +146,6 @@ interface PersistedGitHubConfig {
   repos?: GitHubRepoConfigItem[];
   repoMap?: Record<string, GitHubRepoEntry>;
   pinnedItems?: GitHubPinnedConfigItem[];
-}
-
-function resolveSqlite(db: DbHandle): DatabaseSync | null {
-  if (!db) return null;
-  if ('prepare' in db && typeof db.prepare === 'function') return db;
-  if ('db' in db && db.db && typeof db.db.prepare === 'function') return db.db;
-  return null;
 }
 
 function readRuntimeMeta(db: DbHandle, key: string): string | undefined {
@@ -701,13 +694,14 @@ function hashToken(token: string): string {
 }
 
 export function apply(ctx: GitHubPluginContext, rawConfig: RawGitHubAdapterConfig = {}) {
-  const hub =
+  const rawHub =
     ctx.hub ??
     ctx.watcher ??
     (typeof ctx.get === 'function' ? ((ctx.get('hub') ?? ctx.get('watcher')) as HubService | undefined) : undefined);
-  if (!hub) {
+  if (!rawHub) {
     throw new Error('connector-github requires hub or watcher service on context');
   }
+  const hub: HubService = rawHub;
 
   const db = hub.db ?? null;
   const config = mergePersistedConfig(normalizeConfig(rawConfig), db);
@@ -843,10 +837,6 @@ export function apply(ctx: GitHubPluginContext, rawConfig: RawGitHubAdapterConfi
         off();
       } catch {
       }
-    }
-    if (!hub) {
-      ruleDisposers = [];
-      return;
     }
     ruleDisposers = registerDefaultRules(hub, config);
   }
