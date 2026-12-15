@@ -223,34 +223,6 @@ test('tool guard preserves denial and asks for commands or paths outside chat cw
   );
 });
 
-test('native steps continue beyond both former caps while preserving step counts', async (t) => {
-  const f = setup(t);
-  const r = await f.start();
-  const agent = f.agents.get(r.session_id);
-  (f.auto as any).settings = () => ({ policy: { maxPerHour: 2 } });
-  for (let i = 0; i < 65; i++) {
-    assert.equal((await f.hooks['agent/pre-step']({ agent }, async () => ({ kind: 'enter' }))).kind, 'enter');
-  }
-  assert.equal(f.bridge.run(r.id)!.status, 'running');
-  assert.equal(f.bridge.run(r.id)!.steps, 65);
-});
-
-test('native admission proceeds after the former hourly allowance is consumed', async (t) => {
-  const f = setup(t);
-  const settings = f.auto.settings.bind(f.auto);
-  (f.auto as any).settings = () => {
-    const s = settings();
-    return { ...s, policy: { ...s.policy, maxPerHour: 1 } };
-  };
-  f.append(1);
-  f.append(2, 'another');
-  await f.auto.collect();
-  await f.auto.process();
-  await f.auto.process();
-  assert.equal(f.prompts.length, 2);
-  assert.equal(f.auto.jobs().filter((j) => j.status === 'agent_running').length, 2);
-});
-
 test('native waiting chat does not block other chat; successful completion sends once', async (t) => {
   const f = setup(t);
   f.append(1);
@@ -433,21 +405,6 @@ test('explicit owner continuation preserves prior run and refuses concurrent or 
   assert.equal(f.prompts.length, 2);
   assert.match(f.prompts[1].content[0].text, /已完成的操作不要重复执行/);
   await assert.rejects(f.auto.resumeJob(before.id, f.auto.settings().revision));
-});
-
-test('completed reply delivers cleanly without legacy approvalAnchor', async (t) => {
-  const f = setup(t);
-  const cfg = f.auto.settings();
-  f.auto.save({ ...cfg.policy, controllerId: 'peer' }, cfg.revision);
-  f.append(1);
-  await f.auto.collect();
-  await f.auto.process();
-  const j = f.auto.jobs()[0];
-  f.done(f.bridge.run(j.event.dshRunId)!);
-  await f.auto.process();
-  assert.equal(f.sent.length, 1);
-  assert.equal(f.auto.jobs()[0].status, 'sent');
-  assert.equal('deliveryAnchor' in f.sent[0], false);
 });
 
 test('missing-trigger delivery can retry its completed result without rerunning the agent', async (t) => {
@@ -996,23 +953,6 @@ test('unrelated group chatter does not keep superseding a ready answer', async (
   await f.auto.process();
   assert.equal(f.auto.job(old.id).status, 'sent');
   assert.equal(f.sent.length, 1);
-});
-
-test('closing and pause controls still work with legacy hourly settings', async (t) => {
-  const f = debounced(t);
-  const cfg = f.auto.settings();
-  f.auto.save({ ...cfg.policy, maxPerHour: 1 }, cfg.revision);
-  f.push(1, 'a', '谢谢');
-  await f.auto.collect();
-  f.advance(10000);
-  await f.auto.process();
-  assert.equal(f.auto.jobs()[0].status, 'ignored');
-  f.push(2, 'owner', '先别说了');
-  await f.auto.collect();
-  f.advance(10000);
-  await f.auto.process();
-  assert.equal(f.auto.batches.state({ session: 'room@chatroom' } as any).paused, 1);
-  assert.equal(f.prompts.length, 0);
 });
 
 test('images count toward the same ten-message trigger without an earlier four-image split', async (t) => {

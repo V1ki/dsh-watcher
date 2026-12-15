@@ -62,17 +62,11 @@ def field(n,text):
  return bytes([n*8+2,len(b)])+b
 def member(uid,nick):return field(1,field(1,uid)+field(2,nick))
 data=member('member_a','群中甲')+member('member_b','群中乙')
-assert m.room_nickname(data,'member_a')=='群中甲'
-assert m.room_nickname(data,'member_b')=='群中乙'
-assert m.room_nickname(data,'missing')==''
-assert m.room_nickname(data[:-1],'member_a')==''
-assert m.room_nickname(data+member('member_a','重名记录'),'member_a')==''
-assert m.room_nickname(field(1,field(1,'member_a')),'member_a')==''
-class DB:
- def q(self,*args):return [{'ext_buffer':data}]
-assert m.sender_identity(DB(),{'member_a':{'nick_name':'个人甲','remark':'备注甲'}},'group@chatroom','member_a')=={'id':'member_a','nickname':'个人甲','groupNickname':'群中甲'}
-assert m.room_nicknames(data)=={'member_a':'群中甲','member_b':'群中乙'}
+names=m.room_nicknames(data)
+assert names=={'member_a':'群中甲','member_b':'群中乙'}
+assert m.sender_identity(None,{'member_a':{'nick_name':'个人甲','remark':'备注甲'}},'group@chatroom','member_a',names)=={'id':'member_a','nickname':'个人甲','groupNickname':'群中甲'}
 assert m.room_nicknames(data+member('member_a','重名记录'))=={'member_a':'','member_b':'群中乙'}
+assert m.room_nicknames(field(1,field(1,'member_a')))=={'member_a':''}
 assert m.room_nicknames(data[:-1])=={}
 `,
       script,

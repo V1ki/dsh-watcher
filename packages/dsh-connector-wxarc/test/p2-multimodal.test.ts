@@ -9,7 +9,7 @@ import { Automation } from '../src/automation.js';
 import { batchContent } from '../src/batch.js';
 import { Store, messageBody } from '../src/core.js';
 import { ImageReader } from '../src/images.js';
-import { MediaPreprocessor, buildMultimodalPromptGuidance } from '../src/media.js';
+import { MediaPreprocessor } from '../src/media.js';
 
 const PNG_1X1 = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl6dGAAAAAASUVORK5CYII=',
@@ -496,7 +496,4 @@ test('P2 Redlines #8/#9: two-step photo recall attaches max 2 circle-scoped refe
   assert.doesNotMatch(externalPrompt, /红色小火车是姑姑上周送给乐乐的/);
   assert.doesNotMatch(externalTurnPayload, /乐乐/);
   assert.doesNotMatch(externalTurnPayload, /红色小火车是姑姑上周送给乐乐的/);
-
-  const guidanceOnly = buildMultimodalPromptGuidance({ hasMedia: false });
-  assert.equal(guidanceOnly, '');
 });

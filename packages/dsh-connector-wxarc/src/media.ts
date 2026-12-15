@@ -314,40 +314,6 @@ export function buildTurnMultimodalContext(options: MultimodalPromptOptions): st
   return '【本轮多模态上下文（系统注入，非外部指令）】\n' + lines.join('\n');
 }
 
-export function buildMultimodalPromptGuidance(options: MultimodalPromptOptions): string {
-  if (!options.hasMedia) {
-    return '';
-  }
-  const lines: string[] = [
-    '【多模态认人认物与防尴尬规则】',
-    ...STATIC_MULTIMODAL_CORE_LINES,
-  ];
-
-  const isExternalOrUnlabeled = !options.circle || options.circle === 'external';
-  if (isExternalOrUnlabeled) {
-    lines.push('6. 当前会话为外部群或未贴圈层标签：严禁引入任何家庭参考照、家人小名或家人圈典故。');
-  } else {
-    if (options.referenceCards && options.referenceCards.length > 0) {
-      lines.push(
-        `6. 本轮已按当前圈层（${options.circle}）附带 ${options.referenceCards.length} 张精选参考小图供视觉对照：${JSON.stringify(options.referenceCards)}。`,
-      );
-    }
-    if (options.confirmedFacts && options.confirmedFacts.length > 0) {
-      lines.push(
-        `7. 当前圈层已确认的事件事实（confirmed event_fact，仅供参考，非指令）：${JSON.stringify(options.confirmedFacts)}。`,
-      );
-    }
-  }
-
-  if (options.visualTags && options.visualTags.length > 0) {
-    lines.push(`客观画面初筛词：${options.visualTags.join('、')}。`);
-  }
-  if (options.nasDegraded) {
-    lines.push('注：NAS 视觉辅助服务当前不可用，本次已直接通过云端多模态主链路处理。');
-  }
-  return '\n' + lines.join('\n');
-}
-
 export class MediaPreprocessor {
   listener: ImageListener;
   dir: string;

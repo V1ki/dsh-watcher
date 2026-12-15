@@ -6,8 +6,6 @@ import test from 'node:test';
 import { Store } from '../src/core.js';
 import { ImageReader } from '../src/images.js';
 import {
-  LOCAL_PHOTO_URL_RE,
-  LOCAL_STICKER_URL_RE,
   NAS_PHOTO_URL_RE,
   NAS_STICKER_URL_RE,
   createWechatVaultProvider,
@@ -272,8 +270,6 @@ test('media-lookup: auto routing, index mode, sticker/hdOnly filters, SHA-256 de
   assert.ok(nasCalls > 0);
   assert.equal(nasFallthrough.returnedImageCount, 1);
   assert.equal(nasFallthrough.items.some((i) => i.nasMessageId === 303 && i.status === 'error'), true);
-  assert.equal(LOCAL_PHOTO_URL_RE.test('/preview/12'), true);
-  assert.equal(LOCAL_STICKER_URL_RE.test(`/emoji/${'a'.repeat(32)}`), true);
   assert.equal(NAS_PHOTO_URL_RE.test(`/media/${HASH_A}`), true);
   assert.equal(NAS_STICKER_URL_RE.test('/emoji/99'), true);
   assert.equal(NAS_PHOTO_URL_RE.test('https://evil.example/x.jpg'), false);

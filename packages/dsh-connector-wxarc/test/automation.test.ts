@@ -490,23 +490,6 @@ test('new-device waiting time drafts Moments; only posts created after the deadl
   assert.equal(f.deliveries.length, 1);
 });
 
-test('manual retries remain counted without an hourly limit', async (t) => {
-  const f = fixture(t);
-  f.auto.save(policy({ mode: 'send', maxPerHour: 2 }), 0);
-  f.args.cua.prepare = async () => {
-    throw new Error('not ready');
-  };
-  f.append(1);
-  await f.auto.queueEvent(1, 1);
-  await f.auto.process();
-  await f.auto.queueEvent(1, 1);
-  await f.auto.process();
-  await f.auto.queueEvent(1, 1);
-  await f.auto.process();
-  assert.equal(f.calls.length, 3);
-  assert.equal(f.auto.job(1).status, 'failed');
-});
-
 test('article enrichment feeds full body to native AI and persists reading evidence', async (t) => {
   const f = fixture(t);
   f.auto.enrich = async (e) => ({

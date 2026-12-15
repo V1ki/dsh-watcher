@@ -16,9 +16,6 @@ import type { NasSearchOptions } from './nas-search.js';
 import { openReadOnly } from './source.js';
 import { listRoomTargets, resolveUniqueTarget } from './targets.js';
 
-export const LOCAL_PHOTO_URL_RE = /^\/preview\/[1-9]\d*$/;
-export const LOCAL_STICKER_URL_RE = /^\/emoji\/[a-f0-9]{32}$/;
-
 const DEFAULT_MAX_IMAGES = 4;
 const MAX_ALLOWED_IMAGES = 6;
 const DEFAULT_WINDOW_SEC = 300;

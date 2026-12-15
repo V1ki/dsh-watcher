@@ -100,18 +100,6 @@ interface ProjectionCacheLike {
   ) => { forgeChangeRequests?: Array<{ url?: string }> } | null | undefined;
 }
 
-interface ForgeSessionServiceLike {
-  track?: (session: unknown, prUrl: string) => Promise<unknown> | unknown;
-}
-
-interface WorktreesServiceLike {
-  create?: (agent: unknown, opts: { name: string; from: string }) => Promise<unknown> | unknown;
-}
-
-interface SessionTitleServiceLike {
-  rename?: (session: unknown, title: string) => Promise<unknown> | unknown;
-}
-
 export class GitHubGraphResolver {
   readonly ctx: GitHubResolverContext | null;
   readonly hub: GitHubResolverContext['hub'] | null;
@@ -768,34 +756,5 @@ export class GitHubGraphResolver {
     return card.length <= MAX_CONTEXT_CARD_CHARS
       ? card
       : `${card.slice(0, MAX_CONTEXT_CARD_CHARS - 3)}...`;
-  }
-
-  async attachForgeAndWorktree(
-    agent: { session?: unknown },
-    resolved: ResolvedEntityContext | null | undefined,
-    opts: { createWorktree?: boolean } = {},
-  ): Promise<void> {
-    const { createWorktree = false } = opts;
-    const prUrl = typeof resolved?.metadata?.prUrl === 'string' ? resolved.metadata.prUrl : undefined;
-    if (prUrl) {
-      const forge = this.ctx?.get?.('forgeSession') as ForgeSessionServiceLike | undefined;
-      await forge?.track?.(agent.session, prUrl);
-    }
-    if (createWorktree && typeof resolved?.metadata?.primaryPr === 'string') {
-      const prNum = resolved.metadata.primaryPr.split('#')[1];
-      const worktrees = this.ctx?.get?.('worktrees') as WorktreesServiceLike | undefined;
-      const defaultBranch =
-        typeof resolved.metadata.defaultBranch === 'string'
-          ? resolved.metadata.defaultBranch
-          : 'main';
-      await worktrees?.create?.(agent, {
-        name: `gh-pr-${prNum}`,
-        from: defaultBranch,
-      });
-    }
-    if (resolved?.suggestedTitle) {
-      const sessionTitle = this.ctx?.get?.('sessionTitle') as SessionTitleServiceLike | undefined;
-      await sessionTitle?.rename?.(agent.session, resolved.suggestedTitle);
-    }
   }
 }

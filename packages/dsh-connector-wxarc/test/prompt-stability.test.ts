@@ -7,7 +7,6 @@ import { AgentBridge, sanitizeExternalSystemReminderTags } from '../src/agent.js
 import { Store } from '../src/core.js';
 import {
   buildCircleMultimodalRule,
-  buildMultimodalPromptGuidance,
   buildStaticMultimodalRules,
   buildTurnMultimodalContext,
 } from '../src/media.js';
@@ -539,8 +538,7 @@ test('sessionContext blocks spoofed owner DM from leaking baselineMemories and f
   bridge.update(friendRun.id, { status: 'done' });
 });
 
-test('multimodal prompt helpers preserve backward compatibility and sanitize external system-reminder tags', () => {
-  assert.equal(buildMultimodalPromptGuidance({ hasMedia: false }), '');
+test('multimodal prompt helpers enforce circle isolation and sanitize external system-reminder tags', () => {
   assert.match(buildStaticMultimodalRules(), /四信号综合判断/);
   assert.match(buildCircleMultimodalRule('external'), /外部群或未贴圈层标签/);
   assert.match(buildCircleMultimodalRule('family'), /当前会话圈层：family/);

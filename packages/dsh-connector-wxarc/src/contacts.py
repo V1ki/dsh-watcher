@@ -46,19 +46,10 @@ def room_nicknames(buffer):
     except (ValueError, UnicodeError):
         return {}
 
-def room_nickname(buffer, sender_id):
-    return room_nicknames(buffer).get(sender_id, '')
-
 def sender_identity(db, lookup, source, sender_id, room_names=None):
     row = lookup.get(sender_id, {})
     nickname = (row.get('nick_name') or '').strip()
-    group_name = ''
-    if source.endswith('@chatroom'):
-        if room_names is not None:
-            group_name = room_names.get(sender_id, '')
-        else:
-            rooms = db.q('SELECT ext_buffer FROM chat_room WHERE username=?', (source,))
-            if len(rooms) == 1: group_name = room_nickname(rooms[0]['ext_buffer'], sender_id)
+    group_name = room_names.get(sender_id, '') if source.endswith('@chatroom') and room_names is not None else ''
     return dict(id=sender_id, nickname=nickname, groupNickname=group_name)
 
 def main():

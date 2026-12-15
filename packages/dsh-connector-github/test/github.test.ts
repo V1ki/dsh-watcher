@@ -1336,10 +1336,6 @@ test('graph-resolver: #222<->#221 tight co-habitation vs loose sticky note, cano
         now,
       );
 
-    const trackedCalls: Array<{ session: unknown; prUrl: string }> = [];
-    const worktreeCalls: Array<{ agent: unknown; opts: { name: string; from: string } }> = [];
-    const renameCalls: Array<{ session: unknown; title: string }> = [];
-
     const mockCtx = {
       watcher: { db },
       get: (serviceName: string) => {
@@ -1352,22 +1348,6 @@ test('graph-resolver: #222<->#221 tight co-habitation vs loose sticky note, cano
               header.id === 'sess_forge_pr_221'
                 ? { forgeChangeRequests: [{ url: `${repoUrl}/pull/221` }] }
                 : {},
-          };
-        }
-        if (serviceName === 'forgeSession') {
-          return {
-            track: async (session: unknown, prUrl: string) => trackedCalls.push({ session, prUrl }),
-          };
-        }
-        if (serviceName === 'worktrees') {
-          return {
-            create: async (agent: unknown, opts: { name: string; from: string }) =>
-              worktreeCalls.push({ agent, opts }),
-          };
-        }
-        if (serviceName === 'sessionTitle') {
-          return {
-            rename: async (session: unknown, title: string) => renameCalls.push({ session, title }),
           };
         }
         return undefined;
@@ -1512,15 +1492,6 @@ test('graph-resolver: #222<->#221 tight co-habitation vs loose sticky note, cano
     assert.ok(unmapped);
     assert.equal(unmapped.workspacePath, null);
     assert.deepEqual(unmapped.preGateTags, ['UNMAPPED_REPO']);
-
-    await resolver.attachForgeAndWorktree({ session: { id: 'sess_forge_pr_221' } }, res221, {
-      createWorktree: true,
-    });
-    assert.equal(trackedCalls.length, 1);
-    assert.equal(trackedCalls[0].prUrl, `${repoUrl}/pull/221`);
-    assert.equal(worktreeCalls.length, 1);
-    assert.equal(worktreeCalls[0].opts.name, 'gh-pr-221');
-    assert.equal(renameCalls.length, 1);
   } finally {
     db.close();
   }

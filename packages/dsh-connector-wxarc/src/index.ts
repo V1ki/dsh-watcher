@@ -55,8 +55,6 @@ import {
 } from './host-side-bridge.js';
 import { DEFAULT_THUMB_GRACE_SECONDS, ImageReader, loadReferenceCardPart } from './images.js';
 import {
-  LOCAL_PHOTO_URL_RE,
-  LOCAL_STICKER_URL_RE,
   readWechatMedia,
   type ReadWechatMediaArgs,
   type ReadWechatMediaDeps,
@@ -76,7 +74,6 @@ import {
   DEFAULT_FFMPEG_PATH,
   MediaPreprocessor,
   buildCircleMultimodalRule,
-  buildMultimodalPromptGuidance,
   buildStaticMultimodalRules,
   buildTurnMultimodalContext,
   isVideoEvent,
@@ -2524,8 +2521,6 @@ export {
   DEFAULT_NAS_ARCHIVE_URL,
   DEFAULT_REMOTE_BASE_URL,
   DualModeWechatTransport,
-  LOCAL_PHOTO_URL_RE,
-  LOCAL_STICKER_URL_RE,
   MAX_NAS_SEARCH_LIMIT,
   MediaPreprocessor,
   NAS_PHOTO_URL_RE,
@@ -2544,7 +2539,6 @@ export {
   WxarcHostBridge,
   assertNasSearchAuthorized,
   buildCircleMultimodalRule,
-  buildMultimodalPromptGuidance,
   buildStaticMultimodalRules,
   buildTurnMultimodalContext,
   compactVaultSnippet,
