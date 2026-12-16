@@ -386,6 +386,72 @@ export class OwnerSessionBridge {
     }
   }
 
+  private hasRecordedPermissionPreset(agent: OwnerSessionAgentLike | null): boolean {
+    const session = agent?.session;
+    if (!session) return false;
+    const permissionPresets = readService<OwnerSessionContextLike['permissionPresets']>(
+      this.ctx,
+      'permissionPresets',
+    );
+    const sandboxPolicy = readService<OwnerSessionContextLike['sandboxPolicy']>(
+      this.ctx,
+      'sandboxPolicy',
+    );
+    const approval = readService<OwnerSessionContextLike['approval']>(this.ctx, 'approval');
+
+    let hasAnyReader = false;
+
+    if (typeof permissionPresets?.permissionState === 'function') {
+      hasAnyReader = true;
+      try {
+        const state = permissionPresets.permissionState(session);
+        if (state && typeof state === 'object') {
+          return Boolean(
+            (typeof state.preset === 'string' && state.preset.trim() !== '') ||
+              (typeof state.sandbox === 'string' && state.sandbox.trim() !== '') ||
+              (typeof state.approval === 'string' && state.approval.trim() !== ''),
+          );
+        }
+      } catch {
+      }
+    }
+
+    if (typeof sandboxPolicy?.overrideOf === 'function') {
+      hasAnyReader = true;
+      try {
+        const override = sandboxPolicy.overrideOf(session);
+        if (typeof override === 'string' && override.trim() !== '') {
+          return true;
+        }
+      } catch {
+      }
+    }
+
+    if (typeof approval?.overrideOf === 'function') {
+      hasAnyReader = true;
+      try {
+        const override = approval.overrideOf(session);
+        if (typeof override === 'string' && override.trim() !== '') {
+          return true;
+        }
+      } catch {
+      }
+    }
+
+    if (!hasAnyReader && typeof permissionPresets?.current === 'function') {
+      hasAnyReader = true;
+      try {
+        const current = permissionPresets.current(session);
+        if (typeof current === 'string' && current.trim() !== '') {
+          return true;
+        }
+      } catch {
+      }
+    }
+
+    return !hasAnyReader;
+  }
+
   private async ensureWorkspaceWritePreset(agent: OwnerSessionAgentLike | null): Promise<void> {
     const permissionPresets = readService<OwnerSessionContextLike['permissionPresets']>(
       this.ctx,
@@ -497,7 +563,9 @@ export class OwnerSessionBridge {
       if (existingAgent) {
         await ensureSessionAgentPreset(this.ctx, existingAgent, ROUTER_OWNER_PRESET_ID);
         this.ensureDefaultModel(existingAgent);
-        await this.ensureWorkspaceWritePreset(existingAgent);
+        if (!this.hasRecordedPermissionPreset(existingAgent)) {
+          await this.ensureWorkspaceWritePreset(existingAgent);
+        }
         await this.seedRecentOwnerHistory(existingId, existingAgent);
         return existingId;
       }

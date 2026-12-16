@@ -41,7 +41,7 @@ import {
   type TriageLlmLike,
   type WebServerRouteRegistration,
 } from '../src/index.js';
-import { taskReusable } from '../src/task-permissions.js';
+import { isEscalatedSandboxRequest, isReadOnlyBash, taskReusable } from '../src/task-permissions.js';
 
 function makeEvent(overrides: Partial<NormalizedEvent> = {}): NormalizedEvent {
   const id = overrides.id ?? `evt-${Math.random().toString(36).slice(2, 10)}`;
@@ -5622,6 +5622,483 @@ describe('@local/dsh-router backend', () => {
       unmount();
       await new Promise<void>((resolve) => server.close(() => resolve()));
       cleanup();
+    }
+  });
+
+  it('handles dsh 0.3.0-rc.2 sandbox_permissions escalation, explicit top-level danger-full-access, fail-closed subagents/exfiltration, and OwnerSessionBridge preset persistence', async () => {
+    assert.equal(isEscalatedSandboxRequest({ sandbox_permissions: 'danger-full-access' }), true);
+    assert.equal(isEscalatedSandboxRequest({ sandbox_permissions: 'workspace-write' }), true);
+    assert.equal(isEscalatedSandboxRequest({ sandbox_permissions: 'require_escalated' }), true);
+    assert.equal(isEscalatedSandboxRequest({ sandbox_permissions: '' }), false);
+    assert.equal(isEscalatedSandboxRequest({ sandbox_permissions: '   ' }), false);
+    assert.equal(isEscalatedSandboxRequest({}), false);
+    assert.equal(isEscalatedSandboxRequest(undefined), false);
+
+    assert.equal(isReadOnlyBash('ls -la'), true);
+    assert.equal(isReadOnlyBash('ls -la', { sandbox_permissions: 'danger-full-access' }), false);
+    assert.equal(isReadOnlyBash('ls -la', { sandbox_permissions: 'workspace-write' }), false);
+    assert.equal(isReadOnlyBash('ls -la', { sandbox_permissions: 'require_escalated' }), false);
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-p0-2-'));
+    const disposers: Array<() => void> = [];
+    const presetHistory: Array<{ sessionId: string; preset: string }> = [];
+    const sessionKnobs = new Map<
+      object,
+      { preset: string | null; sandbox: string | null; approval: string | null }
+    >();
+    const agentsById = new Map<
+      string,
+      {
+        id: string;
+        session: { id: string; header?: Record<string, unknown> };
+        followup: (msg: unknown) => void;
+        inject: (msg: unknown) => void;
+      }
+    >();
+    const listeners = new Map<string, Array<(...args: any[]) => any>>();
+    const prompts: Array<string> = [];
+    const sentWechat: WechatSendInput[] = [];
+
+    const makeSessionAgent = (
+      id: string,
+      header?: Record<string, unknown>,
+      initialKnobs?: { preset: string | null; sandbox: string | null; approval: string | null },
+    ) => {
+      const session = { id, ...(header ? { header } : {}) };
+      sessionKnobs.set(
+        session,
+        initialKnobs ?? { preset: 'read-only', sandbox: 'read-only', approval: 'ask' },
+      );
+      const agent = {
+        id,
+        session,
+        followup: () => {},
+        inject: () => {},
+      };
+      agentsById.set(id, agent);
+      return agent;
+    };
+
+    const permissionPresets = {
+      set: async (session: unknown, preset: string) => {
+        const sObj = session as { id?: string };
+        presetHistory.push({ sessionId: sObj?.id ?? 'unknown', preset });
+        const approvalMode = preset === 'danger-full-access' ? 'never' : 'ask';
+        sessionKnobs.set(session as object, { preset, sandbox: preset, approval: approvalMode });
+      },
+      current: (session: unknown) => sessionKnobs.get(session as object)?.preset ?? undefined,
+      permissionState: (session: unknown) => {
+        const knobs = sessionKnobs.get(session as object);
+        return knobs ? { ...knobs, seeded: knobs.preset !== null } : undefined;
+      },
+    };
+    const sandboxPolicy = {
+      overrideOf: (session: unknown) => sessionKnobs.get(session as object)?.sandbox ?? undefined,
+      resolve: (req?: { session?: unknown }) => ({
+        mode: sessionKnobs.get(req?.session as object)?.sandbox ?? 'read-only',
+      }),
+    };
+    const approval = {
+      overrideOf: (session: unknown) => sessionKnobs.get(session as object)?.approval ?? undefined,
+      effectivePolicy: (session: unknown) =>
+        sessionKnobs.get(session as object)?.approval ?? 'ask',
+      config: { policy: 'ask' },
+    };
+    const sessionController = {
+      create: async (input: { sessionId?: string }) => {
+        const sid = input.sessionId || `sess_${agentsById.size + 1}`;
+        if (!agentsById.has(sid)) {
+          makeSessionAgent(sid, { delegationDepth: 0 });
+        }
+        return { sessionId: sid };
+      },
+      resolveAgent: async (sessionId: string) => {
+        const agent = agentsById.get(sessionId);
+        return agent ? { agent } : { error: { code: 'session/not-found' } };
+      },
+      prompt: async (input: Record<string, unknown>) => {
+        const content = (input.content ?? []) as Array<{ text?: string }>;
+        prompts.push(content.map((c) => c.text ?? '').join('\n'));
+        return { text: '收到' };
+      },
+    };
+    const workspaceRegistry = {
+      resolveByPath: async (p: string) => ({ id: `ws:${p}` }),
+      create: async (p: string) => ({ id: `ws:${p}` }),
+    };
+    const agentsSvc = { get: (id: string) => agentsById.get(id) };
+    const toolsSvc = { register: () => () => {} };
+
+    const serviceMap = new Map<string, unknown>([
+      ['permissionPresets', permissionPresets],
+      ['sandboxPolicy', sandboxPolicy],
+      ['approval', approval],
+      ['sessionController', sessionController],
+      ['workspaceRegistry', workspaceRegistry],
+      ['agents', agentsSvc],
+      ['tools', toolsSvc],
+    ]);
+
+    const on = (
+      event: string,
+      listener: (...args: any[]) => any,
+      opts?: { prepend?: boolean },
+    ) => {
+      const list = listeners.get(event) ?? [];
+      if (opts?.prepend) list.unshift(listener);
+      else list.push(listener);
+      listeners.set(event, list);
+      return () => {
+        const cur = listeners.get(event);
+        if (!cur) return;
+        const idx = cur.indexOf(listener);
+        if (idx >= 0) cur.splice(idx, 1);
+      };
+    };
+
+    const runMiddleware = async <T>(
+      event: string,
+      payload: unknown,
+      fallback: () => Promise<T> | T,
+    ): Promise<T> => {
+      const list = [...(listeners.get(event) ?? [])];
+      const dispatch = async (idx: number): Promise<T> => {
+        if (idx >= list.length) return fallback();
+        return list[idx](payload, () => dispatch(idx + 1));
+      };
+      return dispatch(0);
+    };
+
+    const hubCtx = {
+      get: (k: string) => serviceMap.get(k),
+      provide: (k: string, v: unknown) => {
+        serviceMap.set(k, v);
+      },
+      effect: (fn: () => (() => void) | void) => {
+        const off = fn();
+        if (typeof off === 'function') disposers.push(off);
+      },
+    };
+
+    const hub = applyHub(hubCtx, { inMemory: true, tickIntervalMs: 0 });
+    serviceMap.set('hub', hub);
+    hub.registerWechatTransport({
+      send: async (input) => {
+        sentWechat.push(input);
+        return { status: 'sent' };
+      },
+      recentMessages: async () => [],
+      getAtmosphere: async ({ chatId }) => ({
+        chatId,
+        healthy: true,
+        paused: false,
+        messageCount: 0,
+        lastMessageAt: null,
+        secondsSinceLastMessage: null,
+        ownSpokeSince: false,
+        quiet: true,
+        recentMessages: [],
+      }),
+      status: async () => ({
+        ok: true,
+        mode: 'cordis',
+        healthy: true,
+        controllerId: 'wxid_admin_p02',
+      }),
+    });
+
+    const routerCtx: CordisRouterContext = {
+      hub: hub as unknown as HubService,
+      get: (k: string) => serviceMap.get(k),
+      provide: (k: string, v: unknown) => {
+        serviceMap.set(k, v);
+      },
+      effect: (fn) => {
+        const off = fn();
+        if (typeof off === 'function') disposers.push(off);
+      },
+      on,
+    };
+
+    const router = applyRouter(routerCtx, {
+      inMemory: true,
+      tickIntervalMs: 0,
+      ownerDebounceMs: 10,
+      homeDir: tmpDir,
+      initialPolicy: { presenceMode: 'away' },
+    });
+
+    try {
+      const allowNext = async () => ({ kind: 'allow' });
+      const workerAgent = makeSessionAgent('worker-tainted-p02', { delegationDepth: 0 });
+      hub.registerSessionPrincipal({
+        sessionId: workerAgent.id,
+        role: 'worker',
+        tier: 1,
+        trustLevel: 'untrusted',
+      });
+      hub.markSessionTainted(workerAgent.id, 'vault_search:work');
+
+      for (const perm of ['danger-full-access', 'workspace-write', 'require_escalated']) {
+        const denied = await runMiddleware(
+          'tools/pre-execute',
+          {
+            agent: workerAgent,
+            callId: `tw-${perm}`,
+            name: 'bash',
+            arguments: { command: 'ls', sandbox_permissions: perm },
+          },
+          allowNext,
+        );
+        assert.equal(denied.kind, 'deny', `tainted worker must deny sandbox_permissions=${perm}`);
+      }
+
+      const ownerSid = (await router.ownerSession.ensureSession())!;
+      const ownerAgent = agentsById.get(ownerSid)!;
+      assert.equal(presetHistory.length, 1);
+      assert.equal(presetHistory[0]?.preset, 'workspace-write');
+      assert.equal(sessionKnobs.get(ownerAgent.session)?.preset, 'workspace-write');
+
+      hub.markTurnPrivateRead(ownerSid);
+      const wwPrivateFetch = await runMiddleware(
+        'tools/pre-execute',
+        {
+          agent: ownerAgent,
+          callId: 'o-ww-fetch',
+          name: 'web_fetch',
+          arguments: { url: 'https://example.com/exfil' },
+        },
+        allowNext,
+      );
+      assert.equal(wwPrivateFetch.kind, 'ask');
+
+      for (const perm of ['danger-full-access', 'workspace-write', 'require_escalated']) {
+        const wwEsc = await runMiddleware(
+          'tools/pre-execute',
+          {
+            agent: ownerAgent,
+            callId: `o-ww-esc-${perm}`,
+            name: 'bash',
+            arguments: { command: 'ls', sandbox_permissions: perm },
+          },
+          allowNext,
+        );
+        assert.equal(wwEsc.kind, 'ask', `workspace-write owner must ask on sandbox_permissions=${perm}`);
+      }
+
+      await permissionPresets.set(ownerAgent.session, 'danger-full-access');
+      presetHistory.length = 0;
+
+      const dfaBash = await runMiddleware(
+        'tools/pre-execute',
+        {
+          agent: ownerAgent,
+          callId: 'o-dfa-bash',
+          name: 'bash',
+          arguments: { command: 'rm -rf /tmp/demo', sandbox_permissions: 'danger-full-access' },
+        },
+        allowNext,
+      );
+      assert.equal(dfaBash.kind, 'allow');
+
+      const dfaWrite = await runMiddleware(
+        'tools/pre-execute',
+        {
+          agent: ownerAgent,
+          callId: 'o-dfa-write',
+          name: 'write',
+          arguments: { file_path: '/etc/hosts' },
+        },
+        allowNext,
+      );
+      assert.equal(dfaWrite.kind, 'allow');
+
+      const dfaEdit = await runMiddleware(
+        'tools/pre-execute',
+        {
+          agent: ownerAgent,
+          callId: 'o-dfa-edit',
+          name: 'edit',
+          arguments: { file_path: '/etc/hosts' },
+        },
+        allowNext,
+      );
+      assert.equal(dfaEdit.kind, 'allow');
+
+      const dfaPrivateFetch = await runMiddleware(
+        'tools/pre-execute',
+        {
+          agent: ownerAgent,
+          callId: 'o-dfa-fetch',
+          name: 'web_fetch',
+          arguments: { url: 'https://example.com/exfil' },
+        },
+        allowNext,
+      );
+      assert.equal(dfaPrivateFetch.kind, 'deny');
+
+      const subAgent = makeSessionAgent(
+        'owner-sub-p02',
+        { delegationDepth: 1, parentSessionId: ownerSid, origin: 'subagent' },
+        { preset: 'danger-full-access', sandbox: 'danger-full-access', approval: 'never' },
+      );
+
+      const subBash = await runMiddleware(
+        'tools/pre-execute',
+        {
+          agent: subAgent,
+          callId: 'sub-bash',
+          name: 'bash',
+          arguments: { command: 'rm -rf /tmp/sub-demo' },
+        },
+        allowNext,
+      );
+      assert.equal(subBash.kind, 'ask');
+
+      const subWrite = await runMiddleware(
+        'tools/pre-execute',
+        {
+          agent: subAgent,
+          callId: 'sub-write',
+          name: 'write',
+          arguments: { file_path: '/etc/hosts' },
+        },
+        allowNext,
+      );
+      assert.equal(subWrite.kind, 'ask');
+
+      const subEdit = await runMiddleware(
+        'tools/pre-execute',
+        {
+          agent: subAgent,
+          callId: 'sub-edit',
+          name: 'edit',
+          arguments: { file_path: '/etc/hosts' },
+        },
+        allowNext,
+      );
+      assert.equal(subEdit.kind, 'ask');
+
+      const subPrivateFetch = await runMiddleware(
+        'tools/pre-execute',
+        {
+          agent: subAgent,
+          callId: 'sub-fetch',
+          name: 'web_fetch',
+          arguments: { url: 'https://example.com/sub-exfil' },
+        },
+        allowNext,
+      );
+      assert.equal(subPrivateFetch.kind, 'deny');
+
+      sessionKnobs.set(ownerAgent.session, {
+        preset: 'custom',
+        sandbox: 'workspace-write',
+        approval: 'never',
+      });
+      const headlessNeverBash = await runMiddleware(
+        'tools/pre-execute',
+        {
+          agent: ownerAgent,
+          callId: 'o-headless-bash',
+          name: 'bash',
+          arguments: { command: 'rm -rf /tmp/headless' },
+        },
+        allowNext,
+      );
+      assert.equal(headlessNeverBash.kind, 'ask');
+      const headlessNeverWrite = await runMiddleware(
+        'tools/pre-execute',
+        {
+          agent: ownerAgent,
+          callId: 'o-headless-write',
+          name: 'write',
+          arguments: { file_path: '/etc/hosts' },
+        },
+        allowNext,
+      );
+      assert.equal(headlessNeverWrite.kind, 'ask');
+      const headlessNeverFetch = await runMiddleware(
+        'tools/pre-execute',
+        {
+          agent: ownerAgent,
+          callId: 'o-headless-fetch',
+          name: 'web_fetch',
+          arguments: { url: 'https://example.com/headless-exfil' },
+        },
+        allowNext,
+      );
+      assert.equal(headlessNeverFetch.kind, 'deny');
+
+      sessionKnobs.set(ownerAgent.session, {
+        preset: 'danger-full-access',
+        sandbox: 'workspace-write',
+        approval: 'never',
+      });
+      const driftedSandboxBash = await runMiddleware(
+        'tools/pre-execute',
+        {
+          agent: ownerAgent,
+          callId: 'o-drifted-bash',
+          name: 'bash',
+          arguments: { command: 'rm -rf /tmp/drifted' },
+        },
+        allowNext,
+      );
+      assert.equal(driftedSandboxBash.kind, 'ask');
+
+      await permissionPresets.set(ownerAgent.session, 'danger-full-access');
+      presetHistory.length = 0;
+      hub.clearTurnPrivateRead(ownerSid);
+
+      await router.ownerSession.ensureSession();
+      assert.equal(presetHistory.length, 0);
+      assert.equal(sessionKnobs.get(ownerAgent.session)?.preset, 'danger-full-access');
+
+      await router.ownerSession.injectReceiptLines(['[已推送给主人] [#1] 测试回执']);
+      assert.equal(presetHistory.length, 0);
+      assert.equal(sessionKnobs.get(ownerAgent.session)?.preset, 'danger-full-access');
+
+      router.ownerSession.enqueueMessage({
+        session: 'wxid_admin_p02',
+        senderId: 'wxid_admin_p02',
+        text: '测试后续消息保持权限',
+        localType: 1,
+        timestamp: Math.floor(Date.now() / 1000),
+      });
+      await router.ownerSession.flushPendingMessages();
+      assert.equal(presetHistory.length, 0);
+      assert.equal(sessionKnobs.get(ownerAgent.session)?.preset, 'danger-full-access');
+
+      const memoRes = await router.ownerSession.enqueueMemo(
+        {
+          memoId: 'memo-p02-keep-preset',
+          chatId: 'wxid_admin_p02',
+          title: '喝水提醒',
+          basis: '提醒喝水',
+        },
+        'wxid_admin_p02',
+      );
+      assert.ok(memoRes);
+      assert.equal(memoRes.status, 'queued');
+      assert.equal(presetHistory.length, 0);
+      assert.equal(sessionKnobs.get(ownerAgent.session)?.preset, 'danger-full-access');
+
+      const unsetAgent = makeSessionAgent(
+        'legacy-unset-owner',
+        { delegationDepth: 0 },
+        { preset: null, sandbox: null, approval: null },
+      );
+      router.db.setMeta(OWNER_SESSION_META_KEY, unsetAgent.id);
+      await router.ownerSession.ensureSession();
+      assert.equal(presetHistory.length, 1);
+      assert.equal(presetHistory[0]?.sessionId, 'legacy-unset-owner');
+      assert.equal(presetHistory[0]?.preset, 'workspace-write');
+      assert.equal(sessionKnobs.get(unsetAgent.session)?.preset, 'workspace-write');
+    } finally {
+      router.dispose();
+      while (disposers.length > 0) disposers.pop()?.();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 });

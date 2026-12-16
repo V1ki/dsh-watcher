@@ -11,6 +11,7 @@ import type {
   CuaRule,
   CuaRunner,
   PreparedCommit,
+  PreparedCommitOptions,
 } from './cua.js';
 import type { NativeUiFn } from './native-ui.js';
 import { buildNativeSendState, findEnabledSendButton } from './outgoing-image.js';
@@ -214,104 +215,135 @@ export class OutgoingStickerSender {
       }
       const verifiedInput = assertInput;
       const verifiedKey = pressKey;
-      let used = false;
-      const commit: PreparedCommit = async (s: AbortSignal) => {
-        if (used) throw new Error('表情已尝试发送');
-        const { nodes, st } = await verifiedInput(s, '\uFFFC');
-        const sendButton = findEnabledSendButton(nodes, !activeNativeUiSession, '表情发送按钮不可核实');
-        if (beforeClickHook) {
-          const gate = await beforeClickHook({
-            job: {
-              event: { kind: 'text', session: job.session ?? job.rule.sourceId },
-              rule: job.rule,
-              decision: { action: 'sticker', text: job.label ?? job.gifPath },
-            } as CuaJob,
-            state: st,
-            button: sendButton,
-            nativeUi: Boolean(activeNativeUiSession),
-          });
-          if (gate === false || (gate && typeof gate === 'object' && gate.allow === false)) {
-            const reason =
-              gate && typeof gate === 'object' && typeof gate.reason === 'string' && gate.reason.trim()
-                ? gate.reason.trim()
-                : '发送前校验拦截，未点击发送';
-            throw new Error(reason);
-          }
-        }
-        let point: { x: number; y: number } | undefined;
+      const clearPastedStickerDraft = async (s: AbortSignal): Promise<void> => {
+        await verifiedInput(s, '\uFFFC');
+        await verifiedKey('Cmd+a', s);
+        await verifiedKey('Backspace', s);
+        const { st, nodes } = await verifiedInput(s, '');
         if (activeNativeUiSession) {
-          const frame = sendButton.frame!;
-          point = { x: frame.x + frame.width / 2, y: frame.y + frame.height / 2 };
-        } else {
-          const { stdout } = await cua.runner(
-            '/usr/bin/osascript',
-            ['-l', 'JavaScript', fileURLToPath(new URL('./desktop-layout.jxa', import.meta.url)), String(wid)],
-            { signal: s, timeout: 5000 },
-          );
-          ({ point } = sessionPoint(sendButton.frame, st.info?.window?.bounds, JSON.parse(stdout) as DesktopLayout, false));
-          await verifiedInput(s, '\uFFFC');
+          if (st.nativeUi?.sendButtonEnabled) {
+            throw new Error('表情草稿清理后发送按钮仍可用');
+          }
+        } else if (
+          nodes.some(
+            (n) =>
+              n.role === 'AXButton' &&
+              n.title === '发送' &&
+              Boolean(n.states?.includes('enabled')) &&
+              !n.states?.includes('disabled'),
+          )
+        ) {
+          throw new Error('表情草稿清理后发送按钮仍可用');
         }
-        const before = this.confirm?.tail() ?? 0;
-        used = true;
+      };
+      let used = false;
+      let discarded = false;
+      const commit: PreparedCommit = async (
+        s: AbortSignal,
+        commitOptions?: PreparedCommitOptions,
+      ) => {
+        if (used) throw new Error('表情已尝试发送');
+        if (discarded) throw new Error('表情草稿已清理');
         try {
-          await cua.call('click', { ...point, windowId: wid, coordinateSpace: 'global', strategy: 'coordinate' }, s, true);
+          const { nodes, st } = await verifiedInput(s, '\uFFFC');
+          const sendButton = findEnabledSendButton(nodes, !activeNativeUiSession, '表情发送按钮不可核实');
+          if (beforeClickHook) {
+            const gate = await beforeClickHook({
+              job: {
+                event: { kind: 'text', session: job.session ?? job.rule.sourceId },
+                rule: job.rule,
+                decision: { action: 'sticker', text: job.label ?? job.gifPath },
+              } as CuaJob,
+              state: st,
+              button: sendButton,
+              nativeUi: Boolean(activeNativeUiSession),
+            });
+            if (gate === false || (gate && typeof gate === 'object' && gate.allow === false)) {
+              const reason =
+                gate && typeof gate === 'object' && typeof gate.reason === 'string' && gate.reason.trim()
+                  ? gate.reason.trim()
+                  : '发送前校验拦截，未点击发送';
+              throw new Error(reason);
+            }
+          }
+          let point: { x: number; y: number } | undefined;
           if (activeNativeUiSession) {
-            await cua.pause(this.pastePauseMs, s);
-            let after = await cua.nativeUi!(
-              { action: 'read_input', expectedSession: activeNativeUiSession },
-              s,
+            const frame = sendButton.frame!;
+            point = { x: frame.x + frame.width / 2, y: frame.y + frame.height / 2 };
+          } else {
+            const { stdout } = await cua.runner(
+              '/usr/bin/osascript',
+              ['-l', 'JavaScript', fileURLToPath(new URL('./desktop-layout.jxa', import.meta.url)), String(wid)],
+              { signal: s, timeout: 5000 },
             );
-            if (after.ok && after.draftText !== '') {
-              await cua.pause(500, s);
-              after = await cua.nativeUi!(
+            ({ point } = sessionPoint(sendButton.frame, st.info?.window?.bounds, JSON.parse(stdout) as DesktopLayout, false));
+            await verifiedInput(s, '\uFFFC');
+          }
+          const before = this.confirm?.tail() ?? 0;
+          await commitOptions?.onBeforeClick?.();
+          used = true;
+          try {
+            await cua.call('click', { ...point, windowId: wid, coordinateSpace: 'global', strategy: 'coordinate' }, s, true);
+            if (activeNativeUiSession) {
+              await cua.pause(this.pastePauseMs, s);
+              let after = await cua.nativeUi!(
                 { action: 'read_input', expectedSession: activeNativeUiSession },
                 s,
               );
+              if (after.ok && after.draftText !== '') {
+                await cua.pause(500, s);
+                after = await cua.nativeUi!(
+                  { action: 'read_input', expectedSession: activeNativeUiSession },
+                  s,
+                );
+              }
+              const cleared = Boolean(
+                after.ok &&
+                  after.sessionWxid === activeNativeUiSession &&
+                  after.inputVisible &&
+                  after.draftText === '' &&
+                  !after.sendButtonEnabled &&
+                  !after.hasRefer,
+              );
+              if (!this.confirm) {
+                return {
+                  confirmed: cleared,
+                  detail: cleared ? '已触发微信表情发送' : '点击发送后表情草稿未清空，不自动重发',
+                };
+              }
+              if (this.hasConfirmedStickerEvent(before, job.session)) {
+                return { confirmed: true, detail: '已核对本账号在目标会话发出的表情' };
+              }
+              if (!cleared) {
+                return { confirmed: false, detail: '点击发送后表情草稿未清空，不自动重发' };
+              }
             }
-            const cleared = Boolean(
-              after.ok &&
-                after.sessionWxid === activeNativeUiSession &&
-                after.inputVisible &&
-                after.draftText === '' &&
-                !after.sendButtonEnabled &&
-                !after.hasRefer,
-            );
-            if (!this.confirm) {
-              return {
-                confirmed: cleared,
-                detail: cleared ? '已触发微信表情发送' : '点击发送后表情草稿未清空，不自动重发',
-              };
-            }
-            if (this.hasConfirmedStickerEvent(before, job.session)) {
-              return { confirmed: true, detail: '已核对本账号在目标会话发出的表情' };
-            }
-            if (!cleared) {
-              return { confirmed: false, detail: '点击发送后表情草稿未清空，不自动重发' };
-            }
+            return await this.confirmDelivery(before, job.session, s, verifiedInput);
+          } finally {
+            staged.cleanup();
           }
-          return await this.confirmDelivery(before, job.session, s, verifiedInput);
-        } finally {
-          staged.cleanup();
+        } catch (err) {
+          if (!used) {
+            try {
+              await clearPastedStickerDraft(AbortSignal.timeout(5000));
+              discarded = true;
+            } catch {}
+            staged.cleanup();
+          }
+          throw err;
         }
       };
       commit.discard = async (s: AbortSignal): Promise<void> => {
-        if (used) return;
-        used = true;
+        if (used || discarded) return;
         try {
-          await verifiedInput(s, '\uFFFC');
-          if (activeNativeUiSession) {
-            await verifiedKey('Cmd+a', s);
-          }
-          await verifiedKey('Backspace', s);
-          const { st } = await verifiedInput(s, '');
-          if (activeNativeUiSession && st.nativeUi?.sendButtonEnabled) {
-            throw new Error('表情草稿清理后发送按钮仍可用');
-          }
+          await clearPastedStickerDraft(s);
+          discarded = true;
         } finally {
           staged.cleanup();
         }
       };
       commit.deliveryDetail = `表情：${job.label ?? job.gifPath}`;
+      commit.supportsBeforeClickCallback = true;
       handoffToCommit = true;
       return commit;
     } finally {
@@ -320,10 +352,9 @@ export class OutgoingStickerSender {
           try {
             const cleanupSignal = AbortSignal.timeout(5000);
             await assertInput(cleanupSignal, '\uFFFC');
-            if (nativeUiSession) {
-              await pressKey('Cmd+a', cleanupSignal);
-            }
+            await pressKey('Cmd+a', cleanupSignal);
             await pressKey('Backspace', cleanupSignal);
+            await assertInput(cleanupSignal, '');
           } catch {}
         }
         staged.cleanup();

@@ -42,6 +42,7 @@ import {
   resolveAttentionDestination,
 } from './policy.js';
 import {
+  isEscalatedSandboxRequest,
   isReadOnlyBash,
   needsOperationConfirmation,
   taskReusable,
@@ -629,6 +630,173 @@ export class RouterRuntime {
     if (typeof offInbox === 'function') this.disposers.push(offInbox as () => void);
   }
 
+  private readCtxService<T>(key: 'permissionPresets' | 'sandboxPolicy' | 'approval' | 'agents'): T | undefined {
+    if (!this.ctx) return undefined;
+    if (typeof this.ctx.get === 'function') {
+      const fromGet = this.ctx.get(key) as T | undefined;
+      if (fromGet !== undefined) return fromGet;
+    }
+    return (this.ctx as Record<string, unknown>)[key] as T | undefined;
+  }
+
+  private resolveLiveSession(
+    exec: RouterApprovalExecutionLike & ToolExecutionContext,
+  ): unknown {
+    if (exec.agent?.session) {
+      return exec.agent.session;
+    }
+    const agentId = exec.agent?.id?.trim();
+    if (!agentId) return undefined;
+    const agents = this.readCtxService<RouterServiceContext['agents']>('agents');
+    return agents?.get?.(agentId)?.session;
+  }
+
+  private isExplicitTopLevelDangerFullAccess(
+    principal: { role: string; isSubagent?: boolean; delegationDepth: number },
+    exec: RouterApprovalExecutionLike & ToolExecutionContext,
+  ): boolean {
+    if (
+      principal.role !== 'owner_session' ||
+      principal.isSubagent ||
+      principal.delegationDepth !== 0
+    ) {
+      return false;
+    }
+    const session = this.resolveLiveSession(exec);
+    if (!session) {
+      return false;
+    }
+    const permissionPresets =
+      this.readCtxService<RouterServiceContext['permissionPresets']>('permissionPresets');
+    const sandboxPolicy =
+      this.readCtxService<RouterServiceContext['sandboxPolicy']>('sandboxPolicy');
+
+    let presetConfirmed = false;
+    if (typeof permissionPresets?.current === 'function') {
+      try {
+        if (permissionPresets.current(session) !== 'danger-full-access') {
+          return false;
+        }
+        presetConfirmed = true;
+      } catch {
+        return false;
+      }
+    } else if (typeof permissionPresets?.permissionState === 'function') {
+      try {
+        const state = permissionPresets.permissionState(session);
+        if (!state || typeof state !== 'object' || state.preset !== 'danger-full-access') {
+          return false;
+        }
+        presetConfirmed = true;
+      } catch {
+        return false;
+      }
+    }
+    if (!presetConfirmed) {
+      return false;
+    }
+
+    let sandboxCheckerPresent = false;
+    let sandboxConfirmed = false;
+    if (typeof sandboxPolicy?.overrideOf === 'function') {
+      sandboxCheckerPresent = true;
+      try {
+        const override = sandboxPolicy.overrideOf(session);
+        if (override === 'danger-full-access') {
+          sandboxConfirmed = true;
+        } else if (override !== undefined && override !== null) {
+          return false;
+        }
+      } catch {
+        return false;
+      }
+    }
+    if (typeof sandboxPolicy?.resolve === 'function') {
+      sandboxCheckerPresent = true;
+      try {
+        const resolved = sandboxPolicy.resolve({ session });
+        if (resolved?.mode === 'danger-full-access') {
+          sandboxConfirmed = true;
+        } else if (resolved?.mode !== undefined) {
+          return false;
+        }
+      } catch {
+        return false;
+      }
+    }
+    if (!sandboxConfirmed && typeof permissionPresets?.permissionState === 'function') {
+      sandboxCheckerPresent = true;
+      try {
+        const state = permissionPresets.permissionState(session);
+        if (state && typeof state === 'object' && state.sandbox === 'danger-full-access') {
+          sandboxConfirmed = true;
+        } else if (state && typeof state === 'object' && state.sandbox !== undefined) {
+          return false;
+        }
+      } catch {
+        return false;
+      }
+    }
+    if (sandboxCheckerPresent && !sandboxConfirmed) {
+      return false;
+    }
+
+    return true;
+  }
+
+  private isEffectiveApprovalNever(
+    exec: RouterApprovalExecutionLike & ToolExecutionContext,
+  ): boolean {
+    const session = this.resolveLiveSession(exec);
+    if (!session) {
+      return false;
+    }
+    const approval = this.readCtxService<RouterServiceContext['approval']>('approval');
+    if (typeof approval?.effectivePolicy === 'function') {
+      try {
+        const policy = approval.effectivePolicy(session);
+        if (typeof policy === 'string' && policy.trim() !== '') {
+          return policy === 'never';
+        }
+      } catch {
+      }
+    }
+    if (typeof approval?.overrideOf === 'function') {
+      try {
+        const override = approval.overrideOf(session);
+        if (typeof override === 'string' && override.trim() !== '') {
+          return override === 'never';
+        }
+      } catch {
+      }
+    }
+    if (approval?.config?.policy === 'never') {
+      return true;
+    }
+    const permissionPresets =
+      this.readCtxService<RouterServiceContext['permissionPresets']>('permissionPresets');
+    if (typeof permissionPresets?.permissionState === 'function') {
+      try {
+        const state = permissionPresets.permissionState(session);
+        if (state && typeof state === 'object') {
+          if (typeof state.approval === 'string' && state.approval.trim() !== '') {
+            return state.approval === 'never';
+          }
+        }
+      } catch {
+      }
+    }
+    if (typeof permissionPresets?.current === 'function') {
+      try {
+        if (permissionPresets.current(session) === 'danger-full-access') {
+          return true;
+        }
+      } catch {
+      }
+    }
+    return false;
+  }
+
   private async handlePreExecuteTool(
     exec: RouterApprovalExecutionLike & ToolExecutionContext,
     next: () => Promise<{ kind: string; reason?: string }>,
@@ -672,10 +840,10 @@ export class RouterRuntime {
             reason: '后台任务会话已读取内部/私人记录（tainted），禁止调用外部联网工具（web_fetch / web_search）。',
           };
         }
-        if (exec.arguments?.sandbox_permissions === 'require_escalated') {
+        if (isEscalatedSandboxRequest(exec.arguments)) {
           return {
             kind: 'deny',
-            reason: '后台任务会话已读取内部/私人记录（tainted），禁止申请沙箱提权（require_escalated）。',
+            reason: '后台任务会话已读取内部/私人记录（tainted），禁止申请沙箱提权（sandbox_permissions）。',
           };
         }
       }
@@ -692,6 +860,12 @@ export class RouterRuntime {
         principal.turnPrivateRead || (rootId ? this.hub.isTurnPrivateRead?.(rootId) === true : false);
       if (turnPrivateRead) {
         this.approvals.eligible(exec, false);
+        if (this.isEffectiveApprovalNever(exec)) {
+          return {
+            kind: 'deny',
+            reason: '本轮已读取内部/私人记录，当前会话处于免审批模式，已直接拦截外部 web_fetch 以防信息外泄。',
+          };
+        }
         return {
           kind: 'ask',
           reason: '本轮已读取内部/私人记录，调用 web_fetch 访问外部链接需要主人微信确认码。',
@@ -716,9 +890,12 @@ export class RouterRuntime {
 
     if (exec.name === 'bash') {
       const command = exec.arguments?.command;
+      if (this.isExplicitTopLevelDangerFullAccess(principal, exec)) {
+        return { kind: 'allow' };
+      }
       if (
         needsOperationConfirmation(exec) ||
-        exec.arguments?.sandbox_permissions === 'require_escalated'
+        isEscalatedSandboxRequest(exec.arguments)
       ) {
         this.approvals.eligible(exec, false);
         return {
@@ -749,7 +926,10 @@ export class RouterRuntime {
     if (exec.name === 'write' || exec.name === 'edit') {
       const targetPath =
         exec.arguments?.file_path ?? exec.arguments?.path ?? exec.arguments?.target_file;
-      if (withinWorkspace(this.ownerSession.workspacePath, targetPath)) {
+      if (
+        withinWorkspace(this.ownerSession.workspacePath, targetPath) ||
+        this.isExplicitTopLevelDangerFullAccess(principal, exec)
+      ) {
         return { kind: 'allow' };
       }
       this.approvals.eligible(exec, false);

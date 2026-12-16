@@ -3811,25 +3811,49 @@ export class Automation {
       }
       throw error;
     }
-    this.store.db
-      .prepare(
-        "INSERT INTO automation_deliveries(job_id,part_index,text,status,detail,updated_at,clicked_at) VALUES (?,?,?,'sending',?,?,?)",
-      )
-      .run(
+    let clickRecorded = false;
+    const recordClickPoint = (): void => {
+      if (clickRecorded) return;
+      clickRecorded = true;
+      const clickedAt = this.now();
+      this.store.db
+        .prepare(
+          "INSERT INTO automation_deliveries(job_id,part_index,text,status,detail,updated_at,clicked_at) VALUES (?,?,?,'sending',?,?,?)",
+        )
+        .run(
+          job.id,
+          partIndex,
+          job.decision!.text || commit.deliveryDetail || '',
+          commit.deliveryDetail || '',
+          clickedAt,
+          clickedAt,
+        );
+      this.state(
         job.id,
-        partIndex,
-        job.decision!.text || commit.deliveryDetail || '',
-        commit.deliveryDetail || '',
-        this.now(),
-        this.now(),
+        'sending',
+        total > 1 ? `正在发送 ${partIndex + 1}/${total} 条` : commit.deliveryDetail || '',
       );
-    this.state(
-      job.id,
-      'sending',
-      total > 1 ? `正在发送 ${partIndex + 1}/${total} 条` : commit.deliveryDetail || '',
-    );
-    const receipt = await commit(signal);
+    };
+    if (!commit.supportsBeforeClickCallback) {
+      recordClickPoint();
+    }
+    let receipt: { confirmed: boolean; detail?: string };
+    try {
+      receipt = await commit(signal, { onBeforeClick: recordClickPoint });
+    } catch (err) {
+      if (!clickRecorded && typeof commit.discard === 'function' && !this.stopped) {
+        try {
+          await commit.discard(AbortSignal.timeout(10000));
+        } catch {}
+      }
+      throw err;
+    }
     if (!receipt.confirmed) {
+      if (!clickRecorded && typeof commit.discard === 'function' && !this.stopped) {
+        try {
+          await commit.discard(AbortSignal.timeout(10000));
+        } catch {}
+      }
       throw new Error(receipt.detail || '发送结果未确认');
     }
     if (usedLibraryStickerId) {
@@ -4667,6 +4691,77 @@ export class Automation {
             }
           }
         };
+        const runProactiveCommit = async (
+          commit: any,
+          kindLabel: 'segment' | 'image' | 'sticker',
+          missingConfirmDetail: string,
+        ): Promise<ProactiveSendResult | null> => {
+          let clickRecorded = false;
+          const recordClickPoint = (): void => {
+            if (clickRecorded) return;
+            clickRecorded = true;
+            const clickedAt = this.now();
+            this.store.db
+              .prepare(
+                `UPDATE proactive_deliveries
+                 SET status = 'sending',
+                     detail = ?,
+                     clicked_at = ?,
+                     updated_at = ?
+                 WHERE id = ?`,
+              )
+              .run(`Commit in progress (${sentSteps + 1}/${totalSteps})`, clickedAt, clickedAt, deliveryId);
+          };
+          if (!commit.supportsBeforeClickCallback) {
+            recordClickPoint();
+          }
+          try {
+            const receipt = await commit(combinedSignal, { onBeforeClick: recordClickPoint });
+            if (!receipt?.confirmed) {
+              const rawDetail = receipt?.detail || missingConfirmDetail;
+              if (!clickRecorded) {
+                if (typeof commit.discard === 'function') {
+                  try {
+                    await commit.discard(AbortSignal.timeout(5000));
+                  } catch {}
+                }
+                if (sentSteps > 0) {
+                  const detail = `Pre-click ${kindLabel} aborted after ${sentSteps} segment(s) sent (${rawDetail}); marked uncertain`;
+                  this.updateProactiveStatus(deliveryId, 'uncertain', detail);
+                  return warnOutcome('uncertain', detail, deliveryId);
+                }
+                const detail = `Pre-send ${kindLabel} aborted before click: ${rawDetail}`;
+                this.updateProactiveStatus(deliveryId, 'failed', detail);
+                return warnOutcome('failed', detail, deliveryId);
+              }
+              this.updateProactiveStatus(deliveryId, 'uncertain', rawDetail);
+              return warnOutcome('uncertain', rawDetail, deliveryId);
+            }
+            return null;
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            if (!clickRecorded) {
+              if (typeof commit.discard === 'function') {
+                try {
+                  await commit.discard(AbortSignal.timeout(5000));
+                } catch {}
+              }
+              if (sentSteps > 0) {
+                const detail = `Pre-click ${kindLabel} failed after ${sentSteps} segment(s) sent (${msg}); marked uncertain`;
+                this.updateProactiveStatus(deliveryId, 'uncertain', detail);
+                return warnOutcome('uncertain', detail, deliveryId);
+              }
+              const detail = `Pre-send ${kindLabel} aborted before click: ${msg}`;
+              this.updateProactiveStatus(deliveryId, 'failed', detail);
+              return warnOutcome('failed', detail, deliveryId);
+            }
+            const midPrefix =
+              kindLabel === 'segment' ? 'Mid-send failure' : `Mid-send ${kindLabel} failure`;
+            const detail = `${midPrefix} (${msg}); marked uncertain and never automatically replayed`;
+            this.updateProactiveStatus(deliveryId, 'uncertain', detail);
+            return warnOutcome('uncertain', detail, deliveryId);
+          }
+        };
         for (let i = 0; i < normalized.parts.length; i++) {
           const partText = normalized.parts[i];
           const segmentMentions =
@@ -4705,28 +4800,13 @@ export class Automation {
             this.updateProactiveStatus(deliveryId, 'failed', detail);
             return warnOutcome('failed', detail, deliveryId);
           }
-          const clickedAt = this.now();
-          this.store.db
-            .prepare(
-              `UPDATE proactive_deliveries
-               SET status = 'sending',
-                   detail = ?,
-                   clicked_at = ?,
-                   updated_at = ?
-               WHERE id = ?`,
-            )
-            .run(`Commit in progress (${sentSteps + 1}/${totalSteps})`, clickedAt, clickedAt, deliveryId);
-          try {
-            const receipt = await commit(combinedSignal);
-            if (!receipt?.confirmed) {
-              const detail = receipt?.detail || 'Send confirmation missing; marked uncertain and never automatically replayed';
-              this.updateProactiveStatus(deliveryId, 'uncertain', detail);
-              return warnOutcome('uncertain', detail, deliveryId);
-            }
-          } catch (err) {
-            const detail = `Mid-send failure (${err instanceof Error ? err.message : String(err)}); marked uncertain and never automatically replayed`;
-            this.updateProactiveStatus(deliveryId, 'uncertain', detail);
-            return warnOutcome('uncertain', detail, deliveryId);
+          const segmentFailure = await runProactiveCommit(
+            commit,
+            'segment',
+            'Send confirmation missing; marked uncertain and never automatically replayed',
+          );
+          if (segmentFailure) {
+            return segmentFailure;
           }
           sentSteps += 1;
           if (sentSteps < totalSteps) {
@@ -4769,29 +4849,13 @@ export class Automation {
             this.updateProactiveStatus(deliveryId, 'failed', detail);
             return warnOutcome('failed', detail, deliveryId);
           }
-          const clickedAt = this.now();
-          this.store.db
-            .prepare(
-              `UPDATE proactive_deliveries
-               SET status = 'sending',
-                   detail = ?,
-                   clicked_at = ?,
-                   updated_at = ?
-               WHERE id = ?`,
-            )
-            .run(`Commit in progress (${sentSteps + 1}/${totalSteps})`, clickedAt, clickedAt, deliveryId);
-          try {
-            const receipt = await imageCommit(combinedSignal);
-            if (!receipt?.confirmed) {
-              const detail =
-                receipt?.detail || 'Image send confirmation missing; marked uncertain and never automatically replayed';
-              this.updateProactiveStatus(deliveryId, 'uncertain', detail);
-              return warnOutcome('uncertain', detail, deliveryId);
-            }
-          } catch (err) {
-            const detail = `Mid-send image failure (${err instanceof Error ? err.message : String(err)}); marked uncertain and never automatically replayed`;
-            this.updateProactiveStatus(deliveryId, 'uncertain', detail);
-            return warnOutcome('uncertain', detail, deliveryId);
+          const imageFailure = await runProactiveCommit(
+            imageCommit,
+            'image',
+            'Image send confirmation missing; marked uncertain and never automatically replayed',
+          );
+          if (imageFailure) {
+            return imageFailure;
           }
           sentSteps += 1;
           if (sentSteps < totalSteps) {
@@ -4829,31 +4893,15 @@ export class Automation {
             this.updateProactiveStatus(deliveryId, 'failed', detail);
             return warnOutcome('failed', detail, deliveryId);
           }
-          const clickedAt = this.now();
-          this.store.db
-            .prepare(
-              `UPDATE proactive_deliveries
-               SET status = 'sending',
-                   detail = ?,
-                   clicked_at = ?,
-                   updated_at = ?
-               WHERE id = ?`,
-            )
-            .run(`Commit in progress (${sentSteps + 1}/${totalSteps})`, clickedAt, clickedAt, deliveryId);
-          try {
-            const receipt = await stickerCommit(combinedSignal);
-            if (!receipt?.confirmed) {
-              const detail =
-                receipt?.detail || 'Sticker send confirmation missing; marked uncertain and never automatically replayed';
-              this.updateProactiveStatus(deliveryId, 'uncertain', detail);
-              return warnOutcome('uncertain', detail, deliveryId);
-            }
-            this.stickerLibrary?.recordUse(stickerItem.id);
-          } catch (err) {
-            const detail = `Mid-send sticker failure (${err instanceof Error ? err.message : String(err)}); marked uncertain and never automatically replayed`;
-            this.updateProactiveStatus(deliveryId, 'uncertain', detail);
-            return warnOutcome('uncertain', detail, deliveryId);
+          const stickerFailure = await runProactiveCommit(
+            stickerCommit,
+            'sticker',
+            'Sticker send confirmation missing; marked uncertain and never automatically replayed',
+          );
+          if (stickerFailure) {
+            return stickerFailure;
           }
+          this.stickerLibrary?.recordUse(stickerItem.id);
           sentSteps += 1;
         }
         const deliveredParts = [

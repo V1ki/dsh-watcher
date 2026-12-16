@@ -160,10 +160,15 @@ export interface CommitReceipt {
   detail?: string;
 }
 
+export interface PreparedCommitOptions {
+  onBeforeClick?: () => Promise<void> | void;
+}
+
 export interface PreparedCommit {
-  (signal: AbortSignal): Promise<CommitReceipt>;
+  (signal: AbortSignal, options?: PreparedCommitOptions): Promise<CommitReceipt>;
   deliveryDetail?: string;
   discard?: (signal: AbortSignal) => Promise<void>;
+  supportsBeforeClickCallback?: boolean;
 }
 
 export interface MomentTarget {
@@ -1595,7 +1600,10 @@ export class SwiftCua {
     if (this.commentInput(state, target.area).value !== job.decision.text) {
       throw new Error('朋友圈输入内容与生成评论不一致');
     }
-    return async (commitSignal: AbortSignal): Promise<CommitReceipt> => {
+    const commit: PreparedCommit = async (
+      commitSignal: AbortSignal,
+      commitOptions?: PreparedCommitOptions,
+    ): Promise<CommitReceipt> => {
       const before = await this.state(commitSignal);
       const currentTarget = this.moment(before, job);
       if (
@@ -1615,6 +1623,7 @@ export class SwiftCua {
       ) {
         throw new Error('评论输入发生改变');
       }
+      await commitOptions?.onBeforeClick?.();
       await this.call(
         'click',
         {
@@ -1653,6 +1662,8 @@ export class SwiftCua {
           : {}),
       };
     };
+    commit.supportsBeforeClickCallback = true;
+    return commit;
   }
 
   quotePreview(state: CuaAppState, job: CuaJob): CuaNode {
@@ -3044,7 +3055,10 @@ export class SwiftCua {
     }
     const hasMentions = jobMentions(job).length > 0;
     let clicked = false;
-    const commit: PreparedCommit = async (commitSignal: AbortSignal): Promise<CommitReceipt> => {
+    const commit: PreparedCommit = async (
+      commitSignal: AbortSignal,
+      commitOptions?: PreparedCommitOptions,
+    ): Promise<CommitReceipt> => {
       if (clicked) {
         throw new Error('消息已尝试发送，不自动重发');
       }
@@ -3087,6 +3101,7 @@ export class SwiftCua {
             ),
         ).length;
       const previous = nativeUiSession ? 0 : occurrences(before);
+      await commitOptions?.onBeforeClick?.();
       clicked = true;
       await this.clickFrame(button.frame, commitSignal);
       await this.pause(700, commitSignal);
@@ -3133,6 +3148,7 @@ export class SwiftCua {
       };
     };
     commit.deliveryDetail = job.deliveryDetail;
+    commit.supportsBeforeClickCallback = true;
     commit.discard = async (cleanupSignal: AbortSignal): Promise<void> => {
       const readAfter = (): Promise<CuaAppState> =>
         nativeUiSession

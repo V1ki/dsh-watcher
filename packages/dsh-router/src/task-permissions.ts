@@ -215,6 +215,11 @@ function isReadOnlyGitCommand(args: string[]): boolean {
   return true;
 }
 
+export function isEscalatedSandboxRequest(args?: Record<string, unknown>): boolean {
+  const raw = args?.sandbox_permissions;
+  return typeof raw === 'string' && raw.trim().length > 0;
+}
+
 export function needsOperationConfirmation(exec: ToolExecutionLike): boolean {
   const command = typeof exec.arguments?.command === 'string' ? exec.arguments.command : '';
   return (
@@ -234,7 +239,7 @@ export function isReadOnlyBash(
   }
   if (
     /[\n\r`$\\]/.test(command) ||
-    args?.sandbox_permissions === 'require_escalated' ||
+    isEscalatedSandboxRequest(args) ||
     needsOperationConfirmation({ name: 'bash', arguments: { command } })
   ) {
     return false;

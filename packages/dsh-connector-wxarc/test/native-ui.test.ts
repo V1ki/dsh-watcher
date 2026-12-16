@@ -1061,7 +1061,7 @@ test('replyTo and mentions degrade gracefully in nativeUi mode on unsupported_bu
   assert.equal((await commitFallbackMentions(quoteMissing.signal)).confirmed, true);
 });
 
-test('OutgoingImageSender works end-to-end in nativeUi mode with pixel verify, beforeClickSend, discard, and safety guards', async () => {
+test('OutgoingImageSender works end-to-end in nativeUi mode without clipboard pixel-hash verify, with deterministic pre-click cleanup, beforeClickSend, discard, and safety guards', async () => {
   const tmp = mkdtempSync(join(tmpdir(), 'wxarc-native-image-'));
   try {
     const fakePy = join(tmp, 'fake-python.sh');
@@ -1096,6 +1096,7 @@ test('OutgoingImageSender works end-to-end in nativeUi mode with pixel verify, b
 
     const happy = createChromeOnlyHarness({ elements: 4 });
     const hookEvents: Array<{ nativeUi: boolean; title?: string }> = [];
+    const order: string[] = [];
     const commit = await prepareImage(
       makeAuto(happy, true),
       { rule: happy.job.rule, event: { session: happy.job.rule.sourceId }, decision: { image: 'chart.png' } },
@@ -1103,6 +1104,7 @@ test('OutgoingImageSender works end-to-end in nativeUi mode with pixel verify, b
       happy.signal,
       {
         beforeClickSend: (ctx) => {
+          order.push('beforeClickSend');
           hookEvents.push({ nativeUi: ctx.nativeUi, title: ctx.button.title });
           return { allow: true };
         },
@@ -1110,19 +1112,33 @@ test('OutgoingImageSender works end-to-end in nativeUi mode with pixel verify, b
     );
     assert.equal(happy.getDraftText(), '\uFFFC');
     assert.equal(happy.getSendClickCount(), 0);
+    assert.equal(commit.supportsBeforeClickCallback, true);
     assert.ok(happy.pasteboardActions.includes('setImage'));
     assert.ok(happy.pasteboardActions.includes('restore'));
-    const res = await commit(happy.signal);
+    assert.equal(happy.pasteboardActions.includes('image'), false);
+    const res = await commit(happy.signal, {
+      onBeforeClick: () => {
+        order.push('onBeforeClick');
+        assert.equal(happy.getSendClickCount(), 0);
+      },
+    });
     assert.equal(res.confirmed, true);
+    assert.deepEqual(order, ['beforeClickSend', 'onBeforeClick']);
     assert.equal(hookEvents.length, 1);
     assert.equal(hookEvents[0].nativeUi, true);
     assert.equal(hookEvents[0].title, '发送');
     assert.equal(happy.getSendClickCount(), 1);
     assert.equal(happy.getDraftText(), '');
+    assert.equal(happy.pasteboardActions.includes('image'), false);
+    assert.equal(
+      happy.cuaCalls.some((c) => c.method === 'pressKey' && c.params.key === 'Cmd+c'),
+      false,
+    );
     await assert.rejects(commit(happy.signal), /已尝试发送/);
     assert.equal(happy.getSendClickCount(), 1);
 
     const blocked = createChromeOnlyHarness({ elements: 4 });
+    let blockedOnBeforeClickCalled = false;
     const blockedCommit = await prepareImage(
       makeAuto(blocked, true),
       { rule: blocked.job.rule, event: { session: blocked.job.rule.sourceId }, decision: { image: 'chart.png' } },
@@ -1130,10 +1146,42 @@ test('OutgoingImageSender works end-to-end in nativeUi mode with pixel verify, b
       blocked.signal,
       { beforeClickSend: () => ({ allow: false, reason: '图片发送拦截' }) },
     );
-    await assert.rejects(blockedCommit(blocked.signal), /图片发送拦截/);
+    await assert.rejects(
+      blockedCommit(blocked.signal, {
+        onBeforeClick: () => {
+          blockedOnBeforeClickCalled = true;
+        },
+      }),
+      /图片发送拦截/,
+    );
+    assert.equal(blockedOnBeforeClickCalled, false);
     assert.equal(blocked.getSendClickCount(), 0);
+    assert.equal(blocked.getDraftText(), '');
+    assert.ok(blocked.cuaCalls.some((c) => c.method === 'pressKey' && c.params.key === 'Cmd+a'));
+    assert.ok(blocked.cuaCalls.some((c) => c.method === 'pressKey' && c.params.key === 'Backspace'));
+    assert.equal(blocked.pasteboardActions.includes('image'), false);
     await blockedCommit.discard?.(blocked.signal);
     assert.equal(blocked.getDraftText(), '');
+
+    const discardedImg = createChromeOnlyHarness({ elements: 4 });
+    const discardedCommit = await prepareImage(
+      makeAuto(discardedImg, true),
+      { rule: discardedImg.job.rule, event: { session: discardedImg.job.rule.sourceId }, decision: { image: 'chart.png' } },
+      imgData,
+      discardedImg.signal,
+    );
+    assert.equal(discardedImg.getDraftText(), '\uFFFC');
+    await discardedCommit.discard!(discardedImg.signal);
+    assert.equal(discardedImg.getDraftText(), '');
+    assert.equal(discardedImg.pasteboardActions.includes('image'), false);
+    assert.equal(
+      discardedImg.cuaCalls.some((c) => c.method === 'pressKey' && c.params.key === 'Cmd+c'),
+      false,
+    );
+    assert.ok(discardedImg.cuaCalls.some((c) => c.method === 'pressKey' && c.params.key === 'Cmd+a'));
+    assert.ok(discardedImg.cuaCalls.some((c) => c.method === 'pressKey' && c.params.key === 'Backspace'));
+    await assert.rejects(discardedCommit(discardedImg.signal), /已清理/);
+    assert.equal(discardedImg.getSendClickCount(), 0);
 
     const editedImg = createChromeOnlyHarness({ elements: 4 });
     const editedImgCommit = await prepareImage(

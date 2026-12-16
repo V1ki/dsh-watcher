@@ -5,7 +5,15 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { inflateSync } from 'node:zlib';
 import { flatten, one, hasTrigger } from './cua.js';
-import type { CuaAppState, CuaEvent, CuaNode, CuaOcrMatch, CuaRule, PreparedCommit } from './cua.js';
+import type {
+  CuaAppState,
+  CuaEvent,
+  CuaNode,
+  CuaOcrMatch,
+  CuaRule,
+  PreparedCommit,
+  PreparedCommitOptions,
+} from './cua.js';
 import type { Rect } from './session-position.js';
 import { validateAccount } from './source.js';
 
@@ -780,7 +788,10 @@ export class Stickers {
         this.tickets.delete(v.ticket);
         if (this.lease?.ticket === v.ticket) this.lease = null;
       };
-      const commit: PreparedCommit = async (s: AbortSignal) => {
+      const commit: PreparedCommit = async (
+        s: AbortSignal,
+        commitOptions?: PreparedCommitOptions,
+      ) => {
         if (used) throw Error('这次表情发送已经尝试过，不能重复点击');
         used = true;
         try {
@@ -796,6 +807,7 @@ export class Stickers {
           }
           const before = this.auto.tail();
           clearCached();
+          await commitOptions?.onBeforeClick?.();
           await this.cua.clickFrame(current.layout.cells[v.index - 1], s);
           const afterClick = await this.cua.state(s);
           if (this.hasPanelNode(afterClick)) {
@@ -847,6 +859,7 @@ export class Stickers {
         clearCached();
         await this.closePanel(expectedQuery, s);
       };
+      commit.supportsBeforeClickCallback = true;
       handoff = true;
       return commit;
     } finally {

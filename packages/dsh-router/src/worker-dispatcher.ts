@@ -151,9 +151,29 @@ export interface WorkerDispatcherContext {
   agentPresets?: AgentPresetsServiceLike;
   permissionPresets?: {
     set?: (session: unknown, preset: string) => Promise<unknown> | unknown;
+    current?: (session: unknown) => string | null | undefined;
+    permissionState?: (
+      session: unknown,
+    ) =>
+      | {
+          preset?: string | null;
+          sandbox?: string | null;
+          approval?: string | null;
+          seeded?: boolean;
+        }
+      | null
+      | undefined;
   };
   sandboxPolicy?: {
     setMode?: (session: unknown, mode: string) => Promise<unknown> | unknown;
+    overrideOf?: (session: unknown) => string | null | undefined;
+    resolve?: (request?: { session?: unknown }) => { mode?: string } | null | undefined;
+  };
+  approval?: {
+    setPolicy?: (agent: unknown, policy: string) => Promise<unknown> | unknown;
+    overrideOf?: (session: unknown) => string | null | undefined;
+    effectivePolicy?: (session: unknown) => string | null | undefined;
+    config?: { policy?: string };
   };
   agents?: {
     get?: (sessionId: string) => SessionAgentLike | undefined;
