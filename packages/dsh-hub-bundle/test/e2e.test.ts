@@ -207,7 +207,19 @@ describe('dsh-watcher-bundle cross-package E2E flows', () => {
     const wxDb = new DatabaseSync(':memory:');
     wxDb.exec('CREATE TABLE events (seq INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, payload TEXT NOT NULL); CREATE TABLE wxarc_chat_state (scope TEXT PRIMARY KEY, paused INTEGER NOT NULL DEFAULT 0);');
     const sent: HostBridgeDeliverContext[] = [];
-    const hostBridge = new WxarcHostBridge({ db: wxDb, token: 'e2e-secret', ownId: 'wxid_bot_demo', controllerId: 'filehelper', deliverParts: async (c) => { sent.push(c); } });
+    const hostBridge = new WxarcHostBridge({
+      db: wxDb,
+      token: 'e2e-secret',
+      ownId: 'wxid_bot_demo',
+      controllerId: 'filehelper',
+      deliverParts: async (c) => {
+        for (let i = 0; i < c.parts.length; i += 1) {
+          await c.onBeforeClick(i);
+        }
+        sent.push(c);
+        return { confirmed: true, sentParts: c.parts.length };
+      },
+    });
     const { server, baseUrl } = await listen((req, res) => void hostBridge.handleHttpRequest(req, res));
     let searchResults: WebSearchResultItem[] = [];
     const { engine } = applyMemo(
@@ -290,6 +302,7 @@ describe('dsh-watcher-bundle cross-package E2E flows', () => {
     assert.ok(delivered.get(session223)![0].includes('docs.anthropic.com/en/docs/claude-code/acp'));
     assert.equal(sent.length, 1);
     assert.equal(sent[0].session, 'filehelper');
+    assert.equal(sent[0].requireOwnerId, 'filehelper');
     assert.ok(sent[0].parts.join(' ').includes('docs.anthropic.com/en/docs/claude-code/acp'));
   });
 

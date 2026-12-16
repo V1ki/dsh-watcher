@@ -309,6 +309,14 @@ describe('DualModeWechatTransport & Host-Side Bridge', () => {
       ts: nowSec - 900,
     });
 
+    insertTextEvent(wxarcDb, 14, {
+      session: 'chat-own-just-now',
+      sender: 'Bot',
+      senderId: BOT_OWN_ID,
+      text: 'Just spoke seconds ago',
+      ts: nowSec - 30,
+    });
+
     insertTextEvent(wxarcDb, 13, {
       session: 'chat-paused',
       sender: 'Dave',
@@ -346,18 +354,31 @@ describe('DualModeWechatTransport & Host-Side Bridge', () => {
       assert.equal(quietAtm.ownSpokeRecently, false);
       assert.equal(quietAtm.shouldSkipReason, null);
       assert.equal(quietAtm.secondsSinceLastMessage, 7200);
+      assert.equal(quietAtm.lastHumanMessageAt, new Date((nowSec - 7200) * 1000).toISOString());
       assert.deepEqual(quietAtm.recentLines, ['Bob: Old message two hours ago']);
 
       const activeAtm = await transport.getAtmosphere('chat-active', { sinceMinutes: 30 });
       assert.equal(activeAtm.quiet, false);
       assert.equal(activeAtm.shouldSkipReason, 'recent_activity');
       assert.equal(activeAtm.secondsSinceLastMessage, 45);
+      assert.equal(activeAtm.lastHumanMessageAt, new Date((nowSec - 45) * 1000).toISOString());
 
       const ownAtm = await transport.getAtmosphere({ chatId: 'chat-own', sinceMinutes: 30 });
-      assert.equal(ownAtm.quiet, false);
+      assert.equal(ownAtm.quiet, true);
       assert.equal(ownAtm.ownSpokeRecently, true);
       assert.equal(ownAtm.ownSpokeSince, true);
-      assert.equal(ownAtm.shouldSkipReason, 'own_spoke_recently');
+      assert.equal(ownAtm.shouldSkipReason, null);
+      assert.equal(ownAtm.lastHumanMessageAt, null);
+
+      const ownRecentAtm = await transport.getAtmosphere({
+        chatId: 'chat-own-just-now',
+        sinceMinutes: 30,
+      });
+      assert.equal(ownRecentAtm.quiet, false);
+      assert.equal(ownRecentAtm.ownSpokeRecently, true);
+      assert.equal(ownRecentAtm.ownSpokeSince, true);
+      assert.equal(ownRecentAtm.shouldSkipReason, 'own_spoke_recently');
+      assert.equal(ownRecentAtm.lastHumanMessageAt, null);
 
       const pausedAtm = await transport.getAtmosphere({ chatId: 'chat-paused', sinceMinutes: 30 });
       assert.equal(pausedAtm.quiet, false);

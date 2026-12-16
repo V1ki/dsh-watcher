@@ -1,19 +1,66 @@
 import type { HubService, PersonaWardrobe } from '@local/dsh-hub/contracts';
 import {
+  DEFAULT_BACKOFF_MAX_MINUTES,
+  DEFAULT_GRACE_MINUTES,
+  DEFAULT_INTERVAL_ACTIVE_END,
+  DEFAULT_INTERVAL_ACTIVE_START,
+  DEFAULT_MAX_UNANSWERED,
+  DEFAULT_TIMEZONE,
+  MAX_INTERVAL_MINUTES,
+  MIN_INTERVAL_MINUTES,
+  addLocalDays,
+  assertValidTimeZone,
+  computeNextOccurrence,
+  formatDatePartsKey,
+  formatLocalDateKey,
+  getActiveOverride,
+  getLocalDateTimeParts,
+  localDateIsoWeekday,
+  localDateTimeToUtcMs,
+  localMidnightUtcIsoForNextDay,
+  nextLocalDateKey,
+  nextLocalMidnightUtcIso,
+  normalizeOptionalUtcIso,
+  normalizePlanRule,
+  normalizeTemporaryOverride,
+  parseLocalHm,
+  parseTimestampToUtcIso,
+  planOccurrenceDeliveryKey,
+  planOccurrenceIdempotencyKey,
+  resolveEffectiveIntervalMinutes,
+  type ComputeOccurrenceOptions,
+  type ComputedOccurrence,
+  type LocalDateParts,
+  type LocalDateTimeParts,
+  type NormalizedPlanRule,
+} from './plans.js';
+import {
   MemoStore,
   MemoRoomCapError,
   MemoIdempotencyConflictError,
+  RESERVED_IDEMPOTENCY_PREFIXES,
+  assertAllowedCreationIdempotencyKey,
+  canonicalizeWechatRoomKey,
   createMemoStore,
+  isOccurrenceDeliveryStarted,
   normalizeUrlKey,
   type CancelMemoOptions,
   type CreateMemoInput,
+  type CreateMemoPlanInput,
   type CreateMemoResult,
   type DbHandle,
   type ListMemosFilter,
+  type ListPlansFilter,
   type MemoSeenUrlRecord,
   type MemoStoreOptions,
+  type PendingDispatchToken,
   type ProactiveBudgetMode,
   type ProactiveBudgetRecord,
+  type RecordPlanDoneOptions,
+  type RecordPlanDoneResult,
+  type SettleOccurrenceOptions,
+  type SettleOccurrenceResult,
+  type SkipOccurrenceResult,
 } from './store.js';
 import {
   WebScout,
@@ -36,10 +83,13 @@ import {
   createMemoEngine,
   normalizeMemoConfig,
   pickRandomFireAt,
+  type CreatePlanResult,
   type MemoCheckResult,
   type MemoEngineConfig,
   type MemoEngineOptions,
   type MemoLogger,
+  type PlanActionScopeOptions,
+  type PlanScheduleUpdateInput,
   type RawMemoEngineConfig,
 } from './scheduler.js';
 import {
@@ -92,11 +142,22 @@ export function apply(ctx: MemoPluginContext, rawConfig: RawMemoEngineConfig = {
   }
   const config = normalizeMemoConfig(rawConfig);
   const controller = new AbortController();
-  const logger = (typeof ctx.logger === 'function' ? ctx.logger('trigger-memo') : ctx.logger) ?? console;
-  const web = resolveWebClient(ctx);
+  const logger =
+    (typeof ctx.logger === 'function' ? ctx.logger('trigger-memo') : ctx.logger) ?? console;
+
+  let injectedWeb: WebSearchClient | undefined;
+  if (typeof ctx.inject === 'function') {
+    ctx.inject(['web'], (webCtx) => {
+      injectedWeb = resolveWebClient(webCtx as MemoPluginContext);
+      webCtx.effect?.(() => () => {
+        injectedWeb = undefined;
+      });
+    });
+  }
 
   const store = createMemoStore(hub.db, {
     maxActivePerRoom: config.maxActivePerRoom,
+    maxExplicitActivePerRoom: config.maxExplicitActivePerRoom,
     proactiveBudgetMode: config.proactiveBudgetMode,
     proactiveBudgetHours: config.proactiveBudgetHours,
     proactiveBudgetMaxPerRoom: config.proactiveBudgetMaxPerRoom,
@@ -105,14 +166,11 @@ export function apply(ctx: MemoPluginContext, rawConfig: RawMemoEngineConfig = {
   const engine = createMemoEngine({
     hub,
     store,
-    web,
+    getWebClient: () => injectedWeb ?? resolveWebClient(ctx),
     config,
     logger,
   });
 
-  const runtimeHub = hub as HubService & {
-    registerMemoEngine?: (memoEngine: MemoEngine) => () => void;
-  };
   let toolDisposers: Array<() => void> = [];
   if (typeof ctx.inject === 'function') {
     ctx.inject(['tools'], (toolCtx) => {
@@ -128,6 +186,7 @@ export function apply(ctx: MemoPluginContext, rawConfig: RawMemoEngineConfig = {
           }
         });
       } catch {
+        void 0;
       }
     });
   } else {
@@ -172,13 +231,16 @@ export function apply(ctx: MemoPluginContext, rawConfig: RawMemoEngineConfig = {
         };
       },
     }),
-    runtimeHub.registerMemoEngine?.(engine),
+    hub.registerMemoEngine?.(engine),
     ...toolDisposers,
   ].filter((dispose): dispose is () => void => typeof dispose === 'function');
 
   engine.start(controller.signal);
 
-  ctx.on?.('dispose', () => {
+  let disposed = false;
+  const cleanup = () => {
+    if (disposed) return;
+    disposed = true;
     controller.abort();
     engine.stop();
     for (const dispose of disposers) {
@@ -188,18 +250,53 @@ export function apply(ctx: MemoPluginContext, rawConfig: RawMemoEngineConfig = {
         void 0;
       }
     }
-  });
+  };
+
+  ctx.effect?.(() => cleanup);
+  ctx.on?.('dispose', cleanup);
 
   return { config, store, engine, vaultProvider };
 }
 
 export {
+  DEFAULT_BACKOFF_MAX_MINUTES,
+  DEFAULT_GRACE_MINUTES,
+  DEFAULT_INTERVAL_ACTIVE_END,
+  DEFAULT_INTERVAL_ACTIVE_START,
+  DEFAULT_MAX_UNANSWERED,
+  DEFAULT_TIMEZONE,
+  MAX_INTERVAL_MINUTES,
+  MIN_INTERVAL_MINUTES,
+  addLocalDays,
+  assertValidTimeZone,
+  canonicalizeWechatRoomKey,
+  computeNextOccurrence,
+  formatDatePartsKey,
+  formatLocalDateKey,
+  getActiveOverride,
+  getLocalDateTimeParts,
+  localDateIsoWeekday,
+  localDateTimeToUtcMs,
+  localMidnightUtcIsoForNextDay,
+  nextLocalDateKey,
+  nextLocalMidnightUtcIso,
+  normalizeOptionalUtcIso,
+  normalizePlanRule,
+  normalizeTemporaryOverride,
+  parseLocalHm,
+  parseTimestampToUtcIso,
+  planOccurrenceDeliveryKey,
+  planOccurrenceIdempotencyKey,
+  resolveEffectiveIntervalMinutes,
   MemoStore,
   MemoRoomCapError,
   MemoIdempotencyConflictError,
   MemoAuthorizationError,
   MemoTargetError,
+  RESERVED_IDEMPOTENCY_PREFIXES,
+  assertAllowedCreationIdempotencyKey,
   createMemoStore,
+  isOccurrenceDeliveryStarted,
   normalizeUrlKey,
   WebScout,
   buildSearchQuery,
@@ -216,15 +313,31 @@ export {
 };
 
 export type {
+  ComputeOccurrenceOptions,
+  ComputedOccurrence,
+  LocalDateParts,
+  LocalDateTimeParts,
+  NormalizedPlanRule,
   CancelMemoOptions,
   CreateMemoInput,
+  CreateMemoPlanInput,
   CreateMemoResult,
+  CreatePlanResult,
   DbHandle,
   ListMemosFilter,
+  ListPlansFilter,
   MemoSeenUrlRecord,
   MemoStoreOptions,
+  PendingDispatchToken,
+  PlanActionScopeOptions,
+  PlanScheduleUpdateInput,
   ProactiveBudgetMode,
   ProactiveBudgetRecord,
+  RecordPlanDoneOptions,
+  RecordPlanDoneResult,
+  SettleOccurrenceOptions,
+  SettleOccurrenceResult,
+  SkipOccurrenceResult,
   NormalizedSearchItem,
   ScoutCandidate,
   ScoutOutcome,

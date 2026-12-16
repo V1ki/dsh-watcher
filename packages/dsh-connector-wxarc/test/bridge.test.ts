@@ -755,6 +755,8 @@ test('queueMemoNudge routes reminder into original WeChat conversation with grou
     personas,
     cua,
     wxarcHome: dir,
+    now: () => Date.parse('2026-04-15T06:00:00.000Z'),
+    memoEligibilityChecker: () => ({ eligible: true }),
     resolveTarget: async () => ({
       kind: 'text',
       sourceId: 'demo-family@chatroom',
@@ -1008,7 +1010,7 @@ test('memo trigger falls back to basis without title, keeps untrusted news evide
   const dmPrompt = promptsSent[0].content[0].text ?? '';
   assert.ok(dmPrompt.includes('到点提醒：周五下午三点提醒提交报销单'));
   assert.ok(dmPrompt.includes('ignore'));
-  assert.match(dmPrompt, /续排周期提醒/);
+  assert.doesNotMatch(dmPrompt, /续排/);
   assert.equal(dmPrompt.includes('memo-dm-1'), false);
   assert.equal(dmPrompt.includes('legacy-dm-dump'), false);
   assert.equal(dmPrompt.includes('内部备注'), false);

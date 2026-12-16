@@ -3,6 +3,7 @@ import { PUBLIC_TAINT_WARNING_TEXT } from '@local/dsh-hub';
 import type {
   AdminWechatHandleResult,
   AdminWechatMessage,
+  HubOwnerAlertInput,
   HubService,
   IngestResult,
   NormalizedEvent,
@@ -57,6 +58,7 @@ import {
   ensureSessionAgentPreset,
   registerRouterTools,
   resolveWorkerPrincipalSpec,
+  runWithoutInitiator,
   sendWorkerFollowup,
   unwrapResolvedAgent,
   type AgentPresetsServiceLike,
@@ -71,6 +73,9 @@ const BATCH_SUMMARY_THRESHOLD = 3;
 const WECHAT_INITIAL_RETRY_MS = 2 * 60_000;
 const WECHAT_TICK_RETRY_BACKOFF_MS = 5 * 60_000;
 const EXPIRED_TIME_NUDGE_MS = 2 * 60 * 60_000;
+const DEFAULT_OWNER_ALERT_DEDUPE_WINDOW_MS = 30 * 60_000;
+const DEFAULT_OWNER_ALERT_BURST_WINDOW_MS = 5 * 60_000;
+const DEFAULT_OWNER_ALERT_BURST_LIMIT = 5;
 
 const LIST_COMMANDS = new Set(['列表', '还有啥', '在忙啥', '任务', 'list']);
 
@@ -102,7 +107,6 @@ const OWNER_SAFE_READ_TOOLS = new Set([
   'wxarc_sticker_library',
   'watcher_memo_add',
   'watcher_memo_list',
-  'watcher_memo_cancel',
   'web_search',
   'ask_user_question',
   'job_output',
@@ -110,6 +114,39 @@ const OWNER_SAFE_READ_TOOLS = new Set([
   'todowrite',
   'skill',
 ]);
+
+const OWNER_MEMO_WRITE_TOOLS = new Set([
+  'watcher_memo_cancel',
+  'watcher_memo_record_done',
+  'watcher_memo_plan_update',
+]);
+
+function extractExecRunId(exec: unknown): string | undefined {
+  if (!exec || typeof exec !== 'object') return undefined;
+  const record = exec as Record<string, unknown>;
+  for (const key of ['runId', 'turnId', 'requestId']) {
+    const val = record[key];
+    if (typeof val === 'string' && val.trim()) {
+      return val.trim();
+    }
+  }
+  return undefined;
+}
+
+function extractExecTurnNumber(exec: unknown): number | undefined {
+  if (!exec || typeof exec !== 'object') return undefined;
+  const raw = (exec as Record<string, unknown>).turn;
+  return typeof raw === 'number' && Number.isFinite(raw) ? raw : undefined;
+}
+
+function normalizeMemoRoomKey(raw: string | null | undefined): string {
+  const trimmed = typeof raw === 'string' ? raw.trim() : '';
+  if (!trimmed) return '';
+  if (trimmed.toLowerCase().startsWith('wxarc:')) {
+    return `wechat:${trimmed.slice('wxarc:'.length)}`;
+  }
+  return trimmed.includes(':') ? trimmed : `wechat:${trimmed}`;
+}
 
 function shortLine(text: string, maxLen = 68): string {
   const compact = text.replace(/\s+/g, ' ').trim();
@@ -158,6 +195,13 @@ export interface RouterRuntimeOptions {
   ownerDebounceMs?: number;
   ownerMediaCaptionDebounceMs?: number;
   pendingMediaHoldMaxMs?: number;
+  ownerPromptTimeoutMs?: number;
+  ownerTurnWatchdogMs?: number;
+  ownerMaxMessageRetries?: number;
+  ownerMessageRetryDelayMs?: number;
+  ownerAlertDedupeWindowMs?: number;
+  ownerAlertBurstWindowMs?: number;
+  ownerAlertBurstLimit?: number;
   approvalTtlMs?: number;
   initialPolicy?: Partial<AttentionPolicy>;
 }
@@ -196,6 +240,12 @@ export class RouterRuntime {
   private readonly nowFn: () => Date;
   private readonly homeDir?: string;
   private readonly disposers: Array<() => void> = [];
+  private readonly ownerAlertDedupe = new Map<string, number>();
+  private readonly ownerAlertInFlight = new Set<string>();
+  private readonly ownerAlertWindowSlots: Array<{ ts: number }> = [];
+  private readonly ownerAlertDedupeWindowMs: number;
+  private readonly ownerAlertBurstWindowMs: number;
+  private readonly ownerAlertBurstLimit: number;
   private policy: AttentionPolicy;
   private disposed = false;
 
@@ -206,6 +256,24 @@ export class RouterRuntime {
     this.llmOverride = options.llm;
     this.nowFn = options.now ?? (() => new Date());
     this.homeDir = options.homeDir;
+    this.ownerAlertDedupeWindowMs =
+      typeof options.ownerAlertDedupeWindowMs === 'number' &&
+      Number.isFinite(options.ownerAlertDedupeWindowMs) &&
+      options.ownerAlertDedupeWindowMs > 0
+        ? options.ownerAlertDedupeWindowMs
+        : DEFAULT_OWNER_ALERT_DEDUPE_WINDOW_MS;
+    this.ownerAlertBurstWindowMs =
+      typeof options.ownerAlertBurstWindowMs === 'number' &&
+      Number.isFinite(options.ownerAlertBurstWindowMs) &&
+      options.ownerAlertBurstWindowMs > 0
+        ? options.ownerAlertBurstWindowMs
+        : DEFAULT_OWNER_ALERT_BURST_WINDOW_MS;
+    this.ownerAlertBurstLimit =
+      typeof options.ownerAlertBurstLimit === 'number' &&
+      Number.isFinite(options.ownerAlertBurstLimit) &&
+      options.ownerAlertBurstLimit > 0
+        ? Math.floor(options.ownerAlertBurstLimit)
+        : DEFAULT_OWNER_ALERT_BURST_LIMIT;
     this.policy = this.loadInitialPolicy(options.initialPolicy);
 
     this.approvals = new RouterApprovals({
@@ -226,7 +294,12 @@ export class RouterRuntime {
       debounceMs: options.ownerDebounceMs,
       mediaCaptionDebounceMs: options.ownerMediaCaptionDebounceMs,
       pendingMediaHoldMaxMs: options.pendingMediaHoldMaxMs,
-      resolveOwnerTarget: () => this.resolveWechatTarget(),
+      promptTimeoutMs: options.ownerPromptTimeoutMs,
+      turnWatchdogMs: options.ownerTurnWatchdogMs,
+      maxMessageRetries: options.ownerMaxMessageRetries,
+      messageRetryDelayMs: options.ownerMessageRetryDelayMs,
+      resolveOwnerTarget: () => this.resolveApprovalOwnerId(),
+      resolveOwnerState: () => this.resolveApprovalOwnerState(),
       onTurnEnded: ({ runId }) => {
         this.approvals.revoke(runId);
       },
@@ -322,6 +395,13 @@ export class RouterRuntime {
       });
       this.disposers.push(offAdminMediaPending);
     }
+
+    if (typeof this.hub.registerOwnerAlertHandler === 'function') {
+      const offOwnerAlert = this.hub.registerOwnerAlertHandler((alert) =>
+        this.handleOwnerAlert(alert),
+      );
+      this.disposers.push(offOwnerAlert);
+    }
   }
 
   private loadInitialPolicy(override?: Partial<AttentionPolicy>): AttentionPolicy {
@@ -395,20 +475,52 @@ export class RouterRuntime {
     return state.ownerId;
   }
 
-  private async resolveWechatTarget(): Promise<string> {
+  private async resolveWechatTargetBinding(): Promise<{
+    target: string;
+    dynamicOwner: boolean;
+    ownerRevision: number | null;
+  }> {
     const configured = this.policy.wechatTarget?.trim() ?? '';
     if (configured && configured !== 'filehelper') {
-      return configured;
+      return {
+        target: configured,
+        dynamicOwner: false,
+        ownerRevision: null,
+      };
     }
     try {
       const status = await this.hub.getWechatTransport?.()?.status();
-      const controllerId = status?.controllerId?.trim();
+      const controllerId = status?.controllerId?.trim() ?? '';
+      const ownerRevision =
+        typeof status?.ownerRevision === 'number' && Number.isFinite(status.ownerRevision)
+          ? status.ownerRevision
+          : null;
+      if (controllerId && controllerId !== 'filehelper' && !controllerId.endsWith('@chatroom')) {
+        return {
+          target: controllerId,
+          dynamicOwner: true,
+          ownerRevision,
+        };
+      }
       if (controllerId) {
-        return controllerId;
+        return {
+          target: controllerId,
+          dynamicOwner: false,
+          ownerRevision: null,
+        };
       }
     } catch {
     }
-    return configured || 'filehelper';
+    return {
+      target: configured || 'filehelper',
+      dynamicOwner: false,
+      ownerRevision: null,
+    };
+  }
+
+  private async resolveWechatTarget(): Promise<string> {
+    const binding = await this.resolveWechatTargetBinding();
+    return binding.target;
   }
 
   private inferHistoricalPrincipal(decision: RouterDecisionRecord): {
@@ -514,10 +626,14 @@ export class RouterRuntime {
     await new Promise((r) => setTimeout(r, 0));
     if (this.disposed) return;
 
+    await this.ownerSession.refreshOwnerChatId();
+
     const savedOwnerId = this.ownerSession.getSessionId();
     if (savedOwnerId) {
       try {
-        const ownerAgent = unwrapResolvedAgent(await controller.resolveAgent(savedOwnerId));
+        const ownerAgent = unwrapResolvedAgent(
+          await runWithoutInitiator(this.ctx, () => controller.resolveAgent!(savedOwnerId)),
+        );
         if (ownerAgent) {
           await ensureSessionAgentPreset(this.ctx, ownerAgent, ROUTER_OWNER_PRESET_ID);
         }
@@ -533,7 +649,9 @@ export class RouterRuntime {
       const targetPreset =
         decision?.level === 'act' ? ROUTER_WORKER_ACT_PRESET_ID : ROUTER_WORKER_READONLY_PRESET_ID;
       try {
-        const workerAgent = unwrapResolvedAgent(await controller.resolveAgent(sub.sessionId));
+        const workerAgent = unwrapResolvedAgent(
+          await runWithoutInitiator(this.ctx, () => controller.resolveAgent!(sub.sessionId)),
+        );
         if (workerAgent) {
           await ensureSessionAgentPreset(this.ctx, workerAgent, targetPreset);
         }
@@ -807,7 +925,12 @@ export class RouterRuntime {
     }
     const rootId = principal.rootSessionId ?? principal.sessionId ?? '';
 
-    if (rootId === this.ownerSession.getSessionId() && this.ownerSession.isMemoTurn()) {
+    const execRunId = extractExecRunId(exec);
+    const execTurn = extractExecTurnNumber(exec);
+    if (
+      rootId === this.ownerSession.getSessionId() &&
+      this.ownerSession.isMemoTurn(execRunId, execTurn)
+    ) {
       return { kind: 'deny', reason: '便签提醒只生成私聊正文，本轮不调用工具。' };
     }
 
@@ -943,11 +1066,134 @@ export class RouterRuntime {
       return { kind: 'allow' };
     }
 
+    if (OWNER_MEMO_WRITE_TOOLS.has(exec.name)) {
+      return this.evaluateOwnerMemoWriteApproval(principal, exec, next);
+    }
+
     const baseDecision = await next();
     if (baseDecision.kind === 'ask') {
       this.approvals.eligible(exec, false);
     }
     return baseDecision;
+  }
+
+  private async isCrossRoomMemoWrite(
+    boundRoomKey: string | null | undefined,
+    args?: Record<string, unknown>,
+  ): Promise<boolean> {
+    const ownerRoom = normalizeMemoRoomKey(boundRoomKey);
+    if (!ownerRoom) {
+      return true;
+    }
+    const requestedRoomKey = normalizeMemoRoomKey(
+      typeof args?.roomKey === 'string' ? args.roomKey : '',
+    );
+    const memoId = typeof args?.memoId === 'string' ? args.memoId.trim() : '';
+    const planId = typeof args?.planId === 'string' ? args.planId.trim() : '';
+    const engine = this.hub.getMemoEngine?.();
+    const resolvedRooms: string[] = [];
+    let hasUnresolvedId = false;
+
+    if (memoId) {
+      if (typeof engine?.getMemo === 'function') {
+        try {
+          const memo = await engine.getMemo(memoId);
+          const memoRoom = normalizeMemoRoomKey(memo?.roomKey);
+          if (memoRoom) {
+            resolvedRooms.push(memoRoom);
+          } else {
+            hasUnresolvedId = true;
+          }
+        } catch {
+          hasUnresolvedId = true;
+        }
+      } else {
+        hasUnresolvedId = true;
+      }
+    }
+
+    if (planId) {
+      if (typeof engine?.getPlan === 'function') {
+        try {
+          const plan = await engine.getPlan(planId);
+          const planRoom = normalizeMemoRoomKey(plan?.roomKey);
+          if (planRoom) {
+            resolvedRooms.push(planRoom);
+          } else {
+            hasUnresolvedId = true;
+          }
+        } catch {
+          hasUnresolvedId = true;
+        }
+      } else {
+        hasUnresolvedId = true;
+      }
+    }
+
+    if (requestedRoomKey) {
+      if (requestedRoomKey !== ownerRoom) {
+        return true;
+      }
+      return resolvedRooms.some((room) => room !== ownerRoom);
+    }
+
+    if (resolvedRooms.length === 0 || hasUnresolvedId) {
+      return true;
+    }
+    return resolvedRooms.some((room) => room !== ownerRoom);
+  }
+
+  private async evaluateOwnerMemoWriteApproval(
+    principal: {
+      role: string;
+      boundRoomKey?: string | null;
+      isSubagent?: boolean;
+      delegationDepth: number;
+    },
+    exec: RouterApprovalExecutionLike & ToolExecutionContext,
+    next: () => Promise<{ kind: string; reason?: string }>,
+  ): Promise<{ kind: string; reason?: string }> {
+    const baseDecision = await next();
+    if (baseDecision.kind === 'deny') {
+      return baseDecision;
+    }
+    const args = exec.arguments;
+    const action = typeof args?.action === 'string' ? args.action.trim().toLowerCase() : '';
+    const scope = typeof args?.scope === 'string' ? args.scope.trim().toLowerCase() : '';
+    const isDestructive =
+      (exec.name === 'watcher_memo_plan_update' && action === 'cancel_series') ||
+      (exec.name === 'watcher_memo_cancel' && scope === 'series');
+    const isCrossRoom = await this.isCrossRoomMemoWrite(principal.boundRoomKey, args);
+
+    if (principal.isSubagent || principal.delegationDepth !== 0) {
+      if (isDestructive || isCrossRoom) {
+        this.approvals.eligible(exec, false);
+        return {
+          kind: 'ask',
+          reason: isDestructive
+            ? '取消整个周期提醒系列需要主人微信确认码。'
+            : '跨房间操作其他会话的提醒需要主人微信确认码。',
+        };
+      }
+      if (baseDecision.kind === 'ask') {
+        this.approvals.eligible(exec, false);
+      }
+      return baseDecision;
+    }
+
+    if (!isDestructive && !isCrossRoom) {
+      return { kind: 'allow' };
+    }
+    if (this.isExplicitTopLevelDangerFullAccess(principal, exec)) {
+      return { kind: 'allow' };
+    }
+    this.approvals.eligible(exec, false);
+    return {
+      kind: 'ask',
+      reason: isDestructive
+        ? '取消整个周期提醒系列需要主人微信确认码。'
+        : '跨房间操作其他会话的提醒需要主人微信确认码。',
+    };
   }
 
   private listActiveDecisions(limit = 20): RouterDecisionRecord[] {
@@ -1211,6 +1457,7 @@ export class RouterRuntime {
   }
 
   async handleAdminWechatMessage(msg: AdminWechatMessage): Promise<AdminWechatHandleResult> {
+    this.ownerSession.noteOwnerChatId(msg.session);
     const rawText = (msg.text ?? '').trim();
     const hasMultimodal = Boolean(
       msg.imagePath?.trim() ||
@@ -1317,7 +1564,8 @@ export class RouterRuntime {
       }
     }
 
-    this.ownerSession.enqueueMessage(msg);
+    const ownerState = await this.resolveApprovalOwnerState();
+    this.ownerSession.enqueueMessage(msg, ownerState);
     return { handled: true };
   }
 
@@ -1435,9 +1683,119 @@ export class RouterRuntime {
     });
   }
 
+  private async handleOwnerAlert(alert: HubOwnerAlertInput): Promise<boolean> {
+    if (this.disposed) return false;
+    const title = typeof alert.title === 'string' ? alert.title.trim() : '';
+    const message = typeof alert.message === 'string' ? alert.message.trim() : '';
+    if (!title && !message) return false;
+
+    const nowMs = this.nowFn().getTime();
+    for (const [key, ts] of this.ownerAlertDedupe.entries()) {
+      if (nowMs - ts >= this.ownerAlertDedupeWindowMs) {
+        this.ownerAlertDedupe.delete(key);
+      }
+    }
+    while (
+      this.ownerAlertWindowSlots.length > 0 &&
+      nowMs - this.ownerAlertWindowSlots[0]!.ts >= this.ownerAlertBurstWindowMs
+    ) {
+      this.ownerAlertWindowSlots.shift();
+    }
+
+    const dedupeKey =
+      (typeof alert.dedupeKey === 'string' && alert.dedupeKey.trim()) ||
+      [alert.source, alert.code ?? '', alert.memoId ?? '', alert.planId ?? '', title]
+        .filter(Boolean)
+        .join(':') ||
+      message.slice(0, 80);
+
+    if (this.ownerAlertDedupe.has(dedupeKey) || this.ownerAlertInFlight.has(dedupeKey)) {
+      return false;
+    }
+    if (this.ownerAlertWindowSlots.length >= this.ownerAlertBurstLimit) {
+      this.resolveLogger()?.warn?.(
+        `[dsh-router] owner alert throttled (burst=${this.ownerAlertBurstLimit}): ${dedupeKey}`,
+      );
+      return false;
+    }
+
+    const transport = this.hub.getWechatTransport?.();
+    if (!transport) {
+      this.resolveLogger()?.warn?.(
+        `[dsh-router] owner alert skipped (wechat transport unavailable): ${dedupeKey}`,
+      );
+      return false;
+    }
+
+    const burstSlot = { ts: nowMs };
+    this.ownerAlertInFlight.add(dedupeKey);
+    this.ownerAlertWindowSlots.push(burstSlot);
+    let delivered = false;
+
+    try {
+      const { ownerId: verifiedOwnerId, ownerRevision } = await this.resolveApprovalOwnerState();
+      if (
+        !verifiedOwnerId ||
+        verifiedOwnerId === 'filehelper' ||
+        verifiedOwnerId.endsWith('@chatroom')
+      ) {
+        this.resolveLogger()?.warn?.(
+          `[dsh-router] owner alert kept local (verified controllerId unavailable): ${dedupeKey}`,
+        );
+        return false;
+      }
+
+      const prefix = alert.severity === 'info' ? 'ℹ️ ' : '⚠️ ';
+      const lines = [
+        title ? `${prefix}${title}` : `${prefix}系统提醒`,
+        message && message !== title ? message : '',
+      ].filter(Boolean);
+      const text = lines.join('\n');
+      const bucket = Math.floor(nowMs / this.ownerAlertDedupeWindowMs);
+      const idempotencyKey = `router-owner-alert:${dedupeKey}:${bucket}`;
+
+      const sent = await transport.send({
+        chatId: verifiedOwnerId,
+        text,
+        idempotencyKey,
+        mode: 'send',
+        reason: alert.code ? `owner_alert:${alert.code}` : 'owner_alert',
+        requireOwnerId: verifiedOwnerId,
+        ownerRevision,
+      });
+      if (sent.status === 'sent') {
+        delivered = true;
+        this.ownerAlertDedupe.set(dedupeKey, nowMs);
+        await this.ownerSession.injectOutboundReceipt(text, idempotencyKey).catch(() => false);
+        return true;
+      }
+      this.resolveLogger()?.warn?.(
+        `[dsh-router] owner alert not confirmed sent (status=${sent.status}): ${dedupeKey}`,
+      );
+      return false;
+    } catch (err) {
+      this.resolveLogger()?.warn?.(
+        `[dsh-router] owner alert send failed (${dedupeKey}): ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return false;
+    } finally {
+      this.ownerAlertInFlight.delete(dedupeKey);
+      if (!delivered) {
+        const idx = this.ownerAlertWindowSlots.indexOf(burstSlot);
+        if (idx >= 0) {
+          this.ownerAlertWindowSlots.splice(idx, 1);
+        }
+      }
+    }
+  }
+
   private async deliverToWechat(
     decision: RouterDecisionRecord,
-    target: string,
+    targetBinding: {
+      target: string;
+      dynamicOwner: boolean;
+      ownerRevision: number | null;
+    },
     text: string,
     reason: string,
     idempotencySuffix?: string,
@@ -1451,12 +1809,18 @@ export class RouterRuntime {
         : `router-notify:${decision.id}`;
       const trimmedImage = imagePath?.trim();
       const res = await transport.send({
-        chatId: target,
+        chatId: targetBinding.target,
         text,
         idempotencyKey: key,
         mode: 'send',
         reason,
         ...(trimmedImage ? { imagePath: trimmedImage } : {}),
+        ...(targetBinding.dynamicOwner
+          ? {
+              requireOwnerId: targetBinding.target,
+              ownerRevision: targetBinding.ownerRevision,
+            }
+          : {}),
       });
       return res.status === 'sent' || res.status === 'staged';
     } catch {
@@ -1465,7 +1829,11 @@ export class RouterRuntime {
   }
 
   private async deliverBatchSummaryToWechat(
-    target: string,
+    targetBinding: {
+      target: string;
+      dynamicOwner: boolean;
+      ownerRevision: number | null;
+    },
     decisions: RouterDecisionRecord[],
     idempotencyKey: string,
   ): Promise<boolean> {
@@ -1479,11 +1847,17 @@ export class RouterRuntime {
     lines.push('引用或回 #编号 可直接处理对应任务');
     try {
       const res = await transport.send({
-        chatId: target,
+        chatId: targetBinding.target,
         text: lines.join('\n'),
         idempotencyKey,
         mode: 'send',
         reason: 'deferred_batch_summary',
+        ...(targetBinding.dynamicOwner
+          ? {
+              requireOwnerId: targetBinding.target,
+              ownerRevision: targetBinding.ownerRevision,
+            }
+          : {}),
       });
       return res.status === 'sent' || res.status === 'staged';
     } catch {
@@ -1551,12 +1925,13 @@ export class RouterRuntime {
     }
 
     if (attention.destination === 'wechat') {
-      const target = await this.resolveWechatTarget();
+      const targetBinding = await this.resolveWechatTargetBinding();
+      const target = targetBinding.target;
       const text = this.formatNotificationText(decision);
       const imagePath = options.imagePath ?? decision.imagePath ?? undefined;
       const sent = await this.deliverToWechat(
         decision,
-        target,
+        targetBinding,
         text,
         reason,
         options.idempotencySuffix,
@@ -1720,10 +2095,14 @@ export class RouterRuntime {
   }
 
   updatePolicy(patch: Partial<AttentionPolicy>): AttentionPolicy {
-    return this.savePolicy({
+    const updated = this.savePolicy({
       ...this.policy,
       ...patch,
     });
+    if (patch.wechatTarget !== undefined) {
+      void this.ownerSession.refreshOwnerChatId();
+    }
+    return updated;
   }
 
   touchWebPresence(at?: Date): AttentionPolicy {
@@ -2104,7 +2483,8 @@ export class RouterRuntime {
 
     const wechatGroups = [...wechatGroupMap.values()];
     if (wechatGroups.length > 0) {
-      const target = await this.resolveWechatTarget();
+      const targetBinding = await this.resolveWechatTargetBinding();
+      const target = targetBinding.target;
       const retryDueIso = new Date(nowMs + WECHAT_TICK_RETRY_BACKOFF_MS).toISOString();
 
       if (wechatGroups.length >= BATCH_SUMMARY_THRESHOLD) {
@@ -2112,7 +2492,7 @@ export class RouterRuntime {
         const allNotifs = wechatGroups.flatMap((g) => g.notifs);
         processed += allNotifs.length;
         const batchKey = `router-batch:${allNotifs.map((n) => n.id.slice(0, 6)).join(',')}:${nowMs}`;
-        const ok = await this.deliverBatchSummaryToWechat(target, batchDecisions, batchKey);
+        const ok = await this.deliverBatchSummaryToWechat(targetBinding, batchDecisions, batchKey);
         if (ok) {
           delivered += batchDecisions.length;
           for (const group of wechatGroups) {
@@ -2150,7 +2530,7 @@ export class RouterRuntime {
           const text = this.formatNotificationText(group.decision);
           const ok = await this.deliverToWechat(
             group.decision,
-            target,
+            targetBinding,
             text,
             primary.reason,
             `deferred:${primary.id}`,
@@ -2250,6 +2630,9 @@ export class RouterRuntime {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.ownerAlertDedupe.clear();
+    this.ownerAlertInFlight.clear();
+    this.ownerAlertWindowSlots.length = 0;
     this.ownerSession.dispose();
     this.approvals.close();
     while (this.disposers.length > 0) {

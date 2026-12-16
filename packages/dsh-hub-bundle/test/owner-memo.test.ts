@@ -98,6 +98,10 @@ test('owner reminder and secondary ping remain visible to immediate replies on t
       url,
     }] }) },
   });
+  const offMemoEngine = hub.registerMemoEngine?.(engine);
+  t.after(() => {
+    offMemoEngine?.();
+  });
   const memo = engine.createMemo({
     kind: 'time_nudge',
     roomKey: `wechat:${owner}`,
@@ -107,7 +111,7 @@ test('owner reminder and secondary ping remain visible to immediate replies on t
     windowStart: new Date(now.getTime() - 60_000).toISOString(),
     windowEnd: new Date(now.getTime() + 3600_000).toISOString(),
   });
-  assert.equal((await engine.checkNow(memo.id)).action, 'fired');
+  assert.equal((await engine.checkNow(memo.id, { forceSend: true })).action, 'fired');
   assert.equal(sends[0]?.idempotencyKey, `memo-nudge:${memo.id}`);
   assert.ok(sends[0]?.text.includes(subject));
   const retry = await transport.triggerMemoNudge({ memoId: memo.id, chatId: owner, basis: memo.basis });
@@ -203,9 +207,24 @@ test('owner memo caches generatedReply across transient GUI send failure and res
       },
     });
 
+  const now = new Date('2026-12-05T03:00:00Z');
+  const engine = new MemoEngine({ hub, now: () => now });
+  const offMemoEngine = hub.registerMemoEngine?.(engine);
+  const memo = engine.createMemo({
+    kind: 'time_nudge',
+    timeMode: 'exact',
+    roomKey: `wechat:${owner}`,
+    targetChatId: owner,
+    title: '会议纪要',
+    basis: '提醒查收下午会议纪要',
+    targetAt: now.toISOString(),
+  });
+
   const firstRouter = makeRouter();
   let secondRouter: ReturnType<typeof makeRouter> | null = null;
   t.after(() => {
+    offMemoEngine?.();
+    engine.stop();
     firstRouter.dispose();
     secondRouter?.dispose();
     db.close();
@@ -213,7 +232,7 @@ test('owner memo caches generatedReply across transient GUI send failure and res
   });
 
   const firstRes = await transport.triggerMemoNudge({
-    memoId: 'memo-crash-safe-1',
+    memoId: memo.id,
     chatId: owner,
     title: '会议纪要',
     basis: '提醒查收下午会议纪要',
@@ -221,13 +240,17 @@ test('owner memo caches generatedReply across transient GUI send failure and res
   assert.equal(firstRes.status, 'failed');
   assert.equal(promptCalls, 1);
   assert.equal(sendAttempts, 1);
-  assert.equal(db.getMeta('owner_memo_reply:memo-crash-safe-1'), '记得查收下午的会议纪要。');
+  assert.deepEqual(JSON.parse(db.getMeta(`owner_memo_reply:${memo.id}`) ?? 'null'), {
+    text: '记得查收下午的会议纪要。',
+    ownerId: owner,
+    ownerRevision: null,
+  });
 
   firstRouter.dispose();
   secondRouter = makeRouter();
 
   const retryRes = await transport.triggerMemoNudge({
-    memoId: 'memo-crash-safe-1',
+    memoId: memo.id,
     chatId: owner,
     title: '会议纪要',
     basis: '提醒查收下午会议纪要',
@@ -236,5 +259,5 @@ test('owner memo caches generatedReply across transient GUI send failure and res
   assert.equal(promptCalls, 1);
   assert.equal(sendAttempts, 2);
   assert.deepEqual(delivered, ['记得查收下午的会议纪要。']);
-  assert.equal(db.getMeta('owner_memo_reply:memo-crash-safe-1'), '');
+  assert.equal(db.getMeta(`owner_memo_reply:${memo.id}`), '');
 });

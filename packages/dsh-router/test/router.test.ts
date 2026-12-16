@@ -1699,7 +1699,10 @@ describe('@local/dsh-router backend', () => {
       hub.markTurnPrivateRead(ownerSid);
       assert.equal(hub.isTurnPrivateRead(ownerSid), true);
 
-      env.emitEvent('session/event', { id: ownerSid }, { type: 'turn/start', data: { turn: 1 } });
+      env.emitEvent('session/event', { id: ownerSid }, {
+        type: 'turn/start',
+        data: { turn: 1, requestId: env.prompts[0].requestId },
+      });
       env.emitEvent('session/event', { id: ownerSid }, {
         type: 'assistant/message',
         data: { turn: 1, message: { content: [{ type: 'text', text: '收到，已经记好明天十点会议。' }] } },
@@ -2480,7 +2483,10 @@ describe('@local/dsh-router backend', () => {
       assert.ok(env.promptSignals[0] instanceof AbortSignal);
       assert.equal(env.warnings.length, 0);
 
-      env.emitEvent('session/event', { id: recreatedId }, { type: 'turn/start', data: { turn: 1 } });
+      env.emitEvent('session/event', { id: recreatedId }, {
+        type: 'turn/start',
+        data: { turn: 1, requestId: env.prompts[0].requestId },
+      });
       env.emitEvent('session/event', { id: recreatedId }, {
         type: 'assistant/message',
         data: { turn: 1, message: { content: [{ type: 'text', text: '在的，什么事？' }] } },
@@ -6070,6 +6076,10 @@ describe('@local/dsh-router backend', () => {
       assert.equal(presetHistory.length, 0);
       assert.equal(sessionKnobs.get(ownerAgent.session)?.preset, 'danger-full-access');
 
+      const offMemoEngine = hub.registerMemoEngine?.({
+        checkDeliveryEligibility: () => ({ eligible: true }),
+      });
+      if (offMemoEngine) disposers.push(offMemoEngine);
       const memoRes = await router.ownerSession.enqueueMemo(
         {
           memoId: 'memo-p02-keep-preset',

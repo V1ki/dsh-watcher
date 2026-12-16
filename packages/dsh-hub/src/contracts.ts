@@ -709,6 +709,15 @@ export interface PersonaWardrobe {
   ): Promise<unknown> | unknown;
 }
 
+export interface WechatSendMemoRef {
+  memoId: string;
+  planId?: string | null;
+  occurrenceSeq?: number | null;
+  planRevision?: number | null;
+  expiresAt?: string | null;
+  ownerRevision?: number | null;
+}
+
 export interface WechatSendInput {
   chatId: string;
   text: string | string[];
@@ -718,6 +727,9 @@ export interface WechatSendInput {
   imagePath?: string;
   stickerId?: string;
   mentions?: string[];
+  memoRef?: WechatSendMemoRef;
+  requireOwnerId?: string | null;
+  ownerRevision?: number | null;
 }
 
 export interface WechatSendResult {
@@ -727,6 +739,237 @@ export interface WechatSendResult {
 }
 
 export type MemoIntent = 'explicit' | 'ambient';
+
+export type MemoTimeMode = 'exact' | 'window';
+
+export type MemoPlanScheduleKind = 'daily' | 'weekly' | 'interval';
+
+export type MemoPlanStatus = 'active' | 'paused' | 'cancelled' | 'ended';
+
+export type MemoDeliveryStatus =
+  | 'queued'
+  | 'awaiting_confirmation'
+  | 'sent'
+  | 'ignored'
+  | 'failed'
+  | 'uncertain'
+  | 'skipped';
+
+export type MemoFactKind = 'done' | 'skip';
+
+export interface MemoPlanRule {
+  time?: string;
+  windowStartTime?: string;
+  windowEndTime?: string;
+  weekdays?: number[];
+  intervalMinutes?: number;
+  activeStartTime?: string;
+  activeEndTime?: string;
+  quietStartTime?: string;
+  quietEndTime?: string;
+  minIntervalMinutes?: number;
+  maxIntervalMinutes?: number;
+  maxUnansweredStreak?: number;
+  maxOccurrencesPerDay?: number;
+  graceMinutes?: number;
+  expireAfterMinutes?: number;
+  skipIfDone?: boolean;
+  untilAt?: string | null;
+  maxOccurrences?: number | null;
+  [key: string]: unknown;
+}
+
+export interface MemoTemporaryOverride {
+  expiresAt: string;
+  reason?: string;
+  time?: string;
+  windowStartTime?: string;
+  windowEndTime?: string;
+  intervalMinutes?: number;
+  activeStartTime?: string;
+  activeEndTime?: string;
+  paused?: boolean;
+  skipDate?: string;
+  [key: string]: unknown;
+}
+
+export interface MemoPlanRecord {
+  id: string;
+  roomKey: string;
+  targetSessionId: string | null;
+  targetChatId: string | null;
+  accountId: string | null;
+  source: string;
+  title: string;
+  basis: string;
+  intent: MemoIntent;
+  scheduleKind: MemoPlanScheduleKind;
+  timeMode: MemoTimeMode;
+  timezone: string;
+  rule: MemoPlanRule;
+  override: MemoTemporaryOverride | null;
+  status: MemoPlanStatus;
+  pausedUntil: string | null;
+  occurrenceSeq: number;
+  nextDueAt: string | null;
+  lastTriggeredAt: string | null;
+  lastCompletedAt: string | null;
+  unansweredStreak: number;
+  revision: number;
+  notifyWechatChatId: string | null;
+  metadata: Record<string, unknown>;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface MemoFactRecord {
+  id: string;
+  planId: string;
+  roomKey: string;
+  factDate: string;
+  factKind: MemoFactKind;
+  note: string | null;
+  sourceMessageId: string | null;
+  expiresAt: string | null;
+  createdAt: string;
+}
+
+export interface MemoDeliveryOutcomeInput {
+  memoId: string;
+  planId?: string | null;
+  occurrenceSeq?: number | null;
+  planRevision?: number | null;
+  chatId?: string | null;
+  roomKey?: string | null;
+  sessionId?: string | null;
+  jobId?: number | null;
+  idempotencyKey?: string;
+  deliveryKey?: string | null;
+  outcome: MemoDeliveryStatus;
+  reasonCode?: string | null;
+  detail?: string | null;
+  retryable?: boolean;
+  sentText?: string | null;
+  at?: string;
+  occurredAt?: string;
+}
+
+export interface MemoEligibilityResult {
+  eligible: boolean;
+  reasonCode?: string;
+  detail?: string;
+  memoStatus?: MemoStatus | null;
+  planStatus?: MemoPlanStatus | null;
+  currentPlanRevision?: number | null;
+}
+
+export interface HubOwnerAlertInput {
+  source: string;
+  severity?: 'info' | 'warn' | 'error';
+  code?: string;
+  title: string;
+  message: string;
+  roomKey?: string | null;
+  memoId?: string | null;
+  planId?: string | null;
+  dedupeKey?: string;
+  metadata?: Record<string, unknown>;
+}
+
+export type OwnerAlertHandler = (alert: HubOwnerAlertInput) => Promise<boolean> | boolean;
+
+export interface HubMemoCreateInput {
+  id?: string;
+  idempotencyKey?: string | null;
+  kind: MemoKind;
+  intent?: MemoIntent;
+  timeMode?: MemoTimeMode;
+  targetAt?: string | null;
+  planId?: string | null;
+  occurrenceSeq?: number | null;
+  planRevision?: number | null;
+  roomKey: string;
+  targetSessionId?: string | null;
+  targetChatId?: string | null;
+  source?: string;
+  title?: string;
+  basis: string;
+  windowStart?: string | null;
+  windowEnd?: string | null;
+  randomFireAt?: string | null;
+  intervalHours?: number | null;
+  expiresAt?: string | null;
+  keywords?: string[];
+  knownFacts?: string[];
+  acceptCriteria?: string | null;
+  officialDomains?: string[];
+  nextCheckAt?: string | null;
+  notifyWechatChatId?: string | null;
+  metadata?: Record<string, unknown>;
+}
+
+export interface HubMemoPlanCreateInput {
+  id?: string;
+  idempotencyKey?: string | null;
+  roomKey: string;
+  targetSessionId?: string | null;
+  targetChatId?: string | null;
+  accountId?: string | null;
+  source?: string;
+  title?: string;
+  basis: string;
+  intent?: MemoIntent;
+  scheduleKind: MemoPlanScheduleKind;
+  timeMode?: MemoTimeMode;
+  timezone?: string;
+  rule: MemoPlanRule;
+  override?: MemoTemporaryOverride | null;
+  notifyWechatChatId?: string | null;
+  metadata?: Record<string, unknown>;
+}
+
+export interface HubMemoPlanCreateResult {
+  plan: MemoPlanRecord;
+  occurrence: MemoRecord | null;
+  deferredByQuietHoursTo?: string;
+}
+
+export interface HubMemoPlanActionOptions {
+  reason?: string;
+  until?: string | null;
+  date?: string;
+}
+
+export interface HubMemoEngineLike {
+  checkNow?(memoId: string, signal?: AbortSignal): Promise<unknown>;
+  createMemo?(input: HubMemoCreateInput): Promise<MemoRecord> | MemoRecord;
+  createPlan?(
+    input: HubMemoPlanCreateInput,
+  ): Promise<HubMemoPlanCreateResult> | HubMemoPlanCreateResult;
+  cancelMemo?(
+    memoId: string,
+    reason?: string,
+    options?: Record<string, unknown>,
+  ): Promise<MemoRecord | null> | MemoRecord | null;
+  listPlans?(filter?: {
+    status?: MemoPlanStatus | string;
+    roomKey?: string;
+    sessionId?: string;
+    limit?: number;
+  }): Promise<MemoPlanRecord[]> | MemoPlanRecord[];
+  getPlan?(planId: string): Promise<MemoPlanRecord | null> | MemoPlanRecord | null;
+  getMemo?(memoId: string): Promise<MemoRecord | null> | MemoRecord | null;
+  pausePlan?(planId: string, options?: HubMemoPlanActionOptions): Promise<MemoPlanRecord | null> | MemoPlanRecord | null;
+  resumePlan?(planId: string, options?: HubMemoPlanActionOptions): Promise<MemoPlanRecord | null> | MemoPlanRecord | null;
+  skipPlan?(planId: string, options?: HubMemoPlanActionOptions): Promise<MemoPlanRecord | null> | MemoPlanRecord | null;
+  cancelPlan?(planId: string, options?: HubMemoPlanActionOptions): Promise<MemoPlanRecord | null> | MemoPlanRecord | null;
+  handleDeliveryOutcome?(input: MemoDeliveryOutcomeInput): Promise<void> | void;
+  checkDeliveryEligibility?(
+    memoId: string,
+    planId?: string | null,
+    planRevision?: number | null,
+  ): MemoEligibilityResult;
+}
 
 export interface WechatMemoNudgeInput {
   kind?: MemoKind;
@@ -742,13 +985,21 @@ export interface WechatMemoNudgeInput {
   basis: string;
   windowStart?: string | null;
   windowEnd?: string | null;
+  expiresAt?: string | null;
+  planId?: string | null;
+  occurrenceSeq?: number | null;
+  planRevision?: number | null;
+  timeMode?: MemoTimeMode;
+  targetAt?: string | null;
+  idempotencyKey?: string;
 }
 
 export interface WechatMemoNudgeResult {
-  status: 'queued' | 'skipped' | 'failed';
+  status: 'queued' | 'sent' | 'skipped' | 'failed' | 'uncertain';
   jobId?: number;
   sessionId?: string;
   detail?: string;
+  sentAt?: string;
 }
 
 export interface OwnerWechatHooks {
@@ -772,11 +1023,14 @@ export interface WechatAtmosphere {
   paused: boolean;
   messageCount: number;
   lastMessageAt: number | null;
+  lastHumanMessageAt?: string | null;
   secondsSinceLastMessage: number | null;
   ownSpokeSince: boolean;
   quiet: boolean;
   recentMessages: WechatMessage[];
 }
+
+export type WechatChatAtmosphere = WechatAtmosphere;
 
 export interface WechatTransportStatus {
   ok: boolean;
@@ -815,9 +1069,34 @@ export type AdminWechatHandler = (
   message: AdminWechatMessage,
 ) => Promise<AdminWechatHandleResult | void> | AdminWechatHandleResult | void;
 
+export interface WechatMemoJobStatusQuery {
+  jobId?: number | null;
+  sourceKey?: string | null;
+  memoId?: string | null;
+  idempotencyKey?: string | null;
+}
+
+export interface WechatMemoJobStatusResult {
+  found: boolean;
+  status?: 'queued' | 'sent' | 'ignored' | 'failed' | 'uncertain' | 'cancelled' | 'draft';
+  jobId?: number;
+  sentAt?: string;
+  detail?: string;
+  memoId?: string | null;
+  planId?: string | null;
+  occurrenceSeq?: number | null;
+  planRevision?: number | null;
+  deliveryKey?: string | null;
+  roomKey?: string | null;
+}
+
 export interface WechatTransport {
   send(input: WechatSendInput, signal?: AbortSignal): Promise<WechatSendResult>;
   triggerMemoNudge?(input: WechatMemoNudgeInput, signal?: AbortSignal): Promise<WechatMemoNudgeResult>;
+  queryMemoJobStatus?(
+    input: WechatMemoJobStatusQuery,
+    signal?: AbortSignal,
+  ): Promise<WechatMemoJobStatusResult | null>;
   recentMessages(
     params: { chatId: string; limit?: number; sinceTs?: number },
     signal?: AbortSignal,
@@ -858,6 +1137,15 @@ export interface MemoRecord {
   notifyWechatChatId: string | null;
   resultSummary: string | null;
   metadata: Record<string, unknown>;
+  planId?: string | null;
+  occurrenceSeq?: number | null;
+  planRevision?: number | null;
+  timeMode?: MemoTimeMode;
+  targetAt?: string | null;
+  attemptCount?: number;
+  deliveryStatus?: MemoDeliveryStatus | null;
+  wechatJobId?: number | null;
+  reasonCode?: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -1083,6 +1371,19 @@ export interface HubService {
   onAdminMediaPending?(listener: (id: string, pending: boolean) => void): () => void;
   registerGitHubAdmin?(admin: GitHubAdminAdapter): () => void;
   getGitHubAdmin?(): GitHubAdminAdapter | null;
+
+  registerMemoEngine?(engine: HubMemoEngineLike): () => void;
+  getMemoEngine?(): HubMemoEngineLike | null;
+  reportMemoDeliveryOutcome?(input: MemoDeliveryOutcomeInput): Promise<void> | void;
+  checkMemoDeliveryEligibility?(
+    memoId: string,
+    planId?: string | null,
+    planRevision?: number | null,
+  ): MemoEligibilityResult;
+  registerOwnerAlertHandler?(
+    handler: (alert: HubOwnerAlertInput) => Promise<boolean> | boolean,
+  ): () => void;
+  emitOwnerAlert?(alert: HubOwnerAlertInput): Promise<boolean>;
 
   ingest(event: NormalizedEvent): Promise<IngestResult>;
   invokeSink(sinkId: string, input: SinkInvokeInput, signal?: AbortSignal): Promise<SinkInvokeResult>;

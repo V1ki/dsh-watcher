@@ -1,8 +1,13 @@
 import type {
   HubService,
+  MemoFactRecord,
   MemoKind,
+  MemoPlanRecord,
+  MemoPlanRule,
+  MemoPlanScheduleKind,
   MemoRecord,
   MemoStatus,
+  MemoTimeMode,
   SessionPrincipalRole,
   SessionVaultTier,
   TargetDirectoryEntry,
@@ -11,7 +16,7 @@ import type {
   TrustLevel,
 } from '@local/dsh-hub/contracts';
 import type { MemoEngine } from './scheduler.js';
-import { isBareWechatChatId } from './store.js';
+import { canonicalizeWechatRoomKey, isBareWechatChatId } from './store.js';
 
 export type { ToolExecutionContext };
 
@@ -131,7 +136,19 @@ interface DirectoryLookupResult {
 
 const VALID_KINDS = new Set<MemoKind>(['time_nudge', 'news_followup', 'long_watch']);
 const VALID_STATUSES = new Set<MemoStatus>(['active', 'fired', 'torn', 'completed', 'expired']);
+const VALID_TIME_MODES = new Set<MemoTimeMode>(['exact', 'window']);
+const VALID_PLAN_KINDS = new Set<MemoPlanScheduleKind>(['daily', 'weekly', 'interval']);
+const VALID_PLAN_UPDATE_ACTIONS = new Set([
+  'pause',
+  'resume',
+  'skip_next',
+  'set_interval',
+  'temporary_override',
+  'reanchor',
+  'cancel_series',
+]);
 const CANCEL_DENIED_DETAIL = 'Memo not found or not cancellable in current room';
+const PLAN_NOT_FOUND_DETAIL = 'Memo or plan not found in current room';
 
 function assertRootSessionCaller(exec?: ToolExecutionContext): {
   sessionId: string;
@@ -175,10 +192,7 @@ function canonicalizeRoomKey(roomKey: string | null): string | null {
   if (!roomKey) return null;
   const trimmed = roomKey.trim();
   if (!trimmed) return null;
-  if (isBareWechatChatId(trimmed)) {
-    return `wechat:${trimmed}`;
-  }
-  return trimmed;
+  return canonicalizeWechatRoomKey(trimmed);
 }
 
 function extractChatIdFromRoomKey(roomKey: string | null): string | null {
@@ -779,6 +793,118 @@ async function resolveAddTarget(
   };
 }
 
+function parseRecurrenceArg(raw: unknown): {
+  scheduleKind: MemoPlanScheduleKind;
+  timeMode?: MemoTimeMode;
+  timezone?: string;
+  rule: MemoPlanRule;
+} | null {
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new TypeError('recurrence must be an object');
+  }
+  const obj = raw as Record<string, unknown>;
+  const scheduleKind = String(obj.kind ?? obj.scheduleKind ?? '').trim() as MemoPlanScheduleKind;
+  if (!VALID_PLAN_KINDS.has(scheduleKind)) {
+    throw new TypeError(`Unsupported recurrence kind: ${String(obj.kind ?? obj.scheduleKind)}`);
+  }
+  const rawTimeMode = asOptionalString(obj.timeMode) as MemoTimeMode | null;
+  if (rawTimeMode && !VALID_TIME_MODES.has(rawTimeMode)) {
+    throw new TypeError(`Unsupported recurrence timeMode: ${rawTimeMode}`);
+  }
+  const timezone = asOptionalString(obj.timezone) ?? undefined;
+  const rule: MemoPlanRule = {};
+  const targetLocal = asOptionalString(obj.targetLocal ?? obj.time);
+  if (targetLocal) {
+    rule.targetLocal = targetLocal;
+    rule.time = targetLocal;
+  }
+  const windowStartLocal = asOptionalString(obj.windowStartLocal ?? obj.windowStartTime);
+  if (windowStartLocal) {
+    rule.windowStartLocal = windowStartLocal;
+    rule.windowStartTime = windowStartLocal;
+  }
+  const windowEndLocal = asOptionalString(obj.windowEndLocal ?? obj.windowEndTime);
+  if (windowEndLocal) {
+    rule.windowEndLocal = windowEndLocal;
+    rule.windowEndTime = windowEndLocal;
+  }
+  if (Array.isArray(obj.weekdays)) {
+    rule.weekdays = obj.weekdays.map((v) => Number(v)).filter((v) => Number.isFinite(v));
+  }
+  const everyMinutes = asOptionalNumber(obj.everyMinutes ?? obj.intervalMinutes);
+  if (everyMinutes !== null) {
+    rule.everyMinutes = everyMinutes;
+    rule.intervalMinutes = everyMinutes;
+  }
+  const activeStartLocal = asOptionalString(obj.activeStartLocal ?? obj.activeStartTime);
+  if (activeStartLocal) {
+    rule.activeStartLocal = activeStartLocal;
+    rule.activeStartTime = activeStartLocal;
+  }
+  const activeEndLocal = asOptionalString(obj.activeEndLocal ?? obj.activeEndTime);
+  if (activeEndLocal) {
+    rule.activeEndLocal = activeEndLocal;
+    rule.activeEndTime = activeEndLocal;
+  }
+  if (typeof obj.skipIfDone === 'boolean') {
+    rule.skipIfDone = obj.skipIfDone;
+  }
+  const graceMinutes = asOptionalNumber(obj.graceMinutes);
+  if (graceMinutes !== null) {
+    rule.graceMinutes = graceMinutes;
+  }
+  const maxUnanswered = asOptionalNumber(obj.maxUnanswered ?? obj.maxUnansweredStreak);
+  if (maxUnanswered !== null) {
+    rule.maxUnanswered = maxUnanswered;
+    rule.maxUnansweredStreak = maxUnanswered;
+  }
+  const backoffMaxMinutes = asOptionalNumber(obj.backoffMaxMinutes ?? obj.maxIntervalMinutes);
+  if (backoffMaxMinutes !== null) {
+    rule.backoffMaxMinutes = backoffMaxMinutes;
+    rule.maxIntervalMinutes = backoffMaxMinutes;
+  }
+  const untilAt = asOptionalString(obj.untilAt);
+  if (untilAt) {
+    rule.untilAt = untilAt;
+  }
+  if (obj.maxOccurrences !== undefined && obj.maxOccurrences !== null) {
+    const maxOccurrences = Number(obj.maxOccurrences);
+    if (!Number.isInteger(maxOccurrences) || maxOccurrences < 1) {
+      throw new RangeError('recurrence.maxOccurrences must be a positive integer');
+    }
+    rule.maxOccurrences = maxOccurrences;
+  }
+  return {
+    scheduleKind,
+    timeMode: rawTimeMode ?? undefined,
+    timezone,
+    rule,
+  };
+}
+
+function resolveMutationScope(
+  access: ResolvedCallerAccess,
+  reqRoomKey: string | null,
+): { allowCrossRoom: boolean; roomKey: string | null } | null {
+  if (access.canCrossRoom) {
+    return { allowCrossRoom: true, roomKey: reqRoomKey };
+  }
+  if (
+    access.role === 'unknown' ||
+    (access.role === 'worker' && access.trustLevel === 'untrusted')
+  ) {
+    return null;
+  }
+  const boundRoom =
+    access.role === 'worker'
+      ? (access.boundThreadKey ?? access.currentRoomKey)
+      : access.currentRoomKey;
+  if (!boundRoom) return null;
+  if (reqRoomKey !== null && reqRoomKey !== boundRoom) return null;
+  return { allowCrossRoom: false, roomKey: boundRoom };
+}
+
 export function registerMemoTools(
   ctx: MemoToolsContext,
   engine: MemoEngine,
@@ -803,6 +929,92 @@ export function registerMemoTools(
         type: 'string',
         enum: ['explicit', 'ambient'],
         description: 'Explicit for user-requested reminders or watches, ambient for unsolicited follow-ups',
+      },
+      timeMode: {
+        type: 'string',
+        enum: ['exact', 'window'],
+        description: 'Timing mode for time_nudge: exact (fire at targetAt with no drift) or window (randomized inside windowStart..windowEnd)',
+      },
+      targetAt: {
+        type: 'string',
+        description: 'ISO timestamp for exact-time reminders (timeMode="exact")',
+      },
+      graceMinutes: {
+        type: 'integer',
+        description: 'Optional grace deadline in minutes after targetAt/fire time (default 15)',
+      },
+      recurrence: {
+        type: 'object',
+        description: 'Optional recurring plan schedule (daily, weekly, or interval) for time_nudge reminders',
+        properties: {
+          kind: {
+            type: 'string',
+            enum: ['daily', 'weekly', 'interval'],
+            description: 'Recurrence kind: daily, weekly, or interval',
+          },
+          timeMode: {
+            type: 'string',
+            enum: ['exact', 'window'],
+            description: 'Exact HH:MM or randomized window for daily/weekly plans',
+          },
+          timezone: {
+            type: 'string',
+            description: 'IANA timezone (default Asia/Shanghai)',
+          },
+          targetLocal: {
+            type: 'string',
+            description: 'Local HH:MM time for exact daily/weekly plans (e.g. "08:30")',
+          },
+          windowStartLocal: {
+            type: 'string',
+            description: 'Local HH:MM window start for window daily/weekly plans',
+          },
+          windowEndLocal: {
+            type: 'string',
+            description: 'Local HH:MM window end for window daily/weekly plans',
+          },
+          weekdays: {
+            type: 'array',
+            items: { type: 'integer' },
+            description: 'ISO weekdays for weekly plans (1=Mon .. 7=Sun)',
+          },
+          everyMinutes: {
+            type: 'integer',
+            description: 'Interval minutes for interval plans (clamped 15-720)',
+          },
+          activeStartLocal: {
+            type: 'string',
+            description: 'Active window start HH:MM for interval plans (default "09:00")',
+          },
+          activeEndLocal: {
+            type: 'string',
+            description: 'Active window end HH:MM for interval plans (default "21:30")',
+          },
+          skipIfDone: {
+            type: 'boolean',
+            description: 'Skip firing when done fact already recorded today (default true)',
+          },
+          graceMinutes: {
+            type: 'integer',
+            description: 'Grace window in minutes (default 15)',
+          },
+          maxUnanswered: {
+            type: 'integer',
+            description: 'Consecutive unanswered reminders before backoff (default 2)',
+          },
+          backoffMaxMinutes: {
+            type: 'integer',
+            description: 'Maximum backoff interval in minutes (default 180)',
+          },
+          untilAt: {
+            type: 'string',
+            description: 'Optional ISO end timestamp for the recurring series',
+          },
+          maxOccurrences: {
+            type: 'integer',
+            description: 'Optional max number of occurrences before series ends',
+          },
+        },
       },
       roomKey: {
         type: 'string',
@@ -901,14 +1113,21 @@ export function registerMemoTools(
   const addTool = registerMemo({
     name: 'watcher_memo_add',
     description:
-      'Create a proactive reminder/memo (time_nudge, news_followup, or long_watch) in Hub Memo Book. For WeChat reminders, set kind="time_nudge" with windowStart/windowEnd in the target room.',
+      'Create a proactive reminder/memo (time_nudge, news_followup, or long_watch) or a recurring plan in Hub Memo Book. For exact reminders pass timeMode="exact" + targetAt; for recurring habits pass recurrence.',
     inputSchema: addSchema,
     parameters: addSchema,
     output: jsonOutput,
     execute: async (
       args,
       exec,
-    ): Promise<{ ok: true; memo: MemoRecord; activeInRoom: number; deduplicated: boolean }> => {
+    ): Promise<{
+      ok: true;
+      memo: MemoRecord | null;
+      plan?: MemoPlanRecord;
+      activeInRoom: number;
+      deduplicated: boolean;
+      deferredByQuietHoursTo?: string;
+    }> => {
       const access = resolveCallerAccess(ctx, hub, exec);
       const rawKind = String(args.kind || '') as MemoKind;
       if (!VALID_KINDS.has(rawKind)) {
@@ -918,6 +1137,10 @@ export function registerMemoTools(
       if (intent !== undefined && intent !== 'ambient' && intent !== 'explicit') {
         throw new TypeError('Unsupported memo intent');
       }
+      const rawTimeMode = asOptionalString(args.timeMode) as MemoTimeMode | null;
+      if (rawTimeMode && !VALID_TIME_MODES.has(rawTimeMode)) {
+        throw new TypeError(`Unsupported memo timeMode: ${rawTimeMode}`);
+      }
       const basis = asOptionalString(args.basis);
       if (!basis) {
         throw new TypeError('watcher_memo_add requires a non-empty basis');
@@ -925,10 +1148,50 @@ export function registerMemoTools(
 
       const resolvedTarget = await resolveAddTarget(ctx, hub, engine, access, args);
       const idempotencyKey = asOptionalString(args.idempotencyKey);
+      const recurrence = parseRecurrenceArg(args.recurrence);
 
-      const { memo, deduplicated } = engine.createMemoWithIdempotency({
+      if (recurrence) {
+        if (rawKind !== 'time_nudge') {
+          throw new TypeError('recurrence is only supported for kind="time_nudge"');
+        }
+        const created = engine.createPlan({
+          idempotencyKey,
+          roomKey: resolvedTarget.roomKey,
+          targetSessionId: resolvedTarget.targetSessionId,
+          targetChatId: resolvedTarget.targetChatId,
+          source: 'tool',
+          title: asOptionalString(args.title) ?? '',
+          basis,
+          intent,
+          scheduleKind: recurrence.scheduleKind,
+          timeMode: recurrence.timeMode ?? rawTimeMode ?? undefined,
+          timezone: recurrence.timezone,
+          rule: {
+            ...recurrence.rule,
+            ...(asOptionalNumber(args.graceMinutes) !== null && recurrence.rule.graceMinutes === undefined
+              ? { graceMinutes: asOptionalNumber(args.graceMinutes) as number }
+              : {}),
+          },
+          notifyWechatChatId: resolvedTarget.notifyWechatChatId,
+        });
+        return {
+          ok: true,
+          plan: created.plan,
+          memo: created.occurrence,
+          activeInRoom: engine.store.countActiveMemos(resolvedTarget.roomKey),
+          deduplicated: created.deduplicated,
+          ...(created.deferredByQuietHoursTo
+            ? { deferredByQuietHoursTo: created.deferredByQuietHoursTo }
+            : {}),
+        };
+      }
+
+      const { memo, deduplicated, deferredByQuietHoursTo } = engine.createMemoWithIdempotency({
         kind: rawKind,
         intent,
+        timeMode: rawTimeMode ?? undefined,
+        targetAt: asOptionalString(args.targetAt),
+        graceMinutes: asOptionalNumber(args.graceMinutes),
         idempotencyKey,
         roomKey: resolvedTarget.roomKey,
         targetSessionId: resolvedTarget.targetSessionId,
@@ -953,6 +1216,7 @@ export function registerMemoTools(
         memo,
         activeInRoom: engine.store.countActiveMemos(resolvedTarget.roomKey),
         deduplicated,
+        ...(deferredByQuietHoursTo ? { deferredByQuietHoursTo } : {}),
       };
     },
   });
@@ -986,7 +1250,7 @@ export function registerMemoTools(
 
   const listTool = registerMemo({
     name: 'watcher_memo_list',
-    description: 'List proactive memos filtered by room, status, or kind.',
+    description: 'List proactive memos and recurring plans filtered by room, status, or kind.',
     inputSchema: listSchema,
     parameters: listSchema,
     output: jsonOutput,
@@ -996,7 +1260,9 @@ export function registerMemoTools(
     ): Promise<{
       ok: true;
       memos: MemoRecord[];
+      plans: MemoPlanRecord[];
       count: number;
+      planCount: number;
       scope: 'room' | 'all_rooms';
       roomKey: string | null;
     }> => {
@@ -1024,7 +1290,16 @@ export function registerMemoTools(
           );
         }
         const memos = engine.store.listMemos({ status, kind, limit });
-        return { ok: true, memos, count: memos.length, scope: 'all_rooms', roomKey: null };
+        const plans = engine.store.listPlans({ status: ['active', 'paused'], limit });
+        return {
+          ok: true,
+          memos,
+          plans,
+          count: memos.length,
+          planCount: plans.length,
+          scope: 'all_rooms',
+          roomKey: null,
+        };
       }
 
       assertConsistentWechatTargets(reqRoomKey, reqTargetChatId, null);
@@ -1062,10 +1337,17 @@ export function registerMemoTools(
           kind,
           limit,
         });
+        const plans = engine.store.listPlans({
+          roomKey: boundRoom,
+          status: ['active', 'paused'],
+          limit,
+        });
         return {
           ok: true,
           memos,
+          plans,
           count: memos.length,
+          planCount: plans.length,
           scope: 'room',
           roomKey: boundRoom,
         };
@@ -1128,10 +1410,17 @@ export function registerMemoTools(
         kind,
         limit,
       });
+      const plans = engine.store.listPlans({
+        roomKey: targetRoomKey,
+        status: ['active', 'paused'],
+        limit,
+      });
       return {
         ok: true,
         memos,
+        plans,
         count: memos.length,
+        planCount: plans.length,
         scope: 'room',
         roomKey: targetRoomKey,
       };
@@ -1143,6 +1432,12 @@ export function registerMemoTools(
     required: ['memoId'],
     properties: {
       memoId: { type: 'string', description: 'ID of the memo to cancel' },
+      scope: {
+        type: 'string',
+        enum: ['occurrence', 'series'],
+        description:
+          'Required when cancelling a recurring plan occurrence: "occurrence" skips only this time; "series" cancels the entire recurring plan',
+      },
       roomKey: {
         type: 'string',
         description: 'Optional roomKey ownership verification (recommended for admin cross-room cancel)',
@@ -1153,14 +1448,23 @@ export function registerMemoTools(
 
   const cancelTool = registerMemo({
     name: 'watcher_memo_cancel',
-    description: 'Cancel (tear up) an active proactive memo by ID so it will not fire.',
+    description:
+      'Cancel (tear up) an active proactive memo by ID. For recurring memos with a planId, pass scope="occurrence" or scope="series".',
     inputSchema: cancelSchema,
     parameters: cancelSchema,
     output: jsonOutput,
     execute: async (
       args,
       exec,
-    ): Promise<{ ok: boolean; memo: MemoRecord | null; detail: string }> => {
+    ): Promise<{
+      ok: boolean;
+      memo: MemoRecord | null;
+      plan?: MemoPlanRecord | null;
+      scope?: 'occurrence' | 'series';
+      errorCode?: string;
+      planId?: string;
+      detail: string;
+    }> => {
       const access = resolveCallerAccess(ctx, hub, exec);
       const memoId = asOptionalString(args.memoId);
       if (!memoId) {
@@ -1168,46 +1472,353 @@ export function registerMemoTools(
       }
       const reason = asOptionalString(args.reason) ?? 'cancelled_by_tool';
       const reqRoomKey = canonicalizeRoomKey(asOptionalString(args.roomKey));
+      const rawScope = asOptionalString(args.scope);
+      if (rawScope !== null && rawScope !== 'occurrence' && rawScope !== 'series') {
+        throw new TypeError('watcher_memo_cancel scope must be "occurrence" or "series"');
+      }
+      const scope = rawScope as 'occurrence' | 'series' | null;
 
-      if (!access.canCrossRoom) {
-        if (
-          access.role === 'unknown' ||
-          (access.role === 'worker' && access.trustLevel === 'untrusted')
-        ) {
-          return { ok: false, memo: null, detail: CANCEL_DENIED_DETAIL };
-        }
-        const boundRoom =
-          access.role === 'worker'
-            ? (access.boundThreadKey ?? access.currentRoomKey)
-            : access.currentRoomKey;
-        if (!boundRoom) {
-          return { ok: false, memo: null, detail: CANCEL_DENIED_DETAIL };
-        }
-        if (reqRoomKey !== null && reqRoomKey !== boundRoom) {
-          return { ok: false, memo: null, detail: CANCEL_DENIED_DETAIL };
-        }
-        const updated = engine.store.cancelMemo(memoId, reason, {
-          roomKey: boundRoom,
-          allowCrossRoom: false,
-        });
-        if (!updated) {
-          return { ok: false, memo: null, detail: CANCEL_DENIED_DETAIL };
-        }
-        return { ok: true, memo: updated, detail: `Cancelled memo ${memoId}` };
+      const authScope = resolveMutationScope(access, reqRoomKey);
+      if (!authScope) {
+        return { ok: false, memo: null, detail: CANCEL_DENIED_DETAIL };
       }
 
-      const updated = engine.store.cancelMemo(memoId, reason, {
-        roomKey: reqRoomKey,
-        allowCrossRoom: true,
+      const targetMemo = engine.store.getMemo(memoId);
+      const deniedDetail = authScope.allowCrossRoom
+        ? 'Memo not found or not cancellable'
+        : CANCEL_DENIED_DETAIL;
+
+      if (!targetMemo || targetMemo.status !== 'active') {
+        return { ok: false, memo: null, detail: deniedDetail };
+      }
+      if (!authScope.allowCrossRoom && targetMemo.roomKey !== authScope.roomKey) {
+        return { ok: false, memo: null, detail: CANCEL_DENIED_DETAIL };
+      }
+      if (authScope.allowCrossRoom && authScope.roomKey && targetMemo.roomKey !== authScope.roomKey) {
+        return { ok: false, memo: null, detail: deniedDetail };
+      }
+
+      if (targetMemo.planId) {
+        if (!scope) {
+          return {
+            ok: false,
+            memo: null,
+            errorCode: 'SCOPE_REQUIRED',
+            planId: targetMemo.planId,
+            detail:
+              'This memo belongs to a recurring plan. Specify scope="occurrence" to cancel only this occurrence, or scope="series" to cancel the entire recurring plan.',
+          };
+        }
+        if (scope === 'series') {
+          const cancelledPlan = engine.cancelPlan(targetMemo.planId, {
+            reason,
+            roomKey: authScope.roomKey,
+            allowCrossRoom: authScope.allowCrossRoom,
+          });
+          if (!cancelledPlan) {
+            return { ok: false, memo: null, detail: deniedDetail };
+          }
+          return {
+            ok: true,
+            memo: engine.store.getMemo(memoId),
+            plan: cancelledPlan,
+            scope: 'series',
+            detail: `Cancelled recurring plan ${targetMemo.planId}`,
+          };
+        }
+        const updated = engine.cancelMemo(memoId, reason, {
+          roomKey: authScope.roomKey,
+          allowCrossRoom: authScope.allowCrossRoom,
+          scope: 'occurrence',
+        });
+        if (!updated) {
+          return { ok: false, memo: null, detail: deniedDetail };
+        }
+        return {
+          ok: true,
+          memo: updated,
+          plan: engine.getPlan(targetMemo.planId),
+          scope: 'occurrence',
+          detail: `Cancelled occurrence ${memoId} and kept plan ${targetMemo.planId} active`,
+        };
+      }
+
+      const updated = engine.cancelMemo(memoId, reason, {
+        roomKey: authScope.roomKey,
+        allowCrossRoom: authScope.allowCrossRoom,
       });
       if (!updated) {
-        return { ok: false, memo: null, detail: 'Memo not found or not cancellable' };
+        return { ok: false, memo: null, detail: deniedDetail };
       }
       return { ok: true, memo: updated, detail: `Cancelled memo ${memoId}` };
     },
   });
 
-  return [addTool, listTool, cancelTool].filter(
+  const recordDoneSchema = {
+    type: 'object',
+    properties: {
+      memoId: { type: 'string', description: 'Optional memo ID to mark done' },
+      planId: { type: 'string', description: 'Optional recurring plan ID to mark done today' },
+      roomKey: {
+        type: 'string',
+        description: 'Optional roomKey verification (admin cross-room)',
+      },
+      note: { type: 'string', description: 'Optional short note about completion' },
+    },
+  };
+
+  const recordDoneTool = registerMemo({
+    name: 'watcher_memo_record_done',
+    description:
+      'Mark a reminder or recurring habit done for today. Automatically prevents duplicate same-day reminders and re-anchors interval plans from now.',
+    inputSchema: recordDoneSchema,
+    parameters: recordDoneSchema,
+    output: jsonOutput,
+    execute: async (
+      args,
+      exec,
+    ): Promise<{
+      ok: boolean;
+      plan?: MemoPlanRecord | null;
+      fact?: MemoFactRecord | null;
+      memo?: MemoRecord | null;
+      previousMemo?: MemoRecord | null;
+      detail: string;
+    }> => {
+      const access = resolveCallerAccess(ctx, hub, exec);
+      const memoId = asOptionalString(args.memoId);
+      const planId = asOptionalString(args.planId);
+      if (!memoId && !planId) {
+        throw new TypeError('watcher_memo_record_done requires planId or memoId');
+      }
+      const reqRoomKey = canonicalizeRoomKey(asOptionalString(args.roomKey));
+      const note = asOptionalString(args.note);
+
+      if (
+        access.role === 'unknown' ||
+        (access.role === 'worker' && access.trustLevel === 'untrusted')
+      ) {
+        throw new MemoAuthorizationError('Unauthorized session cannot record memo completion.');
+      }
+      const authScope = resolveMutationScope(access, reqRoomKey);
+      if (!authScope) {
+        throw new MemoAuthorizationError('Cannot record memo completion for another room.');
+      }
+
+      const targetId = planId ?? memoId!;
+      const doneRes = engine.recordPlanDone(targetId, {
+        roomKey: authScope.roomKey,
+        allowCrossRoom: authScope.allowCrossRoom,
+        note,
+      });
+      if (doneRes) {
+        return {
+          ok: true,
+          plan: doneRes.plan,
+          fact: doneRes.fact,
+          memo: doneRes.occurrence,
+          previousMemo: doneRes.previousOccurrence,
+          detail: `Recorded done for plan ${doneRes.plan.id}`,
+        };
+      }
+
+      if (memoId) {
+        const memo = engine.store.getMemo(memoId);
+        if (
+          memo &&
+          memo.status === 'active' &&
+          !memo.planId &&
+          (authScope.allowCrossRoom
+            ? !authScope.roomKey || memo.roomKey === authScope.roomKey
+            : memo.roomKey === authScope.roomKey)
+        ) {
+          const updated = engine.store.updateMemoStatus(memo.id, 'completed', {
+            deliveryStatus: 'skipped',
+            reasonCode: 'fact_done',
+            resultSummary: note || 'fact_done',
+            nextCheckAt: null,
+          });
+          return {
+            ok: true,
+            plan: null,
+            fact: null,
+            memo: updated,
+            detail: `Marked memo ${memo.id} as done`,
+          };
+        }
+      }
+
+      return { ok: false, detail: PLAN_NOT_FOUND_DETAIL };
+    },
+  });
+
+  const planUpdateSchema = {
+    type: 'object',
+    required: ['action'],
+    properties: {
+      planId: { type: 'string', description: 'Optional recurring plan ID' },
+      memoId: { type: 'string', description: 'Optional occurrence memo ID belonging to the plan' },
+      roomKey: {
+        type: 'string',
+        description: 'Optional roomKey verification (admin cross-room)',
+      },
+      action: {
+        type: 'string',
+        enum: [
+          'pause',
+          'resume',
+          'skip_next',
+          'set_interval',
+          'temporary_override',
+          'reanchor',
+          'cancel_series',
+        ],
+        description: 'Plan update action',
+      },
+      pausedUntil: {
+        type: 'string',
+        description: 'Optional ISO timestamp until which the plan stays paused (for pause)',
+      },
+      everyMinutes: {
+        type: 'integer',
+        description: 'Interval minutes 15-720 (for set_interval or temporary_override)',
+      },
+      expiresAt: {
+        type: 'string',
+        description: 'ISO expiry timestamp for temporary_override',
+      },
+      reason: {
+        type: 'string',
+        description: 'Optional reason for the plan update',
+      },
+    },
+  };
+
+  const planUpdateTool = registerMemo({
+    name: 'watcher_memo_plan_update',
+    description:
+      'Update a recurring memo plan: pause, resume, skip_next, set_interval, temporary_override, reanchor, or cancel_series.',
+    inputSchema: planUpdateSchema,
+    parameters: planUpdateSchema,
+    output: jsonOutput,
+    execute: async (
+      args,
+      exec,
+    ): Promise<{
+      ok: boolean;
+      action: string;
+      plan: MemoPlanRecord | null;
+      memo?: MemoRecord | null;
+      detail: string;
+    }> => {
+      const access = resolveCallerAccess(ctx, hub, exec);
+      const action = asOptionalString(args.action) ?? '';
+      if (!VALID_PLAN_UPDATE_ACTIONS.has(action)) {
+        throw new TypeError(`Unsupported plan update action: ${String(args.action)}`);
+      }
+      const rawPlanId = asOptionalString(args.planId);
+      const rawMemoId = asOptionalString(args.memoId);
+      if (!rawPlanId && !rawMemoId) {
+        throw new TypeError('watcher_memo_plan_update requires planId or memoId');
+      }
+      const reqRoomKey = canonicalizeRoomKey(asOptionalString(args.roomKey));
+      if (
+        access.role === 'unknown' ||
+        (access.role === 'worker' && access.trustLevel === 'untrusted')
+      ) {
+        throw new MemoAuthorizationError('Unauthorized session cannot update memo plans.');
+      }
+      const authScope = resolveMutationScope(access, reqRoomKey);
+      if (!authScope) {
+        throw new MemoAuthorizationError('Cannot update memo plan for another room.');
+      }
+
+      let targetPlanId = rawPlanId;
+      if (!targetPlanId && rawMemoId) {
+        const memo = engine.store.getMemo(rawMemoId);
+        if (
+          memo?.planId &&
+          (authScope.allowCrossRoom
+            ? !authScope.roomKey || memo.roomKey === authScope.roomKey
+            : memo.roomKey === authScope.roomKey)
+        ) {
+          targetPlanId = memo.planId;
+        }
+      }
+      if (!targetPlanId) {
+        return { ok: false, action, plan: null, detail: PLAN_NOT_FOUND_DETAIL };
+      }
+
+      const reason = asOptionalString(args.reason) ?? undefined;
+      if (action === 'pause') {
+        const plan = engine.pausePlan(targetPlanId, {
+          reason,
+          until: asOptionalString(args.pausedUntil),
+          roomKey: authScope.roomKey,
+          allowCrossRoom: authScope.allowCrossRoom,
+        });
+        if (!plan) return { ok: false, action, plan: null, detail: PLAN_NOT_FOUND_DETAIL };
+        return { ok: true, action, plan, memo: null, detail: `Paused plan ${plan.id}` };
+      }
+      if (action === 'resume') {
+        const plan = engine.resumePlan(targetPlanId, {
+          roomKey: authScope.roomKey,
+          allowCrossRoom: authScope.allowCrossRoom,
+        });
+        if (!plan) return { ok: false, action, plan: null, detail: PLAN_NOT_FOUND_DETAIL };
+        return {
+          ok: true,
+          action,
+          plan,
+          memo: engine.store.getActiveOccurrenceForPlan(plan.id),
+          detail: `Resumed plan ${plan.id}`,
+        };
+      }
+      if (action === 'skip_next') {
+        const plan = engine.skipPlan(targetPlanId, {
+          reason,
+          roomKey: authScope.roomKey,
+          allowCrossRoom: authScope.allowCrossRoom,
+        });
+        if (!plan) return { ok: false, action, plan: null, detail: PLAN_NOT_FOUND_DETAIL };
+        return {
+          ok: true,
+          action,
+          plan,
+          memo: engine.store.getActiveOccurrenceForPlan(plan.id),
+          detail: `Skipped next occurrence for plan ${plan.id}`,
+        };
+      }
+      if (action === 'cancel_series') {
+        const plan = engine.cancelPlan(targetPlanId, {
+          reason,
+          roomKey: authScope.roomKey,
+          allowCrossRoom: authScope.allowCrossRoom,
+        });
+        if (!plan) return { ok: false, action, plan: null, detail: PLAN_NOT_FOUND_DETAIL };
+        return { ok: true, action, plan, memo: null, detail: `Cancelled plan ${plan.id}` };
+      }
+
+      const updated = engine.updatePlanSchedule(targetPlanId, {
+        action: action as 'set_interval' | 'temporary_override' | 'reanchor',
+        everyMinutes: asOptionalNumber(args.everyMinutes) ?? undefined,
+        expiresAt: asOptionalString(args.expiresAt) ?? undefined,
+        reason,
+        roomKey: authScope.roomKey,
+        allowCrossRoom: authScope.allowCrossRoom,
+      });
+      if (!updated) return { ok: false, action, plan: null, detail: PLAN_NOT_FOUND_DETAIL };
+      return {
+        ok: true,
+        action,
+        plan: updated.plan,
+        memo: updated.occurrence,
+        detail: `Updated plan ${updated.plan.id} (${action})`,
+      };
+    },
+  });
+
+  return [addTool, listTool, cancelTool, recordDoneTool, planUpdateTool].filter(
     (dispose): dispose is () => void => typeof dispose === 'function',
   );
 }

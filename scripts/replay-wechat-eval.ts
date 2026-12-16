@@ -325,6 +325,7 @@ const auto = new Automation({
   wxarcHome: dir,
   listener: { status: () => ({ healthy: true }), wechatRoot: join(dir, 'wxid_replay_account') },
   now: () => clock,
+  memoEligibilityChecker: () => ({ eligible: true }),
   resolveSource: (_home: string, e: Record<string, any>) => ({
     ...e,
     senderId: e.senderId || e.sender,

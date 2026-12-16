@@ -64,6 +64,7 @@ interface StatusView {
   activeWorkstreams: number;
   activeSubscriptions?: number;
   activeMemos?: number;
+  activeMemoPlans?: number;
   unreadInbox: number;
   pendingDrafts: number;
   autoSessionsThisHour: number;
@@ -125,6 +126,31 @@ interface MemoView {
   nextCheckAt: string | null;
   lastCheckedAt: string | null;
   resultSummary: string | null;
+  planId?: string | null;
+  occurrenceSeq?: number | null;
+  timeMode?: 'exact' | 'window';
+  targetAt?: string | null;
+  deliveryStatus?: string | null;
+  reasonCode?: string | null;
+}
+
+interface MemoPlanView {
+  id: string;
+  roomKey: string;
+  targetSessionId: string | null;
+  title: string;
+  basis: string;
+  scheduleKind: 'daily' | 'weekly' | 'interval';
+  timeMode: 'exact' | 'window';
+  timezone: string;
+  status: 'active' | 'paused' | 'cancelled' | 'ended';
+  pausedUntil: string | null;
+  occurrenceSeq: number;
+  nextDueAt: string | null;
+  lastTriggeredAt: string | null;
+  lastCompletedAt: string | null;
+  unansweredStreak: number;
+  revision: number;
 }
 
 interface DraftView {
@@ -172,13 +198,48 @@ void (() => {
       expired: { label: '已过期', tone: 'muted' },
     };
 
+    const MEMO_DELIVERY_STATUS_LABELS: Record<string, { label: string; tone: string }> = {
+      queued: { label: '已入队待发', tone: '' },
+      awaiting_confirmation: { label: '草稿待确认', tone: 'warn' },
+      sent: { label: '已实际发出', tone: '' },
+      ignored: { label: '已忽略（无需打扰）', tone: 'muted' },
+      uncertain: { label: '发送结果待核实', tone: 'warn' },
+      failed: { label: '发送失败', tone: 'warn' },
+      skipped: { label: '已跳过', tone: 'muted' },
+    };
+
+    const PLAN_SCHEDULE_LABELS: Record<MemoPlanView['scheduleKind'], string> = {
+      daily: '每天',
+      weekly: '每周',
+      interval: '间隔循环',
+    };
+
+    const PLAN_STATUS_LABELS: Record<MemoPlanView['status'], { label: string; tone: string }> = {
+      active: { label: '运行中', tone: '' },
+      paused: { label: '已暂停', tone: 'warn' },
+      cancelled: { label: '已取消', tone: 'muted' },
+      ended: { label: '已结束', tone: 'muted' },
+    };
+
     const MEMO_REASON_LABELS: Record<string, string> = {
       proactive_budget_exhausted: '主动消息额度已用尽（当次未发出）',
       'deferred:proactive_budget_exhausted': '主动消息额度已用尽，已顺延至额度恢复后重试',
       missed_time_window_no_backfill: '已错过时间窗，按规则不补发',
       memo_expired: '便签已到期作废',
+      memo_engine_unavailable: '便签引擎未就绪，无法执行该操作',
+      already_addressed: '聊过或已完成，无需再提醒',
+      plan_paused: '所属周期计划已暂停',
+      plan_cancelled: '所属周期计划已取消',
+      plan_revision_changed: '周期计划已更新，旧提醒已跳过',
+      plan_revision_mismatch: '周期计划已更新，旧提醒已跳过',
+      forbidden_internal_memo_field: '不能直接提交内部计划字段',
+      room_target_chat_mismatch: '房间键与目标微信聊天不一致',
+      invalid_skip_date: '跳过日期格式无效（需 YYYY-MM-DD）',
+      skip_date_out_of_range: '跳过日期超出允许范围（仅支持昨天至未来 30 天）',
+      memo_not_active: '该便签已结束，无需重复操作',
       cancelled: '已手动撕掉',
       cancelled_by_tool: '已手动撕掉',
+      cancelled_by_ui: '已手动撕掉',
       'torn:chat_paused': '已撕掉：该聊天已暂停发言',
       'torn:owner_already_spoke': '已撕掉：本人近期已发言',
       'torn:topic_already_discussed': '已撕掉：群内已讨论该话题',
@@ -189,6 +250,20 @@ void (() => {
 
     function formatMemoStatus(status: string): { label: string; tone: string } {
       return MEMO_STATUS_LABELS[status] ?? { label: status || '未知状态', tone: 'warn' };
+    }
+
+    function formatMemoDeliveryStatus(status: string | null | undefined): { label: string; tone: string } | null {
+      const key = (status || '').trim();
+      if (!key) return null;
+      return MEMO_DELIVERY_STATUS_LABELS[key] ?? { label: key, tone: 'muted' };
+    }
+
+    function formatMemoActionError(raw: string): string {
+      const key = (raw || '').trim();
+      if (MEMO_REASON_LABELS[key]) return MEMO_REASON_LABELS[key];
+      if (key === 'memo_not_found') return '未找到对应便签。';
+      if (key === 'memo_plan_not_found') return '未找到对应周期计划。';
+      return key || '操作失败，请稍后重试。';
     }
 
     function formatMemoResultSummary(summary: string | null | undefined): string {
@@ -557,7 +632,15 @@ void (() => {
       );
     }
 
-    function MemoTab({ memos, onRefresh }: { memos: MemoView[]; onRefresh: () => Promise<void> }): ReactNodeLike {
+    function MemoTab({
+      memos,
+      plans,
+      onRefresh,
+    }: {
+      memos: MemoView[];
+      plans: MemoPlanView[];
+      onRefresh: () => Promise<void>;
+    }): ReactNodeLike {
       const [kind, setKind] = useState<MemoView['kind']>('time_nudge');
       const [title, setTitle] = useState('');
       const [basis, setBasis] = useState('');
@@ -565,22 +648,38 @@ void (() => {
       const [nextCheckAt, setNextCheckAt] = useState('');
       const [busy, setBusy] = useState(false);
       const [msg, setMsg] = useState('');
+      const [msgIsError, setMsgIsError] = useState(false);
       const [showHistory, setShowHistory] = useState(false);
 
       const createMemo = async (): Promise<void> => {
         if (!basis.trim()) return;
+        const parsedMs = nextCheckAt ? Date.parse(nextCheckAt) : NaN;
+        const chosenIso = Number.isFinite(parsedMs) ? new Date(parsedMs).toISOString() : undefined;
+        if (kind === 'time_nudge' && !chosenIso) {
+          setMsgIsError(true);
+          setMsg('请先选择提醒时间。');
+          return;
+        }
         setBusy(true);
         setMsg('');
+        setMsgIsError(false);
         try {
+          const payload: Record<string, unknown> = {
+            kind,
+            title: title.trim() || undefined,
+            basis: basis.trim(),
+            roomKey: roomKey.trim() || undefined,
+          };
+          if (kind === 'time_nudge') {
+            payload.timeMode = 'exact';
+            payload.targetAt = chosenIso;
+            payload.nextCheckAt = chosenIso;
+          } else if (chosenIso) {
+            payload.nextCheckAt = chosenIso;
+          }
           await api('/local-hub/memos', {
             method: 'POST',
-            body: JSON.stringify({
-              kind,
-              title: title.trim() || undefined,
-              basis: basis.trim(),
-              roomKey: roomKey.trim() || undefined,
-              nextCheckAt: nextCheckAt ? new Date(nextCheckAt).toISOString() : undefined,
-            }),
+            body: JSON.stringify(payload),
           });
           setTitle('');
           setBasis('');
@@ -588,7 +687,8 @@ void (() => {
           setMsg('便签已新建。');
           await onRefresh();
         } catch (err) {
-          setMsg(err instanceof Error ? err.message : String(err));
+          setMsgIsError(true);
+          setMsg(formatMemoActionError(err instanceof Error ? err.message : String(err)));
         } finally {
           setBusy(false);
         }
@@ -597,26 +697,111 @@ void (() => {
       const act = async (id: string, action: 'check' | 'cancel'): Promise<void> => {
         setBusy(true);
         setMsg('');
+        setMsgIsError(false);
         try {
-          await api(`/local-hub/memos/${encodeURIComponent(id)}/${action}`, { method: 'POST', body: '{}' });
-          setMsg(action === 'check' ? '已触发立即检查。' : '便签已撕掉。');
+          const res = await api<{ ok?: boolean; checked?: boolean; error?: string }>(
+            `/local-hub/memos/${encodeURIComponent(id)}/${action}`,
+            { method: 'POST', body: '{}' },
+          );
+          if (action === 'check') {
+            if (res.ok === false || res.checked === false) {
+              setMsgIsError(true);
+              setMsg(formatMemoActionError(res.error || '本次未能完成立即检查'));
+              return;
+            }
+            setMsg('已完成立即检查。');
+          } else {
+            setMsg('便签已撕掉。');
+          }
           await onRefresh();
         } catch (err) {
-          setMsg(err instanceof Error ? err.message : String(err));
+          setMsgIsError(true);
+          setMsg(formatMemoActionError(err instanceof Error ? err.message : String(err)));
         } finally {
           setBusy(false);
         }
       };
 
+      const actPlan = async (id: string, action: 'pause' | 'resume' | 'skip' | 'cancel'): Promise<void> => {
+        setBusy(true);
+        setMsg('');
+        setMsgIsError(false);
+        try {
+          await api(`/local-hub/memo-plans/${encodeURIComponent(id)}/${action}`, {
+            method: 'POST',
+            body: '{}',
+          });
+          const doneLabel =
+            action === 'pause'
+              ? '周期计划已暂停。'
+              : action === 'resume'
+                ? '周期计划已恢复。'
+                : action === 'skip'
+                  ? '已跳过本次提醒。'
+                  : '周期计划已取消。';
+          setMsg(doneLabel);
+          await onRefresh();
+        } catch (err) {
+          setMsgIsError(true);
+          setMsg(formatMemoActionError(err instanceof Error ? err.message : String(err)));
+        } finally {
+          setBusy(false);
+        }
+      };
+
+      const livePlans = plans.filter((p) => p.status === 'active' || p.status === 'paused');
       const activeMemos = memos.filter((m) => m.status === 'active');
       const historyMemos = memos.filter((m) => m.status !== 'active');
 
+      const renderPlanCard = (p: MemoPlanView): ReactNodeLike => {
+        const st = PLAN_STATUS_LABELS[p.status] ?? { label: p.status, tone: 'muted' };
+        const scheduleLabel = PLAN_SCHEDULE_LABELS[p.scheduleKind] ?? p.scheduleKind;
+        const modeLabel = p.timeMode === 'exact' ? '准点' : '自然时间窗';
+        const dueMeta =
+          p.status === 'paused' && p.pausedUntil
+            ? `暂停至：${formatTime(p.pausedUntil)}`
+            : `下次提醒：${formatTime(p.nextDueAt)}`;
+        return h(
+          'article',
+          { key: p.id, className: `dw-card dw-plan-card ${p.status}` },
+          h(
+            'div',
+            { className: 'dw-space' },
+            h('strong', null, `${scheduleLabel} · ${p.title || p.id}`),
+            h(
+              'div',
+              { className: 'dw-row' },
+              h('span', { className: 'dw-badge muted' }, modeLabel),
+              h('span', { className: `dw-badge ${st.tone}`.trim() }, st.label),
+            ),
+          ),
+          h('p', { style: { margin: '6px 0' } }, p.basis),
+          h('div', { className: 'dw-sub' }, `${dueMeta} · 房间：${p.roomKey}`),
+          h(
+            'div',
+            { className: 'dw-row', style: { marginTop: 10 } },
+            p.status === 'active' &&
+              h('button', { disabled: busy, onClick: () => void actPlan(p.id, 'pause') }, '暂停'),
+            p.status === 'paused' &&
+              h('button', { disabled: busy, onClick: () => void actPlan(p.id, 'resume') }, '恢复'),
+            p.status === 'active' &&
+              h('button', { disabled: busy, onClick: () => void actPlan(p.id, 'skip') }, '跳过本次'),
+            (p.status === 'active' || p.status === 'paused') &&
+              h('button', { disabled: busy, onClick: () => void actPlan(p.id, 'cancel') }, '取消计划'),
+            p.targetSessionId && h('button', { onClick: () => openSession(p.targetSessionId!) }, '打开会话'),
+          ),
+        );
+      };
+
       const renderMemoCard = (m: MemoView): ReactNodeLike => {
         const st = formatMemoStatus(m.status);
-        const summaryText = formatMemoResultSummary(m.resultSummary);
+        const delivery = formatMemoDeliveryStatus(m.deliveryStatus);
+        const summaryText = formatMemoResultSummary(m.resultSummary || m.reasonCode);
         const timeMeta =
           m.status === 'active'
-            ? `下次检查：${formatTime(m.nextCheckAt)}`
+            ? m.timeMode === 'exact' && m.targetAt
+              ? `准点目标：${formatTime(m.targetAt)}`
+              : `下次检查：${formatTime(m.nextCheckAt)}`
             : `最后检查：${formatTime(m.lastCheckedAt)}`;
         return h(
           'article',
@@ -625,7 +810,14 @@ void (() => {
             'div',
             { className: 'dw-space' },
             h('strong', null, `${MEMO_KIND_LABELS[m.kind] || m.kind} · ${m.title || m.id}`),
-            h('span', { className: `dw-badge ${st.tone}`.trim() }, st.label),
+            h(
+              'div',
+              { className: 'dw-row' },
+              m.timeMode === 'exact' && h('span', { className: 'dw-badge muted' }, '准点'),
+              delivery &&
+                h('span', { className: `dw-badge ${delivery.tone}`.trim() }, delivery.label),
+              h('span', { className: `dw-badge ${st.tone}`.trim() }, st.label),
+            ),
           ),
           h('p', { style: { margin: '6px 0' } }, m.basis),
           h('div', { className: 'dw-sub' }, `${timeMeta} · 房间：${m.roomKey}`),
@@ -633,8 +825,8 @@ void (() => {
           h(
             'div',
             { className: 'dw-row', style: { marginTop: 10 } },
-            m.status === 'active' && h('button', { disabled: busy, onClick: () => act(m.id, 'check') }, '立即查'),
-            m.status === 'active' && h('button', { disabled: busy, onClick: () => act(m.id, 'cancel') }, '撕掉'),
+            m.status === 'active' && h('button', { disabled: busy, onClick: () => void act(m.id, 'check') }, '立即查'),
+            m.status === 'active' && h('button', { disabled: busy, onClick: () => void act(m.id, 'cancel') }, '撕掉'),
             m.targetSessionId && h('button', { onClick: () => openSession(m.targetSessionId!) }, '打开会话'),
           ),
         );
@@ -659,16 +851,41 @@ void (() => {
             ),
             h('input', { value: title, placeholder: '标题（可选）', onChange: (e: ChangeEventLike) => setTitle(e.target.value) }),
             h('input', { value: roomKey, placeholder: '关联房间/会话键（可选）', onChange: (e: ChangeEventLike) => setRoomKey(e.target.value) }),
-            h('input', { type: 'datetime-local', value: nextCheckAt, onChange: (e: ChangeEventLike) => setNextCheckAt(e.target.value) }),
+            h('input', {
+              type: 'datetime-local',
+              value: nextCheckAt,
+              'aria-label': kind === 'time_nudge' ? '提醒时间' : '下次检查时间',
+              title: kind === 'time_nudge' ? '选择准点提醒时间' : '选择下次检查时间（可选）',
+              onChange: (e: ChangeEventLike) => setNextCheckAt(e.target.value),
+            }),
             h('textarea', { className: 'dw-wide', value: basis, placeholder: '写下要惦记的事、验收标准或跟进背景', onChange: (e: ChangeEventLike) => setBasis(e.target.value) }),
           ),
           h(
             'div',
             { className: 'dw-row', style: { marginTop: 10 } },
-            h('button', { className: 'dw-primary', disabled: busy || !basis.trim(), onClick: createMemo }, '新建'),
-            msg && h('span', { className: 'dw-notice' }, msg),
+            h('button', { className: 'dw-primary', disabled: busy || !basis.trim(), onClick: () => void createMemo() }, '新建'),
+            msg &&
+              h(
+                'span',
+                {
+                  className: msgIsError ? 'dw-error' : 'dw-notice',
+                  role: msgIsError ? 'alert' : undefined,
+                },
+                msg,
+              ),
           ),
         ),
+        livePlans.length > 0 &&
+          h(
+            React.Fragment,
+            null,
+            h(
+              'div',
+              { className: 'dw-space', style: { margin: '12px 0 8px' } },
+              h('strong', null, `周期计划（${livePlans.length}）`),
+            ),
+            livePlans.map(renderPlanCard),
+          ),
         memos.length === 0
           ? h('div', { className: 'dw-card dw-sub' }, '还没有便签。')
           : h(
@@ -841,6 +1058,7 @@ void (() => {
       const [status, setStatus] = useState<StatusView | null>(null);
       const [inbox, setInbox] = useState<InboxView[]>([]);
       const [memos, setMemos] = useState<MemoView[]>([]);
+      const [memoPlans, setMemoPlans] = useState<MemoPlanView[]>([]);
       const [drafts, setDrafts] = useState<DraftView[]>([]);
       const [connectors, setConnectors] = useState<ConnectorView[]>([]);
       const [subscriptions, setSubscriptions] = useState<SubscriptionView[]>([]);
@@ -870,10 +1088,11 @@ void (() => {
       const reload = useCallback(async () => {
         try {
           const inboxPath = '/local-hub/inbox?limit=200';
-          const [st, ib, mm, dr, cn, sb] = await Promise.all([
+          const [st, ib, mm, mp, dr, cn, sb] = await Promise.all([
             api<StatusView>('/local-hub/status'),
             api<{ items: InboxView[] }>(inboxPath),
             api<{ memos: MemoView[] }>('/local-hub/memos'),
+            api<{ plans: MemoPlanView[] }>('/local-hub/memo-plans').catch(() => ({ plans: [] })),
             api<{ drafts: DraftView[] }>('/local-hub/drafts'),
             api<{ connectors: ConnectorView[] }>('/local-hub/connectors'),
             api<{ subscriptions: SubscriptionView[] }>('/local-hub/subscriptions?status=active'),
@@ -881,6 +1100,7 @@ void (() => {
           setStatus(st);
           setInbox(ib.items || []);
           setMemos(mm.memos || []);
+          setMemoPlans(mp.plans || []);
           setDrafts(dr.drafts || []);
           setConnectors(cn.connectors || st.connectors || []);
           setSubscriptions(sb.subscriptions || []);
@@ -1118,7 +1338,7 @@ void (() => {
             ),
           ),
           tab === 'inbox' && renderInbox(),
-          tab === 'memos' && h(MemoTab, { memos, onRefresh: reload }),
+          tab === 'memos' && h(MemoTab, { memos, plans: memoPlans, onRefresh: reload }),
           tab === 'drafts' &&
             (drafts.length === 0
               ? h('div', { className: 'dw-card dw-sub' }, '草稿箱为空。')

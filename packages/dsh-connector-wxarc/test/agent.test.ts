@@ -2099,6 +2099,9 @@ test('owner DM confirmation messages always route straight to Router adminWechat
 
 test('Hub room history replaces old prompts, keeps silent messages and only carries delivered reminder text into follow-ups', async (t) => {
   const f = setup(t);
+  const daytimeMs = Date.parse('2026-04-15T06:00:00.000Z');
+  f.auto.now = () => daytimeMs;
+  f.auto.memoEligibilityChecker = () => ({ eligible: true });
   const db = openHubDb({ inMemory: true });
   t.after(() => db.close());
   const hub = createHubService({}, { db, guard: createDoorGuard() });
@@ -2119,7 +2122,7 @@ test('Hub room history replaces old prompts, keeps silent messages and only carr
     f.emit(row.session_id, type, data);
   };
   const push = async (id: number, text: string) => {
-    f.store.commit('text', f.store.cursor('text').id, [{ ...f.event(session), id, text, local_type: 1 }], 1000);
+    f.store.commit('text', f.store.cursor('text').id, [{ ...f.event(session), id, text, local_type: 1, ts: Math.floor(daytimeMs / 1000) }], 1000);
     await f.auto.collect();
     await f.auto.process();
   };
@@ -2156,6 +2159,9 @@ test('Hub room history replaces old prompts, keeps silent messages and only carr
 
 test('first native turn admits silent background before the current message once and only after acceptance', async (t) => {
   const f = setup(t);
+  const daytimeMs = Date.parse('2026-04-15T06:00:00.000Z');
+  f.auto.now = () => daytimeMs;
+  f.auto.memoEligibilityChecker = () => ({ eligible: true });
   const session = 'first-turn@chatroom';
   const row = await f.bridge.ensure(f.event(session), { title: '项目群' }, f.auto.settings().policy, signal());
   const agent = f.agents.get(row.session_id);
@@ -2165,7 +2171,7 @@ test('first native turn admits silent background before the current message once
     append: () => assert.fail('the first step must initialize the system message first'),
   });
   f.store.commit('text', f.store.cursor('text').id, [
-    { ...f.event(session), id: 1, text: '@同事 新版交接清单在共享盘', local_type: 1 },
+    { ...f.event(session), id: 1, text: '@同事 新版交接清单在共享盘', local_type: 1, ts: Math.floor(daytimeMs / 1000) },
   ], 1000);
   await f.auto.collect();
   await f.auto.process();

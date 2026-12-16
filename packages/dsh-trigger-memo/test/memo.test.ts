@@ -214,7 +214,7 @@ describe('Mode 1: time_nudge (randomized odd-minute window, no backfill, atmosph
       assert.equal((await engine.checkNow(owner.id)).action, 'fired');
       assert.equal(engine.store.listProactiveBudget(owner.roomKey).length, 1);
       now = new Date('2026-11-21T00:31:00Z');
-      harness.setAtmosphere({ secondsSinceLastMessage: 40 });
+      harness.setAtmosphere({ quiet: false, secondsSinceLastMessage: 40 });
       assert.equal((await engine.tick()).results[0].reason, 'active_conversation');
       assert.equal(engine.store.getMemo(group.id)?.nextCheckAt, '2026-11-21T00:33:00.000Z');
       now = new Date('2026-11-21T02:30:00Z');
@@ -890,7 +890,13 @@ describe('Room tools & Cordis apply() integration', () => {
 
       assert.deepEqual(
         [...registered.keys()].sort(),
-        ['watcher_memo_add', 'watcher_memo_cancel', 'watcher_memo_list'],
+        [
+          'watcher_memo_add',
+          'watcher_memo_cancel',
+          'watcher_memo_list',
+          'watcher_memo_plan_update',
+          'watcher_memo_record_done',
+        ],
       );
 
       const addTool = registered.get('watcher_memo_add') as MemoToolDefinition;
@@ -988,7 +994,7 @@ describe('Room tools & Cordis apply() integration', () => {
       assert.equal(harness.registeredConnectors[0].panelId, 'dsh-hub-panel');
       assert.equal(harness.registeredConnectors[0].panelLabel, 'Hub 总控台');
       assert.equal(harness.registeredConnectors[0].health?.().ok, true);
-      assert.equal(registeredTools.length, 3);
+      assert.equal(registeredTools.length, 5);
       assert.equal(result.engine.asWatchSource().health?.().ok, true);
 
       for (const fn of disposeListeners) fn();
@@ -1027,7 +1033,7 @@ describe('Room tools & Cordis apply() integration', () => {
         { tickIntervalMs: 60_000 },
       );
 
-      assert.equal(registeredDefs.length, 3);
+      assert.equal(registeredDefs.length, 5);
       for (const def of registeredDefs) {
         assert.ok(def.parameters);
         assert.ok(def.output);
@@ -1107,16 +1113,30 @@ describe('Room tools & Cordis apply() integration', () => {
       const tickRes = await engine.tick();
 
       assert.equal(tickRes.results.length, 1);
-      assert.equal(tickRes.results[0].action, 'fired');
+      assert.equal(tickRes.results[0].action, 'queued');
       assert.equal(tickRes.results[0].reason, 'queued_to_wechat_session');
       assert.equal(nudges.length, 1);
       assert.equal(nudges[0].memoId, memo.id);
       assert.equal(nudges[0].chatId, 'demo-family@chatroom');
       assert.equal(nudges[0].targetSessionId, 'sess-wechat-group-1');
       assert.equal(harness.wechatSent.length, 0);
+      assert.equal(engine.store.getMemo(memo.id)?.status, 'active');
+      assert.equal(engine.store.getMemo(memo.id)?.deliveryStatus, 'queued');
+      assert.equal(engine.store.getMemo(memo.id)?.wechatJobId, 42);
+
+      await engine.handleDeliveryOutcome({
+        memoId: memo.id,
+        jobId: 42,
+        sessionId: 'sess-wechat-group-1',
+        outcome: 'sent',
+        occurredAt: currentTime.toISOString(),
+      });
+
       assert.equal(harness.ingested.length, 1);
       assert.equal(harness.ingested[0].payload.handledByWechatSession, true);
       assert.equal(harness.ingested[0].payload.handledSessionId, 'sess-wechat-group-1');
+      assert.equal(engine.store.getMemo(memo.id)?.status, 'fired');
+      assert.equal(engine.store.getMemo(memo.id)?.deliveryStatus, 'sent');
       assert.match(String(engine.store.getMemo(memo.id)?.resultSummary), /^fired_wechat_session:/);
     } finally {
       harness.close();

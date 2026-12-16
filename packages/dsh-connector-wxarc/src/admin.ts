@@ -118,7 +118,7 @@ export function workspaceKey(event: AdminEventLike, policy: AdminPolicyLike): st
     event.session &&
     ownerId &&
     event.session === ownerId &&
-    !(Number(event.seq) < 0 && event.memoTrigger?.memoId && event.sourceKey === `memo:${event.memoTrigger.memoId}`) &&
+    !(Number(event.seq) < 0 && event.memoTrigger?.memoId && typeof event.sourceKey === 'string' && event.sourceKey.startsWith('memo:')) &&
     !adminPrincipal(event, policy)
   ) {
     parts.push('unverified');

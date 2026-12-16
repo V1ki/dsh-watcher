@@ -44,6 +44,7 @@ import {
   ensureHostBridgeTables,
   type HostBridgeAutomationLike,
   type HostBridgeDeliverContext,
+  type HostBridgeDeliverResult,
   type HostBridgeListenerLike,
   type HostBridgeMessage,
   type HostBridgeOptions,
@@ -2357,6 +2358,8 @@ export function apply(
       automation.adminWechatHandler = undefined;
       automation.ownerMemoHandler = undefined;
       automation.ownerReceiptSink = undefined;
+      automation.memoEligibilityChecker = undefined;
+      automation.setMemoDeliveryOutcomeReporter(undefined);
       automation.setAdminMediaPendingNotifier(undefined);
       bridge.setHub(undefined);
       for (const dispose of extraDisposers.splice(0).reverse()) {
@@ -2369,6 +2372,8 @@ export function apply(
     };
     automation.ownerMemoHandler = hub.dispatchOwnerMemoNudge?.bind(hub);
     automation.ownerReceiptSink = hub.injectOwnerReceipt?.bind(hub);
+    automation.memoEligibilityChecker = hub.checkMemoDeliveryEligibility?.bind(hub);
+    automation.setMemoDeliveryOutcomeReporter(hub.reportMemoDeliveryOutcome?.bind(hub));
     if (typeof hub.dispatchAdminWechatMessage === 'function') {
       automation.adminWechatHandler = (msg) => hub.dispatchAdminWechatMessage!(msg);
     }
@@ -2515,6 +2520,8 @@ export function apply(
 }
 
 export {
+  AgentBridge,
+  Automation,
   DEFAULT_AUDIO_HELPER_PATH,
   DEFAULT_BRIDGE_TOKEN_CREDENTIAL,
   DEFAULT_FFMPEG_PATH,
@@ -2526,6 +2533,7 @@ export {
   NAS_PHOTO_URL_RE,
   NAS_STICKER_URL_RE,
   OWNER_GROUP_CROSS_READ_TOOLS,
+  Store,
   UNTRUSTED_NAS_MATERIAL_WARNING,
   VAULT_WXARC_DEFAULT_LIMIT,
   VAULT_WXARC_MAX_LIMIT,
@@ -2670,6 +2678,7 @@ export {
   type GetAtmosphereParams,
   type HostBridgeAutomationLike,
   type HostBridgeDeliverContext,
+  type HostBridgeDeliverResult,
   type HostBridgeListenerLike,
   type HostBridgeMessage,
   type HostBridgeOptions,

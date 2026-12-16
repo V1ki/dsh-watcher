@@ -1,6 +1,12 @@
 import { timingSafeEqual } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import type {
+  WechatMemoJobStatusQuery,
+  WechatMemoJobStatusResult,
+  WechatSendMemoRef,
+} from '@local/dsh-hub/contracts';
 import { resolveOwnerId } from './admin.js';
+import { normalizeProactiveMemoRef } from './automation.js';
 import type {
   Automation,
   MemoNudgeQueueInput,
@@ -31,6 +37,19 @@ export function parseMemoNudgeBody(body: Record<string, unknown>): MemoNudgeQueu
     basis: String(body.basis || ''),
     windowStart: typeof body.windowStart === 'string' ? body.windowStart : null,
     windowEnd: typeof body.windowEnd === 'string' ? body.windowEnd : null,
+    expiresAt: typeof body.expiresAt === 'string' ? body.expiresAt : null,
+    planId: typeof body.planId === 'string' ? body.planId : null,
+    occurrenceSeq:
+      typeof body.occurrenceSeq === 'number' && Number.isFinite(body.occurrenceSeq)
+        ? Math.trunc(body.occurrenceSeq)
+        : null,
+    planRevision:
+      typeof body.planRevision === 'number' && Number.isFinite(body.planRevision)
+        ? Math.trunc(body.planRevision)
+        : null,
+    timeMode: body.timeMode === 'exact' || body.timeMode === 'window' ? body.timeMode : undefined,
+    targetAt: typeof body.targetAt === 'string' ? body.targetAt : null,
+    idempotencyKey: typeof body.idempotencyKey === 'string' ? body.idempotencyKey : undefined,
   };
 }
 
@@ -45,6 +64,9 @@ export interface WxarcBridgeSendInput {
   mode?: 'send' | 'draft';
   reason?: string;
   expectedOwnId?: string;
+  memoRef?: WechatSendMemoRef;
+  requireOwnerId?: string | null;
+  ownerRevision?: number | null;
 }
 
 export interface WxarcBridgeRecentParams {
@@ -166,7 +188,7 @@ export class WxarcBridge {
     } catch {
       healthy = false;
     }
-    const { policy, revision } = this.automation.settings();
+    const { policy, revision, ownerRevision } = this.automation.settings();
     const ownId = (policy.ownId || '').trim();
     const controllerId = resolveOwnerId(policy);
     const { queueDepth, activeDeliveryId } = this.automation.proactiveStatus();
@@ -176,7 +198,11 @@ export class WxarcBridge {
       ownId: ownId || undefined,
       controllerId: controllerId || undefined,
       ownerRevision:
-        typeof revision === 'number' && Number.isFinite(revision) ? revision : undefined,
+        typeof ownerRevision === 'number' && Number.isFinite(ownerRevision)
+          ? ownerRevision
+          : typeof revision === 'number' && Number.isFinite(revision)
+            ? revision
+            : undefined,
       queueDepth,
       activeDeliveryId,
       detail: healthy ? 'ready' : 'listener_unhealthy',
@@ -196,6 +222,9 @@ export class WxarcBridge {
         mode: input.mode,
         reason: input.reason,
         expectedOwnId: input.expectedOwnId,
+        ...(input.memoRef ? { memoRef: input.memoRef } : {}),
+        ...(input.requireOwnerId !== undefined ? { requireOwnerId: input.requireOwnerId } : {}),
+        ...(input.ownerRevision !== undefined ? { ownerRevision: input.ownerRevision } : {}),
       },
       signal,
     );
@@ -206,6 +235,13 @@ export class WxarcBridge {
     signal?: AbortSignal,
   ): Promise<MemoNudgeQueueResult> {
     return this.automation.queueMemoNudge(input, signal);
+  }
+
+  queryMemoJobStatus(
+    input: WechatMemoJobStatusQuery,
+    _signal?: AbortSignal,
+  ): WechatMemoJobStatusResult {
+    return this.automation.queryMemoJobStatus(input);
   }
 
   async recentMessages(
@@ -305,6 +341,15 @@ export class WxarcBridge {
           mode: body.mode === 'draft' ? 'draft' : 'send',
           reason: typeof body.reason === 'string' ? body.reason : undefined,
           expectedOwnId: typeof body.expectedOwnId === 'string' ? body.expectedOwnId : undefined,
+          ...(normalizeProactiveMemoRef(body.memoRef)
+            ? { memoRef: normalizeProactiveMemoRef(body.memoRef)! }
+            : {}),
+          ...(typeof body.requireOwnerId === 'string' && body.requireOwnerId.trim()
+            ? { requireOwnerId: body.requireOwnerId.trim() }
+            : {}),
+          ...(typeof body.ownerRevision === 'number' && Number.isFinite(body.ownerRevision)
+            ? { ownerRevision: Math.trunc(body.ownerRevision) }
+            : {}),
         });
         sendJson(res, 200, result);
         return true;
@@ -314,6 +359,39 @@ export class WxarcBridge {
         const body = await readJsonBody(req);
         const result = await this.triggerMemoNudge(parseMemoNudgeBody(body));
         sendJson(res, 200, result);
+        return true;
+      }
+
+      if (
+        pathname === '/wxarc/bridge/memo-status' &&
+        (req.method === 'GET' || req.method === 'POST')
+      ) {
+        let query: WechatMemoJobStatusQuery;
+        if (req.method === 'GET') {
+          const jobIdParam = parsedUrl.searchParams.get('jobId');
+          const parsedJobId =
+            jobIdParam !== null && jobIdParam !== '' && Number.isFinite(Number(jobIdParam))
+              ? Math.trunc(Number(jobIdParam))
+              : null;
+          query = {
+            jobId: parsedJobId,
+            sourceKey: parsedUrl.searchParams.get('sourceKey'),
+            memoId: parsedUrl.searchParams.get('memoId'),
+            idempotencyKey: parsedUrl.searchParams.get('idempotencyKey'),
+          };
+        } else {
+          const body = await readJsonBody(req);
+          query = {
+            jobId:
+              typeof body.jobId === 'number' && Number.isFinite(body.jobId)
+                ? Math.trunc(body.jobId)
+                : null,
+            sourceKey: typeof body.sourceKey === 'string' ? body.sourceKey : null,
+            memoId: typeof body.memoId === 'string' ? body.memoId : null,
+            idempotencyKey: typeof body.idempotencyKey === 'string' ? body.idempotencyKey : null,
+          };
+        }
+        sendJson(res, 200, this.queryMemoJobStatus(query));
         return true;
       }
 

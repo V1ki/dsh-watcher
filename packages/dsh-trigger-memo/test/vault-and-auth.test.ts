@@ -340,8 +340,8 @@ describe('Memo Tool Authorization Hardening & Hub Principal Integration', () => 
           targetName: '相亲相爱一家人',
           title: '家庭提醒',
           basis: '提醒周末一起吃晚饭',
-          windowStart: '2026-11-27T09:00:00.000Z',
-          windowEnd: '2026-11-27T10:00:00.000Z',
+          windowStart: '2027-11-27T09:00:00.000Z',
+          windowEnd: '2027-11-27T10:00:00.000Z',
         },
         makeExec('sess-owner-dm'),
       )) as { ok: true; memo: MemoRecord };
@@ -570,8 +570,8 @@ describe('Memo Tool Authorization Hardening & Hub Principal Integration', () => 
           kind: 'time_nudge',
           title: '群内提醒',
           basis: '下午提醒大家提交周报',
-          windowStart: '2026-11-27T09:00:00.000Z',
-          windowEnd: '2026-11-27T10:00:00.000Z',
+          windowStart: '2027-11-27T09:00:00.000Z',
+          windowEnd: '2027-11-27T10:00:00.000Z',
         },
         makeExec('sess-ext-group'),
       )) as { ok: true; memo: MemoRecord };
@@ -635,8 +635,8 @@ describe('Memo Tool Authorization Hardening & Hub Principal Integration', () => 
           kind: 'time_nudge',
           title: '提醒万小猪做八段锦',
           basis: '傍晚提醒做八段锦',
-          windowStart: '2026-11-29T09:00:00.000Z',
-          windowEnd: '2026-11-29T09:50:00.000Z',
+          windowStart: '2027-11-29T09:00:00.000Z',
+          windowEnd: '2027-11-29T09:50:00.000Z',
         },
         makeExec('sess-bare-group'),
       )) as { ok: true; memo: MemoRecord };
@@ -721,8 +721,8 @@ describe('VaultProvider("memo") read-only search, context & visibility circle fi
           title: '公开交流会提醒',
           basis: `小王提到的开源交流会安排 ${longBasis}`,
           keywords: ['交流会', '开源'],
-          windowStart: '2026-11-27T09:00:00.000Z',
-          windowEnd: '2026-11-27T10:00:00.000Z',
+          windowStart: '2027-11-27T09:00:00.000Z',
+          windowEnd: '2027-11-27T10:00:00.000Z',
         },
         { now: new Date('2026-11-25T10:00:00.000Z') },
       );

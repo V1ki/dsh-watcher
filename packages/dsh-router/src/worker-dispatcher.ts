@@ -177,6 +177,7 @@ export interface WorkerDispatcherContext {
   };
   agents?: {
     get?: (sessionId: string) => SessionAgentLike | undefined;
+    withoutInitiator?: <T>(fn: () => Promise<T> | T) => Promise<T> | T;
   };
 }
 
@@ -254,6 +255,17 @@ function readOptionalService<T>(
     return ctx.get(key) as T | undefined;
   }
   return ctx[key] as T | undefined;
+}
+
+export async function runWithoutInitiator<T>(
+  ctx: WorkerDispatcherContext | undefined,
+  fn: () => Promise<T> | T,
+): Promise<T> {
+  const agents = readOptionalService<WorkerDispatcherContext['agents']>(ctx, 'agents');
+  if (typeof agents?.withoutInitiator === 'function') {
+    return await agents.withoutInitiator(fn);
+  }
+  return await fn();
 }
 
 const shadowedAgentScopes = new WeakMap<object, Set<string>>();
@@ -629,50 +641,52 @@ export async function sendWorkerFollowup(
   const controller = readOptionalService<SessionControllerLike>(ctx, 'sessionController');
   if (!controller?.resolveAgent) return false;
   try {
-    const resolved = await controller.resolveAgent(sessionId);
-    const agent = unwrapResolvedAgent(resolved);
-    if (!agent || typeof agent.followup !== 'function') return false;
-    const isOwnerUpgrade =
-      metadata.trust === 'owner' ||
-      metadata.level === 'act' ||
-      metadata.upgradeToWorkspaceWrite === true;
-    if (isOwnerUpgrade) {
-      const permissionPresets = readOptionalService<WorkerDispatcherContext['permissionPresets']>(
-        ctx,
-        'permissionPresets',
-      );
-      const sandboxPolicy = readOptionalService<WorkerDispatcherContext['sandboxPolicy']>(
-        ctx,
-        'sandboxPolicy',
-      );
-      const targetSession = agent.session ?? agent;
-      if (targetSession) {
-        if (permissionPresets?.set) {
-          await Promise.resolve(permissionPresets.set(targetSession, 'workspace-write')).catch(
-            () => {},
-          );
+    return await runWithoutInitiator(ctx, async () => {
+      const resolved = await controller.resolveAgent!(sessionId);
+      const agent = unwrapResolvedAgent(resolved);
+      if (!agent || typeof agent.followup !== 'function') return false;
+      const isOwnerUpgrade =
+        metadata.trust === 'owner' ||
+        metadata.level === 'act' ||
+        metadata.upgradeToWorkspaceWrite === true;
+      if (isOwnerUpgrade) {
+        const permissionPresets = readOptionalService<WorkerDispatcherContext['permissionPresets']>(
+          ctx,
+          'permissionPresets',
+        );
+        const sandboxPolicy = readOptionalService<WorkerDispatcherContext['sandboxPolicy']>(
+          ctx,
+          'sandboxPolicy',
+        );
+        const targetSession = agent.session ?? agent;
+        if (targetSession) {
+          if (permissionPresets?.set) {
+            await Promise.resolve(permissionPresets.set(targetSession, 'workspace-write')).catch(
+              () => {},
+            );
+          }
+          if (sandboxPolicy?.setMode) {
+            await Promise.resolve(sandboxPolicy.setMode(targetSession, 'workspace-write')).catch(
+              () => {},
+            );
+          }
         }
-        if (sandboxPolicy?.setMode) {
-          await Promise.resolve(sandboxPolicy.setMode(targetSession, 'workspace-write')).catch(
-            () => {},
-          );
-        }
-      }
-      await ensureSessionAgentPreset(ctx, agent, ROUTER_WORKER_ACT_PRESET_ID);
-    } else {
-      const presets = readOptionalService<AgentPresetsServiceLike>(ctx, 'agentPresets');
-      const currentPreset =
-        (agent.ctx && presets?.composedPreset?.(agent.ctx)) ||
-        (agent.session && presets?.presetForSession?.(agent.session)) ||
-        undefined;
-      if (currentPreset !== ROUTER_WORKER_ACT_PRESET_ID) {
-        await ensureSessionAgentPreset(ctx, agent, ROUTER_WORKER_READONLY_PRESET_ID);
+        await ensureSessionAgentPreset(ctx, agent, ROUTER_WORKER_ACT_PRESET_ID);
       } else {
-        shadowDesktopDeliverablePrompt(agent);
+        const presets = readOptionalService<AgentPresetsServiceLike>(ctx, 'agentPresets');
+        const currentPreset =
+          (agent.ctx && presets?.composedPreset?.(agent.ctx)) ||
+          (agent.session && presets?.presetForSession?.(agent.session)) ||
+          undefined;
+        if (currentPreset !== ROUTER_WORKER_ACT_PRESET_ID) {
+          await ensureSessionAgentPreset(ctx, agent, ROUTER_WORKER_READONLY_PRESET_ID);
+        } else {
+          shadowDesktopDeliverablePrompt(agent);
+        }
       }
-    }
-    agent.followup(createRouterMessage(text, metadata));
-    return true;
+      agent.followup(createRouterMessage(text, metadata));
+      return true;
+    });
   } catch {
     return false;
   }
@@ -734,39 +748,43 @@ export async function dispatchWorker(input: DispatchWorkerInput): Promise<Dispat
 
   if (wsController?.create && controller?.create) {
     try {
-      fs.mkdirSync(workspacePath, { recursive: true, mode: 0o700 });
-      const wsRes = await wsController.create({ path: workspacePath });
-      const workspaceId = wsRes?.workspace?.workspaceId ?? wsRes?.workspace?.id ?? wsRes?.id;
-      if (wsRes?.created && workspaceId && wsController.rename) {
-        await wsController.rename({ workspaceId, title: sessionTitle }).catch(() => {});
-      }
-      const created = await controller.create({
-        sessionId: desiredSessionId,
-        cwd: workspacePath,
-        ...(resolvedWorkerPreset ? { agentPreset: resolvedWorkerPreset } : {}),
+      sessionId = await runWithoutInitiator(ctx, async () => {
+        fs.mkdirSync(workspacePath, { recursive: true, mode: 0o700 });
+        const wsRes = await wsController.create!({ path: workspacePath });
+        const workspaceId = wsRes?.workspace?.workspaceId ?? wsRes?.workspace?.id ?? wsRes?.id;
+        if (wsRes?.created && workspaceId && wsController.rename) {
+          await wsController.rename({ workspaceId, title: sessionTitle }).catch(() => {});
+        }
+        const created = await controller.create!({
+          sessionId: desiredSessionId,
+          cwd: workspacePath,
+          ...(resolvedWorkerPreset ? { agentPreset: resolvedWorkerPreset } : {}),
+        });
+        const createdId = created?.sessionId || desiredSessionId;
+        if (workspaceId && registry?.get) {
+          const wsHandle = registry.get(workspaceId);
+          await wsHandle?.attachSession?.(createdId);
+        }
+        if (controller.rename) {
+          await controller.rename({ sessionId: createdId, title: sessionTitle }).catch(() => {});
+        }
+        return createdId;
       });
-      sessionId = created?.sessionId || desiredSessionId;
-      if (workspaceId && registry?.get) {
-        const wsHandle = registry.get(workspaceId);
-        await wsHandle?.attachSession?.(sessionId);
-      }
-      if (controller.rename) {
-        await controller.rename({ sessionId, title: sessionTitle }).catch(() => {});
-      }
     } catch {
       sessionId = `worker_${desiredSessionId.slice(0, 8)}`;
     }
   } else if (registry?.resolveByPath && registry?.create && controller?.create) {
     try {
-      const ws = (await registry.resolveByPath(workspacePath)) ?? (await registry.create(workspacePath));
-      const created = await controller.create({
-        sessionId: desiredSessionId,
-        workspaceId: ws.id,
-        agentPreset: resolvedWorkerPreset ?? 'standard',
+      sessionId = await runWithoutInitiator(ctx, async () => {
+        const ws =
+          (await registry.resolveByPath!(workspacePath)) ?? (await registry.create!(workspacePath));
+        const created = await controller.create!({
+          sessionId: desiredSessionId,
+          workspaceId: ws.id,
+          agentPreset: resolvedWorkerPreset ?? 'standard',
+        });
+        return created?.sessionId || desiredSessionId;
       });
-      if (created?.sessionId) {
-        sessionId = created.sessionId;
-      }
     } catch {
       sessionId = `worker_${desiredSessionId.slice(0, 8)}`;
     }
@@ -784,18 +802,20 @@ export async function dispatchWorker(input: DispatchWorkerInput): Promise<Dispat
 
   if (controller?.resolveAgent) {
     try {
-      const resolved = await controller.resolveAgent(sessionId);
-      const agent = unwrapResolvedAgent(resolved);
-      await ensureSessionAgentPreset(ctx, agent, desiredWorkerPreset);
-      const targetSession = agent?.session ?? agent;
-      if (targetSession) {
-        if (permissionPresets?.set) {
-          await permissionPresets.set(targetSession, sandboxMode);
+      await runWithoutInitiator(ctx, async () => {
+        const resolved = await controller.resolveAgent!(sessionId);
+        const agent = unwrapResolvedAgent(resolved);
+        await ensureSessionAgentPreset(ctx, agent, desiredWorkerPreset);
+        const targetSession = agent?.session ?? agent;
+        if (targetSession) {
+          if (permissionPresets?.set) {
+            await permissionPresets.set(targetSession, sandboxMode);
+          }
+          if (sandboxPolicy?.setMode) {
+            await sandboxPolicy.setMode(targetSession, sandboxMode);
+          }
         }
-        if (sandboxPolicy?.setMode) {
-          await sandboxPolicy.setMode(targetSession, sandboxMode);
-        }
-      }
+      });
     } catch {
     }
   }

@@ -64,6 +64,7 @@ function createHarness(
     wxarcHome: dir,
     listener: { status: () => ({ healthy: true }), wechatRoot: join(dir, 'wxid_bot_root') },
     now: () => clock,
+    memoEligibilityChecker: () => ({ eligible: true }),
     resolveSource: (_home: string, e: Record<string, any>) => ({
       ...e,
       senderId: e.senderId || e.sender,

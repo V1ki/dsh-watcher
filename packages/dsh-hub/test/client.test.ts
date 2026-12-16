@@ -507,3 +507,320 @@ test('Hub MemoTab shows active memos first, folds history, and localizes statuse
   assert.ok(fullText.includes('已交由微信会话自然发出'));
   assert.equal(fullText.includes('proactive_budget_exhausted'), false);
 });
+
+test('Hub MemoTab shows recurring plans with controls, distinguishes delivery statuses, and reports checkNow 503 honestly', async () => {
+  const testDir = path.dirname(fileURLToPath(import.meta.url));
+  const code = fs.readFileSync(path.resolve(testDir, '..', '..', 'lib', 'client.js'), 'utf8');
+  const registrations: ModuleRegistration[] = [];
+  const postCalls: string[] = [];
+  const memoRows = [
+    {
+      id: 'm-queued',
+      kind: 'time_nudge',
+      roomKey: 'wechat:room-1',
+      targetSessionId: null,
+      title: '喝水提醒',
+      basis: '每小时提醒喝水',
+      status: 'active',
+      timeMode: 'exact',
+      targetAt: '2026-12-16T08:00:00.000Z',
+      nextCheckAt: '2026-12-16T08:00:00.000Z',
+      lastCheckedAt: null,
+      deliveryStatus: 'queued',
+      resultSummary: null,
+    },
+    {
+      id: 'm-sent',
+      kind: 'time_nudge',
+      roomKey: 'wechat:room-1',
+      targetSessionId: null,
+      title: '问医院',
+      basis: '下午四点问医院',
+      status: 'fired',
+      nextCheckAt: null,
+      lastCheckedAt: '2026-12-15T08:00:00.000Z',
+      deliveryStatus: 'sent',
+      resultSummary: null,
+    },
+    {
+      id: 'm-ignored',
+      kind: 'time_nudge',
+      roomKey: 'wechat:room-1',
+      targetSessionId: null,
+      title: '登录 Codex',
+      basis: '提醒登录 Codex',
+      status: 'fired',
+      nextCheckAt: null,
+      lastCheckedAt: '2026-12-15T08:25:00.000Z',
+      deliveryStatus: 'ignored',
+      resultSummary: null,
+    },
+    {
+      id: 'm-uncertain',
+      kind: 'time_nudge',
+      roomKey: 'wechat:room-1',
+      targetSessionId: null,
+      title: '晚间提醒',
+      basis: '确认发货进度',
+      status: 'fired',
+      nextCheckAt: null,
+      lastCheckedAt: '2026-12-15T11:00:00.000Z',
+      deliveryStatus: 'awaiting_confirmation',
+      resultSummary: null,
+    },
+    {
+      id: 'm-uncertain',
+      kind: 'time_nudge',
+      roomKey: 'wechat:room-1',
+      targetSessionId: null,
+      title: '晚间提醒',
+      basis: '确认发货进度',
+      status: 'fired',
+      nextCheckAt: null,
+      lastCheckedAt: '2026-12-15T11:00:00.000Z',
+      deliveryStatus: 'uncertain',
+      resultSummary: null,
+    },
+  ];
+  const planRows = [
+    {
+      id: 'plan-baduanjin',
+      roomKey: 'wechat:family-1',
+      targetSessionId: null,
+      title: '每天八段锦',
+      basis: '傍晚提醒一起做八段锦',
+      scheduleKind: 'daily',
+      timeMode: 'window',
+      timezone: 'Asia/Shanghai',
+      status: 'active',
+      pausedUntil: null,
+      occurrenceSeq: 22,
+      nextDueAt: '2026-12-16T09:30:00.000Z',
+      lastTriggeredAt: null,
+      lastCompletedAt: null,
+      unansweredStreak: 0,
+      revision: 1,
+    },
+  ];
+
+  const mockFetch = async (url: string, init?: { method?: string }) => {
+    if (init?.method === 'POST') postCalls.push(url);
+    const respond = (payload: unknown, status = 200) => ({
+      ok: status >= 200 && status < 300,
+      status,
+      json: async () => payload,
+    });
+    if (url === '/local-hub/status') return respond({ sources: [], connectors: [], sinks: [], activeWorkstreams: 0, unreadInbox: 0, pendingDrafts: 0, autoSessionsThisHour: 0 });
+    if (url.startsWith('/local-hub/inbox')) return respond({ items: [] });
+    if (url === '/local-hub/memos') return respond({ memos: memoRows });
+    if (url === '/local-hub/memo-plans') return respond({ plans: planRows });
+    if (url === '/local-hub/drafts') return respond({ drafts: [] });
+    if (url === '/local-hub/connectors') return respond({ connectors: [] });
+    if (url.startsWith('/local-hub/subscriptions')) return respond({ subscriptions: [] });
+    if (url === '/local-hub/memos/m-queued/check') {
+      return respond({ ok: false, checked: false, error: 'memo_engine_unavailable' }, 503);
+    }
+    if (url.startsWith('/local-hub/memo-plans/plan-baduanjin/')) {
+      return respond({ ok: true, plan: planRows[0] });
+    }
+    return respond({ ok: true });
+  };
+  const sandboxWindow = {
+    __dshHubPendingTab: 'memos',
+    __ModuleLoader__: { load(spec: ModuleRegistration): void { registrations.push(spec); } },
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  };
+  new vm.Script(code, { filename: 'lib/client.js' }).runInContext(
+    vm.createContext({ window: sandboxWindow, globalThis: sandboxWindow, fetch: mockFetch, setInterval: () => 1, clearInterval: () => {} }),
+  );
+
+  const states: unknown[] = [];
+  let cursor = 0;
+  const effects: Array<() => void> = [];
+  let armed = true;
+  const fakeReact = {
+    createElement: (type: unknown, props: Record<string, unknown> | null, ...children: unknown[]): HubVNode => ({ type, props, children }),
+    Fragment: Symbol('Fragment'),
+    useState: <T,>(initial: T | (() => T)) => {
+      const idx = cursor++;
+      if (!(idx in states)) states[idx] = typeof initial === 'function' ? (initial as () => T)() : initial;
+      const setter = (next: T | ((prev: T) => T)) => {
+        states[idx] = typeof next === 'function' ? (next as (prev: T) => T)(states[idx] as T) : next;
+      };
+      return [states[idx] as T, setter];
+    },
+    useEffect: (effect: () => void | (() => void)) => {
+      if (armed) effects.push(() => void effect());
+    },
+    useCallback: <T,>(fn: T) => fn,
+  };
+  const plugin = registrations[0].factory(() => fakeReact);
+  const slots: Array<{ meta: Record<string, unknown>; component: unknown }> = [];
+  plugin.apply({
+    slots: { inject: (_n: string, f: () => unknown) => void f(), register: (meta: Record<string, unknown>, component: unknown) => slots.push({ meta, component }) },
+  });
+  const main = slots.find((s) => s.meta.name === 'main')!;
+  const render = (): HubVNode => {
+    cursor = 0;
+    const raw = (main.component as () => HubVNode)();
+    const expand = (node: unknown): unknown => {
+      if (!node || typeof node !== 'object') return node;
+      if (Array.isArray(node)) return node.map(expand);
+      const v = node as HubVNode;
+      if (typeof v.type === 'function') {
+        return expand((v.type as (p: Record<string, unknown>) => unknown)(v.props ?? {}));
+      }
+      return { ...v, children: v.children.map(expand) };
+    };
+    return expand(raw) as HubVNode;
+  };
+
+  render();
+  armed = false;
+  for (const run of effects) run();
+  await new Promise((r) => setTimeout(r, 20));
+
+  let tree = render();
+  const planCards = hubFind(tree, (v) => v.type === 'article' && String(v.props?.className ?? '').includes('dw-plan-card'));
+  assert.equal(planCards.length, 1);
+  const planText = hubText(planCards[0]);
+  assert.ok(planText.includes('每天八段锦'));
+  assert.ok(planText.includes('下次提醒：'));
+  assert.ok(planText.includes('暂停'));
+  assert.ok(planText.includes('跳过本次'));
+  assert.ok(planText.includes('取消计划'));
+
+  const pauseBtn = hubFind(planCards[0], (v) => v.type === 'button' && hubText(v) === '暂停')[0];
+  (pauseBtn.props!.onClick as () => void)();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(postCalls.includes('/local-hub/memo-plans/plan-baduanjin/pause'));
+
+  const checkBtn = hubFind(tree, (v) => v.type === 'button' && hubText(v) === '立即查')[0];
+  (checkBtn.props!.onClick as () => void)();
+  await new Promise((r) => setTimeout(r, 20));
+  tree = render();
+  assert.ok(hubText(tree).includes('便签引擎未就绪'));
+  assert.equal(hubText(tree).includes('已完成立即检查'), false);
+
+  const historyToggle = hubFind(tree, (v) => v.type === 'button' && String(v.props?.className ?? '').includes('dw-memo-history-toggle'))[0];
+  (historyToggle.props!.onClick as () => void)();
+  tree = render();
+  const allText = hubText(tree);
+  assert.ok(allText.includes('已入队待发'));
+  assert.ok(allText.includes('草稿待确认'));
+  assert.ok(allText.includes('已实际发出'));
+  assert.ok(allText.includes('已忽略（无需打扰）'));
+  assert.ok(allText.includes('发送结果待核实'));
+});
+
+test('Hub MemoTab default time_nudge form submits timeMode=exact and targetAt from datetime input', async () => {
+  const testDir = path.dirname(fileURLToPath(import.meta.url));
+  const code = fs.readFileSync(path.resolve(testDir, '..', '..', 'lib', 'client.js'), 'utf8');
+  const registrations: ModuleRegistration[] = [];
+  const postedBodies: Array<{ url: string; body: Record<string, unknown> }> = [];
+
+  const mockFetch = async (url: string, init?: { method?: string; body?: string }) => {
+    if (init?.method === 'POST') {
+      postedBodies.push({
+        url,
+        body: init.body ? (JSON.parse(init.body) as Record<string, unknown>) : {},
+      });
+    }
+    const respond = (payload: unknown, status = 200) => ({
+      ok: status >= 200 && status < 300,
+      status,
+      json: async () => payload,
+    });
+    if (url === '/local-hub/status') return respond({ sources: [], connectors: [], sinks: [], activeWorkstreams: 0, unreadInbox: 0, pendingDrafts: 0, autoSessionsThisHour: 0 });
+    if (url.startsWith('/local-hub/inbox')) return respond({ items: [] });
+    if (url === '/local-hub/memos' && init?.method === 'POST') return respond({ memo: { id: 'new-1' } }, 201);
+    if (url === '/local-hub/memos') return respond({ memos: [] });
+    if (url === '/local-hub/memo-plans') return respond({ plans: [] });
+    if (url === '/local-hub/drafts') return respond({ drafts: [] });
+    if (url === '/local-hub/connectors') return respond({ connectors: [] });
+    if (url.startsWith('/local-hub/subscriptions')) return respond({ subscriptions: [] });
+    return respond({ ok: true });
+  };
+  const sandboxWindow = {
+    __dshHubPendingTab: 'memos',
+    __ModuleLoader__: { load(spec: ModuleRegistration): void { registrations.push(spec); } },
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  };
+  new vm.Script(code, { filename: 'lib/client.js' }).runInContext(
+    vm.createContext({ window: sandboxWindow, globalThis: sandboxWindow, fetch: mockFetch, setInterval: () => 1, clearInterval: () => {} }),
+  );
+
+  const states: unknown[] = [];
+  let cursor = 0;
+  const effects: Array<() => void> = [];
+  let armed = true;
+  const fakeReact = {
+    createElement: (type: unknown, props: Record<string, unknown> | null, ...children: unknown[]): HubVNode => ({ type, props, children }),
+    Fragment: Symbol('Fragment'),
+    useState: <T,>(initial: T | (() => T)) => {
+      const idx = cursor++;
+      if (!(idx in states)) states[idx] = typeof initial === 'function' ? (initial as () => T)() : initial;
+      const setter = (next: T | ((prev: T) => T)) => {
+        states[idx] = typeof next === 'function' ? (next as (prev: T) => T)(states[idx] as T) : next;
+      };
+      return [states[idx] as T, setter];
+    },
+    useEffect: (effect: () => void | (() => void)) => {
+      if (armed) effects.push(() => void effect());
+    },
+    useCallback: <T,>(fn: T) => fn,
+  };
+  const plugin = registrations[0].factory(() => fakeReact);
+  const slots: Array<{ meta: Record<string, unknown>; component: unknown }> = [];
+  plugin.apply({
+    slots: { inject: (_n: string, f: () => unknown) => void f(), register: (meta: Record<string, unknown>, component: unknown) => slots.push({ meta, component }) },
+  });
+  const main = slots.find((s) => s.meta.name === 'main')!;
+  const render = (): HubVNode => {
+    cursor = 0;
+    const raw = (main.component as () => HubVNode)();
+    const expand = (node: unknown): unknown => {
+      if (!node || typeof node !== 'object') return node;
+      if (Array.isArray(node)) return node.map(expand);
+      const v = node as HubVNode;
+      if (typeof v.type === 'function') {
+        return expand((v.type as (p: Record<string, unknown>) => unknown)(v.props ?? {}));
+      }
+      return { ...v, children: v.children.map(expand) };
+    };
+    return expand(raw) as HubVNode;
+  };
+
+  render();
+  armed = false;
+  for (const run of effects) run();
+  await new Promise((r) => setTimeout(r, 20));
+
+  let tree = render();
+  const basisArea = hubFind(tree, (v) => v.type === 'textarea')[0];
+  (basisArea.props!.onChange as (e: { target: { value: string } }) => void)({ target: { value: '提醒给医院打电话' } });
+  tree = render();
+
+  const submitBtn = () => hubFind(tree, (v) => v.type === 'button' && hubText(v) === '新建')[0];
+  (submitBtn().props!.onClick as () => void)();
+  await new Promise((r) => setTimeout(r, 20));
+  tree = render();
+  assert.equal(postedBodies.length, 0);
+  assert.ok(hubText(tree).includes('请先选择提醒时间'));
+
+  const dtInput = hubFind(tree, (v) => v.type === 'input' && v.props?.type === 'datetime-local')[0];
+  const chosenLocal = '2027-01-10T16:00';
+  (dtInput.props!.onChange as (e: { target: { value: string } }) => void)({ target: { value: chosenLocal } });
+  tree = render();
+
+  (submitBtn().props!.onClick as () => void)();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(postedBodies.length, 1);
+  assert.equal(postedBodies[0].url, '/local-hub/memos');
+  assert.equal(postedBodies[0].body.kind, 'time_nudge');
+  assert.equal(postedBodies[0].body.timeMode, 'exact');
+  assert.equal(postedBodies[0].body.targetAt, new Date(chosenLocal).toISOString());
+  assert.equal(postedBodies[0].body.nextCheckAt, new Date(chosenLocal).toISOString());
+});

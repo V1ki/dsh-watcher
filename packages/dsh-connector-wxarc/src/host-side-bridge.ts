@@ -1,9 +1,20 @@
 import { randomUUID } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { DatabaseSync } from 'node:sqlite';
+import type {
+  HubService,
+  MemoEligibilityResult,
+  WechatMemoJobStatusQuery,
+  WechatMemoJobStatusResult,
+  WechatSendMemoRef,
+} from '@local/dsh-hub/contracts';
 import { resolveEffectiveChatPolicy } from './admin.js';
 import type { AdminPolicyLike } from './admin.js';
-import { normalizeProactiveMentions, normalizeProactiveParts } from './automation.js';
+import {
+  normalizeProactiveMemoRef,
+  normalizeProactiveMentions,
+  normalizeProactiveParts,
+} from './automation.js';
 import type { MemoNudgeQueueInput, MemoNudgeQueueResult } from './automation.js';
 import {
   constantTimeTokenMatch,
@@ -18,6 +29,21 @@ const DEFAULT_FALLBACK_ORIGIN = 'http://localhost';
 const DEFAULT_RECENT_LIMIT = 20;
 const MAX_RECENT_LIMIT = 200;
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
+const SHANGHAI_UTC_OFFSET_MINUTES = 8 * 60;
+const QUIET_HOURS_START_MINUTES = 23 * 60;
+const QUIET_HOURS_END_MINUTES = 8 * 60 + 30;
+const HOST_TRANSIENT_ELIGIBILITY_REASONS = new Set([
+  'eligibility_checker_unavailable',
+  'eligibility_check_error',
+  'eligibility_check_failed',
+  'memo_engine_unavailable',
+]);
+
+function isShanghaiQuietHours(timestampMs: number): boolean {
+  const totalMinutes = Math.floor(timestampMs / 60_000) + SHANGHAI_UTC_OFFSET_MINUTES;
+  const minuteOfDay = ((totalMinutes % 1440) + 1440) % 1440;
+  return minuteOfDay >= QUIET_HOURS_START_MINUTES || minuteOfDay < QUIET_HOURS_END_MINUTES;
+}
 
 export type HostBridgeDeliveryStatus = 'sent' | 'staged' | 'uncertain' | 'skipped' | 'failed';
 
@@ -31,6 +57,9 @@ export interface HostBridgeSendRequest {
   mode?: 'send' | 'draft';
   reason?: string;
   expectedOwnId?: string;
+  memoRef?: WechatSendMemoRef;
+  requireOwnerId?: string | null;
+  ownerRevision?: number | null;
 }
 
 export interface HostBridgeSendResponse {
@@ -84,9 +113,16 @@ export interface HostBridgeListenerLike {
 
 export interface HostBridgeAutomationLike {
   queueMemoNudge?(input: MemoNudgeQueueInput): Promise<MemoNudgeQueueResult>;
+  queryMemoJobStatus?(input: WechatMemoJobStatusQuery): WechatMemoJobStatusResult;
+  memoEligibilityChecker?: HubService['checkMemoDeliveryEligibility'];
   active?: unknown;
-  settings?: () => { policy?: AdminPolicyLike; revision?: number };
+  settings?: () => { policy?: AdminPolicyLike; revision?: number; ownerRevision?: number };
   stickers?: { lease?: unknown; hasActiveLease?: () => boolean };
+}
+
+export interface HostBridgeDeliverResult {
+  confirmed: boolean;
+  sentParts?: number;
 }
 
 export interface HostBridgeDeliverContext {
@@ -98,7 +134,11 @@ export interface HostBridgeDeliverContext {
   mentions?: string[];
   mode: 'send' | 'draft';
   reason: string;
+  memoRef?: WechatSendMemoRef;
+  requireOwnerId?: string | null;
+  ownerRevision?: number | null;
   signal?: AbortSignal;
+  onBeforeClick: (partIndex: number) => Promise<void> | void;
 }
 
 export interface HostBridgeOptions {
@@ -110,10 +150,13 @@ export interface HostBridgeOptions {
   personaId?: string | (() => string | null | undefined);
   listener?: HostBridgeListenerLike;
   automation?: HostBridgeAutomationLike;
+  memoEligibilityChecker?: HubService['checkMemoDeliveryEligibility'];
   allowLanHost?: boolean;
   verifyTarget?: (session: string, signal?: AbortSignal) => Promise<void> | void;
   prepareSend?: (ctx: HostBridgeDeliverContext) => Promise<void> | void;
-  deliverParts?: (ctx: HostBridgeDeliverContext) => Promise<void> | void;
+  deliverParts?: (
+    ctx: HostBridgeDeliverContext,
+  ) => Promise<HostBridgeDeliverResult | void> | HostBridgeDeliverResult | void;
   now?: () => number;
 }
 
@@ -129,6 +172,9 @@ interface ProactiveDeliveryRow {
   clicked_at: number | null;
   created_at: number;
   updated_at: number;
+  memo_ref_json?: string | null;
+  require_owner_id?: string | null;
+  owner_revision?: number | null;
 }
 
 interface EventTableRow {
@@ -153,6 +199,17 @@ export function ensureHostBridgeTables(db: DatabaseSync): void {
   db.exec(
     'CREATE INDEX IF NOT EXISTS idx_proactive_deliveries_session_created ON proactive_deliveries (session, created_at DESC)',
   );
+  const columns = db
+    .prepare('PRAGMA table_info(proactive_deliveries)')
+    .all() as unknown as Array<{ name: string }>;
+  for (const column of ['own_id', 'persona_id', 'memo_ref_json', 'require_owner_id']) {
+    if (!columns.some((item) => item.name === column)) {
+      db.exec('ALTER TABLE proactive_deliveries ADD COLUMN ' + column + ' TEXT');
+    }
+  }
+  if (!columns.some((item) => item.name === 'owner_revision')) {
+    db.exec('ALTER TABLE proactive_deliveries ADD COLUMN owner_revision INTEGER');
+  }
 }
 
 function tableExists(db: DatabaseSync, tableName: string): boolean {
@@ -180,6 +237,181 @@ function formatError(err: unknown): string {
   return String(err);
 }
 
+class HostPreClickAbortError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'HostPreClickAbortError';
+  }
+}
+
+function parseHostMemoRefJson(raw: string | null | undefined): WechatSendMemoRef | null {
+  if (typeof raw !== 'string' || !raw.trim()) {
+    return null;
+  }
+  try {
+    return normalizeProactiveMemoRef(JSON.parse(raw));
+  } catch {
+    return null;
+  }
+}
+
+function hasExplicitProperty(obj: unknown, key: string): boolean {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+    return false;
+  }
+  return (
+    Object.prototype.hasOwnProperty.call(obj, key) &&
+    (obj as Record<string, unknown>)[key] !== undefined
+  );
+}
+
+function resolveProtectedDeliveryFields(
+  existing: ProactiveDeliveryRow | undefined,
+  session: string,
+  input: HostBridgeSendRequest,
+):
+  | {
+      ok: true;
+      memoRef: WechatSendMemoRef | null;
+      requireOwnerId: string | null;
+      ownerRevision: number | null;
+    }
+  | { ok: false; detail: 'protected_delivery_conflict' } {
+  const hasRawIncomingMemoRef = input.memoRef !== undefined && input.memoRef !== null;
+  const incomingMemoRef = normalizeProactiveMemoRef(input.memoRef);
+  if (hasRawIncomingMemoRef && !incomingMemoRef) {
+    return { ok: false, detail: 'protected_delivery_conflict' };
+  }
+  const incomingRequireOwnerId =
+    typeof input.requireOwnerId === 'string' && input.requireOwnerId.trim()
+      ? input.requireOwnerId.trim()
+      : null;
+  const incomingExplicitOwnerRev =
+    typeof input.ownerRevision === 'number' && Number.isFinite(input.ownerRevision)
+      ? Math.trunc(input.ownerRevision)
+      : null;
+  const incomingMemoOwnerRev =
+    typeof incomingMemoRef?.ownerRevision === 'number' &&
+    Number.isFinite(incomingMemoRef.ownerRevision)
+      ? Math.trunc(incomingMemoRef.ownerRevision)
+      : null;
+  if (
+    incomingExplicitOwnerRev !== null &&
+    incomingMemoOwnerRev !== null &&
+    incomingExplicitOwnerRev !== incomingMemoOwnerRev
+  ) {
+    return { ok: false, detail: 'protected_delivery_conflict' };
+  }
+  const incomingOwnerRevision = incomingExplicitOwnerRev ?? incomingMemoOwnerRev;
+
+  const hasRawStoredMemoRef =
+    typeof existing?.memo_ref_json === 'string' && existing.memo_ref_json.trim().length > 0;
+  const storedMemoRef = parseHostMemoRefJson(existing?.memo_ref_json);
+  if (hasRawStoredMemoRef && !storedMemoRef) {
+    return { ok: false, detail: 'protected_delivery_conflict' };
+  }
+  const storedRequireOwnerId =
+    typeof existing?.require_owner_id === 'string' && existing.require_owner_id.trim()
+      ? existing.require_owner_id.trim()
+      : null;
+  const storedRowOwnerRev =
+    typeof existing?.owner_revision === 'number' && Number.isFinite(existing.owner_revision)
+      ? Math.trunc(existing.owner_revision)
+      : null;
+  const storedMemoOwnerRev =
+    typeof storedMemoRef?.ownerRevision === 'number' &&
+    Number.isFinite(storedMemoRef.ownerRevision)
+      ? Math.trunc(storedMemoRef.ownerRevision)
+      : null;
+  const storedOwnerRevision = storedRowOwnerRev ?? storedMemoOwnerRev;
+  const existingProtected = Boolean(
+    storedMemoRef || storedRequireOwnerId !== null || storedOwnerRevision !== null,
+  );
+
+  if (existing && existingProtected && existing.session !== session) {
+    return { ok: false, detail: 'protected_delivery_conflict' };
+  }
+  if (storedMemoRef && incomingMemoRef) {
+    if (storedMemoRef.memoId !== incomingMemoRef.memoId) {
+      return { ok: false, detail: 'protected_delivery_conflict' };
+    }
+    if (
+      hasExplicitProperty(input.memoRef, 'planId') &&
+      (storedMemoRef.planId ?? null) !== (incomingMemoRef.planId ?? null)
+    ) {
+      return { ok: false, detail: 'protected_delivery_conflict' };
+    }
+    if (
+      hasExplicitProperty(input.memoRef, 'occurrenceSeq') &&
+      (storedMemoRef.occurrenceSeq ?? null) !== (incomingMemoRef.occurrenceSeq ?? null)
+    ) {
+      return { ok: false, detail: 'protected_delivery_conflict' };
+    }
+    if (
+      hasExplicitProperty(input.memoRef, 'planRevision') &&
+      (storedMemoRef.planRevision ?? null) !== (incomingMemoRef.planRevision ?? null)
+    ) {
+      return { ok: false, detail: 'protected_delivery_conflict' };
+    }
+    if (
+      storedMemoRef.expiresAt &&
+      incomingMemoRef.expiresAt &&
+      storedMemoRef.expiresAt !== incomingMemoRef.expiresAt
+    ) {
+      return { ok: false, detail: 'protected_delivery_conflict' };
+    }
+  }
+  if (
+    storedRequireOwnerId !== null &&
+    incomingRequireOwnerId !== null &&
+    storedRequireOwnerId !== incomingRequireOwnerId
+  ) {
+    return { ok: false, detail: 'protected_delivery_conflict' };
+  }
+  if (
+    storedOwnerRevision !== null &&
+    incomingOwnerRevision !== null &&
+    storedOwnerRevision !== incomingOwnerRevision
+  ) {
+    return { ok: false, detail: 'protected_delivery_conflict' };
+  }
+
+  const effectiveOwnerRevision = storedOwnerRevision ?? incomingOwnerRevision;
+  const effectiveRequireOwnerId = storedRequireOwnerId ?? incomingRequireOwnerId;
+  let effectiveMemoRef: WechatSendMemoRef | null = null;
+  if (storedMemoRef && incomingMemoRef) {
+    const mergedPlanId = storedMemoRef.planId ?? incomingMemoRef.planId;
+    const mergedOcc = storedMemoRef.occurrenceSeq ?? incomingMemoRef.occurrenceSeq;
+    const mergedPlanRev = storedMemoRef.planRevision ?? incomingMemoRef.planRevision;
+    const mergedExpiresAt = storedMemoRef.expiresAt ?? incomingMemoRef.expiresAt;
+    effectiveMemoRef = {
+      memoId: storedMemoRef.memoId,
+      ...(mergedPlanId !== undefined ? { planId: mergedPlanId } : {}),
+      ...(mergedOcc !== undefined ? { occurrenceSeq: mergedOcc } : {}),
+      ...(mergedPlanRev !== undefined ? { planRevision: mergedPlanRev } : {}),
+      ...(mergedExpiresAt !== undefined ? { expiresAt: mergedExpiresAt } : {}),
+      ...(effectiveOwnerRevision !== null ? { ownerRevision: effectiveOwnerRevision } : {}),
+    };
+  } else if (storedMemoRef) {
+    effectiveMemoRef =
+      effectiveOwnerRevision !== null && storedMemoRef.ownerRevision === undefined
+        ? { ...storedMemoRef, ownerRevision: effectiveOwnerRevision }
+        : storedMemoRef;
+  } else if (incomingMemoRef) {
+    effectiveMemoRef =
+      effectiveOwnerRevision !== null && incomingMemoRef.ownerRevision === undefined
+        ? { ...incomingMemoRef, ownerRevision: effectiveOwnerRevision }
+        : incomingMemoRef;
+  }
+
+  return {
+    ok: true,
+    memoRef: effectiveMemoRef,
+    requireOwnerId: effectiveRequireOwnerId,
+    ownerRevision: effectiveOwnerRevision,
+  };
+}
+
 export class WxarcHostBridge {
   private readonly db: DatabaseSync;
   private readonly tokenProvider?: string | (() => string | null | undefined);
@@ -189,10 +421,13 @@ export class WxarcHostBridge {
   private readonly personaIdProvider?: string | (() => string | null | undefined);
   private readonly listener?: HostBridgeListenerLike;
   private readonly automation?: HostBridgeAutomationLike;
+  private readonly memoEligibilityChecker?: HubService['checkMemoDeliveryEligibility'];
   private readonly allowLanHost: boolean;
   private readonly verifyTarget?: (session: string, signal?: AbortSignal) => Promise<void> | void;
   private readonly prepareSend?: (ctx: HostBridgeDeliverContext) => Promise<void> | void;
-  private readonly deliverParts?: (ctx: HostBridgeDeliverContext) => Promise<void> | void;
+  private readonly deliverParts?: (
+    ctx: HostBridgeDeliverContext,
+  ) => Promise<HostBridgeDeliverResult | void> | HostBridgeDeliverResult | void;
   private readonly now: () => number;
   private queueTail: Promise<void>;
   private queueDepth: number;
@@ -208,6 +443,7 @@ export class WxarcHostBridge {
     this.personaIdProvider = options.personaId;
     this.listener = options.listener;
     this.automation = options.automation;
+    this.memoEligibilityChecker = options.memoEligibilityChecker;
     this.allowLanHost = Boolean(options.allowLanHost);
     this.verifyTarget = options.verifyTarget;
     this.prepareSend = options.prepareSend;
@@ -257,11 +493,214 @@ export class WxarcHostBridge {
   }
 
   getOwnerRevision(): number | undefined {
+    const settings = this.automation?.settings?.();
     const raw =
       typeof this.ownerRevisionProvider === 'function'
         ? this.ownerRevisionProvider()
-        : this.ownerRevisionProvider ?? this.automation?.settings?.().revision;
+        : this.ownerRevisionProvider ?? settings?.ownerRevision ?? settings?.revision;
     return typeof raw === 'number' && Number.isFinite(raw) ? raw : undefined;
+  }
+
+  private resolveEligibilityChecker(): HubService['checkMemoDeliveryEligibility'] | undefined {
+    return this.memoEligibilityChecker ?? this.automation?.memoEligibilityChecker;
+  }
+
+  private checkHostPreClickGuards(params: {
+    deliveryId: string;
+    session: string;
+    memoRef: WechatSendMemoRef | null;
+    requireOwnerId: string | null;
+    expectedOwnerRevision: number | null;
+    alreadyClicked?: boolean;
+    partIndex?: number;
+    totalSteps?: number;
+  }): HostBridgeSendResponse | null {
+    const {
+      deliveryId,
+      session,
+      memoRef,
+      requireOwnerId,
+      expectedOwnerRevision,
+      alreadyClicked = false,
+      partIndex,
+      totalSteps,
+    } = params;
+    const rejectGuard = (reasonCode: string, transient: boolean): HostBridgeSendResponse => {
+      if (alreadyClicked) {
+        const partLabel =
+          typeof partIndex === 'number' && typeof totalSteps === 'number'
+            ? `before part ${partIndex + 1}/${totalSteps}`
+            : 'mid-delivery';
+        const detail = `Partial delivery aborted ${partLabel} (${reasonCode}); marked uncertain`;
+        this.updateDeliveryStatus(deliveryId, 'uncertain', detail);
+        return { status: 'uncertain', deliveryId, detail };
+      }
+      if (transient) {
+        const detail = `Pre-send prepare failed: ${reasonCode}`;
+        this.updateDeliveryStatus(deliveryId, 'failed', detail);
+        return { status: 'failed', deliveryId, detail };
+      }
+      this.updateDeliveryStatus(deliveryId, 'skipped', reasonCode);
+      return { status: 'skipped', deliveryId, detail: reasonCode };
+    };
+    const liveOwnerId = this.getControllerId();
+    const liveOwnerRevision = this.getOwnerRevision();
+    if (requireOwnerId !== null || expectedOwnerRevision !== null) {
+      const ownerIdMismatch =
+        requireOwnerId !== null && (!liveOwnerId || liveOwnerId !== requireOwnerId);
+      const sessionNotOwner = requireOwnerId !== null && session !== liveOwnerId;
+      const ownerRevMismatch =
+        expectedOwnerRevision !== null &&
+        (liveOwnerRevision === undefined || liveOwnerRevision !== expectedOwnerRevision);
+      if (ownerIdMismatch || sessionNotOwner || ownerRevMismatch) {
+        return rejectGuard('owner_changed', false);
+      }
+    }
+    if (!memoRef) {
+      return null;
+    }
+    const isOwnerChat = Boolean(liveOwnerId && session === liveOwnerId);
+    if (!isOwnerChat && this.isChatPaused(session)) {
+      return rejectGuard('chat_paused', false);
+    }
+    const nowMs = this.now();
+    if (typeof memoRef.expiresAt === 'string' && memoRef.expiresAt.trim()) {
+      const expiresMs = Date.parse(memoRef.expiresAt);
+      if (Number.isFinite(expiresMs) && nowMs >= expiresMs) {
+        return rejectGuard('memo_expired', false);
+      }
+    }
+    const isNonOwnerGroup = Boolean(
+      session && session.endsWith('@chatroom') && (!liveOwnerId || session !== liveOwnerId),
+    );
+    if (isNonOwnerGroup && isShanghaiQuietHours(nowMs)) {
+      return rejectGuard('quiet_hours', false);
+    }
+    const checker = this.resolveEligibilityChecker();
+    if (!checker) {
+      return rejectGuard('eligibility_checker_unavailable', true);
+    }
+    let result: MemoEligibilityResult | undefined;
+    try {
+      result = checker(
+        memoRef.memoId,
+        memoRef.planId ?? null,
+        typeof memoRef.planRevision === 'number' && Number.isFinite(memoRef.planRevision)
+          ? memoRef.planRevision
+          : null,
+      );
+    } catch {
+      return rejectGuard('eligibility_check_error', true);
+    }
+    if (!result || typeof result.eligible !== 'boolean') {
+      return rejectGuard('eligibility_check_error', true);
+    }
+    if (!result.eligible) {
+      const reasonCode = result.reasonCode || 'memo_ineligible';
+      return rejectGuard(reasonCode, HOST_TRANSIENT_ELIGIBILITY_REASONS.has(reasonCode));
+    }
+    return null;
+  }
+
+  queryMemoJobStatus(input: WechatMemoJobStatusQuery): WechatMemoJobStatusResult {
+    if (typeof this.automation?.queryMemoJobStatus === 'function') {
+      return this.automation.queryMemoJobStatus(input);
+    }
+    type HostProactiveLookupRow = {
+      id: string;
+      idempotency_key: string;
+      session: string;
+      status: string;
+      detail: string;
+      updated_at: number;
+      memo_ref_json: string | null;
+    };
+    const keys: string[] = [];
+    const addKey = (value: string | null | undefined): void => {
+      if (typeof value !== 'string') return;
+      const trimmed = value.trim();
+      if (!trimmed) return;
+      if (!keys.includes(trimmed)) keys.push(trimmed);
+      if (trimmed.startsWith('memo:')) {
+        const stripped = trimmed.slice('memo:'.length).trim();
+        if (stripped && !keys.includes(stripped)) keys.push(stripped);
+      }
+    };
+    addKey(input?.idempotencyKey);
+    addKey(input?.sourceKey);
+    let hit: HostProactiveLookupRow | undefined;
+    const byKey = this.db.prepare(
+      'SELECT id, idempotency_key, session, status, detail, updated_at, memo_ref_json FROM proactive_deliveries WHERE idempotency_key = ?',
+    );
+    for (const key of keys) {
+      const row = byKey.get(key) as HostProactiveLookupRow | undefined;
+      if (row) {
+        hit = row;
+        break;
+      }
+    }
+    const cleanMemoId = typeof input?.memoId === 'string' ? input.memoId.trim() : '';
+    if (!hit && cleanMemoId) {
+      hit = this.db
+        .prepare(
+          `SELECT id, idempotency_key, session, status, detail, updated_at, memo_ref_json
+           FROM proactive_deliveries
+           WHERE json_extract(memo_ref_json, '$.memoId') = ?
+           ORDER BY updated_at DESC
+           LIMIT 1`,
+        )
+        .get(cleanMemoId) as HostProactiveLookupRow | undefined;
+    }
+    if (!hit) {
+      return { found: false };
+    }
+    let status: WechatMemoJobStatusResult['status'];
+    if (hit.status === 'sent') {
+      status = 'sent';
+    } else if (hit.status === 'uncertain' || hit.status === 'sending') {
+      status = 'uncertain';
+    } else if (hit.status === 'staged') {
+      status = 'draft';
+    } else if (hit.status === 'skipped') {
+      status = 'cancelled';
+    } else if (hit.status === 'failed') {
+      status = 'failed';
+    } else {
+      status = 'queued';
+    }
+    const storedMemoRef = parseHostMemoRefJson(hit.memo_ref_json);
+    const rawSession = typeof hit.session === 'string' ? hit.session.trim() : '';
+    const roomKey = rawSession
+      ? rawSession.startsWith('wechat:')
+        ? rawSession
+        : `wechat:${rawSession}`
+      : null;
+    const deliveryKey =
+      typeof hit.idempotency_key === 'string' && hit.idempotency_key.trim()
+        ? hit.idempotency_key.trim()
+        : null;
+    return {
+      found: true,
+      status,
+      ...(status === 'sent'
+        ? { sentAt: new Date(hit.updated_at || this.now()).toISOString() }
+        : {}),
+      detail: hit.detail || hit.status,
+      memoId: storedMemoRef?.memoId ?? null,
+      planId: storedMemoRef?.planId ?? null,
+      occurrenceSeq:
+        typeof storedMemoRef?.occurrenceSeq === 'number' &&
+        Number.isFinite(storedMemoRef.occurrenceSeq)
+          ? Math.trunc(storedMemoRef.occurrenceSeq)
+          : null,
+      planRevision:
+        typeof storedMemoRef?.planRevision === 'number' &&
+        Number.isFinite(storedMemoRef.planRevision)
+          ? Math.trunc(storedMemoRef.planRevision)
+          : null,
+      deliveryKey,
+      roomKey,
+    };
   }
 
   private getPersonaId(session: string): string {
@@ -511,17 +950,31 @@ export class WxarcHostBridge {
           detail: existing.detail || 'Previous delivery uncertain; never automatically replayed',
         };
       }
-      if (existing.status === 'staged' && mode === 'draft') {
-        return {
-          status: 'staged',
-          deliveryId: existing.id,
-          detail: existing.detail || 'Draft already staged',
-        };
-      }
+    }
+
+    const resolvedProtection = resolveProtectedDeliveryFields(existing, session, input);
+    if (!resolvedProtection.ok) {
+      return {
+        status: 'failed',
+        ...(existing?.id ? { deliveryId: existing.id } : {}),
+        detail: resolvedProtection.detail,
+      };
+    }
+
+    if (existing && existing.status === 'staged' && mode === 'draft') {
+      return {
+        status: 'staged',
+        deliveryId: existing.id,
+        detail: existing.detail || 'Draft already staged',
+      };
     }
 
     const nowMs = this.now();
     const deliveryId = existing?.id ?? `wxp_${randomUUID()}`;
+    const normalizedMemoRef = resolvedProtection.memoRef;
+    const memoRefJson = normalizedMemoRef ? JSON.stringify(normalizedMemoRef) : null;
+    const requireOwnerId = resolvedProtection.requireOwnerId;
+    const expectedOwnerRevision = resolvedProtection.ownerRevision;
     const storedParts = [
       ...normalized.parts,
       ...(imagePath ? [`[image:${imagePath}]`] : []),
@@ -540,6 +993,9 @@ export class WxarcHostBridge {
         reason,
         clickedAt: null,
         nowMs,
+        memoRefJson,
+        requireOwnerId,
+        ownerRevision: expectedOwnerRevision,
       });
       const extras = [
         ...(imagePath ? ['1 image'] : []),
@@ -566,6 +1022,9 @@ export class WxarcHostBridge {
       reason,
       clickedAt: null,
       nowMs,
+      memoRefJson,
+      requireOwnerId,
+      ownerRevision: expectedOwnerRevision,
     });
 
     const taskPromise: Promise<HostBridgeSendResponse> = this.enqueueSerialized<HostBridgeSendResponse>(
@@ -612,6 +1071,68 @@ export class WxarcHostBridge {
           };
         }
 
+        const preQueueGuardFailure = this.checkHostPreClickGuards({
+          deliveryId,
+          session,
+          memoRef: normalizedMemoRef,
+          requireOwnerId,
+          expectedOwnerRevision,
+        });
+        if (preQueueGuardFailure) {
+          return preQueueGuardFailure;
+        }
+
+        const expectedStepCount =
+          normalized.parts.length + (imagePath ? 1 : 0) + (stickerId ? 1 : 0);
+        const isProtected = Boolean(
+          normalizedMemoRef || requireOwnerId !== null || expectedOwnerRevision !== null,
+        );
+        const clickedPartIndexes = new Set<number>();
+        let anyClickRecorded = false;
+        let preClickAbortOutcome: HostBridgeSendResponse | null = null;
+        const onBeforeClick = (partIndex: number): void => {
+          if (
+            typeof partIndex !== 'number' ||
+            !Number.isInteger(partIndex) ||
+            partIndex < 0 ||
+            partIndex >= expectedStepCount
+          ) {
+            throw new Error(`Invalid onBeforeClick partIndex: ${String(partIndex)}`);
+          }
+          const guardFailure = this.checkHostPreClickGuards({
+            deliveryId,
+            session,
+            memoRef: normalizedMemoRef,
+            requireOwnerId,
+            expectedOwnerRevision,
+            alreadyClicked: anyClickRecorded,
+            partIndex,
+            totalSteps: expectedStepCount,
+          });
+          if (guardFailure) {
+            preClickAbortOutcome = guardFailure;
+            throw new HostPreClickAbortError(guardFailure.detail || 'pre_click_aborted');
+          }
+          const clickNow = this.now();
+          this.db
+            .prepare(
+              `UPDATE proactive_deliveries
+               SET status = 'sending',
+                   detail = ?,
+                   clicked_at = COALESCE(clicked_at, ?),
+                   updated_at = ?
+               WHERE id = ?`,
+            )
+            .run(
+              `Commit in progress (${Math.min(clickedPartIndexes.size + 1, expectedStepCount)}/${expectedStepCount})`,
+              clickNow,
+              clickNow,
+              deliveryId,
+            );
+          clickedPartIndexes.add(partIndex);
+          anyClickRecorded = true;
+        };
+
         const deliverCtx: HostBridgeDeliverContext = {
           deliveryId,
           session,
@@ -621,7 +1142,11 @@ export class WxarcHostBridge {
           ...(mentions.length > 0 ? { mentions } : {}),
           mode,
           reason,
+          ...(normalizedMemoRef ? { memoRef: normalizedMemoRef } : {}),
+          ...(requireOwnerId !== null ? { requireOwnerId } : {}),
+          ...(expectedOwnerRevision !== null ? { ownerRevision: expectedOwnerRevision } : {}),
           signal,
+          onBeforeClick,
         };
 
         if (this.verifyTarget) {
@@ -644,26 +1169,121 @@ export class WxarcHostBridge {
           }
         }
 
-        const clickedAt = this.now();
-        this.db
-          .prepare(
-            `UPDATE proactive_deliveries
-             SET status = 'sending',
-                 detail = 'Commit in progress',
-                 clicked_at = ?,
-                 updated_at = ?
-             WHERE id = ?`,
-          )
-          .run(clickedAt, clickedAt, deliveryId);
+        const preClickGuardFailure = this.checkHostPreClickGuards({
+          deliveryId,
+          session,
+          memoRef: normalizedMemoRef,
+          requireOwnerId,
+          expectedOwnerRevision,
+          alreadyClicked: anyClickRecorded,
+        });
+        if (preClickGuardFailure) {
+          return preClickGuardFailure;
+        }
 
-        try {
-          if (this.deliverParts) {
-            await this.deliverParts(deliverCtx);
+        if (!this.deliverParts) {
+          if (isProtected) {
+            const detail = 'Host bridge deliverParts is not configured; cannot verify delivery';
+            this.updateDeliveryStatus(deliveryId, 'failed', detail);
+            return { status: 'failed', deliveryId, detail };
           }
-        } catch (err) {
-          const detail = `Mid-send failure (${formatError(err)}); marked uncertain and never automatically replayed`;
-          this.updateDeliveryStatus(deliveryId, 'uncertain', detail);
-          return { status: 'uncertain', deliveryId, detail };
+          const legacyClickAt = this.now();
+          this.db
+            .prepare(
+              `UPDATE proactive_deliveries
+               SET status = 'sending',
+                   detail = 'Commit in progress',
+                   clicked_at = COALESCE(clicked_at, ?),
+                   updated_at = ?
+               WHERE id = ?`,
+            )
+            .run(legacyClickAt, legacyClickAt, deliveryId);
+        } else {
+          let deliverResult: HostBridgeDeliverResult | void;
+          try {
+            deliverResult = await this.deliverParts(deliverCtx);
+          } catch (err) {
+            if (preClickAbortOutcome) {
+              return preClickAbortOutcome;
+            }
+            if (isProtected && !anyClickRecorded) {
+              const detail = `Pre-click delivery failed (${formatError(err)}); zero clicks recorded`;
+              this.updateDeliveryStatus(deliveryId, 'failed', detail);
+              return { status: 'failed', deliveryId, detail };
+            }
+            const detail = `Mid-send failure (${formatError(err)}); marked uncertain and never automatically replayed`;
+            if (!anyClickRecorded) {
+              const clickFallback = this.now();
+              this.db
+                .prepare(
+                  `UPDATE proactive_deliveries
+                   SET status = 'uncertain',
+                       detail = ?,
+                       clicked_at = COALESCE(clicked_at, ?),
+                       updated_at = ?
+                   WHERE id = ?`,
+                )
+                .run(detail, clickFallback, clickFallback, deliveryId);
+            } else {
+              this.updateDeliveryStatus(deliveryId, 'uncertain', detail);
+            }
+            return { status: 'uncertain', deliveryId, detail };
+          }
+
+          if (preClickAbortOutcome) {
+            return preClickAbortOutcome;
+          }
+
+          const explicitConfirm =
+            deliverResult !== null &&
+            typeof deliverResult === 'object' &&
+            deliverResult.confirmed === true;
+          const explicitReject =
+            deliverResult !== null &&
+            typeof deliverResult === 'object' &&
+            deliverResult.confirmed === false;
+          const sentPartsValid =
+            deliverResult === null ||
+            typeof deliverResult !== 'object' ||
+            deliverResult.sentParts === undefined ||
+            (typeof deliverResult.sentParts === 'number' &&
+              Number.isInteger(deliverResult.sentParts) &&
+              deliverResult.sentParts === expectedStepCount);
+
+          if (isProtected) {
+            const allPartsChecked = clickedPartIndexes.size === expectedStepCount;
+            if (!allPartsChecked || !explicitConfirm || !sentPartsValid) {
+              if (!anyClickRecorded) {
+                const detail =
+                  'Host bridge deliverParts did not run per-part onBeforeClick or confirm delivery';
+                this.updateDeliveryStatus(deliveryId, 'failed', detail);
+                return { status: 'failed', deliveryId, detail };
+              }
+              const detail =
+                'Host bridge delivery unconfirmed or incomplete after click; marked uncertain';
+              this.updateDeliveryStatus(deliveryId, 'uncertain', detail);
+              return { status: 'uncertain', deliveryId, detail };
+            }
+          } else if (explicitReject || !sentPartsValid) {
+            if (!anyClickRecorded) {
+              const detail = 'Host bridge delivery was not confirmed before click';
+              this.updateDeliveryStatus(deliveryId, 'failed', detail);
+              return { status: 'failed', deliveryId, detail };
+            }
+            const detail = 'Host bridge delivery was not confirmed after click; marked uncertain';
+            this.updateDeliveryStatus(deliveryId, 'uncertain', detail);
+            return { status: 'uncertain', deliveryId, detail };
+          } else if (!anyClickRecorded) {
+            const legacyClickAt = this.now();
+            this.db
+              .prepare(
+                `UPDATE proactive_deliveries
+                 SET clicked_at = COALESCE(clicked_at, ?),
+                     updated_at = ?
+                 WHERE id = ?`,
+              )
+              .run(legacyClickAt, legacyClickAt, deliveryId);
+          }
         }
 
         const deliveredItems = [
@@ -699,20 +1319,26 @@ export class WxarcHostBridge {
     reason: string;
     clickedAt: number | null;
     nowMs: number;
+    memoRefJson?: string | null;
+    requireOwnerId?: string | null;
+    ownerRevision?: number | null;
   }): void {
     this.db
       .prepare(
         `INSERT INTO proactive_deliveries (
            id, idempotency_key, session, parts_json, mode, status, detail, reason,
-           clicked_at, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           clicked_at, created_at, updated_at, memo_ref_json, require_owner_id, owner_revision
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(idempotency_key) DO UPDATE SET
            parts_json = excluded.parts_json,
            mode = excluded.mode,
            status = excluded.status,
            detail = excluded.detail,
            reason = excluded.reason,
-           updated_at = excluded.updated_at`,
+           updated_at = excluded.updated_at,
+           memo_ref_json = COALESCE(excluded.memo_ref_json, proactive_deliveries.memo_ref_json),
+           require_owner_id = COALESCE(excluded.require_owner_id, proactive_deliveries.require_owner_id),
+           owner_revision = COALESCE(excluded.owner_revision, proactive_deliveries.owner_revision)`,
       )
       .run(
         params.id,
@@ -726,6 +1352,9 @@ export class WxarcHostBridge {
         params.clickedAt,
         params.nowMs,
         params.nowMs,
+        params.memoRefJson ?? null,
+        params.requireOwnerId ?? null,
+        params.ownerRevision ?? null,
       );
   }
 
@@ -825,6 +1454,39 @@ export class WxarcHostBridge {
         return true;
       }
 
+      if (
+        pathname === '/wxarc/bridge/memo-status' &&
+        (req.method === 'GET' || req.method === 'POST')
+      ) {
+        let query: WechatMemoJobStatusQuery;
+        if (req.method === 'GET') {
+          const jobIdParam = parsedUrl.searchParams.get('jobId');
+          const parsedJobId =
+            jobIdParam !== null && jobIdParam !== '' && Number.isFinite(Number(jobIdParam))
+              ? Math.trunc(Number(jobIdParam))
+              : null;
+          query = {
+            jobId: parsedJobId,
+            sourceKey: parsedUrl.searchParams.get('sourceKey'),
+            memoId: parsedUrl.searchParams.get('memoId'),
+            idempotencyKey: parsedUrl.searchParams.get('idempotencyKey'),
+          };
+        } else {
+          const body = await readJsonBody(req);
+          query = {
+            jobId:
+              typeof body.jobId === 'number' && Number.isFinite(body.jobId)
+                ? Math.trunc(body.jobId)
+                : null,
+            sourceKey: typeof body.sourceKey === 'string' ? body.sourceKey : null,
+            memoId: typeof body.memoId === 'string' ? body.memoId : null,
+            idempotencyKey: typeof body.idempotencyKey === 'string' ? body.idempotencyKey : null,
+          };
+        }
+        sendJson(res, 200, this.queryMemoJobStatus(query));
+        return true;
+      }
+
       if (pathname === '/wxarc/bridge/send' && req.method === 'POST') {
         const body = await readJsonBody(req);
         const result = await this.send({
@@ -838,6 +1500,13 @@ export class WxarcHostBridge {
           reason: typeof body.reason === 'string' ? body.reason : undefined,
           expectedOwnId:
             typeof body.expectedOwnId === 'string' ? body.expectedOwnId : undefined,
+          ...(body.memoRef !== undefined ? { memoRef: body.memoRef as WechatSendMemoRef } : {}),
+          ...(typeof body.requireOwnerId === 'string' && body.requireOwnerId.trim()
+            ? { requireOwnerId: body.requireOwnerId.trim() }
+            : {}),
+          ...(typeof body.ownerRevision === 'number' && Number.isFinite(body.ownerRevision)
+            ? { ownerRevision: Math.trunc(body.ownerRevision) }
+            : {}),
         });
         sendJson(res, 200, result);
         return true;

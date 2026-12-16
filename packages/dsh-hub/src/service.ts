@@ -11,10 +11,17 @@ import type {
   DoorGuard,
   EntityResolver,
   GitHubAdminAdapter,
+  HubMemoEngineLike,
+  HubOwnerAlertInput,
   HubService,
   InboxItem,
   IngestResult,
+  MemoDeliveryOutcomeInput,
+  MemoEligibilityResult,
+  MemoPlanStatus,
+  MemoStatus,
   NormalizedEvent,
+  OwnerAlertHandler,
   OwnerWechatHooks,
   PersonaWardrobe,
   RegisterSubscriptionInput,
@@ -44,7 +51,6 @@ import type {
   WechatTransportStatus,
   WorkstreamRecord,
 } from './contracts.js';
-import type { MemoEngineLike } from './http-routes.js';
 import { buildFastPathPrompt, buildWakeupPrompt, matchRoutingRule, resolveEffectiveTier } from './posterior.js';
 import type { SessionBridge } from './session-bridge.js';
 import { createVaultService, resolveAllowedVaultCircles, type VaultRuntime } from './vault.js';
@@ -90,6 +96,45 @@ export type WatcherServiceDeps = HubServiceDeps;
 type SqlRow = Record<string, unknown>;
 
 const nowIso = (): string => new Date().toISOString();
+
+function formatLocalDateKey(date: Date, timeZone = 'Asia/Shanghai'): string {
+  const tz = typeof timeZone === 'string' && timeZone.trim() ? timeZone.trim() : 'Asia/Shanghai';
+  let formatter: Intl.DateTimeFormat;
+  try {
+    formatter = new Intl.DateTimeFormat('en-US', {
+      timeZone: tz,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    });
+  } catch {
+    formatter = new Intl.DateTimeFormat('en-US', {
+      timeZone: 'Asia/Shanghai',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    });
+  }
+  const parts = formatter.formatToParts(date);
+  let year = '';
+  let month = '';
+  let day = '';
+  for (const part of parts) {
+    if (part.type === 'year') year = part.value;
+    else if (part.type === 'month') month = part.value;
+    else if (part.type === 'day') day = part.value;
+  }
+  return `${year.padStart(4, '0')}-${month.padStart(2, '0')}-${day.padStart(2, '0')}`;
+}
+
+function isFactActive(expiresAt: string | null, nowMs: number, nowIsoStr: string): boolean {
+  if (expiresAt === null || expiresAt === undefined) return true;
+  const trimmed = expiresAt.trim();
+  if (!trimmed) return true;
+  const expMs = Date.parse(trimmed);
+  if (Number.isFinite(expMs)) return expMs > nowMs;
+  return trimmed > nowIsoStr;
+}
 
 function parseJson<T>(raw: unknown, fallback: T): T {
   if (typeof raw !== 'string' || !raw) return fallback;
@@ -228,7 +273,8 @@ export class HubRuntime implements HubService {
   private inFlightAutoSessions = 0;
   private targetDirectorySeq = 0;
   private wechatTransport: WechatTransport | null = null;
-  private memoEngineRef: MemoEngineLike | null = null;
+  private memoEngineRef: HubMemoEngineLike | null = null;
+  private readonly ownerAlertHandlers = new Set<OwnerAlertHandler>();
   private githubAdminRef: GitHubAdminAdapter | null = null;
   private transportMode: WechatTransportStatus['mode'] = 'unavailable';
 
@@ -278,8 +324,12 @@ export class HubRuntime implements HubService {
     return Number(this.db.getMeta('config_revision', '1') ?? '1') || 1;
   }
 
-  get memoEngine(): MemoEngineLike | undefined {
+  get memoEngine(): HubMemoEngineLike | undefined {
     return this.memoEngineRef ?? undefined;
+  }
+
+  getMemoEngine(): HubMemoEngineLike | null {
+    return this.memoEngineRef;
   }
 
   private bindCleanup(cleanup: () => void): () => void {
@@ -1025,11 +1075,275 @@ export class HubRuntime implements HubService {
     }
   }
 
-  registerMemoEngine(engine: MemoEngineLike): () => void {
+  registerMemoEngine(engine: HubMemoEngineLike): () => void {
     this.memoEngineRef = engine;
     return this.bindCleanup(() => {
       if (this.memoEngineRef === engine) this.memoEngineRef = null;
     });
+  }
+
+  async reportMemoDeliveryOutcome(input: MemoDeliveryOutcomeInput): Promise<void> {
+    if (!this.memoEngineRef?.handleDeliveryOutcome) {
+      throw new Error('memo_engine_unavailable');
+    }
+    await this.memoEngineRef.handleDeliveryOutcome(input);
+  }
+
+  checkMemoDeliveryEligibility(
+    memoId: string,
+    planId?: string | null,
+    planRevision?: number | null,
+  ): MemoEligibilityResult {
+    if (this.memoEngineRef?.checkDeliveryEligibility) {
+      return this.memoEngineRef.checkDeliveryEligibility(memoId, planId, planRevision);
+    }
+    const trimmedMemoId = typeof memoId === 'string' ? memoId.trim() : '';
+    if (!trimmedMemoId) {
+      return {
+        eligible: false,
+        reasonCode: 'memo_not_found',
+        detail: 'memo id is required',
+        memoStatus: null,
+      };
+    }
+    try {
+      const memoRow = this.db.db
+        .prepare(
+          'SELECT kind, status, plan_id, plan_revision, window_end, expires_at, delivery_status FROM memos WHERE id = ?',
+        )
+        .get(trimmedMemoId) as
+        | {
+            kind: string;
+            status: MemoStatus;
+            plan_id: string | null;
+            plan_revision: number | null;
+            window_end: string | null;
+            expires_at: string | null;
+            delivery_status: string | null;
+          }
+        | undefined;
+      if (!memoRow) {
+        return {
+          eligible: false,
+          reasonCode: 'memo_not_found',
+          detail: 'memo not found',
+          memoStatus: null,
+        };
+      }
+      if (memoRow.status !== 'active') {
+        return {
+          eligible: false,
+          reasonCode: `memo_${memoRow.status}`,
+          detail: `memo status is ${memoRow.status}`,
+          memoStatus: memoRow.status,
+        };
+      }
+      if (
+        memoRow.delivery_status === 'sent' ||
+        memoRow.delivery_status === 'ignored' ||
+        memoRow.delivery_status === 'skipped' ||
+        memoRow.delivery_status === 'uncertain' ||
+        memoRow.delivery_status === 'cancelled'
+      ) {
+        return {
+          eligible: false,
+          reasonCode: 'memo_already_settled',
+          detail: `delivery status is ${memoRow.delivery_status}`,
+          memoStatus: memoRow.status,
+        };
+      }
+      const nowDate = new Date();
+      const nowMs = nowDate.getTime();
+      const nowIsoStr = nowDate.toISOString();
+      const expiryIso =
+        (typeof memoRow.expires_at === 'string' && memoRow.expires_at.trim()
+          ? memoRow.expires_at.trim()
+          : null) ??
+        (memoRow.kind === 'time_nudge' &&
+        typeof memoRow.window_end === 'string' &&
+        memoRow.window_end.trim()
+          ? memoRow.window_end.trim()
+          : null);
+      if (expiryIso) {
+        const expiresMs = Date.parse(expiryIso);
+        if (Number.isFinite(expiresMs) && expiresMs <= nowMs) {
+          return {
+            eligible: false,
+            reasonCode: 'memo_expired',
+            detail: 'memo expired before delivery',
+            memoStatus: memoRow.status,
+          };
+        }
+      }
+      const memoPlanId =
+        typeof memoRow.plan_id === 'string' && memoRow.plan_id.trim()
+          ? memoRow.plan_id.trim()
+          : null;
+      const requestedPlanId =
+        typeof planId === 'string' && planId.trim() ? planId.trim() : null;
+      if (planId !== undefined && requestedPlanId !== memoPlanId) {
+        return {
+          eligible: false,
+          reasonCode: 'plan_id_mismatch',
+          detail: `memo belongs to plan ${memoPlanId ?? 'none'}, not ${requestedPlanId ?? 'none'}`,
+          memoStatus: memoRow.status,
+        };
+      }
+      const effectivePlanId = memoPlanId;
+      if (effectivePlanId) {
+        const planRow = this.db.db
+          .prepare(
+            'SELECT status, revision, paused_until, schedule_kind, timezone, rule_json FROM memo_plans WHERE id = ?',
+          )
+          .get(effectivePlanId) as
+          | {
+              status: MemoPlanStatus;
+              revision: number;
+              paused_until: string | null;
+              schedule_kind: string;
+              timezone: string | null;
+              rule_json: string | null;
+            }
+          | undefined;
+        if (!planRow) {
+          return {
+            eligible: false,
+            reasonCode: 'plan_not_found',
+            detail: 'memo plan not found',
+            memoStatus: memoRow.status,
+            planStatus: null,
+          };
+        }
+        if (planRow.status !== 'active') {
+          return {
+            eligible: false,
+            reasonCode: `plan_${planRow.status}`,
+            detail: `plan status is ${planRow.status}`,
+            memoStatus: memoRow.status,
+            planStatus: planRow.status,
+            currentPlanRevision: planRow.revision,
+          };
+        }
+        if (typeof planRow.paused_until === 'string' && planRow.paused_until.trim()) {
+          const pausedUntilMs = Date.parse(planRow.paused_until);
+          if (Number.isFinite(pausedUntilMs) && pausedUntilMs > nowMs) {
+            return {
+              eligible: false,
+              reasonCode: 'plan_paused',
+              detail: 'plan is temporarily paused',
+              memoStatus: memoRow.status,
+              planStatus: planRow.status,
+              currentPlanRevision: planRow.revision,
+            };
+          }
+        }
+        if (
+          typeof planRevision === 'number' &&
+          Number.isFinite(planRevision) &&
+          planRow.revision !== planRevision
+        ) {
+          return {
+            eligible: false,
+            reasonCode: 'plan_revision_mismatch',
+            detail: `expected revision ${planRevision}, current ${planRow.revision}`,
+            memoStatus: memoRow.status,
+            planStatus: planRow.status,
+            currentPlanRevision: planRow.revision,
+          };
+        }
+        if (
+          typeof memoRow.plan_revision === 'number' &&
+          Number.isFinite(memoRow.plan_revision) &&
+          planRow.revision !== memoRow.plan_revision
+        ) {
+          return {
+            eligible: false,
+            reasonCode: 'plan_revision_mismatch',
+            detail: `memo revision ${memoRow.plan_revision}, current ${planRow.revision}`,
+            memoStatus: memoRow.status,
+            planStatus: planRow.status,
+            currentPlanRevision: planRow.revision,
+          };
+        }
+        const planRule = parseJson<Record<string, unknown>>(planRow.rule_json, {});
+        const allowDoneBlock =
+          (planRow.schedule_kind === 'daily' || planRow.schedule_kind === 'weekly') &&
+          planRule.skipIfDone !== false;
+        const localToday = formatLocalDateKey(nowDate, planRow.timezone || 'Asia/Shanghai');
+        const factRows = this.db.db
+          .prepare(
+            `SELECT fact_kind, note, expires_at FROM memo_facts
+             WHERE plan_id = ? AND fact_date = ?
+             ORDER BY CASE fact_kind WHEN 'skip' THEN 0 ELSE 1 END, created_at DESC`,
+          )
+          .all(effectivePlanId, localToday) as Array<{
+          fact_kind: 'done' | 'skip';
+          note: string | null;
+          expires_at: string | null;
+        }>;
+        for (const factRow of factRows) {
+          if (!isFactActive(factRow.expires_at, nowMs, nowIsoStr)) continue;
+          if (factRow.fact_kind === 'skip') {
+            return {
+              eligible: false,
+              reasonCode: 'fact_skip',
+              detail: factRow.note ?? 'already skipped today',
+              memoStatus: memoRow.status,
+              planStatus: planRow.status,
+              currentPlanRevision: planRow.revision,
+            };
+          }
+          if (factRow.fact_kind === 'done' && allowDoneBlock) {
+            return {
+              eligible: false,
+              reasonCode: 'fact_done',
+              detail: factRow.note ?? 'already completed today',
+              memoStatus: memoRow.status,
+              planStatus: planRow.status,
+              currentPlanRevision: planRow.revision,
+            };
+          }
+        }
+        return {
+          eligible: true,
+          memoStatus: memoRow.status,
+          planStatus: planRow.status,
+          currentPlanRevision: planRow.revision,
+        };
+      }
+      return {
+        eligible: true,
+        memoStatus: memoRow.status,
+        planStatus: null,
+        currentPlanRevision: null,
+      };
+    } catch (err) {
+      return {
+        eligible: false,
+        reasonCode: 'eligibility_check_failed',
+        detail: err instanceof Error ? err.message : String(err),
+        memoStatus: null,
+      };
+    }
+  }
+
+  registerOwnerAlertHandler(handler: OwnerAlertHandler): () => void {
+    this.ownerAlertHandlers.add(handler);
+    return this.bindCleanup(() => {
+      this.ownerAlertHandlers.delete(handler);
+    });
+  }
+
+  async emitOwnerAlert(alert: HubOwnerAlertInput): Promise<boolean> {
+    for (const handler of [...this.ownerAlertHandlers]) {
+      try {
+        const delivered = await handler(alert);
+        if (delivered === true) {
+          return true;
+        }
+      } catch {}
+    }
+    return false;
   }
 
   registerGitHubAdmin(admin: GitHubAdminAdapter): () => void {

@@ -26,8 +26,11 @@ function createHarness(options: {
 } = {}) {
   const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-media-hold-'));
   const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
+  hub.registerMemoEngine?.({
+    checkDeliveryEligibility: () => ({ eligible: true }),
+  });
   const db = openRouterDb({ inMemory: true });
-  const prompts: Array<{ sessionId: string; text: string }> = [];
+  const prompts: Array<{ sessionId: string; requestId: string; text: string }> = [];
   const followups: Array<{ sessionId: string; text: string }> = [];
   const wechatSent: Array<{ chatId: string; text: string | string[] }> = [];
   const listeners = new Map<string, Array<(...args: any[]) => any>>();
@@ -93,7 +96,11 @@ function createHarness(options: {
       prompt: async (input: Record<string, unknown>) => {
         const content = (input.content ?? []) as Array<{ text?: string }>;
         const text = content.map((p) => p.text ?? '').join('\n');
-        prompts.push({ sessionId: String(input.sessionId ?? ''), text });
+        prompts.push({
+          sessionId: String(input.sessionId ?? ''),
+          requestId: String(input.requestId ?? ''),
+          text,
+        });
         if (options.onPrompt) {
           return options.onPrompt(input, text, prompts.length);
         }
@@ -467,7 +474,8 @@ describe('OwnerSessionBridge pending media hold and formatting', () => {
     await session.flushPendingMessages();
     const id = h.prompts[0]!.sessionId;
     const finish = (turn: number, text: string) => {
-      h.emitSessionEvent(id, { type: 'turn/start', data: { turn } });
+      const reqId = h.prompts[turn - 1]?.requestId;
+      h.emitSessionEvent(id, { type: 'turn/start', data: { turn, requestId: reqId } });
       h.emitSessionEvent(id, {
         type: 'assistant/message',
         data: { turn, message: { content: [{ type: 'text', text }] } },

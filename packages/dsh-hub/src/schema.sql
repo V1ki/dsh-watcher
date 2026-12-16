@@ -5,7 +5,7 @@
 -- Lease DB:    <stateDir>/automation-owner.sqlite
 --              (PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE;)
 --
--- 16 STRICT tables:
+-- 18 STRICT tables:
 --   Core 11:
 --     1. owner_lease          — Single-writer lease metadata & heartbeat
 --     2. runtime_meta         — config_revision CAS & runtime KV
@@ -21,10 +21,12 @@
 --   Legacy / Compat Persona Tables (owned by @local/dsh-persona, retained for lossless compatibility):
 --    12. personas
 --    13. persona_memory
---   Proactive Memos:
+--   Proactive Memos & Recurring Plans:
 --    14. memos
 --    15. memo_seen_urls
 --    16. proactive_budget
+--    17. memo_plans
+--    18. memo_facts
 -- =============================================================================
 
 PRAGMA journal_mode = WAL;
@@ -281,6 +283,15 @@ CREATE TABLE IF NOT EXISTS memos (
   notify_wechat_chat_id TEXT,
   result_summary        TEXT,
   metadata_json         TEXT NOT NULL DEFAULT '{}',
+  plan_id               TEXT,
+  occurrence_seq        INTEGER,
+  plan_revision         INTEGER,
+  time_mode             TEXT NOT NULL DEFAULT 'window',
+  target_at             TEXT,
+  attempt_count         INTEGER NOT NULL DEFAULT 0,
+  delivery_status       TEXT,
+  wechat_job_id         INTEGER,
+  reason_code           TEXT,
   created_at            TEXT NOT NULL,
   updated_at            TEXT NOT NULL
 ) STRICT;
@@ -290,6 +301,72 @@ CREATE INDEX IF NOT EXISTS idx_memos_status_next_check
 
 CREATE INDEX IF NOT EXISTS idx_memos_room_status
   ON memos (room_key, status);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_memos_plan_occ
+  ON memos (plan_id, occurrence_seq)
+  WHERE plan_id IS NOT NULL AND occurrence_seq IS NOT NULL;
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_memos_one_active_per_plan
+  ON memos (plan_id)
+  WHERE plan_id IS NOT NULL AND status = 'active';
+
+CREATE TABLE IF NOT EXISTS memo_plans (
+  id                    TEXT PRIMARY KEY,
+  room_key              TEXT NOT NULL,
+  target_session_id     TEXT,
+  target_chat_id        TEXT,
+  account_id            TEXT,
+  source                TEXT NOT NULL DEFAULT 'manual',
+  title                 TEXT NOT NULL DEFAULT '',
+  basis                 TEXT NOT NULL,
+  intent                TEXT NOT NULL DEFAULT 'explicit'
+                        CHECK (intent IN ('explicit', 'ambient')),
+  schedule_kind         TEXT NOT NULL
+                        CHECK (schedule_kind IN ('daily', 'weekly', 'interval')),
+  time_mode             TEXT NOT NULL DEFAULT 'window'
+                        CHECK (time_mode IN ('exact', 'window')),
+  timezone              TEXT NOT NULL DEFAULT 'Asia/Shanghai',
+  rule_json             TEXT NOT NULL DEFAULT '{}',
+  override_json         TEXT,
+  status                TEXT NOT NULL DEFAULT 'active'
+                        CHECK (status IN ('active', 'paused', 'cancelled', 'ended')),
+  paused_until          TEXT,
+  occurrence_seq        INTEGER NOT NULL DEFAULT 0,
+  next_due_at           TEXT,
+  last_triggered_at     TEXT,
+  last_completed_at     TEXT,
+  unanswered_streak     INTEGER NOT NULL DEFAULT 0,
+  revision              INTEGER NOT NULL DEFAULT 1,
+  notify_wechat_chat_id TEXT,
+  metadata_json         TEXT NOT NULL DEFAULT '{}',
+  created_at            TEXT NOT NULL,
+  updated_at            TEXT NOT NULL
+) STRICT;
+
+CREATE INDEX IF NOT EXISTS idx_memo_plans_status_next_due
+  ON memo_plans (status, next_due_at);
+
+CREATE INDEX IF NOT EXISTS idx_memo_plans_room_status
+  ON memo_plans (room_key, status);
+
+CREATE TABLE IF NOT EXISTS memo_facts (
+  id                TEXT PRIMARY KEY,
+  plan_id           TEXT NOT NULL,
+  room_key          TEXT NOT NULL,
+  fact_date         TEXT NOT NULL,
+  fact_kind         TEXT NOT NULL
+                    CHECK (fact_kind IN ('done', 'skip')),
+  note              TEXT,
+  source_message_id TEXT,
+  expires_at        TEXT,
+  created_at        TEXT NOT NULL
+) STRICT;
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_memo_facts_plan_date_kind
+  ON memo_facts (plan_id, fact_date, fact_kind);
+
+CREATE INDEX IF NOT EXISTS idx_memo_facts_room_date
+  ON memo_facts (room_key, fact_date);
 
 CREATE TABLE IF NOT EXISTS memo_seen_urls (
   memo_id      TEXT NOT NULL REFERENCES memos(id) ON DELETE CASCADE,

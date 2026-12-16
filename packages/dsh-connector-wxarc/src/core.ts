@@ -129,11 +129,23 @@ export interface EventBatch {
 
 export interface MemoTriggerContext {
   memoId: string;
+  kind?: 'time_nudge' | 'news_followup' | 'long_watch';
+  intent?: 'explicit' | 'ambient';
+  matchedTitle?: string;
+  matchedUrl?: string;
+  matchedSnippet?: string;
   targetSessionId?: string | null;
   title?: string;
   basis: string;
   windowStart?: string | null;
   windowEnd?: string | null;
+  expiresAt?: string | null;
+  planId?: string | null;
+  occurrenceSeq?: number | null;
+  planRevision?: number | null;
+  timeMode?: 'exact' | 'window';
+  targetAt?: string | null;
+  idempotencyKey?: string;
 }
 
 export interface WxarcEvent {

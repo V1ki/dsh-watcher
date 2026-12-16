@@ -872,6 +872,8 @@ export class RouterApprovals {
         idempotencyKey: `router-approval:${row.code}`,
         mode: 'send',
         reason: 'router_approval_request',
+        requireOwnerId: row.owner_id,
+        ownerRevision: this.currentOwnerRevision,
       });
       if (res.status === 'sent') {
         this.updateNoticeStatus(row.code, 'sent', '');

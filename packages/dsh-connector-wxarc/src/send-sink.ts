@@ -9,12 +9,14 @@ import type {
   VaultVisibility,
   WatcherDb,
   WatcherService,
+  WechatSendMemoRef,
   WechatSendResult,
   WechatTransport,
 } from '@local/dsh-hub/contracts';
 import {
   MAX_PROACTIVE_MENTIONS,
   MAX_PROACTIVE_SEGMENTS,
+  normalizeProactiveMemoRef,
   normalizeProactiveMentions,
   normalizeProactiveParts,
 } from './automation.js';
@@ -540,6 +542,19 @@ export function createWechatSendSink(options: CreateWechatSendSinkOptions): Acti
 
         const reason =
           typeof input.payload?.reason === 'string' ? input.payload.reason : undefined;
+        const rawRequireOwnerId =
+          input.payload?.requireOwnerId ?? input.target?.requireOwnerId;
+        const requireOwnerId =
+          typeof rawRequireOwnerId === 'string' && rawRequireOwnerId.trim()
+            ? rawRequireOwnerId.trim()
+            : undefined;
+        const rawOwnerRevision =
+          input.payload?.ownerRevision ?? input.target?.ownerRevision;
+        const ownerRevision =
+          typeof rawOwnerRevision === 'number' && Number.isFinite(rawOwnerRevision)
+            ? Math.trunc(rawOwnerRevision)
+            : undefined;
+        const memoRef = normalizeProactiveMemoRef(input.payload?.memoRef) ?? undefined;
 
         try {
           const transportSend = transport.send as (
@@ -553,6 +568,9 @@ export function createWechatSendSink(options: CreateWechatSendSinkOptions): Acti
               mentions?: string[];
               imagePath?: string;
               stickerId?: string;
+              memoRef?: WechatSendMemoRef;
+              requireOwnerId?: string;
+              ownerRevision?: number;
             },
             sig?: AbortSignal,
           ) => Promise<WechatSendResult>;
@@ -574,6 +592,9 @@ export function createWechatSendSink(options: CreateWechatSendSinkOptions): Acti
               ...(mentions.length > 0 ? { mentions } : {}),
               ...(imagePath ? { imagePath } : {}),
               ...(stickerId ? { stickerId } : {}),
+              ...(memoRef ? { memoRef } : {}),
+              ...(requireOwnerId ? { requireOwnerId } : {}),
+              ...(ownerRevision !== undefined ? { ownerRevision } : {}),
             },
             signal,
           );

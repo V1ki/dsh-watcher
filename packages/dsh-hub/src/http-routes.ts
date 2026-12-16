@@ -1,12 +1,22 @@
-import { randomUUID } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type {
+  HubMemoCreateInput,
+  HubMemoEngineLike,
+  HubMemoPlanActionOptions,
+  HubMemoPlanCreateInput,
   HubService,
   InboxItem,
+  MemoDeliveryStatus,
   MemoIntent,
   MemoKind,
+  MemoPlanRecord,
+  MemoPlanRule,
+  MemoPlanScheduleKind,
+  MemoPlanStatus,
   MemoRecord,
   MemoStatus,
+  MemoTemporaryOverride,
+  MemoTimeMode,
   PersonaConfig,
   PersonaKind,
   PersonaWardrobe,
@@ -20,7 +30,35 @@ const DEFAULT_MAX_BODY_BYTES = 1024 * 1024;
 const LOOPBACK_IPS = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
 const VALID_MEMO_KINDS = new Set<MemoKind>(['time_nudge', 'news_followup', 'long_watch']);
+const VALID_MEMO_TIME_MODES = new Set<MemoTimeMode>(['exact', 'window']);
+const VALID_PLAN_SCHEDULE_KINDS = new Set<MemoPlanScheduleKind>(['daily', 'weekly', 'interval']);
+const VALID_PLAN_ACTIONS = new Set(['pause', 'resume', 'skip', 'cancel']);
 const VALID_PERSONA_KINDS = new Set<PersonaKind>(['double', 'original', 'fiction']);
+const FORBIDDEN_INTERNAL_MEMO_FIELDS = [
+  'planId',
+  'occurrenceSeq',
+  'planRevision',
+  'deliveryStatus',
+  'wechatJobId',
+  'attemptCount',
+] as const;
+const RESERVED_IDEMPOTENCY_PREFIXES = [
+  'plan:',
+  'memo-nudge:',
+  'owner_memo:',
+  'owner-memo:',
+] as const;
+const TOP_LEVEL_TIMESTAMP_FIELDS = [
+  'windowStart',
+  'windowEnd',
+  'targetAt',
+  'expiresAt',
+  'nextCheckAt',
+  'randomFireAt',
+] as const;
+const DAY_MS = 86_400_000;
+const SKIP_DATE_PAST_DAYS = 1;
+const SKIP_DATE_FUTURE_DAYS = 30;
 
 export interface PeerLike {
   principal?: { kind?: string };
@@ -42,9 +80,7 @@ export interface ConnectionGate {
     | Promise<ConnectionAdmissionLike | null | undefined>;
 }
 
-export interface MemoEngineLike {
-  checkNow?: (memoId: string) => Promise<unknown>;
-}
+export type MemoEngineLike = HubMemoEngineLike;
 
 export interface WebServerRouteRegistration {
   kind: 'prefix' | 'exact';
@@ -87,6 +123,7 @@ export interface HubHttpOptions {
   resolveConnection?: () => ConnectionGate | undefined;
   requireAuth?: boolean;
   memoEngine?: MemoEngineLike;
+  resolveMemoEngine?: () => MemoEngineLike | undefined;
   pollSource?: (sourceId: string) => Promise<{ polled: number; events: number }>;
   maxBodyBytes?: number;
 }
@@ -101,10 +138,12 @@ export interface OwnerGateResult {
 
 class HttpRouteError extends Error {
   readonly status: number;
+  readonly body?: Record<string, unknown>;
 
-  constructor(status: number, message: string) {
+  constructor(status: number, message: string, body?: Record<string, unknown>) {
     super(message);
     this.status = status;
+    this.body = body;
   }
 }
 
@@ -131,6 +170,44 @@ interface MemoSqlRow {
   next_check_at: string | null;
   notify_wechat_chat_id: string | null;
   result_summary: string | null;
+  metadata_json: string;
+  plan_id: string | null;
+  occurrence_seq: number | null;
+  plan_revision: number | null;
+  time_mode: MemoTimeMode | null;
+  target_at: string | null;
+  attempt_count: number | null;
+  delivery_status: MemoDeliveryStatus | null;
+  wechat_job_id: number | null;
+  reason_code: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+interface MemoPlanSqlRow {
+  id: string;
+  room_key: string;
+  target_session_id: string | null;
+  target_chat_id: string | null;
+  account_id: string | null;
+  source: string;
+  title: string;
+  basis: string;
+  intent: MemoIntent;
+  schedule_kind: MemoPlanScheduleKind;
+  time_mode: MemoTimeMode;
+  timezone: string;
+  rule_json: string;
+  override_json: string | null;
+  status: MemoPlanStatus;
+  paused_until: string | null;
+  occurrence_seq: number;
+  next_due_at: string | null;
+  last_triggered_at: string | null;
+  last_completed_at: string | null;
+  unanswered_streak: number;
+  revision: number;
+  notify_wechat_chat_id: string | null;
   metadata_json: string;
   created_at: string;
   updated_at: string;
@@ -329,10 +406,126 @@ function optionalString(value: unknown): string | null {
   return trimmed ? trimmed : null;
 }
 
+function optionalTimestampString(value: unknown): string | null {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== 'string') {
+    throw new HttpRouteError(400, 'invalid_timestamp_type', {
+      ok: false,
+      error: 'invalid_timestamp_type',
+    });
+  }
+  const trimmed = value.trim();
+  return trimmed ? trimmed : null;
+}
+
+function validateExternalIdempotencyKey(raw: string | null): string | null {
+  if (!raw) return null;
+  const lower = raw.toLowerCase();
+  for (const prefix of RESERVED_IDEMPOTENCY_PREFIXES) {
+    if (lower.startsWith(prefix)) {
+      throw new HttpRouteError(400, 'reserved_idempotency_key');
+    }
+  }
+  return raw;
+}
+
+function optionalNumber(value: unknown): number | null {
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  return null;
+}
+
+function normalizeWechatChatId(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.startsWith('wechat:')) return trimmed.slice('wechat:'.length).trim();
+  if (trimmed.startsWith('wxarc:')) return trimmed.slice('wxarc:'.length).trim();
+  return trimmed;
+}
+
+function assertNoInternalMemoFields(body: Record<string, unknown>): void {
+  for (const field of FORBIDDEN_INTERNAL_MEMO_FIELDS) {
+    const val = body[field];
+    if (val !== undefined && val !== null && val !== '') {
+      throw new HttpRouteError(400, 'forbidden_internal_memo_field');
+    }
+  }
+}
+
+function sanitizeMemoMetadata(raw: unknown, intent?: MemoIntent): Record<string, unknown> {
+  const base =
+    raw && typeof raw === 'object' && !Array.isArray(raw)
+      ? { ...(raw as Record<string, unknown>) }
+      : {};
+  for (const field of FORBIDDEN_INTERNAL_MEMO_FIELDS) {
+    delete base[field];
+  }
+  delete base.idempotencyKey;
+  delete base.idempotency_key;
+  if (intent) {
+    base.intent = intent;
+  }
+  return base;
+}
+
+function resolveValidatedRoomAndTarget(body: Record<string, unknown>): {
+  roomKey: string;
+  targetSessionId: string | null;
+  targetChatId: string | null;
+} {
+  const targetSessionId = optionalString(body.targetSessionId);
+  const rawTargetChatId = optionalString(body.targetChatId);
+  const rawRoomKey = optionalString(body.roomKey);
+  if (rawRoomKey && rawTargetChatId) {
+    if (normalizeWechatChatId(rawRoomKey) !== normalizeWechatChatId(rawTargetChatId)) {
+      throw new HttpRouteError(400, 'room_target_chat_mismatch');
+    }
+  }
+  const targetChatId = rawTargetChatId ? normalizeWechatChatId(rawTargetChatId) : null;
+  const roomKey =
+    rawRoomKey ?? (targetChatId ? `wechat:${targetChatId}` : (targetSessionId ?? 'default'));
+  return { roomKey, targetSessionId, targetChatId };
+}
+
+function validateSkipDate(raw: unknown): string | undefined {
+  if (raw === undefined || raw === null || raw === '') return undefined;
+  if (typeof raw !== 'string') {
+    throw new HttpRouteError(400, 'invalid_skip_date');
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(trimmed);
+  if (!match) {
+    throw new HttpRouteError(400, 'invalid_skip_date');
+  }
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const dateUtcMs = Date.UTC(year, month - 1, day);
+  const parsed = new Date(dateUtcMs);
+  if (
+    parsed.getUTCFullYear() !== year ||
+    parsed.getUTCMonth() !== month - 1 ||
+    parsed.getUTCDate() !== day
+  ) {
+    throw new HttpRouteError(400, 'invalid_skip_date');
+  }
+  const now = new Date();
+  const todayUtcMs = Date.UTC(now.getFullYear(), now.getMonth(), now.getDate());
+  const minMs = todayUtcMs - SKIP_DATE_PAST_DAYS * DAY_MS;
+  const maxMs = todayUtcMs + SKIP_DATE_FUTURE_DAYS * DAY_MS;
+  if (dateUtcMs < minMs || dateUtcMs > maxMs) {
+    throw new HttpRouteError(400, 'skip_date_out_of_range');
+  }
+  return trimmed;
+}
+
 function resolveMemoIntent(kind: MemoKind, metadata: Record<string, unknown>): MemoIntent {
   const intent = metadata.intent;
   if (intent === 'explicit' || intent === 'ambient') return intent;
   return kind === 'news_followup' ? 'ambient' : 'explicit';
+}
+
+function resolveMemoTimeMode(value: unknown): MemoTimeMode {
+  return value === 'exact' ? 'exact' : 'window';
 }
 
 function mapMemoRow(row: MemoSqlRow): MemoRecord {
@@ -362,6 +555,50 @@ function mapMemoRow(row: MemoSqlRow): MemoRecord {
     notifyWechatChatId: row.notify_wechat_chat_id,
     resultSummary: row.result_summary,
     metadata,
+    planId: row.plan_id ?? null,
+    occurrenceSeq: row.occurrence_seq ?? null,
+    planRevision: row.plan_revision ?? null,
+    timeMode: resolveMemoTimeMode(row.time_mode),
+    targetAt: row.target_at ?? null,
+    attemptCount: Number(row.attempt_count ?? 0),
+    deliveryStatus: row.delivery_status ?? null,
+    wechatJobId: row.wechat_job_id ?? null,
+    reasonCode: row.reason_code ?? null,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function mapMemoPlanRow(row: MemoPlanSqlRow): MemoPlanRecord {
+  const rule = parseJsonObject(row.rule_json) as MemoPlanRule;
+  const override = row.override_json
+    ? (parseJsonObject(row.override_json) as unknown as MemoTemporaryOverride)
+    : null;
+  return {
+    id: row.id,
+    roomKey: row.room_key,
+    targetSessionId: row.target_session_id,
+    targetChatId: row.target_chat_id,
+    accountId: row.account_id,
+    source: row.source,
+    title: row.title,
+    basis: row.basis,
+    intent: row.intent === 'ambient' ? 'ambient' : 'explicit',
+    scheduleKind: row.schedule_kind,
+    timeMode: resolveMemoTimeMode(row.time_mode),
+    timezone: row.timezone || 'Asia/Shanghai',
+    rule,
+    override: override && Object.keys(override).length > 0 ? override : null,
+    status: row.status,
+    pausedUntil: row.paused_until,
+    occurrenceSeq: Number(row.occurrence_seq ?? 0),
+    nextDueAt: row.next_due_at,
+    lastTriggeredAt: row.last_triggered_at,
+    lastCompletedAt: row.last_completed_at,
+    unansweredStreak: Number(row.unanswered_streak ?? 0),
+    revision: Number(row.revision ?? 1),
+    notifyWechatChatId: row.notify_wechat_chat_id,
+    metadata: parseJsonObject(row.metadata_json),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -376,34 +613,117 @@ function listMemosFromDb(
   store: WatcherDb,
   filter: { status?: string; kind?: string; roomKey?: string; sessionId?: string; limit?: number },
 ): MemoRecord[] {
-  const clauses: string[] = [];
-  const params: Array<string | number> = [];
-  if (filter.status) {
-    clauses.push('status = ?');
-    params.push(filter.status);
-  }
+  const baseClauses: string[] = [];
+  const baseParams: Array<string | number> = [];
   if (filter.kind) {
-    clauses.push('kind = ?');
-    params.push(filter.kind);
+    baseClauses.push('kind = ?');
+    baseParams.push(filter.kind);
   }
   if (filter.roomKey) {
-    clauses.push('room_key = ?');
-    params.push(filter.roomKey);
+    baseClauses.push('room_key = ?');
+    baseParams.push(filter.roomKey);
   }
   if (filter.sessionId) {
-    clauses.push('target_session_id = ?');
-    params.push(filter.sessionId);
+    baseClauses.push('target_session_id = ?');
+    baseParams.push(filter.sessionId);
   }
-  const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
-  const limit = Math.min(200, Math.max(1, filter.limit ?? 100));
-  params.push(limit);
-  const rows = store.db
-    .prepare(`SELECT * FROM memos ${where} ORDER BY created_at DESC LIMIT ?`)
-    .all(...params) as unknown as MemoSqlRow[];
-  return rows.map(mapMemoRow);
+
+  if (filter.status === 'active') {
+    const clauses = ['status = ?', ...baseClauses];
+    const params: Array<string | number> = ['active', ...baseParams];
+    const where = `WHERE ${clauses.join(' AND ')}`;
+    if (filter.limit !== undefined) {
+      const limit = Math.min(500, Math.max(1, filter.limit));
+      const rows = store.db
+        .prepare(`SELECT * FROM memos ${where} ORDER BY COALESCE(next_check_at, created_at) ASC, created_at DESC LIMIT ?`)
+        .all(...params, limit) as unknown as MemoSqlRow[];
+      return rows.map(mapMemoRow);
+    }
+    const rows = store.db
+      .prepare(`SELECT * FROM memos ${where} ORDER BY COALESCE(next_check_at, created_at) ASC, created_at DESC`)
+      .all(...params) as unknown as MemoSqlRow[];
+    return rows.map(mapMemoRow);
+  }
+
+  if (filter.status) {
+    const clauses = ['status = ?', ...baseClauses];
+    const params: Array<string | number> = [filter.status, ...baseParams];
+    const limit = Math.min(200, Math.max(1, filter.limit ?? 100));
+    const where = `WHERE ${clauses.join(' AND ')}`;
+    const rows = store.db
+      .prepare(`SELECT * FROM memos ${where} ORDER BY updated_at DESC, created_at DESC LIMIT ?`)
+      .all(...params, limit) as unknown as MemoSqlRow[];
+    return rows.map(mapMemoRow);
+  }
+
+  const activeClauses = ["status = 'active'", ...baseClauses];
+  const activeWhere = `WHERE ${activeClauses.join(' AND ')}`;
+  const activeRows = store.db
+    .prepare(`SELECT * FROM memos ${activeWhere} ORDER BY COALESCE(next_check_at, created_at) ASC, created_at DESC`)
+    .all(...baseParams) as unknown as MemoSqlRow[];
+
+  const historyClauses = ["status != 'active'", ...baseClauses];
+  const historyWhere = `WHERE ${historyClauses.join(' AND ')}`;
+  const historyLimit = Math.min(200, Math.max(1, filter.limit ?? 100));
+  const historyRows = store.db
+    .prepare(`SELECT * FROM memos ${historyWhere} ORDER BY updated_at DESC, created_at DESC LIMIT ?`)
+    .all(...baseParams, historyLimit) as unknown as MemoSqlRow[];
+
+  return [...activeRows, ...historyRows].map(mapMemoRow);
 }
 
-function insertMemoIntoDb(store: WatcherDb, body: Record<string, unknown>): MemoRecord {
+function listMemoPlansFromDb(
+  store: WatcherDb,
+  filter: { status?: string; roomKey?: string; sessionId?: string; limit?: number },
+): MemoPlanRecord[] {
+  const baseClauses: string[] = [];
+  const baseParams: Array<string | number> = [];
+  if (filter.roomKey) {
+    baseClauses.push('room_key = ?');
+    baseParams.push(filter.roomKey);
+  }
+  if (filter.sessionId) {
+    baseClauses.push('target_session_id = ?');
+    baseParams.push(filter.sessionId);
+  }
+
+  if (filter.status) {
+    const clauses = ['status = ?', ...baseClauses];
+    const params: Array<string | number> = [filter.status, ...baseParams];
+    const where = `WHERE ${clauses.join(' AND ')}`;
+    if ((filter.status === 'active' || filter.status === 'paused') && filter.limit === undefined) {
+      const rows = store.db
+        .prepare(`SELECT * FROM memo_plans ${where} ORDER BY COALESCE(next_due_at, created_at) ASC, created_at DESC`)
+        .all(...params) as unknown as MemoPlanSqlRow[];
+      return rows.map(mapMemoPlanRow);
+    }
+    const limit = Math.min(200, Math.max(1, filter.limit ?? 100));
+    const rows = store.db
+      .prepare(`SELECT * FROM memo_plans ${where} ORDER BY updated_at DESC, created_at DESC LIMIT ?`)
+      .all(...params, limit) as unknown as MemoPlanSqlRow[];
+    return rows.map(mapMemoPlanRow);
+  }
+
+  const liveClauses = ["status IN ('active', 'paused')", ...baseClauses];
+  const liveRows = store.db
+    .prepare(
+      `SELECT * FROM memo_plans WHERE ${liveClauses.join(' AND ')} ORDER BY CASE status WHEN 'active' THEN 0 ELSE 1 END, COALESCE(next_due_at, created_at) ASC, created_at DESC`,
+    )
+    .all(...baseParams) as unknown as MemoPlanSqlRow[];
+
+  const closedClauses = ["status NOT IN ('active', 'paused')", ...baseClauses];
+  const historyLimit = Math.min(200, Math.max(1, filter.limit ?? 100));
+  const closedRows = store.db
+    .prepare(
+      `SELECT * FROM memo_plans WHERE ${closedClauses.join(' AND ')} ORDER BY updated_at DESC, created_at DESC LIMIT ?`,
+    )
+    .all(...baseParams, historyLimit) as unknown as MemoPlanSqlRow[];
+
+  return [...liveRows, ...closedRows].map(mapMemoPlanRow);
+}
+
+function buildMemoCreateInput(body: Record<string, unknown>): HubMemoCreateInput {
+  assertNoInternalMemoFields(body);
   const kind = String(body.kind ?? 'time_nudge') as MemoKind;
   if (!VALID_MEMO_KINDS.has(kind)) {
     throw new HttpRouteError(400, 'invalid_memo_kind');
@@ -412,64 +732,166 @@ function insertMemoIntoDb(store: WatcherDb, body: Record<string, unknown>): Memo
   if (!basis) {
     throw new HttpRouteError(400, 'memo_basis_required');
   }
-  const now = new Date().toISOString();
-  const id = randomUUID();
-  const targetSessionId = optionalString(body.targetSessionId);
-  const targetChatId = optionalString(body.targetChatId);
-  const roomKey = optionalString(body.roomKey) ?? targetSessionId ?? targetChatId ?? 'default';
+  const rawTimeMode = optionalString(body.timeMode);
+  if (rawTimeMode && !VALID_MEMO_TIME_MODES.has(rawTimeMode as MemoTimeMode)) {
+    throw new HttpRouteError(400, 'invalid_time_mode');
+  }
+  const { roomKey, targetSessionId, targetChatId } = resolveValidatedRoomAndTarget(body);
   const title = typeof body.title === 'string' && body.title.trim() ? body.title.trim() : basis.slice(0, 60);
-  const intervalHours =
-    typeof body.intervalHours === 'number' && Number.isFinite(body.intervalHours) ? body.intervalHours : null;
-  const rawMetadata =
-    body.metadata && typeof body.metadata === 'object' && !Array.isArray(body.metadata)
-      ? { ...(body.metadata as Record<string, unknown>) }
+  const intervalHours = optionalNumber(body.intervalHours);
+  const intent =
+    body.intent === 'explicit' || body.intent === 'ambient' ? (body.intent as MemoIntent) : undefined;
+  const metadata = sanitizeMemoMetadata(body.metadata, intent);
+
+  const idempotencyKey = validateExternalIdempotencyKey(optionalString(body.idempotencyKey));
+
+  return {
+    idempotencyKey,
+    kind,
+    intent,
+    timeMode: rawTimeMode ? (rawTimeMode as MemoTimeMode) : undefined,
+    targetAt: optionalTimestampString(body.targetAt),
+    roomKey,
+    targetSessionId,
+    targetChatId,
+    source: optionalString(body.source) ?? 'ui',
+    title,
+    basis,
+    windowStart: optionalTimestampString(body.windowStart),
+    windowEnd: optionalTimestampString(body.windowEnd),
+    randomFireAt: optionalTimestampString(body.randomFireAt),
+    intervalHours,
+    expiresAt: optionalTimestampString(body.expiresAt),
+    keywords: toStringArray(body.keywords),
+    knownFacts: toStringArray(body.knownFacts),
+    acceptCriteria: optionalString(body.acceptCriteria),
+    officialDomains: toStringArray(body.officialDomains),
+    nextCheckAt: optionalTimestampString(body.nextCheckAt),
+    notifyWechatChatId: optionalString(body.notifyWechatChatId),
+    metadata,
+  };
+}
+
+function buildMemoPlanCreateInput(body: Record<string, unknown>): HubMemoPlanCreateInput {
+  assertNoInternalMemoFields(body);
+  for (const field of TOP_LEVEL_TIMESTAMP_FIELDS) {
+    optionalTimestampString(body[field]);
+  }
+  const kind = String(body.kind ?? 'time_nudge') as MemoKind;
+  if (kind !== 'time_nudge') {
+    throw new HttpRouteError(400, 'recurrence_requires_time_nudge');
+  }
+  const basis = typeof body.basis === 'string' ? body.basis.trim() : '';
+  if (!basis) {
+    throw new HttpRouteError(400, 'memo_basis_required');
+  }
+  const rawRecurrence = body.recurrence;
+  if (!rawRecurrence || typeof rawRecurrence !== 'object' || Array.isArray(rawRecurrence)) {
+    throw new HttpRouteError(400, 'invalid_recurrence');
+  }
+  const rec = rawRecurrence as Record<string, unknown>;
+  const scheduleKind = (optionalString(rec.scheduleKind) ?? optionalString(rec.kind) ?? '') as MemoPlanScheduleKind;
+  if (!VALID_PLAN_SCHEDULE_KINDS.has(scheduleKind)) {
+    throw new HttpRouteError(400, 'invalid_recurrence_kind');
+  }
+  const rawTimeMode = optionalString(rec.timeMode) ?? optionalString(body.timeMode);
+  if (rawTimeMode && !VALID_MEMO_TIME_MODES.has(rawTimeMode as MemoTimeMode)) {
+    throw new HttpRouteError(400, 'invalid_time_mode');
+  }
+  const { roomKey, targetSessionId, targetChatId } = resolveValidatedRoomAndTarget(body);
+  const title = typeof body.title === 'string' && body.title.trim() ? body.title.trim() : basis.slice(0, 60);
+  const intent =
+    body.intent === 'explicit' || body.intent === 'ambient' ? (body.intent as MemoIntent) : undefined;
+  const metadata = sanitizeMemoMetadata(body.metadata, intent);
+
+  const rule: MemoPlanRule =
+    rec.rule && typeof rec.rule === 'object' && !Array.isArray(rec.rule)
+      ? { ...(rec.rule as MemoPlanRule) }
       : {};
-  const metadata =
-    body.intent === 'explicit' || body.intent === 'ambient'
-      ? { ...rawMetadata, intent: body.intent }
-      : rawMetadata;
+  const targetLocal = optionalString(rec.targetLocal ?? rec.time);
+  if (targetLocal) {
+    rule.targetLocal = targetLocal;
+    rule.time = targetLocal;
+  }
+  const windowStartLocal = optionalString(rec.windowStartLocal ?? rec.windowStartTime);
+  if (windowStartLocal) {
+    rule.windowStartLocal = windowStartLocal;
+    rule.windowStartTime = windowStartLocal;
+  }
+  const windowEndLocal = optionalString(rec.windowEndLocal ?? rec.windowEndTime);
+  if (windowEndLocal) {
+    rule.windowEndLocal = windowEndLocal;
+    rule.windowEndTime = windowEndLocal;
+  }
+  if (Array.isArray(rec.weekdays)) {
+    rule.weekdays = rec.weekdays.map((v) => Number(v)).filter((v) => Number.isFinite(v));
+  }
+  const intervalMinutes = optionalNumber(rec.everyMinutes ?? rec.intervalMinutes);
+  if (intervalMinutes !== null) {
+    rule.everyMinutes = intervalMinutes;
+    rule.intervalMinutes = intervalMinutes;
+  }
+  const activeStartLocal = optionalString(rec.activeStartLocal ?? rec.activeStartTime);
+  if (activeStartLocal) {
+    rule.activeStartLocal = activeStartLocal;
+    rule.activeStartTime = activeStartLocal;
+  }
+  const activeEndLocal = optionalString(rec.activeEndLocal ?? rec.activeEndTime);
+  if (activeEndLocal) {
+    rule.activeEndLocal = activeEndLocal;
+    rule.activeEndTime = activeEndLocal;
+  }
+  const quietStartTime = optionalString(rec.quietStartTime);
+  if (quietStartTime) rule.quietStartTime = quietStartTime;
+  const quietEndTime = optionalString(rec.quietEndTime);
+  if (quietEndTime) rule.quietEndTime = quietEndTime;
+  if (typeof rec.skipIfDone === 'boolean') rule.skipIfDone = rec.skipIfDone;
+  const graceMinutes = optionalNumber(rec.graceMinutes ?? body.graceMinutes);
+  if (graceMinutes !== null) rule.graceMinutes = graceMinutes;
+  const expireAfterMinutes = optionalNumber(rec.expireAfterMinutes);
+  if (expireAfterMinutes !== null) rule.expireAfterMinutes = expireAfterMinutes;
+  const maxUnansweredStreak = optionalNumber(rec.maxUnansweredStreak ?? rec.maxUnanswered);
+  if (maxUnansweredStreak !== null) rule.maxUnansweredStreak = maxUnansweredStreak;
+  const maxOccurrencesPerDay = optionalNumber(rec.maxOccurrencesPerDay);
+  if (maxOccurrencesPerDay !== null) rule.maxOccurrencesPerDay = maxOccurrencesPerDay;
+  const minIntervalMinutes = optionalNumber(rec.minIntervalMinutes);
+  if (minIntervalMinutes !== null) rule.minIntervalMinutes = minIntervalMinutes;
+  const maxIntervalMinutes = optionalNumber(rec.maxIntervalMinutes);
+  if (maxIntervalMinutes !== null) rule.maxIntervalMinutes = maxIntervalMinutes;
+  optionalTimestampString(rule.untilAt);
+  const untilAt = optionalTimestampString(rec.untilAt);
+  if (untilAt) rule.untilAt = untilAt;
+  if (rec.maxOccurrences !== undefined && rec.maxOccurrences !== null) {
+    const maxOccurrences = Number(rec.maxOccurrences);
+    if (!Number.isInteger(maxOccurrences) || maxOccurrences < 1) {
+      throw new HttpRouteError(400, 'invalid_max_occurrences');
+    }
+    rule.maxOccurrences = maxOccurrences;
+  }
+  const idempotencyKey = validateExternalIdempotencyKey(optionalString(body.idempotencyKey));
 
-  store.db
-    .prepare(
-      `INSERT INTO memos (
-         id, kind, room_key, target_session_id, target_chat_id, source, title, basis,
-         window_start, window_end, random_fire_at, interval_hours, expires_at,
-         keywords_json, known_facts_json, accept_criteria, official_domains_json,
-         status, last_checked_at, next_check_at, notify_wechat_chat_id, result_summary,
-         metadata_json, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', NULL, ?, ?, NULL, ?, ?, ?)`,
-    )
-    .run(
-      id,
-      kind,
-      roomKey,
-      targetSessionId,
-      targetChatId,
-      optionalString(body.source) ?? 'ui',
-      title,
-      basis,
-      optionalString(body.windowStart),
-      optionalString(body.windowEnd),
-      optionalString(body.randomFireAt),
-      intervalHours,
-      optionalString(body.expiresAt),
-      JSON.stringify(toStringArray(body.keywords)),
-      JSON.stringify(toStringArray(body.knownFacts)),
-      optionalString(body.acceptCriteria),
-      JSON.stringify(toStringArray(body.officialDomains)),
-      optionalString(body.nextCheckAt) ?? optionalString(body.windowStart) ?? now,
-      optionalString(body.notifyWechatChatId),
-      JSON.stringify(metadata),
-      now,
-      now,
-    );
-
-  return getMemoById(store, id) as MemoRecord;
+  return {
+    idempotencyKey,
+    roomKey,
+    targetSessionId,
+    targetChatId,
+    source: optionalString(body.source) ?? 'ui',
+    title,
+    basis,
+    intent,
+    scheduleKind,
+    timeMode: rawTimeMode ? (rawTimeMode as MemoTimeMode) : undefined,
+    timezone: optionalString(rec.timezone) ?? optionalString(body.timezone) ?? undefined,
+    rule,
+    notifyWechatChatId: optionalString(body.notifyWechatChatId),
+    metadata,
+  };
 }
 
 function buildRoutes(watcher: HubHttpTarget, options: HubHttpOptions): RouteDef[] {
   const maxBodyBytes = options.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
-  const memoEngine = options.memoEngine ?? watcher.memoEngine;
+  const getMemoEngine = (): MemoEngineLike | undefined =>
+    options.memoEngine ?? options.resolveMemoEngine?.() ?? watcher.memoEngine;
   const requireWardrobe = (): PersonaWardrobe => {
     const wardrobe = watcher.getWardrobe?.() ?? watcher.wardrobe ?? null;
     if (!wardrobe) {
@@ -569,7 +991,17 @@ function buildRoutes(watcher: HubHttpTarget, options: HubHttpOptions): RouteDef[
         const row = watcher.db.db
           .prepare("SELECT COUNT(*) AS cnt FROM memos WHERE status = 'active'")
           .get() as { cnt: number } | undefined;
-        return { body: { ...status, wechatTransport, activeMemos: Number(row?.cnt ?? 0) } };
+        const planRow = watcher.db.db
+          .prepare("SELECT COUNT(*) AS cnt FROM memo_plans WHERE status = 'active'")
+          .get() as { cnt: number } | undefined;
+        return {
+          body: {
+            ...status,
+            wechatTransport,
+            activeMemos: Number(row?.cnt ?? 0),
+            activeMemoPlans: Number(planRow?.cnt ?? 0),
+          },
+        };
       },
     },
     {
@@ -644,12 +1076,16 @@ function buildRoutes(watcher: HubHttpTarget, options: HubHttpOptions): RouteDef[
       path: '/local-watcher/memos',
       handle: (_req, _params, url) => {
         const limitParam = url.searchParams.get('limit');
+        const parsedLimit = limitParam ? Number(limitParam) : undefined;
         const memos = listMemosFromDb(watcher.db, {
           status: url.searchParams.get('status') || undefined,
           kind: url.searchParams.get('kind') || undefined,
           roomKey: url.searchParams.get('roomKey') || undefined,
           sessionId: url.searchParams.get('sessionId') || undefined,
-          limit: limitParam ? Number(limitParam) || 100 : 100,
+          limit:
+            parsedLimit !== undefined && Number.isFinite(parsedLimit) && parsedLimit > 0
+              ? parsedLimit
+              : undefined,
         });
         return { body: { memos } };
       },
@@ -659,38 +1095,181 @@ function buildRoutes(watcher: HubHttpTarget, options: HubHttpOptions): RouteDef[
       path: '/local-watcher/memos',
       handle: async (req) => {
         const body = await readJsonBody(req, maxBodyBytes);
-        const memo = insertMemoIntoDb(watcher.db, body);
+        const engine = getMemoEngine();
+        const hasRecurrence = body.recurrence !== undefined && body.recurrence !== null;
+        if (hasRecurrence) {
+          if (!engine?.createPlan) {
+            return {
+              status: 503,
+              body: { ok: false, error: 'memo_engine_unavailable' },
+            };
+          }
+          const planInput = buildMemoPlanCreateInput(body);
+          const created = await engine.createPlan(planInput);
+          return {
+            status: 201,
+            body: {
+              plan: created.plan,
+              memo: created.occurrence,
+              occurrence: created.occurrence,
+              ...(created.deferredByQuietHoursTo
+                ? { deferredByQuietHoursTo: created.deferredByQuietHoursTo }
+                : {}),
+            },
+          };
+        }
+        if (!engine?.createMemo) {
+          return {
+            status: 503,
+            body: { ok: false, error: 'memo_engine_unavailable' },
+          };
+        }
+        const input = buildMemoCreateInput(body);
+        const memo = await engine.createMemo(input);
         return { status: 201, body: { memo } };
       },
     },
     {
       method: 'POST',
       path: '/local-watcher/memos/:id/cancel',
-      handle: (_req, params) => {
+      handle: async (req, params) => {
+        const engine = getMemoEngine();
+        if (!engine?.cancelMemo) {
+          return {
+            status: 503,
+            body: { ok: false, error: 'memo_engine_unavailable' },
+          };
+        }
         const existing = getMemoById(watcher.db, params.id);
         if (!existing) throw new HttpRouteError(404, 'memo_not_found');
-        const now = new Date().toISOString();
-        watcher.db.db
-          .prepare("UPDATE memos SET status = 'torn', updated_at = ? WHERE id = ?")
-          .run(now, params.id);
-        return { body: { ok: true, memo: getMemoById(watcher.db, params.id) } };
+        if (existing.status !== 'active') {
+          return {
+            status: 409,
+            body: { ok: false, error: 'memo_not_active' },
+          };
+        }
+        const body = await readJsonBody(req, maxBodyBytes);
+        const reason = optionalString(body.reason) ?? 'cancelled_by_ui';
+        const cancelled = await engine.cancelMemo(params.id, reason, { allowCrossRoom: true });
+        if (!cancelled) {
+          return {
+            status: 409,
+            body: { ok: false, error: 'memo_not_active' },
+          };
+        }
+        return { body: { ok: true, memo: cancelled } };
       },
     },
     {
       method: 'POST',
       path: '/local-watcher/memos/:id/check',
       handle: async (_req, params) => {
+        const engine = getMemoEngine();
+        if (!engine?.checkNow) {
+          return {
+            status: 503,
+            body: { ok: false, checked: false, error: 'memo_engine_unavailable' },
+          };
+        }
         const existing = getMemoById(watcher.db, params.id);
         if (!existing) throw new HttpRouteError(404, 'memo_not_found');
-        if (memoEngine?.checkNow) {
-          const result = await memoEngine.checkNow(params.id);
-          return { body: { ok: true, checked: true, result, memo: getMemoById(watcher.db, params.id) } };
+        const result = await engine.checkNow(params.id);
+        return { body: { ok: true, checked: true, result, memo: getMemoById(watcher.db, params.id) } };
+      },
+    },
+    {
+      method: 'GET',
+      path: '/local-watcher/memo-plans',
+      handle: async (_req, _params, url) => {
+        const limitParam = url.searchParams.get('limit');
+        const parsedLimit = limitParam ? Number(limitParam) : undefined;
+        const filter = {
+          status: url.searchParams.get('status') || undefined,
+          roomKey: url.searchParams.get('roomKey') || undefined,
+          sessionId: url.searchParams.get('sessionId') || undefined,
+          limit:
+            parsedLimit !== undefined && Number.isFinite(parsedLimit) && parsedLimit > 0
+              ? parsedLimit
+              : undefined,
+        };
+        const engine = getMemoEngine();
+        if (engine?.listPlans) {
+          if (filter.status) {
+            const queryFilter =
+              (filter.status === 'active' || filter.status === 'paused') && filter.limit === undefined
+                ? { ...filter, limit: 500 }
+                : filter;
+            const plans = await engine.listPlans(queryFilter);
+            return { body: { plans } };
+          }
+          const historyLimit = Math.min(200, Math.max(1, filter.limit ?? 100));
+          const [activePlans, pausedPlans, cancelledPlans, endedPlans] = await Promise.all([
+            engine.listPlans({ ...filter, status: 'active', limit: 500 }),
+            engine.listPlans({ ...filter, status: 'paused', limit: 500 }),
+            engine.listPlans({ ...filter, status: 'cancelled', limit: historyLimit }),
+            engine.listPlans({ ...filter, status: 'ended', limit: historyLimit }),
+          ]);
+          const seen = new Set<string>();
+          const live: MemoPlanRecord[] = [];
+          for (const plan of [...activePlans, ...pausedPlans]) {
+            if ((plan.status !== 'active' && plan.status !== 'paused') || seen.has(plan.id)) continue;
+            seen.add(plan.id);
+            live.push(plan);
+          }
+          const terminalPool: MemoPlanRecord[] = [];
+          for (const plan of [...cancelledPlans, ...endedPlans]) {
+            if (seen.has(plan.id)) continue;
+            seen.add(plan.id);
+            if (plan.status === 'active' || plan.status === 'paused') {
+              live.push(plan);
+            } else {
+              terminalPool.push(plan);
+            }
+          }
+          terminalPool.sort((a, b) => {
+            const byUpdated = (b.updatedAt || '').localeCompare(a.updatedAt || '');
+            return byUpdated !== 0 ? byUpdated : (b.createdAt || '').localeCompare(a.createdAt || '');
+          });
+          return { body: { plans: [...live, ...terminalPool.slice(0, historyLimit)] } };
         }
-        const now = new Date().toISOString();
-        watcher.db.db
-          .prepare('UPDATE memos SET last_checked_at = ?, updated_at = ? WHERE id = ?')
-          .run(now, now, params.id);
-        return { body: { ok: true, checked: false, memo: getMemoById(watcher.db, params.id) } };
+        return { body: { plans: listMemoPlansFromDb(watcher.db, filter) } };
+      },
+    },
+    {
+      method: 'POST',
+      path: '/local-watcher/memo-plans/:id/:action',
+      handle: async (req, params) => {
+        const action = params.action;
+        if (!VALID_PLAN_ACTIONS.has(action)) {
+          throw new HttpRouteError(400, 'invalid_plan_action');
+        }
+        const engine = getMemoEngine();
+        const method =
+          action === 'pause'
+            ? engine?.pausePlan
+            : action === 'resume'
+              ? engine?.resumePlan
+              : action === 'skip'
+                ? engine?.skipPlan
+                : engine?.cancelPlan;
+        if (typeof method !== 'function') {
+          return {
+            status: 503,
+            body: { ok: false, error: 'memo_engine_unavailable' },
+          };
+        }
+        const body = await readJsonBody(req, maxBodyBytes);
+        const validatedSkipDate = action === 'skip' ? validateSkipDate(body.date) : undefined;
+        const actionOpts: HubMemoPlanActionOptions = {
+          reason: optionalString(body.reason) ?? undefined,
+          until: optionalTimestampString(body.until) ?? undefined,
+          date: validatedSkipDate,
+        };
+        const plan = await method.call(engine, params.id, actionOpts);
+        if (!plan) {
+          throw new HttpRouteError(404, 'memo_plan_not_found');
+        }
+        return { body: { ok: true, action, plan } };
       },
     },
     {
@@ -858,9 +1437,13 @@ function compileRoutePattern(routePath: string): { regex: RegExp; paramNames: st
   return { regex: new RegExp(`^${escaped}$`), paramNames };
 }
 
-function normalizeErrorStatus(err: unknown): { status: number; message: string } {
+function normalizeErrorStatus(err: unknown): {
+  status: number;
+  message: string;
+  body?: Record<string, unknown>;
+} {
   if (err instanceof HttpRouteError) {
-    return { status: err.status, message: err.message };
+    return { status: err.status, message: err.message, body: err.body };
   }
   const message = err instanceof Error ? err.message : String(err);
   if (/not found/i.test(message)) return { status: 404, message };
@@ -915,7 +1498,7 @@ export function createHubHttpHandler(
         sendJson(res, result.status ?? 200, result.body);
       } catch (err) {
         const info = normalizeErrorStatus(err);
-        sendJson(res, info.status, { error: info.message });
+        sendJson(res, info.status, info.body ?? { error: info.message });
       }
       return;
     }
@@ -941,10 +1524,12 @@ export function mountHttpRoutes(
     (typeof ctx.get === 'function'
       ? (ctx.get('connection') as ConnectionGate | undefined)
       : ctx.connection);
-  const ctxMemoEngine =
-    typeof ctx.get === 'function'
+  const resolveMemoEngine = (): MemoEngineLike | undefined =>
+    options.memoEngine ??
+    (typeof ctx.get === 'function'
       ? (ctx.get('memoEngine') as MemoEngineLike | undefined)
-      : ctx.memoEngine;
+      : ctx.memoEngine) ??
+    watcher.memoEngine;
   const requireAuth =
     options.requireAuth ??
     (typeof ctx.get === 'function' ||
@@ -955,7 +1540,8 @@ export function mountHttpRoutes(
     connection: undefined,
     resolveConnection,
     requireAuth,
-    memoEngine: options.memoEngine ?? ctxMemoEngine ?? watcher.memoEngine,
+    memoEngine: options.memoEngine,
+    resolveMemoEngine,
   };
 
   if (webServer.register.length <= 1) {
@@ -1000,7 +1586,7 @@ export function mountHttpRoutes(
         sendJson(res, result.status ?? 200, result.body);
       } catch (err) {
         const info = normalizeErrorStatus(err);
-        sendJson(res, info.status, { error: info.message });
+        sendJson(res, info.status, info.body ?? { error: info.message });
       }
     };
     const hubPath = route.path.replace(/^\/local-watcher(?=\/|$)/, '/local-hub');

@@ -30,6 +30,8 @@ const EXPECTED_TABLES = [
   'entities',
   'entity_edges',
   'inbox_items',
+  'memo_facts',
+  'memo_plans',
   'memo_seen_urls',
   'memos',
   'owner_lease',
@@ -59,7 +61,7 @@ interface PackageManifest {
   };
 }
 
-test('WatcherDb in-memory creates all 15 STRICT tables and wxarc-compatible persona schema', () => {
+test('WatcherDb in-memory creates all 18 STRICT tables and wxarc-compatible persona schema', () => {
   const store = openWatcherDb({ inMemory: true });
   try {
     assert.equal(store.inMemory, true);

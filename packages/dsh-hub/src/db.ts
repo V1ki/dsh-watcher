@@ -66,6 +66,45 @@ function formatErrorMessage(err: unknown): string {
   return String(err);
 }
 
+const MEMO_EXTRA_COLUMNS: ReadonlyArray<{ name: string; ddl: string }> = [
+  { name: 'plan_id', ddl: 'plan_id TEXT' },
+  { name: 'occurrence_seq', ddl: 'occurrence_seq INTEGER' },
+  { name: 'plan_revision', ddl: 'plan_revision INTEGER' },
+  { name: 'time_mode', ddl: "time_mode TEXT NOT NULL DEFAULT 'window'" },
+  { name: 'target_at', ddl: 'target_at TEXT' },
+  { name: 'attempt_count', ddl: 'attempt_count INTEGER NOT NULL DEFAULT 0' },
+  { name: 'delivery_status', ddl: 'delivery_status TEXT' },
+  { name: 'wechat_job_id', ddl: 'wechat_job_id INTEGER' },
+  { name: 'reason_code', ddl: 'reason_code TEXT' },
+];
+
+const MEMO_TIMESTAMP_COLUMNS = [
+  'window_start',
+  'window_end',
+  'random_fire_at',
+  'target_at',
+  'expires_at',
+  'next_check_at',
+  'last_checked_at',
+] as const;
+
+const CANONICAL_UTC_GLOB =
+  '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9].[0-9][0-9][0-9]Z';
+
+type MemoTimestampRow = {
+  id: string;
+} & Record<(typeof MEMO_TIMESTAMP_COLUMNS)[number], string | null>;
+
+function normalizeIsoTimestampToUtc(value: string | null): string | null {
+  if (typeof value !== 'string') return value;
+  const trimmed = value.trim();
+  if (!trimmed) return value;
+  const ms = Date.parse(trimmed);
+  if (!Number.isFinite(ms)) return value;
+  const canonical = new Date(ms).toISOString();
+  return canonical === value ? value : canonical;
+}
+
 export class HubDb implements WatcherDbContract {
   readonly db: DatabaseSync;
   readonly stateDir: string;
@@ -101,7 +140,10 @@ export class HubDb implements WatcherDbContract {
     if (this.inMemory) {
       this.db = new DatabaseSync(':memory:');
       this.db.exec('PRAGMA foreign_keys = ON;');
+      this.ensureMemoColumns();
+      const demoted = this.deduplicateActivePlanMemos();
       this.db.exec(schemaSql);
+      this.runStartupMigrations(demoted);
       this.upsertLeaseRow();
       return;
     }
@@ -121,7 +163,10 @@ export class HubDb implements WatcherDbContract {
       this.db.exec('PRAGMA journal_mode = WAL;');
       this.db.exec('PRAGMA busy_timeout = 5000;');
       this.db.exec('PRAGMA foreign_keys = ON;');
+      this.ensureMemoColumns();
+      const demoted = this.deduplicateActivePlanMemos();
       this.db.exec(schemaSql);
+      this.runStartupMigrations(demoted);
       chmodSafe(statePath, 0o600);
       chmodSafe(leasePath, 0o600);
       if (this.leaseAcquired) {
@@ -131,6 +176,174 @@ export class HubDb implements WatcherDbContract {
       this.releaseExclusiveLease();
       throw err;
     }
+  }
+
+  private ensureMemoColumns(): void {
+    const tableExists = this.db
+      .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'memos'")
+      .get();
+    if (!tableExists) return;
+    const existing = new Set(
+      (this.db.prepare('PRAGMA table_info(memos)').all() as Array<{ name: string }>).map((col) => col.name),
+    );
+    for (const col of MEMO_EXTRA_COLUMNS) {
+      if (!existing.has(col.name)) {
+        this.db.exec(`ALTER TABLE memos ADD COLUMN ${col.ddl};`);
+      }
+    }
+  }
+
+  private deduplicateActivePlanMemos(): number {
+    const tableExists = this.db
+      .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'memos'")
+      .get();
+    if (!tableExists) return 0;
+    const dupPlans = this.db
+      .prepare(
+        `SELECT plan_id
+         FROM memos
+         WHERE plan_id IS NOT NULL AND status = 'active'
+         GROUP BY plan_id
+         HAVING COUNT(*) > 1`,
+      )
+      .all() as Array<{ plan_id: string }>;
+    if (dupPlans.length === 0) return 0;
+
+    const now = new Date().toISOString();
+    const selectActive = this.db.prepare(
+      `SELECT id
+       FROM memos
+       WHERE plan_id = ? AND status = 'active'
+       ORDER BY COALESCE(occurrence_seq, -1) DESC, updated_at DESC, created_at DESC, id DESC`,
+    );
+    const demoteStmt = this.db.prepare(
+      `UPDATE memos
+       SET status = 'torn',
+           reason_code = COALESCE(reason_code, 'deduped_active_plan_occurrence'),
+           updated_at = ?
+       WHERE id = ? AND status = 'active'`,
+    );
+
+    let demoted = 0;
+    this.transaction(() => {
+      for (const { plan_id: planId } of dupPlans) {
+        const rows = selectActive.all(planId) as Array<{ id: string }>;
+        for (let i = 1; i < rows.length; i += 1) {
+          const res = demoteStmt.run(now, rows[i].id);
+          demoted += Number(res.changes ?? 0);
+        }
+      }
+    });
+    return demoted;
+  }
+
+  private runStartupMigrations(demotedActiveDuplicates = 0): void {
+    this.ensureMemoColumns();
+    const extraDemoted = this.deduplicateActivePlanMemos();
+    this.db.exec(
+      `CREATE UNIQUE INDEX IF NOT EXISTS idx_memos_plan_occ
+       ON memos (plan_id, occurrence_seq)
+       WHERE plan_id IS NOT NULL AND occurrence_seq IS NOT NULL;`,
+    );
+    this.db.exec(
+      `CREATE UNIQUE INDEX IF NOT EXISTS idx_memos_one_active_per_plan
+       ON memos (plan_id)
+       WHERE plan_id IS NOT NULL AND status = 'active';`,
+    );
+    if (demotedActiveDuplicates + extraDemoted > 0) {
+      this.setMeta('memos_active_plan_deduped_at', new Date().toISOString());
+    }
+    this.normalizeMemoTimestampsToUtc();
+    this.normalizeBudgetTimestampsToUtc();
+  }
+
+  private normalizeMemoTimestampsToUtc(): void {
+    const rows = this.db
+      .prepare(
+        `SELECT id, window_start, window_end, random_fire_at, target_at, expires_at, next_check_at, last_checked_at
+         FROM memos
+         WHERE (window_start IS NOT NULL AND window_start NOT GLOB ?)
+            OR (window_end IS NOT NULL AND window_end NOT GLOB ?)
+            OR (random_fire_at IS NOT NULL AND random_fire_at NOT GLOB ?)
+            OR (target_at IS NOT NULL AND target_at NOT GLOB ?)
+            OR (expires_at IS NOT NULL AND expires_at NOT GLOB ?)
+            OR (next_check_at IS NOT NULL AND next_check_at NOT GLOB ?)
+            OR (last_checked_at IS NOT NULL AND last_checked_at NOT GLOB ?)`,
+      )
+      .all(
+        CANONICAL_UTC_GLOB,
+        CANONICAL_UTC_GLOB,
+        CANONICAL_UTC_GLOB,
+        CANONICAL_UTC_GLOB,
+        CANONICAL_UTC_GLOB,
+        CANONICAL_UTC_GLOB,
+        CANONICAL_UTC_GLOB,
+      ) as unknown as MemoTimestampRow[];
+    if (rows.length === 0) return;
+
+    const updateStmt = this.db.prepare(
+      `UPDATE memos
+       SET window_start = ?,
+           window_end = ?,
+           random_fire_at = ?,
+           target_at = ?,
+           expires_at = ?,
+           next_check_at = ?,
+           last_checked_at = ?
+       WHERE id = ?`,
+    );
+
+    let updatedCount = 0;
+    this.transaction(() => {
+      for (const row of rows) {
+        const nextValues = MEMO_TIMESTAMP_COLUMNS.map((col) => normalizeIsoTimestampToUtc(row[col]));
+        const changed = MEMO_TIMESTAMP_COLUMNS.some((col, idx) => nextValues[idx] !== row[col]);
+        if (!changed) continue;
+        updateStmt.run(
+          nextValues[0],
+          nextValues[1],
+          nextValues[2],
+          nextValues[3],
+          nextValues[4],
+          nextValues[5],
+          nextValues[6],
+          row.id,
+        );
+        updatedCount += 1;
+      }
+      if (updatedCount > 0) {
+        this.setMeta('memos_utc_normalized_at', new Date().toISOString());
+      }
+    });
+  }
+
+  private normalizeBudgetTimestampsToUtc(): void {
+    const tableExists = this.db
+      .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'proactive_budget'")
+      .get();
+    if (!tableExists) return;
+    const rows = this.db
+      .prepare(
+        `SELECT id, sent_at
+         FROM proactive_budget
+         WHERE sent_at IS NOT NULL AND sent_at NOT GLOB ?`,
+      )
+      .all(CANONICAL_UTC_GLOB) as Array<{ id: number; sent_at: string }>;
+    if (rows.length === 0) return;
+
+    const updateStmt = this.db.prepare('UPDATE proactive_budget SET sent_at = ? WHERE id = ?');
+    let updatedCount = 0;
+    this.transaction(() => {
+      for (const row of rows) {
+        const normalized = normalizeIsoTimestampToUtc(row.sent_at);
+        if (!normalized || normalized === row.sent_at) continue;
+        updateStmt.run(normalized, row.id);
+        updatedCount += 1;
+      }
+      if (updatedCount > 0) {
+        this.setMeta('proactive_budget_utc_normalized_at', new Date().toISOString());
+      }
+    });
   }
 
   private acquireExclusiveLease(leasePath: string): void {

@@ -798,11 +798,18 @@ describe('Redline #3: P1 admin cross-room add binding, idempotency, rejection on
       currentTime = new Date('2026-11-26T09:01:00.000Z');
       const tickRes = await engine.tick();
       assert.equal(tickRes.results.length, 1);
-      assert.equal(tickRes.results[0].action, 'fired');
+      assert.equal(tickRes.results[0].action, 'queued');
       assert.equal(harness.nudges.length, 1);
       assert.equal(harness.nudges[0].chatId, 'w-group@chatroom');
       assert.equal(harness.nudges[0].targetSessionId, 'sess-w-group');
       assert.equal(harness.wechatSent.length, 0);
+      await engine.handleDeliveryOutcome({
+        memoId: first.memo.id,
+        jobId: 1,
+        outcome: 'sent',
+        occurredAt: currentTime.toISOString(),
+      });
+      assert.equal(engine.store.getMemo(first.memo.id)?.status, 'fired');
     } finally {
       harness.close();
     }

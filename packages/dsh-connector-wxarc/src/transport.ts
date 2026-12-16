@@ -1,6 +1,8 @@
 import type {
   HubService,
   WechatAtmosphere,
+  WechatMemoJobStatusQuery,
+  WechatMemoJobStatusResult,
   WechatMemoNudgeInput,
   WechatMemoNudgeResult,
   WechatMessage,
@@ -15,7 +17,8 @@ export const DEFAULT_BRIDGE_TOKEN_CREDENTIAL = 'wxarc-bridge-token';
 const PERSONAL_WXARC_PORT = '8765';
 const DEFAULT_RECENT_LIMIT = 20;
 const DEFAULT_SINCE_MINUTES = 60;
-const DEFAULT_QUIET_THRESHOLD_SECONDS = 600;
+const DEFAULT_QUIET_THRESHOLD_SECONDS = 300;
+const OWN_SPOKE_COOLDOWN_MAX_SECONDS = 90;
 const DEFAULT_HTTP_TIMEOUT_MS = 15_000;
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
 
@@ -64,6 +67,10 @@ export interface CordisWxarcBridgeLike {
     input: WechatMemoNudgeInput,
     signal?: AbortSignal,
   ): Promise<WechatMemoNudgeResult>;
+  queryMemoJobStatus?(
+    input: WechatMemoJobStatusQuery,
+    signal?: AbortSignal,
+  ): Promise<WechatMemoJobStatusResult | null> | WechatMemoJobStatusResult | null;
   recentMessages(
     params: { chatId: string; limit?: number; sinceTs?: number },
     signal?: AbortSignal,
@@ -276,39 +283,62 @@ export function computeAtmosphere(params: {
   const quietThresholdSeconds =
     params.quietThresholdSeconds !== undefined && Number.isFinite(params.quietThresholdSeconds)
       ? Math.max(0, params.quietThresholdSeconds)
-      : params.sinceMinutes !== undefined
-        ? Math.floor(sinceMinutes * 60)
-        : DEFAULT_QUIET_THRESHOLD_SECONDS;
+      : DEFAULT_QUIET_THRESHOLD_SECONDS;
 
   const windowCutoffMs = nowMs - sinceMinutes * 60_000;
   const recentMessages = params.messages.map((m) => normalizeMessage(m, params.chatId));
 
   let lastMessageAt: number | null = null;
+  let lastHumanMessageMs: number | null = null;
+  let lastOwnMessageMs: number | null = null;
   let ownSpokeRecently = false;
   for (const msg of recentMessages) {
     if (msg.timestamp > 0 && (lastMessageAt === null || msg.timestamp > lastMessageAt)) {
       lastMessageAt = msg.timestamp;
     }
-    if (msg.isOwn && (msg.timestamp === 0 || msg.timestamp >= windowCutoffMs)) {
-      ownSpokeRecently = true;
+    if (msg.isOwn) {
+      if (msg.timestamp > 0 && (lastOwnMessageMs === null || msg.timestamp > lastOwnMessageMs)) {
+        lastOwnMessageMs = msg.timestamp;
+      }
+      if (msg.timestamp === 0 || msg.timestamp >= windowCutoffMs) {
+        ownSpokeRecently = true;
+      }
+    } else if (
+      msg.timestamp > 0 &&
+      (lastHumanMessageMs === null || msg.timestamp > lastHumanMessageMs)
+    ) {
+      lastHumanMessageMs = msg.timestamp;
     }
   }
 
   const secondsSinceLastMessage =
     lastMessageAt !== null ? Math.max(0, Math.floor((nowMs - lastMessageAt) / 1000)) : null;
+  const secondsSinceLastHumanMessage =
+    lastHumanMessageMs !== null
+      ? Math.max(0, Math.floor((nowMs - lastHumanMessageMs) / 1000))
+      : null;
+  const secondsSinceLastOwnMessage =
+    lastOwnMessageMs !== null ? Math.max(0, Math.floor((nowMs - lastOwnMessageMs) / 1000)) : null;
+  const lastHumanMessageAt =
+    lastHumanMessageMs !== null ? new Date(lastHumanMessageMs).toISOString() : null;
+  const ownCooldownSeconds = Math.min(OWN_SPOKE_COOLDOWN_MAX_SECONDS, quietThresholdSeconds);
 
   let shouldSkipReason: string | null = null;
   if (!params.healthy) {
     shouldSkipReason = 'transport_unhealthy';
   } else if (params.paused) {
     shouldSkipReason = 'chat_paused';
-  } else if (ownSpokeRecently) {
-    shouldSkipReason = 'own_spoke_recently';
   } else if (
-    secondsSinceLastMessage !== null &&
-    secondsSinceLastMessage < quietThresholdSeconds
+    secondsSinceLastHumanMessage !== null &&
+    secondsSinceLastHumanMessage < quietThresholdSeconds
   ) {
     shouldSkipReason = 'recent_activity';
+  } else if (
+    secondsSinceLastOwnMessage !== null &&
+    ownCooldownSeconds > 0 &&
+    secondsSinceLastOwnMessage <= ownCooldownSeconds
+  ) {
+    shouldSkipReason = 'own_spoke_recently';
   }
 
   const quiet = shouldSkipReason === null;
@@ -320,6 +350,7 @@ export function computeAtmosphere(params: {
     chatPaused: params.paused,
     messageCount: recentMessages.length,
     lastMessageAt,
+    lastHumanMessageAt,
     secondsSinceLastMessage,
     ownSpokeSince: ownSpokeRecently,
     ownSpokeRecently,
@@ -543,7 +574,9 @@ export class DualModeWechatTransport implements WechatTransport {
     }
 
     const parsed = (await response.json()) as unknown;
-    return (parsed && typeof parsed === 'object' ? parsed : {}) as Record<string, unknown>;
+    return (
+      parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {}
+    ) as Record<string, unknown>;
   }
 
   async status(signal?: AbortSignal): Promise<WechatTransportStatus> {
@@ -674,6 +707,13 @@ export class DualModeWechatTransport implements WechatTransport {
       ...(imagePath ? { imagePath } : {}),
       ...(stickerId ? { stickerId } : {}),
       ...(mentions?.length ? { mentions } : {}),
+      ...(input.memoRef ? { memoRef: input.memoRef } : {}),
+      ...(typeof input.requireOwnerId === 'string' && input.requireOwnerId.trim()
+        ? { requireOwnerId: input.requireOwnerId.trim() }
+        : {}),
+      ...(typeof input.ownerRevision === 'number' && Number.isFinite(input.ownerRevision)
+        ? { ownerRevision: Math.trunc(input.ownerRevision) }
+        : {}),
     };
 
     if (activeMode === 'cordis') {
@@ -760,6 +800,9 @@ export class DualModeWechatTransport implements WechatTransport {
           if (!host.healthy) return { status: 'failed', detail: 'wxarc listener unavailable' };
           const owner = await this.hub.dispatchOwnerMemoNudge(payload, host.controllerId || '');
           if (owner) return owner;
+          if (host.controllerId && payload.chatId === host.controllerId) {
+            return { status: 'failed', detail: 'owner_session_unavailable' };
+          }
         }
         const data = await this.httpJsonRequest(
           'POST',
@@ -769,10 +812,14 @@ export class DualModeWechatTransport implements WechatTransport {
         );
         const status = data.status as WechatMemoNudgeResult['status'] | undefined;
         return {
-          status: status === 'queued' || status === 'skipped' ? status : 'failed',
+          status:
+            status === 'queued' || status === 'sent' || status === 'skipped' || status === 'uncertain'
+              ? status
+              : 'failed',
           jobId: typeof data.jobId === 'number' ? data.jobId : undefined,
           sessionId: typeof data.sessionId === 'string' ? data.sessionId : undefined,
           detail: typeof data.detail === 'string' ? data.detail : undefined,
+          ...(typeof data.sentAt === 'string' ? { sentAt: data.sentAt } : {}),
         };
       } catch (err) {
         return {
@@ -786,6 +833,111 @@ export class DualModeWechatTransport implements WechatTransport {
       status: 'failed',
       detail: 'WeChat transport unavailable',
     };
+  }
+
+  async queryMemoJobStatus(
+    input: WechatMemoJobStatusQuery,
+    signal?: AbortSignal,
+  ): Promise<WechatMemoJobStatusResult | null> {
+    const activeMode = this.getActiveMode();
+    const payload: WechatMemoJobStatusQuery = {
+      ...(typeof input?.jobId === 'number' && Number.isFinite(input.jobId)
+        ? { jobId: Math.trunc(input.jobId) }
+        : {}),
+      ...(typeof input?.sourceKey === 'string' && input.sourceKey.trim()
+        ? { sourceKey: input.sourceKey.trim() }
+        : {}),
+      ...(typeof input?.memoId === 'string' && input.memoId.trim()
+        ? { memoId: input.memoId.trim() }
+        : {}),
+      ...(typeof input?.idempotencyKey === 'string' && input.idempotencyKey.trim()
+        ? { idempotencyKey: input.idempotencyKey.trim() }
+        : {}),
+    };
+
+    if (activeMode === 'cordis') {
+      const bridge = this.resolveCordisBridge();
+      if (!bridge?.queryMemoJobStatus) {
+        return null;
+      }
+      return bridge.queryMemoJobStatus(payload, signal);
+    }
+
+    if (activeMode === 'http') {
+      try {
+        this.resolveValidatedHttpBase();
+      } catch {
+        return null;
+      }
+      try {
+        const data = await this.httpJsonRequest(
+          'POST',
+          '/wxarc/bridge/memo-status',
+          { ...payload },
+          signal,
+        );
+        if (typeof data?.found !== 'boolean') {
+          return null;
+        }
+        if (data.found === false) {
+          return { found: false };
+        }
+        const rawStatus = data.status;
+        const status: WechatMemoJobStatusResult['status'] =
+          rawStatus === 'queued' ||
+          rawStatus === 'sent' ||
+          rawStatus === 'ignored' ||
+          rawStatus === 'failed' ||
+          rawStatus === 'uncertain' ||
+          rawStatus === 'cancelled' ||
+          rawStatus === 'draft'
+            ? rawStatus
+            : undefined;
+        return {
+          found: true,
+          ...(status ? { status } : {}),
+          ...(typeof data.jobId === 'number' && Number.isFinite(data.jobId)
+            ? { jobId: Math.trunc(data.jobId) }
+            : {}),
+          ...(typeof data.sentAt === 'string' ? { sentAt: data.sentAt } : {}),
+          ...(typeof data.detail === 'string' ? { detail: data.detail } : {}),
+          ...(typeof data.memoId === 'string' && data.memoId.trim()
+            ? { memoId: data.memoId.trim() }
+            : data.memoId === null
+              ? { memoId: null }
+              : {}),
+          ...(typeof data.planId === 'string' && data.planId.trim()
+            ? { planId: data.planId.trim() }
+            : data.planId === null
+              ? { planId: null }
+              : {}),
+          ...(typeof data.occurrenceSeq === 'number' && Number.isFinite(data.occurrenceSeq)
+            ? { occurrenceSeq: Math.trunc(data.occurrenceSeq) }
+            : data.occurrenceSeq === null
+              ? { occurrenceSeq: null }
+              : {}),
+          ...(typeof data.planRevision === 'number' && Number.isFinite(data.planRevision)
+            ? { planRevision: Math.trunc(data.planRevision) }
+            : data.planRevision === null
+              ? { planRevision: null }
+              : {}),
+          ...(typeof data.deliveryKey === 'string' && data.deliveryKey.trim()
+            ? { deliveryKey: data.deliveryKey.trim() }
+            : data.deliveryKey === null
+              ? { deliveryKey: null }
+              : {}),
+          ...(typeof data.roomKey === 'string' && data.roomKey.trim()
+            ? { roomKey: data.roomKey.trim() }
+            : data.roomKey === null
+              ? { roomKey: null }
+              : {}),
+        };
+      } catch {
+        return null;
+      }
+    }
+
+    return null;
   }
 
   private async fetchRecentBundle(
@@ -877,11 +1029,7 @@ export class DualModeWechatTransport implements WechatTransport {
         paused: bundle.paused,
         messages: bundle.messages,
         sinceMinutes: params.sinceMinutes,
-        quietThresholdSeconds:
-          params.quietThresholdSeconds ??
-          (params.sinceMinutes !== undefined
-            ? Math.floor(params.sinceMinutes * 60)
-            : this.defaultQuietSeconds),
+        quietThresholdSeconds: params.quietThresholdSeconds ?? this.defaultQuietSeconds,
         nowMs: this.now(),
       });
     } catch {
