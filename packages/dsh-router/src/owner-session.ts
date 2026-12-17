@@ -406,6 +406,50 @@ function extractEventRequestId(data: Record<string, unknown> | undefined): strin
   return null;
 }
 
+function extractUserMessageRequestIds(
+  data: Record<string, unknown> | undefined,
+): { silent: boolean; requestIds: string[] } {
+  if (!data) {
+    return { silent: false, requestIds: [] };
+  }
+  const source =
+    data.source && typeof data.source === 'object'
+      ? (data.source as Record<string, unknown>)
+      : undefined;
+  const message =
+    data.message && typeof data.message === 'object'
+      ? (data.message as Record<string, unknown>)
+      : undefined;
+  const messageSource =
+    message?.source && typeof message.source === 'object'
+      ? (message.source as Record<string, unknown>)
+      : undefined;
+  if (source?.silent === true || messageSource?.silent === true) {
+    return { silent: true, requestIds: [] };
+  }
+  const candidates = [
+    source?.rpcId,
+    source?.requestId,
+    data.requestId,
+    data.id,
+    messageSource?.rpcId,
+    messageSource?.requestId,
+    message?.id,
+  ];
+  const seen = new Set<string>();
+  const requestIds: string[] = [];
+  for (const candidate of candidates) {
+    if (typeof candidate === 'string' && candidate.trim()) {
+      const normalized = candidate.trim();
+      if (!seen.has(normalized)) {
+        seen.add(normalized);
+        requestIds.push(normalized);
+      }
+    }
+  }
+  return { silent: false, requestIds };
+}
+
 export class OwnerSessionBridge {
   readonly workspacePath: string;
   private readonly hub: HubService;
@@ -429,6 +473,7 @@ export class OwnerSessionBridge {
   private readonly externalTurns = new Set<number>();
   private readonly memoRunIds = new Set<string>();
   private readonly timedOutMemoRuns = new Map<string, OrphanedMemoRun>();
+  private currentOpenTurn: number | null = null;
   private ownerChatId: string | null = null;
   private ownerRevision: number | null = null;
   private ensurePromise: Promise<string | null> | null = null;
@@ -2269,6 +2314,36 @@ export class OwnerSessionBridge {
     const eventTurn = typeof event.data?.turn === 'number' ? event.data.turn : null;
     const eventRequestId = extractEventRequestId(event.data);
 
+    if (event.type === 'turn/start' && eventTurn !== null) {
+      this.currentOpenTurn = eventTurn;
+    }
+
+    if (event.type === 'user/message') {
+      const { silent, requestIds } = extractUserMessageRequestIds(event.data);
+      const candidateTurn = eventTurn ?? this.currentOpenTurn;
+      if (!silent && requestIds.length > 0 && candidateTurn !== null) {
+        for (const orphan of this.timedOutMemoRuns.values()) {
+          if (requestIds.includes(orphan.requestId)) {
+            orphan.turnNumber = candidateTurn;
+            this.recordExternalTurn(candidateTurn);
+            return;
+          }
+        }
+        const active = this.activeTurn;
+        if (
+          active &&
+          !active.replied &&
+          active.turnNumber === null &&
+          requestIds.includes(active.requestId)
+        ) {
+          this.externalTurns.delete(candidateTurn);
+          active.turnNumber = candidateTurn;
+          active.awaitingTurnStart = false;
+        }
+      }
+      return;
+    }
+
     if (event.type === 'turn/start' && eventRequestId) {
       for (const orphan of this.timedOutMemoRuns.values()) {
         if (orphan.requestId === eventRequestId) {
@@ -2283,6 +2358,9 @@ export class OwnerSessionBridge {
 
     if (event.type === 'turn/end') {
       this.clearOrphanedMemoRunOnTurnEnd(eventRequestId, eventTurn);
+      if (eventTurn !== null && this.currentOpenTurn === eventTurn) {
+        this.currentOpenTurn = null;
+      }
     }
 
     const turn = this.activeTurn;
@@ -2316,17 +2394,18 @@ export class OwnerSessionBridge {
         }
         return;
       }
-      if (
-        !eventRequestId &&
-        eventTurn !== null &&
-        turn.turnNumber !== null &&
-        eventTurn === turn.turnNumber
-      ) {
-        turn.awaitingTurnStart = false;
+      if (eventRequestId && eventRequestId !== turn.requestId) {
+        if (eventTurn !== null && eventTurn !== turn.turnNumber) {
+          this.recordExternalTurn(eventTurn);
+        }
         return;
       }
-      if (eventTurn !== null && eventTurn !== turn.turnNumber) {
-        this.recordExternalTurn(eventTurn);
+      if (eventTurn !== null && turn.turnNumber !== null) {
+        if (eventTurn === turn.turnNumber) {
+          turn.awaitingTurnStart = false;
+        } else {
+          this.recordExternalTurn(eventTurn);
+        }
       }
       return;
     }
@@ -2632,6 +2711,7 @@ export class OwnerSessionBridge {
     this.externalTurns.clear();
     this.memoRunIds.clear();
     this.timedOutMemoRuns.clear();
+    this.currentOpenTurn = null;
     const failed = { status: 'failed', detail: 'Owner session disposed' } as const;
     for (const item of this.pending.splice(0)) {
       if ('memo' in item) item.memo.finish(failed);

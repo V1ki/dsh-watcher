@@ -3512,4 +3512,209 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     assert.equal(sentWechat[4]!.requireOwnerId, undefined);
     assert.equal(sentWechat[4]!.ownerRevision, undefined);
   });
+
+  it('attributes real dsh v4 turns via user/message source.rpcId without requestId on turn/start while blocking external turns', async (t) => {
+    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-rpcid-'));
+    const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
+    hub.registerMemoEngine?.({
+      checkDeliveryEligibility: () => ({ eligible: true }),
+    });
+    const db = openRouterDb({ inMemory: true });
+    const sentWechat: WechatSendInput[] = [];
+    const alerts: HubOwnerAlertInput[] = [];
+    const sessionListeners: Array<
+      (session: { id?: string }, event: Record<string, unknown>) => void
+    > = [];
+    const promptRequestIds: string[] = [];
+
+    hub.registerWechatTransport({
+      send: async (input: WechatSendInput): Promise<WechatSendResult> => {
+        sentWechat.push(input);
+        return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
+      },
+      recentMessages: async () => [],
+      getAtmosphere: async ({ chatId }) => ({
+        chatId,
+        healthy: true,
+        paused: false,
+        messageCount: 0,
+        lastMessageAt: null,
+        secondsSinceLastMessage: null,
+        ownSpokeSince: false,
+        quiet: true,
+        recentMessages: [],
+      }),
+      status: async () => ({
+        ok: true,
+        mode: 'cordis',
+        healthy: true,
+        controllerId: 'wxid_owner_rpcid',
+        ownerRevision: 5,
+      }),
+    });
+    const origEmitOwnerAlert = hub.emitOwnerAlert.bind(hub);
+    hub.emitOwnerAlert = async (alert: HubOwnerAlertInput) => {
+      alerts.push(alert);
+      return origEmitOwnerAlert(alert);
+    };
+
+    const ctx: CordisRouterContext = {
+      hub,
+      on: (event: string, listener: (...args: any[]) => unknown) => {
+        if (event === 'session/event') {
+          sessionListeners.push(listener as (session: { id?: string }, event: Record<string, unknown>) => void);
+        }
+        return () => {};
+      },
+      workspaceController: {
+        create: async () => ({ workspace: { workspaceId: 'ws-rpcid' } }),
+      },
+      sessionController: {
+        create: async () => ({ sessionId: 'sess-owner-rpcid' }),
+        resolveAgent: async (sessionId) => ({
+          agent: {
+            id: sessionId,
+            session: { id: sessionId },
+            inject: () => {},
+          },
+        }),
+        prompt: async (req) => {
+          if (typeof req.requestId === 'string' && req.requestId) {
+            promptRequestIds.push(req.requestId);
+          }
+          return { accepted: true };
+        },
+      },
+      agents: {
+        withoutInitiator: <T>(fn: () => T): T => fn(),
+        get: (id) => ({ id, session: { id }, inject: () => {} }),
+      },
+    };
+
+    const router = createRouterRuntime({
+      hub,
+      db,
+      ctx,
+      homeDir,
+      llm: null,
+      ownerDebounceMs: 0,
+      ownerPromptTimeoutMs: 60,
+      ownerTurnWatchdogMs: 120,
+    });
+    t.after(() => {
+      router.dispose();
+      db.close();
+      fs.rmSync(homeDir, { recursive: true, force: true });
+    });
+
+    const emit = (event: Record<string, unknown>): void => {
+      for (const listener of sessionListeners) {
+        listener({ id: 'sess-owner-rpcid' }, event);
+      }
+    };
+
+    router.handleAdminWechatMessage({
+      session: 'wxid_owner_rpcid',
+      senderId: 'wxid_owner_rpcid',
+      text: '早餐两个鸡蛋，一瓶牛奶，然后再加一根黄瓜吧。',
+      seq: 1,
+    });
+
+    for (let i = 0; i < 40 && promptRequestIds.length < 1; i += 1) {
+      await delay(5);
+    }
+    assert.equal(promptRequestIds.length, 1);
+    const firstReqId = promptRequestIds[0]!;
+
+    emit({ type: 'turn/start', data: { turn: 392 } });
+    emit({
+      type: 'user/message',
+      data: {
+        id: 'ext-msg-392',
+        role: 'user',
+        source: { kind: 'user', rpcId: 'external-web-ui-req' },
+        content: [{ type: 'text', text: 'web ui prompt' }],
+      },
+    });
+    emit({
+      type: 'assistant/message',
+      data: {
+        turn: 392,
+        step: 1,
+        message: { role: 'assistant', content: [{ type: 'text', text: '不应该发到微信的外部回复' }] },
+      },
+    });
+    emit({ type: 'turn/end', data: { turn: 392, reason: { kind: 'completed' } } });
+    await delay(15);
+    assert.equal(sentWechat.length, 0);
+
+    emit({ type: 'turn/start', data: { turn: 393 } });
+    emit({
+      type: 'user/message',
+      data: {
+        id: 'silent-receipt-1',
+        role: 'user',
+        source: { kind: 'dsh-router:push-receipt', silent: true },
+        content: [{ type: 'text', text: '[微信已发出] 历史回执' }],
+      },
+    });
+    emit({
+      type: 'user/message',
+      data: {
+        id: 'real-msg-393',
+        role: 'user',
+        source: { kind: 'user', rpcId: firstReqId, clientTimeZone: 'Asia/Shanghai' },
+        content: [{ type: 'text', text: '早餐两个鸡蛋，一瓶牛奶，然后再加一根黄瓜吧。' }],
+      },
+    });
+    emit({
+      type: 'assistant/message',
+      data: {
+        turn: 393,
+        step: 1,
+        message: { role: 'assistant', content: [{ type: 'text', text: '蛋白质够了，黄瓜补点清爽和水分，很均衡。' }] },
+      },
+    });
+    emit({ type: 'turn/end', data: { turn: 393, reason: { kind: 'completed' } } });
+
+    for (let i = 0; i < 40 && sentWechat.length < 1; i += 1) {
+      await delay(5);
+    }
+    assert.equal(sentWechat.length, 1);
+    assert.equal(sentWechat[0]!.text, '蛋白质够了，黄瓜补点清爽和水分，很均衡。');
+    assert.equal(alerts.length, 0);
+
+    const memoPromise = router.ownerSession.enqueueMemo(
+      {
+        memoId: 'memo-rpcid-orphan',
+        chatId: 'wxid_owner_rpcid',
+        title: '喝水提醒',
+        basis: '到点喝半杯水',
+      },
+      'wxid_owner_rpcid',
+    );
+    for (let i = 0; i < 40 && promptRequestIds.length < 2; i += 1) {
+      await delay(5);
+    }
+    assert.equal(promptRequestIds.length, 2);
+    const memoReqId = promptRequestIds[1]!;
+
+    const memoRes = await memoPromise;
+    assert.equal(memoRes?.status, 'failed');
+    assert.equal(router.ownerSession.isMemoTurn(null, 394), true);
+
+    emit({ type: 'turn/start', data: { turn: 394 } });
+    emit({
+      type: 'user/message',
+      data: {
+        id: 'orphan-memo-msg-394',
+        role: 'user',
+        source: { kind: 'user', rpcId: memoReqId },
+        content: [{ type: 'text', text: '到点提醒：喝水提醒' }],
+      },
+    });
+    assert.equal(router.ownerSession.isMemoTurn(null, 394), true);
+    emit({ type: 'turn/end', data: { turn: 394, reason: { kind: 'completed' } } });
+    assert.equal(router.ownerSession.isMemoTurn(null, 394), false);
+  });
 });
