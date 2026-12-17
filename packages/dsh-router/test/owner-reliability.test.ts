@@ -3717,4 +3717,183 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     emit({ type: 'turn/end', data: { turn: 394, reason: { kind: 'completed' } } });
     assert.equal(router.ownerSession.isMemoTurn(null, 394), false);
   });
+
+  it('refreshes ordinary owner turn inactivity watchdog on multi-step tool progress while still timing out stalled turns', async (t) => {
+    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-progress-wd-'));
+    const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
+    hub.registerMemoEngine?.({
+      checkDeliveryEligibility: () => ({ eligible: true }),
+    });
+    const db = openRouterDb({ inMemory: true });
+    const sentWechat: WechatSendInput[] = [];
+    const alerts: HubOwnerAlertInput[] = [];
+    const sessionListeners: Array<
+      (session: { id?: string }, event: Record<string, unknown>) => void
+    > = [];
+    const promptRequestIds: string[] = [];
+
+    hub.registerWechatTransport({
+      send: async (input: WechatSendInput): Promise<WechatSendResult> => {
+        sentWechat.push(input);
+        return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
+      },
+      recentMessages: async () => [],
+      getAtmosphere: async ({ chatId }) => ({
+        chatId,
+        healthy: true,
+        paused: false,
+        messageCount: 0,
+        lastMessageAt: null,
+        secondsSinceLastMessage: null,
+        ownSpokeSince: false,
+        quiet: true,
+        recentMessages: [],
+      }),
+      status: async () => ({
+        ok: true,
+        mode: 'cordis',
+        healthy: true,
+        controllerId: 'wxid_owner_prog',
+        ownerRevision: 2,
+      }),
+    });
+    const origEmitOwnerAlert = hub.emitOwnerAlert.bind(hub);
+    hub.emitOwnerAlert = async (alert: HubOwnerAlertInput) => {
+      alerts.push(alert);
+      return origEmitOwnerAlert(alert);
+    };
+
+    const ctx: CordisRouterContext = {
+      hub,
+      on: (event: string, listener: (...args: any[]) => unknown) => {
+        if (event === 'session/event') {
+          sessionListeners.push(listener as (session: { id?: string }, event: Record<string, unknown>) => void);
+        }
+        return () => {};
+      },
+      workspaceController: {
+        create: async () => ({ workspace: { workspaceId: 'ws-prog' } }),
+      },
+      sessionController: {
+        create: async () => ({ sessionId: 'sess-owner-prog' }),
+        resolveAgent: async (sessionId) => ({
+          agent: {
+            id: sessionId,
+            session: { id: sessionId },
+            inject: () => {},
+          },
+        }),
+        prompt: async (req) => {
+          if (typeof req.requestId === 'string' && req.requestId) {
+            promptRequestIds.push(req.requestId);
+          }
+          return { accepted: true };
+        },
+      },
+      agents: {
+        withoutInitiator: <T>(fn: () => T): T => fn(),
+        get: (id) => ({ id, session: { id }, inject: () => {} }),
+      },
+    };
+
+    const router = createRouterRuntime({
+      hub,
+      db,
+      ctx,
+      homeDir,
+      llm: null,
+      ownerDebounceMs: 0,
+      ownerPromptTimeoutMs: 60,
+      ownerTurnWatchdogMs: 70,
+    });
+    t.after(() => {
+      router.dispose();
+      db.close();
+      fs.rmSync(homeDir, { recursive: true, force: true });
+    });
+
+    const emit = (event: Record<string, unknown>): void => {
+      for (const listener of sessionListeners) {
+        listener({ id: 'sess-owner-prog' }, event);
+      }
+    };
+
+    router.handleAdminWechatMessage({
+      session: 'wxid_owner_prog',
+      senderId: 'wxid_owner_prog',
+      text: '帮我找一下这张图是昨天谁发的',
+      seq: 1,
+    });
+
+    for (let i = 0; i < 40 && promptRequestIds.length < 1; i += 1) {
+      await delay(5);
+    }
+    assert.equal(promptRequestIds.length, 1);
+    const req1 = promptRequestIds[0]!;
+
+    emit({ type: 'turn/start', data: { turn: 400 } });
+    emit({
+      type: 'user/message',
+      data: {
+        id: 'u-400',
+        role: 'user',
+        source: { kind: 'user', rpcId: req1 },
+        content: [{ type: 'text', text: '帮我找一下这张图是昨天谁发的' }],
+      },
+    });
+
+    for (let step = 1; step <= 4; step += 1) {
+      await delay(35);
+      emit({ type: 'step/start', data: { turn: 400, step } });
+      emit({ type: 'tool/call', data: { turn: 400, step, callId: `c-${step}`, name: 'wxarc_read_media' } });
+      emit({ type: 'tool/result', data: { turn: 400, step, callId: `c-${step}` } });
+      emit({ type: 'step/end', data: { turn: 400, step } });
+    }
+
+    emit({
+      type: 'assistant/message',
+      data: {
+        turn: 400,
+        step: 5,
+        message: { role: 'assistant', content: [{ type: 'text', text: '逐个群查完了，这是排查结果。' }] },
+      },
+    });
+    emit({ type: 'turn/end', data: { turn: 400, reason: { kind: 'completed' } } });
+
+    for (let i = 0; i < 40 && sentWechat.length < 1; i += 1) {
+      await delay(5);
+    }
+    assert.equal(sentWechat.length, 1);
+    assert.equal(sentWechat[0]!.text, '逐个群查完了，这是排查结果。');
+    assert.equal(alerts.length, 0);
+
+    router.handleAdminWechatMessage({
+      session: 'wxid_owner_prog',
+      senderId: 'wxid_owner_prog',
+      text: '第二条会卡死的消息',
+      seq: 2,
+    });
+    for (let i = 0; i < 40 && promptRequestIds.length < 2; i += 1) {
+      await delay(5);
+    }
+    assert.equal(promptRequestIds.length, 2);
+    const req2 = promptRequestIds[1]!;
+
+    emit({ type: 'turn/start', data: { turn: 401 } });
+    emit({
+      type: 'user/message',
+      data: {
+        id: 'u-401',
+        role: 'user',
+        source: { kind: 'user', rpcId: req2 },
+        content: [{ type: 'text', text: '第二条会卡死的消息' }],
+      },
+    });
+
+    for (let i = 0; i < 50 && alerts.length < 1; i += 1) {
+      await delay(10);
+    }
+    assert.equal(alerts.length, 1);
+    assert.equal(alerts[0]!.code, 'owner_turn_watchdog_timeout');
+  });
 });

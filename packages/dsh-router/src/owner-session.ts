@@ -35,8 +35,18 @@ export const DEFAULT_OWNER_MEDIA_CAPTION_DEBOUNCE_MS = 12_000;
 export const DEFAULT_PENDING_MEDIA_HOLD_MAX_MS = 130_000;
 export const DEFAULT_OWNER_PROMPT_TIMEOUT_MS = 90_000;
 export const DEFAULT_OWNER_TURN_WATCHDOG_MS = 180_000;
+export const DEFAULT_OWNER_TURN_MAX_MS = 20 * 60_000;
 export const DEFAULT_OWNER_MAX_MESSAGE_RETRIES = 2;
 export const DEFAULT_OWNER_MESSAGE_RETRY_DELAY_MS = 2_000;
+const PROGRESS_REFRESH_EVENT_TYPES = new Set([
+  'step/start',
+  'step/end',
+  'tool/call',
+  'tool/result',
+  'assistant/message',
+  'approval/asked',
+  'approval/decided',
+]);
 const OWNER_HISTORY_SEED_LIMIT = 25;
 const APPROVAL_NOISE_PREFIX = 'DSH 有一项操作需要你确认：';
 const SUPPRESSED_MEDIA_DRAFT_NOTICE =
@@ -103,6 +113,7 @@ export interface OwnerSessionBridgeOptions {
   promptTimeoutMs?: number;
   sendTimeoutMs?: number;
   turnWatchdogMs?: number;
+  turnMaxMs?: number;
   maxMessageRetries?: number;
   messageRetryDelayMs?: number;
   resolveOwnerTarget: () => Promise<string>;
@@ -152,6 +163,7 @@ interface ActiveOwnerTurn {
   mediaOnly: boolean;
   awaitingTurnStart: boolean;
   promptCompleted: boolean;
+  startedAt: number;
   turnAbort: AbortController;
   watchdogTimer: ReturnType<typeof setTimeout> | null;
 }
@@ -461,6 +473,7 @@ export class OwnerSessionBridge {
   private readonly promptTimeoutMs: number;
   private readonly sendTimeoutMs: number;
   private readonly turnWatchdogMs: number;
+  private readonly turnMaxMs: number;
   private readonly maxMessageRetries: number;
   private readonly messageRetryDelayMs: number;
   private readonly resolveOwnerTarget: () => Promise<string>;
@@ -521,6 +534,12 @@ export class OwnerSessionBridge {
       options.turnWatchdogMs > 0
         ? options.turnWatchdogMs
         : DEFAULT_OWNER_TURN_WATCHDOG_MS;
+    this.turnMaxMs =
+      typeof options.turnMaxMs === 'number' &&
+      Number.isFinite(options.turnMaxMs) &&
+      options.turnMaxMs > 0
+        ? Math.max(this.turnWatchdogMs, options.turnMaxMs)
+        : Math.max(this.turnWatchdogMs, Math.min(DEFAULT_OWNER_TURN_MAX_MS, this.turnWatchdogMs * 10));
     this.maxMessageRetries =
       typeof options.maxMessageRetries === 'number' &&
       Number.isFinite(options.maxMessageRetries) &&
@@ -939,6 +958,12 @@ export class OwnerSessionBridge {
   private armTurnWatchdog(sessionId: string, turn: ActiveOwnerTurn): void {
     this.clearTurnWatchdog(turn);
     if (this.disposed || turn.replied || this.activeTurn !== turn) return;
+    let delayMs = this.turnWatchdogMs;
+    if (!turn.memo) {
+      const elapsedMs = Math.max(0, Date.now() - turn.startedAt);
+      const remainingMaxMs = Math.max(0, this.turnMaxMs - elapsedMs);
+      delayMs = Math.min(this.turnWatchdogMs, remainingMaxMs);
+    }
     const timer = setTimeout(() => {
       if (turn.watchdogTimer === timer) {
         turn.watchdogTimer = null;
@@ -947,7 +972,7 @@ export class OwnerSessionBridge {
       turn.replied = true;
       turn.awaitingTurnStart = false;
       this.warn(
-        `[dsh-router] owner-session activeTurn watchdog timeout after ${this.turnWatchdogMs}ms (turnId=${turn.turnId})`,
+        `[dsh-router] owner-session activeTurn watchdog timeout after ${Math.max(delayMs, Date.now() - turn.startedAt)}ms (idleLimit=${this.turnWatchdogMs}ms, turnId=${turn.turnId})`,
       );
       if (turn.turnNumber !== null) {
         this.recordExternalTurn(turn.turnNumber);
@@ -976,7 +1001,7 @@ export class OwnerSessionBridge {
       if (this.pending.length > 0 && !this.disposed) {
         void this.flushPendingMessages();
       }
-    }, this.turnWatchdogMs);
+    }, delayMs);
     timer.unref?.();
     turn.watchdogTimer = timer;
   }
@@ -1928,6 +1953,7 @@ export class OwnerSessionBridge {
         mediaOnly,
         awaitingTurnStart: false,
         promptCompleted: false,
+        startedAt: Date.now(),
         turnAbort: new AbortController(),
         watchdogTimer: null,
       };
@@ -2339,6 +2365,9 @@ export class OwnerSessionBridge {
           this.externalTurns.delete(candidateTurn);
           active.turnNumber = candidateTurn;
           active.awaitingTurnStart = false;
+          if (!active.memo) {
+            this.armTurnWatchdog(sessionId, active);
+          }
         }
       }
       return;
@@ -2391,6 +2420,9 @@ export class OwnerSessionBridge {
         if (turn.turnNumber === null && eventTurn !== null && !this.externalTurns.has(eventTurn)) {
           turn.turnNumber = eventTurn;
           turn.awaitingTurnStart = false;
+          if (!turn.memo) {
+            this.armTurnWatchdog(sessionId, turn);
+          }
         }
         return;
       }
@@ -2403,6 +2435,9 @@ export class OwnerSessionBridge {
       if (eventTurn !== null && turn.turnNumber !== null) {
         if (eventTurn === turn.turnNumber) {
           turn.awaitingTurnStart = false;
+          if (!turn.memo) {
+            this.armTurnWatchdog(sessionId, turn);
+          }
         } else {
           this.recordExternalTurn(eventTurn);
         }
@@ -2428,6 +2463,10 @@ export class OwnerSessionBridge {
         : Boolean(eventRequestId && eventRequestId === turn.requestId);
     if (!turnMatches) {
       return;
+    }
+
+    if (!turn.memo && PROGRESS_REFRESH_EVENT_TYPES.has(String(event.type ?? ''))) {
+      this.armTurnWatchdog(sessionId, turn);
     }
 
     if (event.type === 'assistant/message' && !event.data?.interrupted) {
