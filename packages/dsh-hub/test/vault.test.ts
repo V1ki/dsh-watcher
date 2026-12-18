@@ -1397,3 +1397,41 @@ test('Pass-26 Hub ancestry registration parity: rejects setSessionTurnOverride, 
     db.close();
   }
 });
+
+test('getAgentsService never falls through to throwing ctx.agents getter under Cordis 4.2', () => {
+  const db = openHubDb({ inMemory: true });
+  try {
+    const strictCordisCtx: Record<string, unknown> = {
+      get(_name: string) {
+        return undefined;
+      },
+      on() {
+        return () => {};
+      },
+    };
+    Object.defineProperty(strictCordisCtx, 'agents', {
+      get() {
+        throw new Error('cannot get property "agents" without inject');
+      },
+    });
+    const service = createHubService(
+      strictCordisCtx as unknown as Parameters<typeof createHubService>[0],
+      { db, guard: createDoorGuard() },
+    );
+    assert.doesNotThrow(() => {
+      service.registerSessionPrincipal({
+        sessionId: 'sess-cordis-strict-1',
+        role: 'owner_session',
+        tier: 3,
+        trustLevel: 'owner',
+        boundRoomKey: 'wechat:wxid_owner',
+      });
+      service.setSessionTurnOverride('sess-cordis-strict-1', 2, 60_000);
+      service.markTurnPrivateRead('sess-cordis-strict-1');
+    });
+    assert.equal(service.getSessionPrincipal('sess-cordis-strict-1')?.role, 'owner_session');
+    assert.equal(service.isTurnPrivateRead('sess-cordis-strict-1'), true);
+  } finally {
+    db.close();
+  }
+});

@@ -630,10 +630,17 @@ export class HubRuntime implements HubService {
 
   private getAgentsService(): HubContextLike['agents'] | undefined {
     if (typeof this.ctx?.get === 'function') {
-      const fromCtx = this.ctx.get('agents') as HubContextLike['agents'] | undefined;
-      if (fromCtx) return fromCtx;
+      try {
+        return this.ctx.get('agents') as HubContextLike['agents'] | undefined;
+      } catch {
+        return undefined;
+      }
     }
-    return this.ctx?.agents;
+    try {
+      return this.ctx?.agents;
+    } catch {
+      return undefined;
+    }
   }
 
   resolveSessionPrincipal(exec?: ToolExecutionContext): ResolvedSessionPrincipal {
