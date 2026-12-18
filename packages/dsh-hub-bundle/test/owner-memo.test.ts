@@ -184,6 +184,7 @@ test('owner memo caches generatedReply across transient GUI send failure and res
   });
   hub.registerWechatTransport(transport);
 
+  let lastRequestId = '';
   const makeRouter = () =>
     createRouterRuntime({
       hub,
@@ -199,10 +200,44 @@ test('owner memo caches generatedReply across transient GUI send failure and res
             return { sessionId };
           },
           resolveAgent: async (sessionId) => ({ agent: { id: sessionId } }),
-          prompt: async () => {
+          prompt: async (input: { requestId?: string }) => {
             promptCalls++;
+            lastRequestId = String(input.requestId ?? '');
             return { text: '记得查收下午的会议纪要。' };
           },
+          events: async () => ({
+            records: [
+              { type: 'event' as const, event: { seq: 1, type: 'turn/start', data: { turn: 1 } } },
+              {
+                type: 'event' as const,
+                event: {
+                  seq: 2,
+                  type: 'user/message',
+                  data: { turn: 1, source: { kind: 'user', rpcId: lastRequestId } },
+                },
+              },
+              {
+                type: 'event' as const,
+                event: {
+                  seq: 3,
+                  type: 'assistant/message',
+                  data: {
+                    turn: 1,
+                    message: {
+                      role: 'assistant',
+                      content: [{ type: 'text', text: '记得查收下午的会议纪要。' }],
+                    },
+                  },
+                },
+              },
+              {
+                type: 'event' as const,
+                event: { seq: 4, type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } },
+              },
+            ],
+            hasMore: false,
+            cursor: 4,
+          }),
         },
       },
     });
@@ -244,6 +279,7 @@ test('owner memo caches generatedReply across transient GUI send failure and res
     text: '记得查收下午的会议纪要。',
     ownerId: owner,
     ownerRevision: null,
+    historyVerified: true,
   });
 
   firstRouter.dispose();

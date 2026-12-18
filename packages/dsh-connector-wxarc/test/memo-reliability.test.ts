@@ -17,8 +17,8 @@ import { Automation } from '../src/automation.js';
 import { createWxarcBridge, parseMemoNudgeBody } from '../src/bridge.js';
 import { Store } from '../src/core.js';
 import { createWxarcHostBridge } from '../src/host-side-bridge.js';
-import { createWechatSendSink } from '../src/send-sink.js';
-import { computeAtmosphere, createWechatTransport } from '../src/transport.js';
+import { createWechatSendSink, registerWechatSendTool } from '../src/send-sink.js';
+import { computeAtmosphere, createWechatTransport, outboundReceiptText } from '../src/transport.js';
 
 function createNativeMemoHarness(
   t: test.TestContext,
@@ -2890,4 +2890,907 @@ test('Pass-4 P0-E: WxarcHostBridge inherits persisted protection on same-key res
   assert.equal(capturedCtx?.memoRef?.planId, 'plan_inh');
   assert.equal(capturedCtx?.memoRef?.occurrenceSeq, 3);
   assert.equal(capturedCtx?.memoRef?.planRevision, 2);
+});
+
+test('owner_session_progress excludes owner receipts and 12h recovery while enforcing requireOwnerId + ownerRevision pre-click checks', async (t) => {
+  assert.equal(
+    outboundReceiptText({
+      text: '我查一下，稍等我一会儿。',
+      idempotencyKey: 'router-owner-progress:turn400:1',
+      reason: 'owner_session_progress',
+    }),
+    '',
+  );
+  assert.equal(
+    outboundReceiptText({
+      text: '⚠️ 系统告警',
+      idempotencyKey: 'router-owner-alert:disk:1',
+      reason: 'owner_alert:disk',
+    }),
+    '',
+  );
+  assert.equal(
+    outboundReceiptText({
+      text: '需要确认操作，回复 确认 902AF9EA',
+      idempotencyKey: 'router-approval:902AF9EA',
+      reason: 'router_approval_request',
+    }),
+    '',
+  );
+  assert.equal(
+    outboundReceiptText({
+      text: '到点啦，记得喝水。',
+      idempotencyKey: 'router-owner-memo:m1',
+      reason: 'owner_memo_direct',
+    }),
+    '到点啦，记得喝水。',
+  );
+
+  const receiptCalls: Array<{ chatId: string; text: string; key: string; source: string }> = [];
+  const h = createNativeMemoHarness(t, { mode: 'send' });
+  h.auto.ownerReceiptSink = async (chatId, text, key) => {
+    receiptCalls.push({ chatId, text, key, source: 'automation' });
+    return true;
+  };
+  const ownerRev = h.auto.settings().ownerRevision;
+
+  const transport = createWechatTransport({
+    hub: {
+      injectOwnerReceipt: async (chatId: string, text: string, key: string) => {
+        receiptCalls.push({ chatId, text, key, source: 'transport' });
+        return true;
+      },
+    } as any,
+    cordisBridge: createWxarcBridge({
+      automation: h.auto,
+      listener: { status: () => ({ healthy: true }) },
+    }),
+  });
+
+  const okProgress = await transport.send({
+    chatId: 'wxid_owner',
+    text: '我查一下，稍等我一会儿。',
+    idempotencyKey: 'router-owner-progress:turn400:1',
+    mode: 'send',
+    reason: 'owner_session_progress',
+    requireOwnerId: 'wxid_owner',
+    ownerRevision: ownerRev,
+  });
+  assert.equal(okProgress.status, 'sent');
+  assert.equal(h.committed.length, 1);
+  assert.equal(receiptCalls.length, 0);
+
+  let prepareCalls = 0;
+  h.setPrepare(async () => {
+    prepareCalls += 1;
+    throw new Error('找不到微信聊天入口：窗口暂不可用');
+  });
+  const baseMs = Date.parse('2026-04-15T06:10:00.000Z');
+  h.setClock(baseMs);
+  const failedProgress = await h.auto.sendProactive({
+    session: 'wxid_owner',
+    text: '这一步还在等结果，可能要久一点。',
+    idempotencyKey: 'router-owner-progress:turn400:2',
+    mode: 'send',
+    reason: 'owner_session_progress',
+    requireOwnerId: 'wxid_owner',
+    ownerRevision: ownerRev,
+  });
+  assert.equal(failedProgress.status, 'failed');
+  assert.equal(prepareCalls, 1);
+  assert.equal(receiptCalls.length, 0);
+
+  let recoveredPrepareCalls = 0;
+  h.setPrepare(async (job) => {
+    recoveredPrepareCalls += 1;
+    const fn: any = async (_signal?: AbortSignal, cb?: { onBeforeClick?: () => void }) => {
+      cb?.onBeforeClick?.();
+      h.committed.push(String(job.decision?.text ?? ''));
+      return { confirmed: true, detail: 'ok' };
+    };
+    fn.supportsBeforeClickCallback = true;
+    fn.discard = async () => {
+      h.discarded.push(String(job.decision?.text ?? ''));
+    };
+    return fn;
+  });
+  h.setClock(baseMs + 60_000);
+  const recoveredCount = await h.auto.recoverOwnerProactiveDeliveries();
+  assert.equal(recoveredCount, 0);
+  assert.equal(recoveredPrepareCalls, 0);
+
+  const badRevProgress = await h.auto.sendProactive({
+    session: 'wxid_owner',
+    text: '过期版本的进度不应发出',
+    idempotencyKey: 'router-owner-progress:turn400:3',
+    mode: 'send',
+    reason: 'owner_session_progress',
+    requireOwnerId: 'wxid_owner',
+    ownerRevision: ownerRev + 99,
+  });
+  assert.equal(badRevProgress.status, 'skipped');
+  assert.equal(badRevProgress.detail, 'owner_changed');
+  assert.equal(recoveredPrepareCalls, 0);
+
+  h.setPrepare(async (job) => {
+    const fn: any = async (_signal?: AbortSignal, cb?: { onBeforeClick?: () => void }) => {
+      h.auto.save(
+        {
+          ...h.auto.settings().policy,
+          controllerId: 'wxid_owner_new',
+        },
+        h.auto.settings().revision,
+      );
+      cb?.onBeforeClick?.();
+      h.committed.push(String(job.decision?.text ?? ''));
+      return { confirmed: true, detail: 'ok' };
+    };
+    fn.supportsBeforeClickCallback = true;
+    fn.discard = async () => {
+      h.discarded.push(String(job.decision?.text ?? ''));
+    };
+    return fn;
+  });
+  const preClickOwnerSwap = await h.auto.sendProactive({
+    session: 'wxid_owner',
+    text: '点击前切主必须拦截',
+    idempotencyKey: 'router-owner-progress:turn400:4',
+    mode: 'send',
+    reason: 'owner_session_progress',
+    requireOwnerId: 'wxid_owner',
+    ownerRevision: ownerRev,
+  });
+  assert.equal(preClickOwnerSwap.status, 'skipped');
+  assert.equal(preClickOwnerSwap.detail, 'owner_changed');
+  assert.equal(h.committed.length, 1);
+  assert.equal(h.discarded.length, 1);
+
+  const hostDb = new DatabaseSync(':memory:');
+  t.after(() => hostDb.close());
+  let hostClicks = 0;
+  let hostOwner = 'wxid_owner';
+  let hostOwnerRev = 3;
+  const hostBridge = createWxarcHostBridge({
+    db: hostDb,
+    ownId: 'wxid_bot',
+    controllerId: () => hostOwner,
+    ownerRevision: () => hostOwnerRev,
+    deliverParts: async (ctx) => {
+      hostOwnerRev = 4;
+      await ctx.onBeforeClick(0);
+      hostClicks += 1;
+      return { confirmed: true, sentParts: 1 };
+    },
+  });
+  const hostPreClickSwap = await hostBridge.send({
+    chatId: 'wxid_owner',
+    text: 'HostBridge 进度点击前版本变化拦截',
+    idempotencyKey: 'router-owner-progress:host:1',
+    mode: 'send',
+    reason: 'owner_session_progress',
+    requireOwnerId: 'wxid_owner',
+    ownerRevision: 3,
+  });
+  assert.equal(hostPreClickSwap.status, 'skipped');
+  assert.equal(hostPreClickSwap.detail, 'owner_changed');
+  assert.equal(hostClicks, 0);
+});
+
+test('triggerMemoNudge and queueMemoNudge forward optional AbortSignal to owner memo hook while preserving 2-arg compatibility', async (t) => {
+  const h = createNativeMemoHarness(t, { mode: 'send' });
+  const localCalls: Array<{ argCount: number; signal: AbortSignal | undefined }> = [];
+  h.auto.ownerMemoHandler = async (...args) => {
+    localCalls.push({ argCount: args.length, signal: args[2] });
+    return { status: 'skipped', detail: 'owner_session_busy' };
+  };
+
+  const acLocal = new AbortController();
+  const withSigLocal = await h.auto.queueMemoNudge(
+    {
+      memoId: 'memo_sig_local_1',
+      chatId: 'wxid_owner',
+      basis: '测试透传 signal',
+    },
+    acLocal.signal,
+  );
+  assert.equal(withSigLocal.status, 'skipped');
+  assert.equal(withSigLocal.detail, 'owner_session_busy');
+  assert.equal(localCalls[0]?.argCount, 3);
+  assert.equal(localCalls[0]?.signal, acLocal.signal);
+
+  const noSigLocal = await h.auto.queueMemoNudge({
+    memoId: 'memo_sig_local_2',
+    chatId: 'wxid_owner',
+    basis: '测试无 signal 兼容',
+  });
+  assert.equal(noSigLocal.status, 'skipped');
+  assert.equal(localCalls[1]?.argCount, 2);
+  assert.equal(localCalls[1]?.signal, undefined);
+
+  const httpCalls: Array<{ argCount: number; signal: AbortSignal | undefined }> = [];
+  const httpTransport = createWechatTransport({
+    config: {
+      mode: 'http',
+      remoteBaseUrl: 'http://127.0.0.1:33080',
+      bridgeToken: 'tok-sig',
+    },
+    hub: {
+      dispatchOwnerMemoNudge: async (...args: any[]) => {
+        httpCalls.push({ argCount: args.length, signal: args[2] });
+        return { status: 'sent', sentAt: '2026-04-15T06:20:00.000Z' };
+      },
+    } as any,
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        ok: true,
+        healthy: true,
+        controllerId: 'wxid_owner',
+        ownerRevision: 2,
+      }),
+    }),
+  });
+
+  const acHttp = new AbortController();
+  const withSigHttp = await httpTransport.triggerMemoNudge(
+    {
+      memoId: 'memo_sig_http_1',
+      chatId: 'wxid_owner',
+      basis: '测试 HTTP 模式透传 signal',
+    },
+    acHttp.signal,
+  );
+  assert.equal(withSigHttp.status, 'sent');
+  assert.equal(httpCalls[0]?.argCount, 3);
+  assert.equal(httpCalls[0]?.signal, acHttp.signal);
+
+  const noSigHttp = await httpTransport.triggerMemoNudge({
+    memoId: 'memo_sig_http_2',
+    chatId: 'wxid_owner',
+    basis: '测试 HTTP 模式无 signal 兼容',
+  });
+  assert.equal(noSigHttp.status, 'sent');
+  assert.equal(httpCalls[1]?.argCount, 2);
+  assert.equal(httpCalls[1]?.signal, undefined);
+});
+
+test('Pass-29 P0-29-3: DualModeWechatTransport suppresses duplicate Automation ownerReceiptSink while direct sendProactive preserves single sink call', async (t) => {
+  const receiptCalls: Array<{ chatId: string; text: string; key: string; source: string }> = [];
+  const h = createNativeMemoHarness(t, { mode: 'send' });
+  h.auto.ownerReceiptSink = async (chatId, text, key) => {
+    receiptCalls.push({ chatId, text, key, source: 'automation' });
+    return true;
+  };
+  const ownerRev = h.auto.settings().ownerRevision;
+
+  const transport = createWechatTransport({
+    hub: {
+      injectOwnerReceipt: async (chatId: string, text: string, key: string) => {
+        receiptCalls.push({ chatId, text, key, source: 'transport' });
+        return true;
+      },
+    } as any,
+    cordisBridge: createWxarcBridge({
+      automation: h.auto,
+      listener: { status: () => ({ healthy: true }) },
+    }),
+  });
+
+  const okApproval = await transport.send({
+    chatId: 'wxid_owner',
+    text: '需要确认操作，回复 确认 902AF9EA',
+    idempotencyKey: 'router-approval:902AF9EA',
+    mode: 'send',
+    reason: 'router_approval_request',
+    requireOwnerId: 'wxid_owner',
+    ownerRevision: ownerRev,
+  });
+  assert.equal(okApproval.status, 'sent');
+  assert.equal(receiptCalls.length, 0);
+
+  const okNormalViaTransport = await transport.send({
+    chatId: 'wxid_owner',
+    text: '普通主动通知单次收据',
+    idempotencyKey: 'manual-single-owner:1',
+    mode: 'send',
+    reason: 'manual',
+    requireOwnerId: 'wxid_owner',
+    ownerRevision: ownerRev,
+  });
+  assert.equal(okNormalViaTransport.status, 'sent');
+  assert.equal(receiptCalls.length, 1);
+  assert.equal(receiptCalls[0]!.source, 'transport');
+
+  const okDirectAutomation = await h.auto.sendProactive({
+    session: 'wxid_owner',
+    text: '直调自动化单次收据',
+    idempotencyKey: 'manual-direct-auto:1',
+    mode: 'send',
+    reason: 'manual',
+  });
+  assert.equal(okDirectAutomation.status, 'sent');
+  assert.equal(receiptCalls.length, 2);
+  assert.equal(receiptCalls[1]!.source, 'automation');
+});
+
+test('Pass-30 P0-30-2 & P0-30-3A: direct sendProactive/WxarcBridge capture pre-send OwnerReceiptContext and outboundReceiptText excludes memo-ping:*', async (t) => {
+  const h = createNativeMemoHarness(t, { mode: 'send' });
+  const receivedContexts: Array<{ key: string; context: Record<string, unknown> | undefined }> = [];
+  let currentSessionId: string | null = 'sess-wxarc-p30-s1';
+  const origPrepare = h.auto.cua.prepare;
+  h.auto.cua.prepare = async (...args: any[]) => {
+    currentSessionId = null;
+    return origPrepare(...args);
+  };
+  h.auto.captureOwnerReceiptContext = () => ({
+    expectedSessionId: currentSessionId,
+    requireExistingSession: Boolean(currentSessionId),
+    expectedOwnerRevision: h.auto.settings().ownerRevision,
+  });
+  h.auto.ownerReceiptSink = async (_chatId, _text, key, context) => {
+    receivedContexts.push({ key, context: context as Record<string, unknown> | undefined });
+    return true;
+  };
+
+  const directAuto = await h.auto.sendProactive({
+    session: 'wxid_owner',
+    text: '直发捕获发送前会话',
+    idempotencyKey: 'p30-direct-auto:1',
+    mode: 'send',
+    reason: 'manual',
+  });
+  assert.equal(directAuto.status, 'sent');
+  assert.equal(receivedContexts.length, 1);
+  assert.equal(receivedContexts[0]!.context?.expectedSessionId, 'sess-wxarc-p30-s1');
+  assert.equal(receivedContexts[0]!.context?.requireExistingSession, true);
+
+  currentSessionId = 'sess-wxarc-p30-s2';
+  const wxBridge = createWxarcBridge({
+    automation: h.auto,
+    listener: { status: () => ({ healthy: true }) },
+  });
+  const directBridge = await wxBridge.send({
+    chatId: 'wxid_owner',
+    text: 'Bridge 直发捕获发送前会话',
+    idempotencyKey: 'p30-direct-bridge:1',
+    mode: 'send',
+    reason: 'manual',
+  });
+  assert.equal(directBridge.status, 'sent');
+  assert.equal(receivedContexts.length, 2);
+  assert.equal(receivedContexts[1]!.context?.expectedSessionId, 'sess-wxarc-p30-s2');
+  assert.equal(receivedContexts[1]!.context?.requireExistingSession, true);
+
+  currentSessionId = 'sess-wxarc-p30-s3';
+  const memoPingDirect = await h.auto.sendProactive({
+    session: 'wxid_owner',
+    text: '跨渠道官方动静提醒',
+    idempotencyKey: 'memo-ping:memo-1:wxid_owner',
+    mode: 'send',
+    reason: 'memo.long_watch.notify',
+  });
+  assert.equal(memoPingDirect.status, 'sent');
+  assert.equal(
+    receivedContexts.length,
+    2,
+    'memo-ping:* must be excluded from wxarc auto-receipts',
+  );
+});
+
+test('Pass-31 P1-3: outboundReceiptText trims whitespace on idempotencyKey and reason so padded memo-ping and router keys stay excluded', async (t) => {
+  assert.equal(
+    outboundReceiptText({
+      text: '前导空格提醒',
+      idempotencyKey: '  memo-ping:123  ',
+      reason: 'manual',
+    }),
+    '',
+  );
+  assert.equal(
+    outboundReceiptText({
+      text: '前导空格通知',
+      idempotencyKey: ' router-notify:1',
+      reason: 'manual',
+    }),
+    '',
+  );
+  assert.equal(
+    outboundReceiptText({
+      text: '前导空格汇总',
+      idempotencyKey: '\trouter-batch:1',
+      reason: 'manual',
+    }),
+    '',
+  );
+  assert.equal(
+    outboundReceiptText({
+      text: '前导空格告警',
+      idempotencyKey: ' router-owner-alert:1',
+      reason: 'manual',
+    }),
+    '',
+  );
+  assert.equal(
+    outboundReceiptText({
+      text: '前导空格审批',
+      idempotencyKey: 'custom-key:1',
+      reason: ' router_approval_request ',
+    }),
+    '',
+  );
+
+  const h = createNativeMemoHarness(t, { mode: 'send' });
+  let sinkCalls = 0;
+  h.auto.ownerReceiptSink = async () => {
+    sinkCalls += 1;
+    return true;
+  };
+  const first = await h.auto.sendProactive({
+    session: 'wxid_owner',
+    text: '带空格的跨渠道提醒',
+    idempotencyKey: ' memo-ping:pad-1:wxid_owner',
+    mode: 'send',
+    reason: 'manual',
+  });
+  assert.equal(first.status, 'sent');
+  const replay = await h.auto.sendProactive({
+    session: 'wxid_owner',
+    text: '带空格的跨渠道提醒',
+    idempotencyKey: '  memo-ping:pad-1:wxid_owner  ',
+    mode: 'send',
+    reason: 'manual',
+  });
+  assert.equal(replay.status, 'sent');
+  assert.equal(replay.idempotentReplay, true);
+  assert.equal(sinkCalls, 0, 'padded memo-ping:* must trigger 0 wxarc auto-receipts');
+});
+
+test('Pass-36 P0-36-1: wxarc_proactive_send strips receiptOrigin at LLM tool boundary and rejects cross-target idempotency replays', async (t) => {
+  const h = createNativeMemoHarness(t, { mode: 'send' });
+  const ownerA = 'wxid_owner_a_p36';
+  const ownerB = 'wxid_owner_b_p36';
+  h.auto.save(
+    {
+      ...h.auto.settings().policy,
+      enabled: true,
+      allChats: true,
+      mode: 'send',
+      ownId: 'wxid_bot',
+      controllerId: ownerA,
+    },
+    h.auto.settings().revision,
+  );
+
+  const wxBridge = createWxarcBridge({
+    automation: h.auto,
+    listener: { status: () => ({ healthy: true }) },
+  });
+  const transport = createWechatTransport({
+    ctx: { get: (name: string) => (name === 'wxarcBridge' ? wxBridge : undefined) } as any,
+    config: { mode: 'cordis' },
+  });
+  const sink = createWechatSendSink({
+    transport,
+    config: { requireApprovalByDefault: false, ownId: 'wxid_bot' },
+  });
+
+  const registeredTools: Array<{
+    name: string;
+    execute: (args: Record<string, unknown>, exec: Record<string, unknown>) => Promise<any>;
+    output?: { render?: (args: unknown, value: unknown) => Array<{ type: string; text?: string }> };
+  }> = [];
+  const fakeHub: any = {
+    resolveSessionPrincipal: (exec: any) => ({
+      sessionId: exec?.agent?.id ?? 'sess-root',
+      rootSessionId: exec?.agent?.id ?? 'sess-root',
+      role: 'owner_session',
+      tier: 3,
+      delegationDepth: 0,
+      isSubagent: false,
+      tainted: false,
+      turnPrivateRead: false,
+      allowedCircles: ['external', 'work', 'family', 'owner_private'],
+    }),
+    invokeSink: async (_sinkId: string, input: any) => sink.invoke(input),
+  };
+  const toolCtx: any = {
+    hub: fakeHub,
+    tools: {
+      register: (def: any) => {
+        registeredTools.push(def);
+        return () => {};
+      },
+    },
+  };
+  registerWechatSendTool(toolCtx, { config: { requireApprovalByDefault: false } });
+  const proactiveTool = registeredTools.find((item) => item.name === 'wxarc_proactive_send');
+  assert.ok(proactiveTool, 'wxarc_proactive_send tool must register');
+
+  const directFirst = await h.auto.sendProactive({
+    session: ownerA,
+    text: 'A的机密日程',
+    idempotencyKey: 'p36-key-tool-leak',
+    mode: 'send',
+    reason: 'manual',
+    receiptOrigin: {
+      ownerId: ownerA,
+      ownerRevision: 1,
+      sessionId: 'sess-s1',
+      lines: ['[微信已发出] A的机密日程'],
+    },
+  });
+  assert.equal(directFirst.status, 'sent');
+  assert.equal(directFirst.receiptOrigin?.ownerId, ownerA);
+
+  const internalSinkReplay = await sink.invoke({
+    action: 'send',
+    target: { chatId: ownerA },
+    payload: { text: '同主人内部重放' },
+    idempotencyKey: 'p36-key-tool-leak',
+    approved: true,
+  });
+  assert.equal(internalSinkReplay.status, 'executed');
+  assert.equal(internalSinkReplay.idempotentReplay, true);
+  assert.equal(internalSinkReplay.receiptOrigin?.ownerId, ownerA);
+
+  const sameOwnerToolRes = await proactiveTool.execute(
+    {
+      chatId: ownerA,
+      text: '同主人工具重放',
+      idempotencyKey: 'p36-key-tool-leak',
+    },
+    { agent: { id: 'sess-s1', session: { header: { delegationDepth: 0 } } } },
+  );
+  assert.equal(sameOwnerToolRes.status, 'executed');
+  assert.equal(sameOwnerToolRes.idempotentReplay, true);
+  assert.equal('receiptOrigin' in sameOwnerToolRes, false);
+  const sameOwnerRendered = JSON.stringify(
+    proactiveTool.output?.render?.({}, sameOwnerToolRes) ?? [],
+  );
+  assert.ok(!sameOwnerRendered.includes('receiptOrigin'));
+  assert.ok(!sameOwnerRendered.includes('A的机密日程'));
+
+  const crossOwnerToolRes = await proactiveTool.execute(
+    {
+      chatId: ownerB,
+      text: 'B试图重放A的key',
+      idempotencyKey: 'p36-key-tool-leak',
+    },
+    { agent: { id: 'sess-s2', session: { header: { delegationDepth: 0 } } } },
+  );
+  assert.equal(crossOwnerToolRes.status, 'failed');
+  assert.equal(crossOwnerToolRes.detail, 'idempotency_key_target_mismatch');
+  assert.equal('receiptOrigin' in crossOwnerToolRes, false);
+  const crossRendered = JSON.stringify(proactiveTool.output?.render?.({}, crossOwnerToolRes) ?? []);
+  assert.ok(!crossRendered.includes('receiptOrigin'));
+  assert.ok(!crossRendered.includes('A的机密日程'));
+
+  const directCrossAuto = await h.auto.sendProactive({
+    session: ownerB,
+    text: 'B直接重放A',
+    idempotencyKey: 'p36-key-tool-leak',
+    mode: 'send',
+    reason: 'manual',
+  });
+  assert.equal(directCrossAuto.status, 'failed');
+  assert.equal(directCrossAuto.detail, 'idempotency_key_target_mismatch');
+  assert.equal(directCrossAuto.receiptOrigin, undefined);
+
+  const hostDb = new DatabaseSync(':memory:');
+  t.after(() => hostDb.close());
+  const gate: { release: (() => void) | null; entered: (() => void) | null } = {
+    release: null,
+    entered: null,
+  };
+  const inFlightEntered = new Promise<void>((resolve) => {
+    gate.entered = resolve;
+  });
+  const inFlightGate = new Promise<void>((resolve) => {
+    gate.release = resolve;
+  });
+  let hostClicks = 0;
+  const hostBridge = createWxarcHostBridge({
+    db: hostDb,
+    ownId: 'wxid_bot',
+    controllerId: () => ownerA,
+    ownerRevision: () => 1,
+    deliverParts: async (ctx) => {
+      if (ctx.parts[0] === 'A在途发送') {
+        gate.entered?.();
+        await inFlightGate;
+      }
+      await ctx.onBeforeClick(0);
+      hostClicks += 1;
+      return { confirmed: true };
+    },
+  });
+
+  const hostInFlightA = hostBridge.send({
+    chatId: ownerA,
+    text: 'A在途发送',
+    idempotencyKey: 'p36-host-inflight',
+    mode: 'send',
+    receiptOrigin: {
+      ownerId: ownerA,
+      ownerRevision: 1,
+      sessionId: 'sess-s1',
+      lines: ['[微信已发出] A在途发送'],
+    },
+  });
+  await inFlightEntered;
+  const hostCrossInFlightB = await hostBridge.send({
+    chatId: ownerB,
+    text: 'B碰撞在途发送',
+    idempotencyKey: 'p36-host-inflight',
+    mode: 'send',
+  });
+  assert.equal(hostCrossInFlightB.status, 'failed');
+  assert.equal(hostCrossInFlightB.detail, 'idempotency_key_target_mismatch');
+  assert.equal(hostCrossInFlightB.receiptOrigin, undefined);
+
+  gate.release?.();
+  const hostDoneA = await hostInFlightA;
+  assert.equal(hostDoneA.status, 'sent');
+  assert.equal(hostClicks, 1);
+
+  const hostCrossAfterSent = await hostBridge.send({
+    chatId: ownerB,
+    text: 'B事后碰撞',
+    idempotencyKey: 'p36-host-inflight',
+    mode: 'send',
+  });
+  assert.equal(hostCrossAfterSent.status, 'failed');
+  assert.equal(hostCrossAfterSent.detail, 'idempotency_key_target_mismatch');
+  assert.equal(hostCrossAfterSent.receiptOrigin, undefined);
+  assert.equal(hostClicks, 1);
+});
+
+test('Pass-36 P1-36-1: Automation and WxarcHostBridge update origin_meta on draft-to-send and pre-click-failure retries and freeze only once sent', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'wxarc-p36-p1-1-'));
+  const store = new Store(dir);
+  t.after(async () => {
+    await auto.close();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  let failPrepareOnce = false;
+  const sentTexts: string[] = [];
+  const auto = new Automation({
+    store,
+    listener: { status: () => ({ healthy: true }) } as any,
+    cua: {
+      prepare: async (req: any) => {
+        if (failPrepareOnce) {
+          failPrepareOnce = false;
+          throw new Error('simulated_pre_click_prepare_fail');
+        }
+        const text = String(req?.decision?.text ?? '');
+        const commitFn: any = async (_sig?: AbortSignal, cb?: { onBeforeClick?: () => void }) => {
+          cb?.onBeforeClick?.();
+          sentTexts.push(text);
+          return { confirmed: true, detail: 'ok' };
+        };
+        commitFn.supportsBeforeClickCallback = true;
+        commitFn.discard = async () => {};
+        return commitFn;
+      },
+    },
+    personas: {
+      get: () => ({ id: 'p1', name: '测试人格', revision: 1 }),
+      ready: () => ({ id: 'p1', name: '测试人格', revision: 1 }),
+      defaultId: () => 'p1',
+    } as any,
+    wxarcHome: dir,
+    proactiveRetryDelaysMs: [],
+    resolveTarget: async (ev: Record<string, any>) => ({
+      kind: 'text',
+      sourceId: String(ev.session || ''),
+      title: String(ev.session || ''),
+      search: String(ev.session || ''),
+      wechatId: String(ev.session || ''),
+      route: 'dm',
+      uniqueTitle: true,
+    }),
+    enrich: async (ev: any) => ev,
+    identify: async (ev: any) => ev,
+  });
+  auto.save(
+    {
+      ...auto.settings().policy,
+      enabled: true,
+      allChats: true,
+      mode: 'send',
+      provider: 'test',
+      model: 'test',
+      ownId: 'wxid_bot',
+      instructions: '自然简短回复',
+      personaId: 'p1',
+      controllerId: 'wxid_owner_a',
+    },
+    auto.settings().revision,
+  );
+
+  const draftRes = await auto.sendProactive({
+    session: 'wxid_owner_a',
+    text: '草拟内容',
+    idempotencyKey: 'p36-auto-draft-to-send',
+    mode: 'draft',
+    receiptOrigin: {
+      ownerId: 'wxid_owner_a',
+      ownerRevision: 1,
+      sessionId: 'sess-s1',
+      lines: ['[微信已发出] 草拟内容'],
+    },
+  });
+  assert.equal(draftRes.status, 'staged');
+
+  const finalFromDraft = await auto.sendProactive({
+    session: 'wxid_owner_a',
+    text: '定稿内容',
+    idempotencyKey: 'p36-auto-draft-to-send',
+    mode: 'send',
+    receiptOrigin: {
+      ownerId: 'wxid_owner_a',
+      ownerRevision: 1,
+      sessionId: 'sess-s1',
+      lines: ['[微信已发出] 定稿内容'],
+    },
+  });
+  assert.equal(finalFromDraft.status, 'sent');
+  assert.deepEqual(finalFromDraft.receiptOrigin?.lines, ['[微信已发出] 定稿内容']);
+  assert.deepEqual(sentTexts, ['定稿内容']);
+
+  const replayFrozen = await auto.sendProactive({
+    session: 'wxid_owner_a',
+    text: '发出后篡改',
+    idempotencyKey: 'p36-auto-draft-to-send',
+    mode: 'send',
+    receiptOrigin: {
+      ownerId: 'wxid_owner_a',
+      ownerRevision: 1,
+      sessionId: 'sess-s1',
+      lines: ['[微信已发出] 发出后篡改'],
+    },
+  });
+  assert.equal(replayFrozen.status, 'sent');
+  assert.equal(replayFrozen.idempotentReplay, true);
+  assert.deepEqual(replayFrozen.receiptOrigin?.lines, ['[微信已发出] 定稿内容']);
+
+  failPrepareOnce = true;
+  const failedPreClick = await auto.sendProactive({
+    session: 'wxid_owner_a',
+    text: '点击前失败草拟',
+    idempotencyKey: 'p36-auto-fail-to-send',
+    mode: 'send',
+    skipPrepareRetry: true,
+    receiptOrigin: {
+      ownerId: 'wxid_owner_a',
+      ownerRevision: 1,
+      sessionId: 'sess-s1',
+      lines: ['[微信已发出] 点击前失败草拟'],
+    },
+  });
+  assert.equal(failedPreClick.status, 'failed');
+
+  const retrySuccess = await auto.sendProactive({
+    session: 'wxid_owner_a',
+    text: '点击前失败定稿',
+    idempotencyKey: 'p36-auto-fail-to-send',
+    mode: 'send',
+    receiptOrigin: {
+      ownerId: 'wxid_owner_a',
+      ownerRevision: 1,
+      sessionId: 'sess-s1',
+      lines: ['[微信已发出] 点击前失败定稿'],
+    },
+  });
+  assert.equal(retrySuccess.status, 'sent');
+  assert.deepEqual(retrySuccess.receiptOrigin?.lines, ['[微信已发出] 点击前失败定稿']);
+  const failRow = store.db
+    .prepare('SELECT parts_json, origin_meta FROM proactive_deliveries WHERE idempotency_key = ?')
+    .get('p36-auto-fail-to-send') as { parts_json: string; origin_meta: string };
+  assert.equal(failRow.parts_json, JSON.stringify(['点击前失败定稿']));
+  assert.deepEqual(JSON.parse(failRow.origin_meta).lines, ['[微信已发出] 点击前失败定稿']);
+
+  const hostDb = new DatabaseSync(':memory:');
+  t.after(() => hostDb.close());
+  let failHostPrepareOnce = false;
+  const hostBridge = createWxarcHostBridge({
+    db: hostDb,
+    ownId: 'wxid_bot',
+    controllerId: () => 'wxid_owner_a',
+    ownerRevision: () => 1,
+    prepareSend: async () => {
+      if (failHostPrepareOnce) {
+        failHostPrepareOnce = false;
+        throw new Error('host_pre_click_fail');
+      }
+    },
+    deliverParts: async (ctx) => {
+      ctx.onBeforeClick?.(0);
+      return { confirmed: true };
+    },
+  });
+
+  const hostDraft = await hostBridge.send({
+    chatId: 'wxid_owner_a',
+    text: 'Host草拟',
+    idempotencyKey: 'p36-host-draft-to-send',
+    mode: 'draft',
+    receiptOrigin: {
+      ownerId: 'wxid_owner_a',
+      ownerRevision: 1,
+      sessionId: 'sess-s1',
+      lines: ['[微信已发出] Host草拟'],
+    },
+  });
+  assert.equal(hostDraft.status, 'staged');
+
+  const hostSentFromDraft = await hostBridge.send({
+    chatId: 'wxid_owner_a',
+    text: 'Host定稿',
+    idempotencyKey: 'p36-host-draft-to-send',
+    mode: 'send',
+    receiptOrigin: {
+      ownerId: 'wxid_owner_a',
+      ownerRevision: 1,
+      sessionId: 'sess-s1',
+      lines: ['[微信已发出] Host定稿'],
+    },
+  });
+  assert.equal(hostSentFromDraft.status, 'sent');
+  assert.deepEqual(hostSentFromDraft.receiptOrigin?.lines, ['[微信已发出] Host定稿']);
+
+  const hostDraftNoOrigin = await hostBridge.send({
+    chatId: 'wxid_owner_a',
+    text: 'Host无origin草拟',
+    idempotencyKey: 'p36-host-draft-strip-stale',
+    mode: 'draft',
+    receiptOrigin: {
+      ownerId: 'wxid_owner_a',
+      ownerRevision: 1,
+      sessionId: 'sess-s1',
+      lines: ['[微信已发出] Host无origin草拟'],
+    },
+  });
+  assert.equal(hostDraftNoOrigin.status, 'staged');
+  const hostSentNoOrigin = await hostBridge.send({
+    chatId: 'wxid_owner_a',
+    text: 'Host无origin改文定稿',
+    idempotencyKey: 'p36-host-draft-strip-stale',
+    mode: 'send',
+  });
+  assert.equal(hostSentNoOrigin.status, 'sent');
+  assert.equal(hostSentNoOrigin.receiptOrigin?.lines, undefined);
+
+  failHostPrepareOnce = true;
+  const hostFailPreClick = await hostBridge.send({
+    chatId: 'wxid_owner_a',
+    text: 'Host失败草拟',
+    idempotencyKey: 'p36-host-fail-to-send',
+    mode: 'send',
+    receiptOrigin: {
+      ownerId: 'wxid_owner_a',
+      ownerRevision: 1,
+      sessionId: 'sess-s1',
+      lines: ['[微信已发出] Host失败草拟'],
+    },
+  });
+  assert.equal(hostFailPreClick.status, 'failed');
+
+  const hostRetrySent = await hostBridge.send({
+    chatId: 'wxid_owner_a',
+    text: 'Host失败定稿',
+    idempotencyKey: 'p36-host-fail-to-send',
+    mode: 'send',
+    receiptOrigin: {
+      ownerId: 'wxid_owner_a',
+      ownerRevision: 1,
+      sessionId: 'sess-s1',
+      lines: ['[微信已发出] Host失败定稿'],
+    },
+  });
+  assert.equal(hostRetrySent.status, 'sent');
+  assert.deepEqual(hostRetrySent.receiptOrigin?.lines, ['[微信已发出] Host失败定稿']);
 });

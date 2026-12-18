@@ -499,7 +499,25 @@ export class PosteriorLayer {
                 sessionId,
                 stageOnly: true,
               };
-              return this.watcher.invokeSink(String(args.sinkId), input);
+              const result = await this.watcher.invokeSink(String(args.sinkId), input);
+              const safeResult: SinkInvokeResult = {
+                status: result.status,
+                ...(typeof result.receiptId === 'string' ? { receiptId: result.receiptId } : {}),
+                ...(typeof result.draftId === 'string' ? { draftId: result.draftId } : {}),
+                ...(typeof result.externalUrl === 'string' ? { externalUrl: result.externalUrl } : {}),
+                ...(typeof result.detail === 'string' ? { detail: result.detail } : {}),
+                ...(typeof result.idempotentReplay === 'boolean'
+                  ? { idempotentReplay: result.idempotentReplay }
+                  : {}),
+                ...(typeof result.stageOnlyForced === 'boolean'
+                  ? { stageOnlyForced: result.stageOnlyForced }
+                  : {}),
+                ...(typeof result.publicTaintWarning === 'boolean'
+                  ? { publicTaintWarning: result.publicTaintWarning }
+                  : {}),
+                ...(typeof result.warningText === 'string' ? { warningText: result.warningText } : {}),
+              };
+              return safeResult;
             },
           },
         },

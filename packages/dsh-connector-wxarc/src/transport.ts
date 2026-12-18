@@ -6,6 +6,7 @@ import type {
   WechatMemoNudgeInput,
   WechatMemoNudgeResult,
   WechatMessage,
+  WechatReceiptOrigin,
   WechatSendInput,
   WechatSendResult,
   WechatTransport,
@@ -60,7 +61,7 @@ export interface BridgeCredentialStoreLike {
 
 export interface CordisWxarcBridgeLike {
   send(
-    input: WechatSendInput & { expectedOwnId?: string },
+    input: WechatSendInput & { expectedOwnId?: string; skipOwnerReceipt?: boolean },
     signal?: AbortSignal,
   ): Promise<WechatSendResult>;
   triggerMemoNudge?(
@@ -253,10 +254,93 @@ function normalizeMessage(raw: unknown, fallbackChatId: string): WechatMessage {
   };
 }
 
+type SignalAwareOwnerMemoDispatcher = (
+  input: WechatMemoNudgeInput,
+  controllerId: string,
+  signal?: AbortSignal,
+) => Promise<WechatMemoNudgeResult | null>;
+
+export function formatOutboundReceiptLine(text: string): string {
+  const clean = text.replace(/\s+/g, ' ').trim();
+  if (!clean) return '';
+  const summary = clean.length <= 1500 ? clean : `${clean.slice(0, 1499)}…`;
+  return `[微信已发出] ${summary}`;
+}
+
+export function normalizeWechatReceiptOrigin(raw: unknown): WechatReceiptOrigin | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return null;
+  }
+  const rec = raw as Record<string, unknown>;
+  const ownerId =
+    typeof rec.ownerId === 'string' && rec.ownerId.trim()
+      ? rec.ownerId.trim()
+      : rec.ownerId === null
+        ? null
+        : undefined;
+  const ownerRevision =
+    typeof rec.ownerRevision === 'number' && Number.isFinite(rec.ownerRevision)
+      ? Math.trunc(rec.ownerRevision)
+      : rec.ownerRevision === null
+        ? null
+        : undefined;
+  const sessionId =
+    typeof rec.sessionId === 'string' && rec.sessionId.trim()
+      ? rec.sessionId.trim()
+      : rec.sessionId === null
+        ? null
+        : undefined;
+  const lines = Array.isArray(rec.lines)
+    ? rec.lines
+        .filter((item): item is string => typeof item === 'string')
+        .map((item) => item.trim())
+        .filter(Boolean)
+        .slice(0, 64)
+    : undefined;
+  const hasLines = Boolean(lines && lines.length > 0);
+  if (
+    ownerId === undefined &&
+    ownerRevision === undefined &&
+    sessionId === undefined &&
+    !hasLines
+  ) {
+    return null;
+  }
+  return {
+    ...(ownerId !== undefined ? { ownerId } : {}),
+    ...(ownerRevision !== undefined ? { ownerRevision } : {}),
+    ...(sessionId !== undefined ? { sessionId } : {}),
+    ...(hasLines ? { lines } : {}),
+  };
+}
+
+export function parseStoredReceiptOrigin(
+  raw: string | null | undefined,
+): WechatReceiptOrigin | null {
+  if (typeof raw !== 'string' || !raw.trim()) {
+    return null;
+  }
+  try {
+    return normalizeWechatReceiptOrigin(JSON.parse(raw));
+  } catch {
+    return null;
+  }
+}
+
 export function outboundReceiptText(input: Pick<WechatSendInput, 'text' | 'idempotencyKey' | 'reason'>): string {
-  if (input.reason === 'owner_session_reply' || input.idempotencyKey.startsWith('router-notify:') ||
-    input.idempotencyKey.startsWith('router-batch:')) return '';
-  if (input.reason === 'router_approval_request') return '已发送操作确认请求。';
+  const trimmedKey = String(input.idempotencyKey ?? '').trim();
+  const trimmedReason = typeof input.reason === 'string' ? input.reason.trim() : '';
+  if (
+    trimmedReason === 'owner_session_reply' ||
+    trimmedReason === 'owner_session_progress' ||
+    trimmedReason === 'router_approval_request' ||
+    trimmedKey.startsWith('router-notify:') ||
+    trimmedKey.startsWith('router-batch:') ||
+    trimmedKey.startsWith('router-owner-alert:') ||
+    trimmedKey.startsWith('memo-ping:')
+  ) {
+    return '';
+  }
   const body = Array.isArray(input.text) ? input.text.join(' ') : input.text;
   return body || '已发送微信附件。';
 }
@@ -673,10 +757,88 @@ export class DualModeWechatTransport implements WechatTransport {
     input: WechatSendInput & { expectedOwnId?: string },
     signal?: AbortSignal,
   ): Promise<WechatSendResult> {
-    const result = await this.sendToBridge(input, signal);
-    const text = result.status === 'sent' ? outboundReceiptText(input) : '';
-    if (text) await this.hub?.injectOwnerReceipt?.(input.chatId, text, input.idempotencyKey).catch(() => false);
-    return result;
+    const text = outboundReceiptText(input);
+    const trimmedChatId = typeof input.chatId === 'string' ? input.chatId.trim() : '';
+    const isGroupTarget = trimmedChatId.endsWith('@chatroom');
+    const inputOwnerRevision =
+      typeof input.ownerRevision === 'number' && Number.isFinite(input.ownerRevision)
+        ? Math.trunc(input.ownerRevision)
+        : undefined;
+    const receiptLine = text ? formatOutboundReceiptLine(text) : '';
+    const capturedContext =
+      text && !isGroupTarget
+        ? (this.hub?.captureOwnerReceiptContext?.(input.idempotencyKey, {
+            ...(trimmedChatId ? { expectedOwnerId: trimmedChatId } : {}),
+            ...(inputOwnerRevision !== undefined
+              ? { expectedOwnerRevision: inputOwnerRevision }
+              : {}),
+            ...(receiptLine ? { originalLines: [receiptLine] } : {}),
+          }) ?? null)
+        : null;
+    const explicitOrigin = normalizeWechatReceiptOrigin(input.receiptOrigin);
+    const derivedOrigin =
+      !explicitOrigin && text && !isGroupTarget && capturedContext
+        ? normalizeWechatReceiptOrigin({
+            ...(capturedContext.expectedOwnerId !== undefined
+              ? { ownerId: capturedContext.expectedOwnerId }
+              : trimmedChatId
+                ? { ownerId: trimmedChatId }
+                : {}),
+            ...(capturedContext.expectedOwnerRevision !== undefined
+              ? { ownerRevision: capturedContext.expectedOwnerRevision }
+              : inputOwnerRevision !== undefined
+                ? { ownerRevision: inputOwnerRevision }
+                : {}),
+            ...(capturedContext.expectedSessionId !== undefined
+              ? { sessionId: capturedContext.expectedSessionId }
+              : {}),
+            ...(receiptLine ? { lines: [receiptLine] } : {}),
+          })
+        : null;
+    const effectiveInput: WechatSendInput & { expectedOwnId?: string } =
+      explicitOrigin || !derivedOrigin
+        ? input
+        : {
+            ...input,
+            receiptOrigin: derivedOrigin,
+          };
+    try {
+      const result = await this.sendToBridge(effectiveInput, signal);
+      if (result.status === 'sent' && text) {
+        const isReplay =
+          result.idempotentReplay === true ||
+          (typeof result.detail === 'string' &&
+            result.detail.includes('Idempotent replay: already sent'));
+        const returnedOrigin = normalizeWechatReceiptOrigin(result.receiptOrigin);
+        const receiptContext =
+          capturedContext || inputOwnerRevision !== undefined || isReplay || returnedOrigin
+            ? {
+                ...(capturedContext ?? {}),
+                ...(capturedContext?.expectedOwnerRevision === undefined &&
+                capturedContext?.ledgerExistedBeforeCapture !== true &&
+                inputOwnerRevision !== undefined
+                  ? { expectedOwnerRevision: inputOwnerRevision }
+                  : {}),
+                ...(isReplay ? { idempotentReplay: true } : {}),
+                ...(returnedOrigin ? { receiptOrigin: returnedOrigin } : {}),
+              }
+            : undefined;
+        if (receiptContext) {
+          await this.hub
+            ?.injectOwnerReceipt?.(input.chatId, text, input.idempotencyKey, receiptContext)
+            .catch(() => false);
+        } else {
+          await this.hub
+            ?.injectOwnerReceipt?.(input.chatId, text, input.idempotencyKey)
+            .catch(() => false);
+        }
+      }
+      return result;
+    } finally {
+      if (capturedContext?.captureToken) {
+        this.hub?.releaseOwnerReceiptCapture?.(capturedContext.captureToken);
+      }
+    }
   }
 
   private async sendToBridge(
@@ -685,6 +847,7 @@ export class DualModeWechatTransport implements WechatTransport {
   ): Promise<WechatSendResult> {
     const activeMode = this.getActiveMode();
     const expectedOwnId = input.expectedOwnId || this.expectedOwnId || undefined;
+    const skipOwnerReceipt = Boolean(this.hub?.injectOwnerReceipt);
     const imagePath =
       typeof input.imagePath === 'string' && input.imagePath.trim()
         ? input.imagePath.trim()
@@ -704,6 +867,7 @@ export class DualModeWechatTransport implements WechatTransport {
       mode: input.mode ?? 'send',
       reason: input.reason,
       expectedOwnId,
+      ...(skipOwnerReceipt ? { skipOwnerReceipt: true } : {}),
       ...(imagePath ? { imagePath } : {}),
       ...(stickerId ? { stickerId } : {}),
       ...(mentions?.length ? { mentions } : {}),
@@ -713,6 +877,9 @@ export class DualModeWechatTransport implements WechatTransport {
         : {}),
       ...(typeof input.ownerRevision === 'number' && Number.isFinite(input.ownerRevision)
         ? { ownerRevision: Math.trunc(input.ownerRevision) }
+        : {}),
+      ...(normalizeWechatReceiptOrigin(input.receiptOrigin)
+        ? { receiptOrigin: normalizeWechatReceiptOrigin(input.receiptOrigin)! }
         : {}),
     };
 
@@ -737,10 +904,13 @@ export class DualModeWechatTransport implements WechatTransport {
       try {
         const data = await this.httpJsonRequest('POST', '/wxarc/bridge/send', payload, signal);
         const status = data.status as WechatSendResult['status'] | undefined;
+        const receiptOrigin = normalizeWechatReceiptOrigin(data.receiptOrigin);
         return {
           status: status ?? 'uncertain',
           deliveryId: typeof data.deliveryId === 'string' ? data.deliveryId : undefined,
           detail: typeof data.detail === 'string' ? data.detail : undefined,
+          ...(data.idempotentReplay === true ? { idempotentReplay: true } : {}),
+          ...(receiptOrigin ? { receiptOrigin } : {}),
         };
       } catch (err) {
         if (err instanceof WxarcBridgeHttpError && err.statusCode >= 400 && err.statusCode < 500) {
@@ -798,7 +968,13 @@ export class DualModeWechatTransport implements WechatTransport {
         if (this.hub?.dispatchOwnerMemoNudge) {
           const host = await this.status(signal);
           if (!host.healthy) return { status: 'failed', detail: 'wxarc listener unavailable' };
-          const owner = await this.hub.dispatchOwnerMemoNudge(payload, host.controllerId || '');
+          const dispatchOwnerMemo = this.hub.dispatchOwnerMemoNudge.bind(
+            this.hub,
+          ) as SignalAwareOwnerMemoDispatcher;
+          const owner =
+            signal !== undefined
+              ? await dispatchOwnerMemo(payload, host.controllerId || '', signal)
+              : await dispatchOwnerMemo(payload, host.controllerId || '');
           if (owner) return owner;
           if (host.controllerId && payload.chatId === host.controllerId) {
             return { status: 'failed', detail: 'owner_session_unavailable' };

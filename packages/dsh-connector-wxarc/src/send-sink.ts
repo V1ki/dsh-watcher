@@ -9,6 +9,7 @@ import type {
   VaultVisibility,
   WatcherDb,
   WatcherService,
+  WechatReceiptOrigin,
   WechatSendMemoRef,
   WechatSendResult,
   WechatTransport,
@@ -20,6 +21,7 @@ import {
   normalizeProactiveMentions,
   normalizeProactiveParts,
 } from './automation.js';
+import { normalizeWechatReceiptOrigin } from './transport.js';
 
 export const WXARC_SEND_SINK_ID = 'wxarc.send';
 export const WXARC_PROACTIVE_SEND_TOOL = 'wxarc_proactive_send';
@@ -328,19 +330,61 @@ function markDraftStatus(
   }
 }
 
+function sanitizeProactiveSendToolOutput(value: unknown): SinkInvokeResult {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return { status: 'failed', detail: 'invalid_sink_result' };
+  }
+  const raw = value as Record<string, unknown>;
+  const status =
+    raw.status === 'executed' ||
+    raw.status === 'staged' ||
+    raw.status === 'skipped' ||
+    raw.status === 'uncertain' ||
+    raw.status === 'failed'
+      ? raw.status
+      : 'failed';
+  return {
+    status,
+    ...(typeof raw.receiptId === 'string' ? { receiptId: raw.receiptId } : {}),
+    ...(typeof raw.draftId === 'string' ? { draftId: raw.draftId } : {}),
+    ...(typeof raw.externalUrl === 'string' ? { externalUrl: raw.externalUrl } : {}),
+    ...(typeof raw.detail === 'string' ? { detail: raw.detail } : {}),
+    ...(typeof raw.idempotentReplay === 'boolean'
+      ? { idempotentReplay: raw.idempotentReplay }
+      : {}),
+    ...(typeof raw.stageOnlyForced === 'boolean' ? { stageOnlyForced: raw.stageOnlyForced } : {}),
+    ...(typeof raw.publicTaintWarning === 'boolean'
+      ? { publicTaintWarning: raw.publicTaintWarning }
+      : {}),
+    ...(typeof raw.warningText === 'string' ? { warningText: raw.warningText } : {}),
+  };
+}
+
 function mapTransportResult(result: WechatSendResult): SinkInvokeResult {
+  const receiptOrigin = normalizeWechatReceiptOrigin(result.receiptOrigin);
   if (result.status === 'sent') {
+    const isReplay =
+      result.idempotentReplay === true ||
+      (typeof result.detail === 'string' &&
+        result.detail.includes('Idempotent replay: already sent'));
     return {
       status: 'executed',
       receiptId: result.deliveryId,
       detail: result.detail,
+      ...(isReplay ? { idempotentReplay: true } : {}),
+      ...(receiptOrigin ? { receiptOrigin } : {}),
     };
   }
   if (result.status === 'staged') {
+    const isReplay =
+      result.idempotentReplay === true ||
+      (typeof result.detail === 'string' && result.detail.includes('Draft already staged'));
     return {
       status: 'staged',
       draftId: result.deliveryId,
       detail: result.detail,
+      ...(isReplay ? { idempotentReplay: true } : {}),
+      ...(receiptOrigin ? { receiptOrigin } : {}),
     };
   }
   if (result.status === 'uncertain') {
@@ -370,8 +414,8 @@ export function createWechatSendSink(options: CreateWechatSendSinkOptions): Acti
   const blockedOwnIds = new Set(
     (config.blockedOwnIds ?? []).map((id) => String(id || '').trim()).filter(Boolean),
   );
-  const uncertainKeys = new Map<string, SinkInvokeResult>();
-  const executedKeys = new Map<string, SinkInvokeResult>();
+  const uncertainKeys = new Map<string, { chatId: string; result: SinkInvokeResult }>();
+  const executedKeys = new Map<string, { chatId: string; result: SinkInvokeResult }>();
   let serialTail: Promise<void> = Promise.resolve();
 
   function enqueue<T>(fn: () => Promise<T>): Promise<T> {
@@ -459,12 +503,21 @@ export function createWechatSendSink(options: CreateWechatSendSinkOptions): Acti
 
       const priorUncertain = uncertainKeys.get(idempotencyKey);
       if (priorUncertain) {
-        return priorUncertain;
+        if (priorUncertain.chatId && chatId && priorUncertain.chatId !== chatId) {
+          return { status: 'failed', detail: 'idempotency_key_target_mismatch' };
+        }
+        return priorUncertain.result;
       }
 
       const priorExecuted = executedKeys.get(idempotencyKey);
       if (priorExecuted) {
-        return priorExecuted;
+        if (priorExecuted.chatId && chatId && priorExecuted.chatId !== chatId) {
+          return { status: 'failed', detail: 'idempotency_key_target_mismatch' };
+        }
+        return {
+          ...priorExecuted.result,
+          idempotentReplay: true,
+        };
       }
 
       const dbStatus = getDraftStatusInDb(sqlite, idempotencyKey);
@@ -473,7 +526,7 @@ export function createWechatSendSink(options: CreateWechatSendSinkOptions): Acti
           status: 'uncertain',
           detail: 'Prior delivery is uncertain in durable state; refusing automatic replay',
         };
-        uncertainKeys.set(idempotencyKey, result);
+        uncertainKeys.set(idempotencyKey, { chatId, result });
         return result;
       }
 
@@ -555,6 +608,7 @@ export function createWechatSendSink(options: CreateWechatSendSinkOptions): Acti
             ? Math.trunc(rawOwnerRevision)
             : undefined;
         const memoRef = normalizeProactiveMemoRef(input.payload?.memoRef) ?? undefined;
+        const receiptOrigin = normalizeWechatReceiptOrigin(input.payload?.receiptOrigin) ?? undefined;
 
         try {
           const transportSend = transport.send as (
@@ -571,6 +625,7 @@ export function createWechatSendSink(options: CreateWechatSendSinkOptions): Acti
               memoRef?: WechatSendMemoRef;
               requireOwnerId?: string;
               ownerRevision?: number;
+              receiptOrigin?: WechatReceiptOrigin;
             },
             sig?: AbortSignal,
           ) => Promise<WechatSendResult>;
@@ -595,16 +650,17 @@ export function createWechatSendSink(options: CreateWechatSendSinkOptions): Acti
               ...(memoRef ? { memoRef } : {}),
               ...(requireOwnerId ? { requireOwnerId } : {}),
               ...(ownerRevision !== undefined ? { ownerRevision } : {}),
+              ...(receiptOrigin ? { receiptOrigin } : {}),
             },
             signal,
           );
 
           const mapped = mapTransportResult(sendResult);
           if (mapped.status === 'uncertain') {
-            uncertainKeys.set(idempotencyKey, mapped);
+            uncertainKeys.set(idempotencyKey, { chatId, result: mapped });
             markDraftStatus(sqlite, idempotencyKey, 'uncertain', { ...mapped });
           } else if (mapped.status === 'executed') {
-            executedKeys.set(idempotencyKey, mapped);
+            executedKeys.set(idempotencyKey, { chatId, result: mapped });
             markDraftStatus(sqlite, idempotencyKey, 'executed', { ...mapped });
           }
           return mapped;
@@ -613,7 +669,7 @@ export function createWechatSendSink(options: CreateWechatSendSinkOptions): Acti
             status: 'uncertain',
             detail: `Mid-send error (${err instanceof Error ? err.message : String(err)}); marked uncertain and never automatically replayed`,
           };
-          uncertainKeys.set(idempotencyKey, uncertainResult);
+          uncertainKeys.set(idempotencyKey, { chatId, result: uncertainResult });
           markDraftStatus(sqlite, idempotencyKey, 'uncertain', { ...uncertainResult });
           return uncertainResult;
         }
@@ -737,7 +793,7 @@ export function registerWechatSendTool(
       output: {
         schema: { type: 'object', additionalProperties: true },
         render: (_args: unknown, value: unknown) => [
-          { type: 'text', text: JSON.stringify(value) },
+          { type: 'text', text: JSON.stringify(sanitizeProactiveSendToolOutput(value)) },
         ],
       },
       execute: async (args, exec) => {
@@ -859,7 +915,8 @@ export function registerWechatSendTool(
         ...(verifiedDirectSend ? { approved: true } : {}),
         stageOnly,
       };
-        return service.invokeSink(sinkId, invokeInput);
+        const invokeResult = await service.invokeSink(sinkId, invokeInput);
+        return sanitizeProactiveSendToolOutput(invokeResult);
       },
     },
     whenProactiveSendAllowed,

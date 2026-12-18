@@ -19,6 +19,7 @@ import type {
   WechatAtmosphere,
   WechatMemoJobStatusResult,
   WechatMemoNudgeInput,
+  WechatReceiptOrigin,
 } from '@local/dsh-hub/contracts';
 import {
   DEFAULT_GRACE_MINUTES,
@@ -166,6 +167,7 @@ const QUEUED_RECONCILE_INTERVAL_MS = 60_000;
 const TRANSIENT_SKIP_REASONS = new Set([
   'quiet_hours',
   'chat_paused',
+  'owner_session_busy',
   'eligibility_checker_unavailable',
   'eligibility_check_failed',
   'eligibility_check_error',
@@ -1359,6 +1361,7 @@ export class MemoEngine implements HubMemoEngineLike {
     runGen: number,
     pendingAlerts: PendingOwnerAlert[],
     source: DeliveryOutcomeSource,
+    syncMetadataPatch?: Record<string, unknown>,
   ): Promise<void> {
     if (this.isStaleRun(runGen)) {
       throw new Error('memo_engine_disposed_retryable');
@@ -1713,6 +1716,7 @@ export class MemoEngine implements HubMemoEngineLike {
           wechatJobId: null,
           reasonCode: rc,
           metadata: {
+            ...(syncMetadataPatch ?? {}),
             pendingDispatch: null,
             ...(releasedJobIds.length > 0 ? { releasedWechatJobIds: releasedJobIds } : {}),
           },
@@ -3287,7 +3291,7 @@ export class MemoEngine implements HubMemoEngineLike {
     let directSentJobId: number | null = null;
     let deliveryTime = current;
     let deliveryReason: string | undefined;
-    let clearPendingDispatchOnDefer = false;
+    let directSent = false;
 
     if (chatId) {
       if (!transport?.triggerMemoNudge) {
@@ -3540,7 +3544,7 @@ export class MemoEngine implements HubMemoEngineLike {
         }
 
         if (result.status === 'sent') {
-          clearPendingDispatchOnDefer = true;
+          directSent = true;
           sessionId = result.sessionId ?? sessionId;
           directSentJobId =
             typeof result.jobId === 'number' && Number.isFinite(result.jobId)
@@ -3579,6 +3583,7 @@ export class MemoEngine implements HubMemoEngineLike {
               runGen,
               pendingAlerts,
               'sync_dispatch',
+              pendingMeta,
             );
             const updated = this.store.getMemo(memo.id);
             return {
@@ -3703,7 +3708,7 @@ export class MemoEngine implements HubMemoEngineLike {
       },
     });
     const ingested = await this.watcher.ingest(event).catch(() => null);
-    if (this.isStaleRun(runGen, signal)) {
+    if (directSent ? this.isStaleRun(runGen) : this.isStaleRun(runGen, signal)) {
       return {
         memoId: memo.id,
         kind: memo.kind,
@@ -3723,12 +3728,7 @@ export class MemoEngine implements HubMemoEngineLike {
       };
     }
     memo = verifiedAfterIngest;
-    if (!ingested?.accepted && !ingested?.deduped) {
-      if (clearPendingDispatchOnDefer) {
-        return this.defer(memo, current, 'room_delivery_failed', retryAt, {
-          metadata: { ...(pendingMeta ?? {}), pendingDispatch: null },
-        });
-      }
+    if (!directSent && !ingested?.accepted && !ingested?.deduped) {
       return defer('room_delivery_failed', retryAt);
     }
     const notify =
@@ -3814,7 +3814,7 @@ export class MemoEngine implements HubMemoEngineLike {
         : chatId
           ? 'queued_to_wechat_session'
           : 'delivered_to_room',
-      eventIngested: true,
+      eventIngested: Boolean(ingested?.accepted || ingested?.deduped),
       wechatPingSent: Boolean(chatId) || secondarySent,
       scoutOutcome: outcome,
     };
@@ -4029,6 +4029,7 @@ export class MemoEngine implements HubMemoEngineLike {
   ): Promise<boolean> {
     if (this.isStaleRun(runGen, signal)) return false;
     if (notifyChatId.endsWith('@chatroom') || quietHoursEnd(current, 1)) return false;
+    const preStatusCaptured = this.watcher.captureOwnerReceiptContext?.() ?? null;
     const transport = this.watcher.getWechatTransport();
     const status = await transport?.status(signal);
     if (this.isStaleRun(runGen, signal)) return false;
@@ -4053,47 +4054,131 @@ export class MemoEngine implements HubMemoEngineLike {
     }
     const label = memo.title || memo.roomKey;
     const text = `你挂着的「${label}」有官方动静了：${matchedTitle}\n链接：${matchedUrl}`;
+    const compactPingText = text.replace(/\s+/g, ' ').trim();
+    const pingReceiptLine = compactPingText
+      ? `[微信已发出] ${compactPingText.length <= 1500 ? compactPingText : `${compactPingText.slice(0, 1499)}…`}`
+      : '';
     const idempotencyKey = `memo-ping:${memo.id}:${notifyChatId}`;
+    const preStatusOwnerRevision =
+      typeof preStatusCaptured?.expectedOwnerRevision === 'number' &&
+      Number.isFinite(preStatusCaptured.expectedOwnerRevision)
+        ? Math.trunc(preStatusCaptured.expectedOwnerRevision)
+        : null;
+    const hintOwnerRevision = preStatusOwnerRevision ?? ownerRevision;
+    const capturedContext =
+      this.watcher.captureOwnerReceiptContext?.(idempotencyKey, {
+        expectedOwnerId: notifyChatId,
+        ...(hintOwnerRevision !== null ? { expectedOwnerRevision: hintOwnerRevision } : {}),
+        ...(preStatusCaptured?.expectedSessionId !== undefined
+          ? {
+              expectedSessionId: preStatusCaptured.expectedSessionId,
+              requireExistingSession:
+                preStatusCaptured.requireExistingSession ??
+                Boolean(preStatusCaptured.expectedSessionId),
+            }
+          : {}),
+        ...(pingReceiptLine ? { originalLines: [pingReceiptLine] } : {}),
+      }) ?? preStatusCaptured;
+    const effectiveOwnerRevision =
+      typeof capturedContext?.expectedOwnerRevision === 'number' &&
+      Number.isFinite(capturedContext.expectedOwnerRevision)
+        ? Math.trunc(capturedContext.expectedOwnerRevision)
+        : capturedContext?.ledgerExistedBeforeCapture === true
+          ? null
+          : hintOwnerRevision;
+    const pingReceiptOrigin: WechatReceiptOrigin = {
+      ownerId:
+        typeof capturedContext?.expectedOwnerId === 'string' &&
+        capturedContext.expectedOwnerId.trim()
+          ? capturedContext.expectedOwnerId.trim()
+          : notifyChatId,
+      ownerRevision: effectiveOwnerRevision,
+      ...(capturedContext?.expectedSessionId !== undefined
+        ? { sessionId: capturedContext.expectedSessionId }
+        : {}),
+      ...(pingReceiptLine ? { lines: [pingReceiptLine] } : {}),
+    };
 
-    const sink = await this.watcher.invokeSink(
-      'wxarc.send',
-      {
-        action: 'send',
-        target: { chatId: notifyChatId },
-        payload: {
-          text,
-          memoId: memo.id,
-          roomKey: memo.roomKey,
-          url: matchedUrl,
-          requireOwnerId: notifyChatId,
-          ownerRevision,
-        },
-        idempotencyKey,
-        sessionId: memo.targetSessionId ?? undefined,
-      },
-      signal,
-    );
-    if (this.isStaleRun(runGen, signal)) return false;
-    let delivered = sink.status === 'executed';
-    if (sink.status === 'failed' && sink.detail === 'sink_not_found:wxarc.send') {
-      const sent = await this.watcher.getWechatTransport()?.send(
+    let delivered = false;
+    try {
+      const sink = await this.watcher.invokeSink(
+        'wxarc.send',
         {
-          chatId: notifyChatId,
-          text,
+          action: 'send',
+          target: { chatId: notifyChatId },
+          payload: {
+            text,
+            memoId: memo.id,
+            roomKey: memo.roomKey,
+            url: matchedUrl,
+            requireOwnerId: notifyChatId,
+            ownerRevision,
+            receiptOrigin: pingReceiptOrigin,
+          },
           idempotencyKey,
-          reason: `memo.${memo.kind}.notify`,
-          requireOwnerId: notifyChatId,
-          ownerRevision,
+          sessionId: memo.targetSessionId ?? undefined,
         },
         signal,
       );
       if (this.isStaleRun(runGen, signal)) return false;
-      delivered = sent?.status === 'sent';
-    }
-    if (delivered) {
-      await this.watcher
-        .injectOwnerReceipt?.(notifyChatId, text, idempotencyKey)
-        .catch(() => false);
+      delivered = sink.status === 'executed';
+      let idempotentReplay =
+        sink.status === 'executed' &&
+        (sink.idempotentReplay === true ||
+          (typeof sink.detail === 'string' &&
+            sink.detail.includes('Idempotent replay: already sent')));
+      let returnedReceiptOrigin = sink.status === 'executed' ? sink.receiptOrigin : undefined;
+      if (sink.status === 'failed' && sink.detail === 'sink_not_found:wxarc.send') {
+        const sent = await this.watcher.getWechatTransport()?.send(
+          {
+            chatId: notifyChatId,
+            text,
+            idempotencyKey,
+            reason: `memo.${memo.kind}.notify`,
+            requireOwnerId: notifyChatId,
+            ownerRevision,
+            receiptOrigin: pingReceiptOrigin,
+          },
+          signal,
+        );
+        if (this.isStaleRun(runGen, signal)) return false;
+        delivered = sent?.status === 'sent';
+        idempotentReplay =
+          sent?.status === 'sent' &&
+          (sent.idempotentReplay === true ||
+            (typeof sent.detail === 'string' &&
+              sent.detail.includes('Idempotent replay: already sent')));
+        returnedReceiptOrigin = sent?.status === 'sent' ? sent.receiptOrigin : undefined;
+      }
+      if (delivered) {
+        const preSendReceiptContext =
+          capturedContext ||
+          effectiveOwnerRevision !== null ||
+          idempotentReplay ||
+          returnedReceiptOrigin
+            ? {
+                ...(capturedContext ?? {}),
+                ...(effectiveOwnerRevision !== null
+                  ? { expectedOwnerRevision: effectiveOwnerRevision }
+                  : {}),
+                ...(idempotentReplay ? { idempotentReplay: true } : {}),
+                ...(returnedReceiptOrigin ? { receiptOrigin: returnedReceiptOrigin } : {}),
+              }
+            : undefined;
+        if (preSendReceiptContext) {
+          await this.watcher
+            .injectOwnerReceipt?.(notifyChatId, text, idempotencyKey, preSendReceiptContext)
+            .catch(() => false);
+        } else {
+          await this.watcher
+            .injectOwnerReceipt?.(notifyChatId, text, idempotencyKey)
+            .catch(() => false);
+        }
+      }
+    } finally {
+      if (capturedContext?.captureToken) {
+        this.watcher.releaseOwnerReceiptCapture?.(capturedContext.captureToken);
+      }
     }
     if (this.isStaleRun(runGen, signal)) return false;
 

@@ -2358,6 +2358,8 @@ export function apply(
       automation.adminWechatHandler = undefined;
       automation.ownerMemoHandler = undefined;
       automation.ownerReceiptSink = undefined;
+      automation.captureOwnerReceiptContext = undefined;
+      automation.releaseOwnerReceiptCapture = undefined;
       automation.memoEligibilityChecker = undefined;
       automation.setMemoDeliveryOutcomeReporter(undefined);
       automation.setAdminMediaPendingNotifier(undefined);
@@ -2372,6 +2374,8 @@ export function apply(
     };
     automation.ownerMemoHandler = hub.dispatchOwnerMemoNudge?.bind(hub);
     automation.ownerReceiptSink = hub.injectOwnerReceipt?.bind(hub);
+    automation.captureOwnerReceiptContext = hub.captureOwnerReceiptContext?.bind(hub);
+    automation.releaseOwnerReceiptCapture = hub.releaseOwnerReceiptCapture?.bind(hub);
     automation.memoEligibilityChecker = hub.checkMemoDeliveryEligibility?.bind(hub);
     automation.setMemoDeliveryOutcomeReporter(hub.reportMemoDeliveryOutcome?.bind(hub));
     if (typeof hub.dispatchAdminWechatMessage === 'function') {

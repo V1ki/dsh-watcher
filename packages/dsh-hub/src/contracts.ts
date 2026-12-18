@@ -444,6 +444,8 @@ export interface SinkInvokeResult {
   draftId?: string;
   externalUrl?: string;
   detail?: string;
+  idempotentReplay?: boolean;
+  receiptOrigin?: WechatReceiptOrigin;
   stageOnlyForced?: boolean;
   publicTaintWarning?: boolean;
   warningText?: string;
@@ -718,6 +720,13 @@ export interface WechatSendMemoRef {
   ownerRevision?: number | null;
 }
 
+export interface WechatReceiptOrigin {
+  ownerId?: string | null;
+  ownerRevision?: number | null;
+  sessionId?: string | null;
+  lines?: string[];
+}
+
 export interface WechatSendInput {
   chatId: string;
   text: string | string[];
@@ -730,12 +739,15 @@ export interface WechatSendInput {
   memoRef?: WechatSendMemoRef;
   requireOwnerId?: string | null;
   ownerRevision?: number | null;
+  receiptOrigin?: WechatReceiptOrigin;
 }
 
 export interface WechatSendResult {
   status: 'sent' | 'staged' | 'uncertain' | 'skipped' | 'failed';
   deliveryId?: string;
   detail?: string;
+  idempotentReplay?: boolean;
+  receiptOrigin?: WechatReceiptOrigin;
 }
 
 export type MemoIntent = 'explicit' | 'ambient';
@@ -1002,9 +1014,42 @@ export interface WechatMemoNudgeResult {
   sentAt?: string;
 }
 
+export interface OwnerReceiptContext {
+  expectedOwnerId?: string | null;
+  expectedSessionId?: string | null;
+  requireExistingSession?: boolean;
+  expectedOwnerRevision?: number | null;
+  idempotentReplay?: boolean;
+  ledgerExistedBeforeCapture?: boolean;
+  captureToken?: string;
+  originalLines?: string[];
+  receiptOrigin?: WechatReceiptOrigin;
+}
+
 export interface OwnerWechatHooks {
-  memo(input: WechatMemoNudgeInput, controllerId: string): Promise<WechatMemoNudgeResult | null>;
-  receipt(chatId: string, text: string, key: string): Promise<boolean>;
+  memo(
+    input: WechatMemoNudgeInput,
+    controllerId: string,
+    signal?: AbortSignal,
+  ): Promise<WechatMemoNudgeResult | null>;
+  receipt(
+    chatId: string,
+    text: string,
+    key: string,
+    context?: OwnerReceiptContext,
+  ): Promise<boolean>;
+  captureReceiptContext?(
+    idempotencyKey?: string,
+    hints?: Pick<
+      OwnerReceiptContext,
+      | 'expectedOwnerId'
+      | 'expectedOwnerRevision'
+      | 'expectedSessionId'
+      | 'requireExistingSession'
+      | 'originalLines'
+    >,
+  ): OwnerReceiptContext | null;
+  releaseReceiptCapture?(captureToken: string): void;
 }
 
 export interface WechatMessage {
@@ -1342,6 +1387,8 @@ export interface HubService {
   registerVaultProvider?(provider: VaultProvider): () => void;
 
   registerSessionPrincipal?(principal: SessionPrincipal): () => void;
+  revokeSessionPrincipal?(sessionId: string): void;
+  isSessionRevoked?(sessionId: string): boolean;
   getSessionPrincipal?(sessionId: string): SessionPrincipal | null;
   setSessionTurnOverride?(sessionId: string, tier: SessionVaultTier, ttlMs?: number): void;
   clearSessionTurnOverride?(sessionId: string): void;
@@ -1365,6 +1412,18 @@ export interface HubService {
   registerOwnerWechatHooks?(hooks: OwnerWechatHooks): () => void;
   dispatchOwnerMemoNudge?: OwnerWechatHooks['memo'];
   injectOwnerReceipt?: OwnerWechatHooks['receipt'];
+  captureOwnerReceiptContext?(
+    idempotencyKey?: string,
+    hints?: Pick<
+      OwnerReceiptContext,
+      | 'expectedOwnerId'
+      | 'expectedOwnerRevision'
+      | 'expectedSessionId'
+      | 'requireExistingSession'
+      | 'originalLines'
+    >,
+  ): OwnerReceiptContext | null;
+  releaseOwnerReceiptCapture?(captureToken: string): void;
   registerAdminWechatHandler?(handler: AdminWechatHandler): () => void;
   dispatchAdminWechatMessage?(message: AdminWechatMessage): Promise<AdminWechatHandleResult>;
   notifyAdminMediaPending?(id: string, pending: boolean): void;

@@ -6,6 +6,7 @@ import type {
   MemoEligibilityResult,
   WechatMemoJobStatusQuery,
   WechatMemoJobStatusResult,
+  WechatReceiptOrigin,
   WechatSendMemoRef,
 } from '@local/dsh-hub/contracts';
 import { resolveEffectiveChatPolicy } from './admin.js';
@@ -24,6 +25,7 @@ import {
   sendJson,
 } from './bridge.js';
 import { loadLocalImage } from './outgoing-image.js';
+import { normalizeWechatReceiptOrigin, parseStoredReceiptOrigin } from './transport.js';
 
 const DEFAULT_FALLBACK_ORIGIN = 'http://localhost';
 const DEFAULT_RECENT_LIMIT = 20;
@@ -60,12 +62,15 @@ export interface HostBridgeSendRequest {
   memoRef?: WechatSendMemoRef;
   requireOwnerId?: string | null;
   ownerRevision?: number | null;
+  receiptOrigin?: WechatReceiptOrigin;
 }
 
 export interface HostBridgeSendResponse {
   status: HostBridgeDeliveryStatus;
   deliveryId?: string;
   detail?: string;
+  idempotentReplay?: boolean;
+  receiptOrigin?: WechatReceiptOrigin;
 }
 
 export interface HostBridgeMessage {
@@ -175,6 +180,7 @@ interface ProactiveDeliveryRow {
   memo_ref_json?: string | null;
   require_owner_id?: string | null;
   owner_revision?: number | null;
+  origin_meta?: string | null;
 }
 
 interface EventTableRow {
@@ -202,7 +208,7 @@ export function ensureHostBridgeTables(db: DatabaseSync): void {
   const columns = db
     .prepare('PRAGMA table_info(proactive_deliveries)')
     .all() as unknown as Array<{ name: string }>;
-  for (const column of ['own_id', 'persona_id', 'memo_ref_json', 'require_owner_id']) {
+  for (const column of ['own_id', 'persona_id', 'memo_ref_json', 'require_owner_id', 'origin_meta']) {
     if (!columns.some((item) => item.name === column)) {
       db.exec('ALTER TABLE proactive_deliveries ADD COLUMN ' + column + ' TEXT');
     }
@@ -432,7 +438,10 @@ export class WxarcHostBridge {
   private queueTail: Promise<void>;
   private queueDepth: number;
   private activeDeliveryId: string | null;
-  private readonly inFlightDeliveries: Map<string, Promise<HostBridgeSendResponse>>;
+  private readonly inFlightDeliveries: Map<
+    string,
+    { session: string; promise: Promise<HostBridgeSendResponse> }
+  >;
 
   constructor(options: HostBridgeOptions) {
     this.db = options.db;
@@ -928,7 +937,17 @@ export class WxarcHostBridge {
 
     const inFlight = this.inFlightDeliveries.get(idempotencyKey);
     if (inFlight) {
-      return inFlight;
+      if (inFlight.session && session && inFlight.session !== session) {
+        return {
+          status: 'failed',
+          detail: 'idempotency_key_target_mismatch',
+        };
+      }
+      return inFlight.promise.then((res) =>
+        res.status === 'sent' || res.status === 'staged'
+          ? { ...res, idempotentReplay: true }
+          : res,
+      );
     }
 
     const existing = this.db
@@ -936,11 +955,21 @@ export class WxarcHostBridge {
       .get(idempotencyKey) as ProactiveDeliveryRow | undefined;
 
     if (existing) {
+      const existingSession = typeof existing.session === 'string' ? existing.session.trim() : '';
+      if (existingSession && session && existingSession !== session) {
+        return {
+          status: 'failed',
+          detail: 'idempotency_key_target_mismatch',
+        };
+      }
+      const existingOrigin = parseStoredReceiptOrigin(existing.origin_meta);
       if (existing.status === 'sent') {
         return {
           status: 'sent',
           deliveryId: existing.id,
           detail: 'Idempotent replay: already sent',
+          idempotentReplay: true,
+          ...(existingOrigin ? { receiptOrigin: existingOrigin } : {}),
         };
       }
       if (existing.status === 'uncertain' || existing.status === 'sending') {
@@ -962,24 +991,55 @@ export class WxarcHostBridge {
     }
 
     if (existing && existing.status === 'staged' && mode === 'draft') {
+      const existingOrigin = parseStoredReceiptOrigin(existing.origin_meta);
       return {
         status: 'staged',
         deliveryId: existing.id,
         detail: existing.detail || 'Draft already staged',
+        idempotentReplay: true,
+        ...(existingOrigin ? { receiptOrigin: existingOrigin } : {}),
       };
     }
 
     const nowMs = this.now();
     const deliveryId = existing?.id ?? `wxp_${randomUUID()}`;
-    const normalizedMemoRef = resolvedProtection.memoRef;
-    const memoRefJson = normalizedMemoRef ? JSON.stringify(normalizedMemoRef) : null;
-    const requireOwnerId = resolvedProtection.requireOwnerId;
-    const expectedOwnerRevision = resolvedProtection.ownerRevision;
     const storedParts = [
       ...normalized.parts,
       ...(imagePath ? [`[image:${imagePath}]`] : []),
       ...(stickerId ? [`[sticker:${stickerId}]`] : []),
     ];
+    const incomingReceiptOrigin = normalizeWechatReceiptOrigin(input.receiptOrigin);
+    const existingReceiptOrigin = parseStoredReceiptOrigin(existing?.origin_meta);
+    const existingFrozen =
+      existing?.status === 'sent' ||
+      existing?.status === 'uncertain' ||
+      existing?.status === 'sending';
+    const existingPartsUnchanged =
+      typeof existing?.parts_json === 'string' &&
+      existing.parts_json === JSON.stringify(storedParts);
+    const fallbackExistingOrigin = existingReceiptOrigin
+      ? existingPartsUnchanged
+        ? existingReceiptOrigin
+        : normalizeWechatReceiptOrigin({
+            ...(existingReceiptOrigin.ownerId !== undefined
+              ? { ownerId: existingReceiptOrigin.ownerId }
+              : {}),
+            ...(existingReceiptOrigin.ownerRevision !== undefined
+              ? { ownerRevision: existingReceiptOrigin.ownerRevision }
+              : {}),
+            ...(existingReceiptOrigin.sessionId !== undefined
+              ? { sessionId: existingReceiptOrigin.sessionId }
+              : {}),
+          })
+      : null;
+    const effectiveReceiptOrigin = existingFrozen
+      ? (existingReceiptOrigin ?? incomingReceiptOrigin)
+      : (incomingReceiptOrigin ?? fallbackExistingOrigin);
+    const originMetaJson = effectiveReceiptOrigin ? JSON.stringify(effectiveReceiptOrigin) : null;
+    const normalizedMemoRef = resolvedProtection.memoRef;
+    const memoRefJson = normalizedMemoRef ? JSON.stringify(normalizedMemoRef) : null;
+    const requireOwnerId = resolvedProtection.requireOwnerId;
+    const expectedOwnerRevision = resolvedProtection.ownerRevision;
 
     if (mode === 'draft') {
       this.upsertDelivery({
@@ -996,6 +1056,7 @@ export class WxarcHostBridge {
         memoRefJson,
         requireOwnerId,
         ownerRevision: expectedOwnerRevision,
+        originMetaJson,
       });
       const extras = [
         ...(imagePath ? ['1 image'] : []),
@@ -1008,6 +1069,7 @@ export class WxarcHostBridge {
           extras.length > 0
             ? `Staged ${normalized.parts.length} segment(s) and ${extras.join(' + ')} for ${session}`
             : `Staged ${normalized.parts.length} segment(s) for ${session}`,
+        ...(effectiveReceiptOrigin ? { receiptOrigin: effectiveReceiptOrigin } : {}),
       };
     }
 
@@ -1025,6 +1087,7 @@ export class WxarcHostBridge {
       memoRefJson,
       requireOwnerId,
       ownerRevision: expectedOwnerRevision,
+      originMetaJson,
     });
 
     const taskPromise: Promise<HostBridgeSendResponse> = this.enqueueSerialized<HostBridgeSendResponse>(
@@ -1032,13 +1095,35 @@ export class WxarcHostBridge {
       this.activeDeliveryId = deliveryId;
       try {
         const currentRow = this.db
-          .prepare('SELECT id, status, detail FROM proactive_deliveries WHERE idempotency_key = ?')
-          .get(idempotencyKey) as { id: string; status: string; detail: string } | undefined;
+          .prepare(
+            'SELECT id, session, status, detail, origin_meta FROM proactive_deliveries WHERE idempotency_key = ?',
+          )
+          .get(idempotencyKey) as
+          | {
+              id: string;
+              session?: string | null;
+              status: string;
+              detail: string;
+              origin_meta?: string | null;
+            }
+          | undefined;
+        const currentRowSession =
+          typeof currentRow?.session === 'string' ? currentRow.session.trim() : '';
+        if (currentRowSession && session && currentRowSession !== session) {
+          return {
+            status: 'failed' as const,
+            detail: 'idempotency_key_target_mismatch',
+          };
+        }
         if (currentRow?.status === 'sent') {
+          const currentOrigin =
+            parseStoredReceiptOrigin(currentRow.origin_meta) ?? effectiveReceiptOrigin;
           return {
             status: 'sent' as const,
             deliveryId: currentRow.id,
             detail: 'Idempotent replay: already sent',
+            idempotentReplay: true,
+            ...(currentOrigin ? { receiptOrigin: currentOrigin } : {}),
           };
         }
         if (currentRow?.status === 'uncertain' || currentRow?.status === 'sending') {
@@ -1297,14 +1382,17 @@ export class WxarcHostBridge {
           status: 'sent',
           deliveryId,
           detail,
+          ...(effectiveReceiptOrigin ? { receiptOrigin: effectiveReceiptOrigin } : {}),
         };
       } finally {
         this.activeDeliveryId = null;
       }
     }).finally(() => {
-      this.inFlightDeliveries.delete(idempotencyKey);
+      if (this.inFlightDeliveries.get(idempotencyKey)?.promise === taskPromise) {
+        this.inFlightDeliveries.delete(idempotencyKey);
+      }
     });
-    this.inFlightDeliveries.set(idempotencyKey, taskPromise);
+    this.inFlightDeliveries.set(idempotencyKey, { session, promise: taskPromise });
     return taskPromise;
   }
 
@@ -1322,13 +1410,14 @@ export class WxarcHostBridge {
     memoRefJson?: string | null;
     requireOwnerId?: string | null;
     ownerRevision?: number | null;
+    originMetaJson?: string | null;
   }): void {
     this.db
       .prepare(
         `INSERT INTO proactive_deliveries (
            id, idempotency_key, session, parts_json, mode, status, detail, reason,
-           clicked_at, created_at, updated_at, memo_ref_json, require_owner_id, owner_revision
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           clicked_at, created_at, updated_at, memo_ref_json, require_owner_id, owner_revision, origin_meta
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(idempotency_key) DO UPDATE SET
            parts_json = excluded.parts_json,
            mode = excluded.mode,
@@ -1338,7 +1427,12 @@ export class WxarcHostBridge {
            updated_at = excluded.updated_at,
            memo_ref_json = COALESCE(excluded.memo_ref_json, proactive_deliveries.memo_ref_json),
            require_owner_id = COALESCE(excluded.require_owner_id, proactive_deliveries.require_owner_id),
-           owner_revision = COALESCE(excluded.owner_revision, proactive_deliveries.owner_revision)`,
+           owner_revision = COALESCE(excluded.owner_revision, proactive_deliveries.owner_revision),
+           origin_meta = CASE
+             WHEN proactive_deliveries.status IN ('sent', 'uncertain', 'sending')
+             THEN COALESCE(proactive_deliveries.origin_meta, excluded.origin_meta)
+             ELSE excluded.origin_meta
+           END`,
       )
       .run(
         params.id,
@@ -1355,6 +1449,7 @@ export class WxarcHostBridge {
         params.memoRefJson ?? null,
         params.requireOwnerId ?? null,
         params.ownerRevision ?? null,
+        params.originMetaJson ?? null,
       );
   }
 
@@ -1506,6 +1601,9 @@ export class WxarcHostBridge {
             : {}),
           ...(typeof body.ownerRevision === 'number' && Number.isFinite(body.ownerRevision)
             ? { ownerRevision: Math.trunc(body.ownerRevision) }
+            : {}),
+          ...(normalizeWechatReceiptOrigin(body.receiptOrigin)
+            ? { receiptOrigin: normalizeWechatReceiptOrigin(body.receiptOrigin)! }
             : {}),
         });
         sendJson(res, 200, result);

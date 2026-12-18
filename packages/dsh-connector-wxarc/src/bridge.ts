@@ -3,10 +3,12 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import type {
   WechatMemoJobStatusQuery,
   WechatMemoJobStatusResult,
+  WechatReceiptOrigin,
   WechatSendMemoRef,
 } from '@local/dsh-hub/contracts';
 import { resolveOwnerId } from './admin.js';
 import { normalizeProactiveMemoRef } from './automation.js';
+import { normalizeWechatReceiptOrigin } from './transport.js';
 import type {
   Automation,
   MemoNudgeQueueInput,
@@ -67,6 +69,8 @@ export interface WxarcBridgeSendInput {
   memoRef?: WechatSendMemoRef;
   requireOwnerId?: string | null;
   ownerRevision?: number | null;
+  receiptOrigin?: WechatReceiptOrigin;
+  skipOwnerReceipt?: boolean;
 }
 
 export interface WxarcBridgeRecentParams {
@@ -225,6 +229,8 @@ export class WxarcBridge {
         ...(input.memoRef ? { memoRef: input.memoRef } : {}),
         ...(input.requireOwnerId !== undefined ? { requireOwnerId: input.requireOwnerId } : {}),
         ...(input.ownerRevision !== undefined ? { ownerRevision: input.ownerRevision } : {}),
+        ...(input.receiptOrigin ? { receiptOrigin: input.receiptOrigin } : {}),
+        ...(input.skipOwnerReceipt === true ? { skipOwnerReceipt: true } : {}),
       },
       signal,
     );
@@ -350,6 +356,10 @@ export class WxarcBridge {
           ...(typeof body.ownerRevision === 'number' && Number.isFinite(body.ownerRevision)
             ? { ownerRevision: Math.trunc(body.ownerRevision) }
             : {}),
+          ...(normalizeWechatReceiptOrigin(body.receiptOrigin)
+            ? { receiptOrigin: normalizeWechatReceiptOrigin(body.receiptOrigin)! }
+            : {}),
+          ...(body.skipOwnerReceipt === true ? { skipOwnerReceipt: true } : {}),
         });
         sendJson(res, 200, result);
         return true;

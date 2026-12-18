@@ -22,6 +22,7 @@ import type {
   MemoStatus,
   NormalizedEvent,
   OwnerAlertHandler,
+  OwnerReceiptContext,
   OwnerWechatHooks,
   PersonaWardrobe,
   RegisterSubscriptionInput,
@@ -73,6 +74,17 @@ export interface HubContextLike {
   effect?: (callback: () => (() => void) | void) => void;
   get?: (name: string) => unknown;
   personaWardrobe?: PersonaWardrobe;
+  logger?:
+    | ((name: string) => {
+        info?: (...args: unknown[]) => void;
+        warn?: (...args: unknown[]) => void;
+        error?: (...args: unknown[]) => void;
+      })
+    | {
+        info?: (...args: unknown[]) => void;
+        warn?: (...args: unknown[]) => void;
+        error?: (...args: unknown[]) => void;
+      };
   agents?: {
     get?: (sessionId: string) => unknown;
     withoutInitiator?: <T>(fn: () => Promise<T> | T) => Promise<T> | T;
@@ -263,6 +275,8 @@ export class HubRuntime implements HubService {
   private readonly sinks = new Map<string, ActionSink>();
   private readonly rules = new Map<string, RoutingRule>();
   private readonly sessionPrincipals = new Map<string, SessionPrincipal>();
+  private readonly revokedSessions = new Set<string>();
+  private pendingRevokedSessionPersist = false;
   private readonly taintedSessions = new Set<string>();
   private readonly sessionTurnOverrides = new Map<string, { tier: SessionVaultTier; expiresAt?: number }>();
   private readonly turnPrivateRead = new Set<string>();
@@ -299,6 +313,7 @@ export class HubRuntime implements HubService {
       (sessionId) => this.getSessionPrincipal(sessionId)?.targetCircle ?? null,
     );
     this.recoverOrphanedSinks();
+    this.loadRevokedSessions();
     this.rehydrateRestrictedWorkstreamPrincipals();
   }
 
@@ -452,9 +467,13 @@ export class HubRuntime implements HubService {
   }
 
   registerSessionPrincipal(principal: SessionPrincipal): () => void {
+    this.flushPendingRevokedSessions();
     const sessionId = typeof principal?.sessionId === 'string' ? principal.sessionId.trim() : '';
     if (!sessionId) {
       throw new TypeError('SessionPrincipal must specify a non-empty sessionId');
+    }
+    if (this.isSessionOrAncestorRevoked(sessionId)) {
+      return () => {};
     }
     const cap = this.restrictedSessionCaps.get(sessionId);
     const clampedTier: SessionVaultTier =
@@ -476,15 +495,39 @@ export class HubRuntime implements HubService {
     });
   }
 
+  revokeSessionPrincipal(sessionId: string): void {
+    const key = typeof sessionId === 'string' ? sessionId.trim() : '';
+    if (!key) {
+      this.flushPendingRevokedSessions();
+      return;
+    }
+    this.revokedSessions.add(key);
+    this.sessionPrincipals.delete(key);
+    this.sessionTurnOverrides.delete(key);
+    this.turnPrivateRead.delete(key);
+    this.persistRevokedSessions();
+  }
+
+  isSessionRevoked(sessionId: string): boolean {
+    this.flushPendingRevokedSessions();
+    const key = typeof sessionId === 'string' ? sessionId.trim() : '';
+    if (!key) return false;
+    return this.revokedSessions.has(key);
+  }
+
   getSessionPrincipal(sessionId: string): SessionPrincipal | null {
+    this.flushPendingRevokedSessions();
     const key = typeof sessionId === 'string' ? sessionId.trim() : '';
     if (!key) return null;
+    if (this.revokedSessions.has(key)) return null;
     return this.sessionPrincipals.get(key) ?? null;
   }
 
   setSessionTurnOverride(sessionId: string, tier: SessionVaultTier, ttlMs?: number): void {
+    this.flushPendingRevokedSessions();
     const key = typeof sessionId === 'string' ? sessionId.trim() : '';
     if (!key) return;
+    if (this.isSessionOrAncestorRevoked(key)) return;
     if (ttlMs !== undefined) {
       if (!Number.isFinite(ttlMs) || ttlMs <= 0) {
         this.sessionTurnOverrides.delete(key);
@@ -497,6 +540,7 @@ export class HubRuntime implements HubService {
   }
 
   clearSessionTurnOverride(sessionId: string): void {
+    this.flushPendingRevokedSessions();
     const key = typeof sessionId === 'string' ? sessionId.trim() : '';
     if (!key) return;
     this.sessionTurnOverrides.delete(key);
@@ -513,6 +557,7 @@ export class HubRuntime implements HubService {
   }
 
   markSessionTainted(sessionId: string, _reason?: string): void {
+    this.flushPendingRevokedSessions();
     const key = typeof sessionId === 'string' ? sessionId.trim() : '';
     if (!key) return;
     this.taintedSessions.add(key);
@@ -525,9 +570,50 @@ export class HubRuntime implements HubService {
   }
 
   markTurnPrivateRead(sessionId: string): void {
+    this.flushPendingRevokedSessions();
     const key = typeof sessionId === 'string' ? sessionId.trim() : '';
-    if (!key) return;
+    if (!key || this.isSessionOrAncestorRevoked(key)) return;
     this.turnPrivateRead.add(key);
+  }
+
+  private isSessionOrAncestorRevoked(sessionId: string): boolean {
+    const key = typeof sessionId === 'string' ? sessionId.trim() : '';
+    if (!key) return false;
+    if (this.revokedSessions.has(key)) return true;
+    const agentsSvc = this.getAgentsService();
+    const selfAgent = agentsSvc?.get?.(key) as AgentLookupLike | undefined;
+    if (!selfAgent) return false;
+    const visited = new Set<string>([key]);
+    const selfRoot =
+      typeof selfAgent.session?.header?.rootSessionId === 'string'
+        ? selfAgent.session.header.rootSessionId.trim()
+        : '';
+    if (selfRoot && this.revokedSessions.has(selfRoot)) {
+      return true;
+    }
+    let cursor = readAgentParentId(selfAgent);
+    for (let hop = 0; cursor && hop < 12; hop += 1) {
+      if (this.revokedSessions.has(cursor)) {
+        return true;
+      }
+      if (visited.has(cursor)) {
+        break;
+      }
+      visited.add(cursor);
+      const parentAgent = agentsSvc?.get?.(cursor) as AgentLookupLike | undefined;
+      if (!parentAgent) {
+        break;
+      }
+      const parentRoot =
+        typeof parentAgent.session?.header?.rootSessionId === 'string'
+          ? parentAgent.session.header.rootSessionId.trim()
+          : '';
+      if (parentRoot && this.revokedSessions.has(parentRoot)) {
+        return true;
+      }
+      cursor = readAgentParentId(parentAgent);
+    }
+    return false;
   }
 
   clearTurnPrivateRead(sessionId: string): void {
@@ -551,6 +637,7 @@ export class HubRuntime implements HubService {
   }
 
   resolveSessionPrincipal(exec?: ToolExecutionContext): ResolvedSessionPrincipal {
+    this.flushPendingRevokedSessions();
     const rawSessionId = typeof exec?.agent?.id === 'string' ? exec.agent.id.trim() : '';
     if (!rawSessionId) {
       return {
@@ -664,14 +751,19 @@ export class HubRuntime implements HubService {
       }
 
       const matchedAncestors: SessionPrincipal[] = [];
+      let ancestorRevoked = this.revokedSessions.has(rawSessionId);
       for (const candidateId of ancestorChain) {
+        if (this.revokedSessions.has(candidateId)) {
+          ancestorRevoked = true;
+          break;
+        }
         const principal = this.sessionPrincipals.get(candidateId);
         if (principal) {
           matchedAncestors.push(principal);
         }
       }
 
-      if (ancestryBroken || matchedAncestors.length === 0) {
+      if (ancestryBroken || ancestorRevoked || matchedAncestors.length === 0) {
         const fallbackRoot = explicitRoot ?? ancestorChain[ancestorChain.length - 1] ?? null;
         return {
           sessionId: rawSessionId,
@@ -740,6 +832,22 @@ export class HubRuntime implements HubService {
         boundRepo: inheritedBoundRepo ?? null,
         boundRoomKey: rootPrincipal.boundRoomKey,
         targetCircle: rootPrincipal.targetCircle,
+      };
+    }
+
+    if (this.revokedSessions.has(rawSessionId)) {
+      return {
+        sessionId: rawSessionId,
+        rootSessionId: rawSessionId,
+        role: 'unknown',
+        tier: 0,
+        trustLevel: 'untrusted',
+        delegationDepth: 0,
+        isSubagent: false,
+        tainted: this.isSessionTainted(rawSessionId),
+        turnPrivateRead: false,
+        allowedCircles: [],
+        boundRoomKey: undefined,
       };
     }
 
@@ -1037,6 +1145,24 @@ export class HubRuntime implements HubService {
 
   async injectOwnerReceipt(...args: Parameters<OwnerWechatHooks['receipt']>) {
     return this.ownerWechatHooks?.receipt(...args) ?? false;
+  }
+
+  captureOwnerReceiptContext(
+    idempotencyKey?: string,
+    hints?: Pick<
+      OwnerReceiptContext,
+      | 'expectedOwnerId'
+      | 'expectedOwnerRevision'
+      | 'expectedSessionId'
+      | 'requireExistingSession'
+      | 'originalLines'
+    >,
+  ): OwnerReceiptContext | null {
+    return this.ownerWechatHooks?.captureReceiptContext?.(idempotencyKey, hints) ?? null;
+  }
+
+  releaseOwnerReceiptCapture(captureToken: string): void {
+    this.ownerWechatHooks?.releaseReceiptCapture?.(captureToken);
   }
 
   registerAdminWechatHandler(handler: AdminWechatHandler): () => void {
@@ -2044,6 +2170,54 @@ export class HubRuntime implements HubService {
     }
   }
 
+  private loadRevokedSessions(): void {
+    if (typeof this.db?.getMeta !== 'function') return;
+    const raw = this.db.getMeta('hub_revoked_sessions', '[]');
+    const parsed = parseJson<unknown>(raw, []);
+    if (!Array.isArray(parsed)) return;
+    for (const item of parsed) {
+      const key = typeof item === 'string' ? item.trim() : '';
+      if (key) {
+        this.revokedSessions.add(key);
+      }
+    }
+  }
+
+  private logError(message: string, err?: unknown): void {
+    const rawLogger = this.ctx?.logger;
+    const resolved = typeof rawLogger === 'function' ? rawLogger('hub') : rawLogger;
+    if (typeof resolved?.error === 'function') {
+      resolved.error(message, err);
+      return;
+    }
+    if (typeof resolved?.warn === 'function') {
+      resolved.warn(message, err);
+      return;
+    }
+    console.error(message, err);
+  }
+
+  private persistRevokedSessions(): void {
+    if (typeof this.db?.setMeta !== 'function') return;
+    try {
+      this.db.setMeta('hub_revoked_sessions', JSON.stringify([...this.revokedSessions]));
+      this.pendingRevokedSessionPersist = false;
+    } catch (err) {
+      this.pendingRevokedSessionPersist = true;
+      this.logError('[dsh-hub] failed to persist revoked session principals', err);
+      throw err;
+    }
+  }
+
+  private flushPendingRevokedSessions(): void {
+    if (!this.pendingRevokedSessionPersist || typeof this.db?.setMeta !== 'function') return;
+    try {
+      this.db.setMeta('hub_revoked_sessions', JSON.stringify([...this.revokedSessions]));
+      this.pendingRevokedSessionPersist = false;
+    } catch {
+    }
+  }
+
   private loadRestrictedSessionCaps(): void {
     const raw = this.db.getMeta('restricted_session_caps', '{}');
     const parsed = parseJson<Record<string, { maxTier?: unknown; boundRepo?: unknown }>>(raw, {});
@@ -2319,9 +2493,25 @@ export class HubRuntime implements HubService {
     }
 
     const existing = this.db.db
-      .prepare('SELECT id, status FROM staged_drafts WHERE idempotency_key = ?')
-      .get(input.idempotencyKey) as { id?: string; status?: StagedDraft['status'] } | undefined;
+      .prepare('SELECT id, status, target_json FROM staged_drafts WHERE idempotency_key = ?')
+      .get(input.idempotencyKey) as
+      | { id?: string; status?: StagedDraft['status']; target_json?: string }
+      | undefined;
     if (existing?.id) {
+      let existingChatId = '';
+      if (typeof existing.target_json === 'string' && existing.target_json.trim()) {
+        try {
+          const parsedTarget = JSON.parse(existing.target_json) as Record<string, unknown>;
+          existingChatId = String(parsedTarget?.chatId ?? parsedTarget?.session ?? '').trim();
+        } catch {
+          existingChatId = '';
+        }
+      }
+      const incomingTarget = input.target as Record<string, unknown> | undefined;
+      const incomingChatId = String(incomingTarget?.chatId ?? incomingTarget?.session ?? '').trim();
+      if (existingChatId && incomingChatId && existingChatId !== incomingChatId) {
+        return { status: 'failed', detail: 'idempotency_key_target_mismatch' };
+      }
       if (existing.status === 'pending_approval') {
         return {
           status: 'staged',

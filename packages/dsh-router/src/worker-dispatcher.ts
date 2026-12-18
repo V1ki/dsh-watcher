@@ -106,6 +106,41 @@ export function unwrapResolvedAgent<T extends SessionAgentLike = SessionAgentLik
   return null;
 }
 
+export interface SessionQueuedItemLike {
+  readonly id: string;
+  readonly placement: 'queued' | 'steering' | 'context';
+  readonly rpcId?: string;
+}
+
+export type SessionPendingInputLike = 'approval' | 'question' | 'other';
+
+export interface SessionStateLike {
+  readonly cursor: number;
+  readonly active: boolean;
+  readonly running: boolean;
+  readonly queue: readonly SessionQueuedItemLike[] | null;
+  readonly pendingInput: readonly SessionPendingInputLike[];
+}
+
+export interface SessionWireEventLike extends Record<string, unknown> {
+  readonly seq?: number;
+  readonly type?: string;
+  readonly time?: number;
+  readonly data?: Record<string, unknown>;
+}
+
+export interface SessionEventRecordLike {
+  readonly type?: 'event' | string;
+  readonly seq?: number;
+  readonly event: SessionWireEventLike;
+}
+
+export interface SessionEventsPageLike {
+  readonly records: readonly SessionEventRecordLike[];
+  readonly hasMore?: boolean;
+  readonly cursor?: number;
+}
+
 export interface SessionControllerLike {
   create?: (
     input: { sessionId?: string; cwd?: string; workspaceId?: string; agentPreset?: string },
@@ -114,7 +149,30 @@ export interface SessionControllerLike {
   resolveAgent?: (
     sessionId: string,
   ) => Promise<{ agent?: SessionAgentLike; error?: { code?: string; message?: string } } | SessionAgentLike>;
+  getAgent?: (
+    sessionId: string,
+  ) =>
+    | Promise<{ agent?: SessionAgentLike; error?: { code?: string; message?: string } } | SessionAgentLike | undefined>
+    | { agent?: SessionAgentLike; error?: { code?: string; message?: string } }
+    | SessionAgentLike
+    | undefined;
   prompt?: (input: Record<string, unknown>, signal?: AbortSignal) => Promise<unknown>;
+  state?: (
+    request: { sessionId: string },
+    signal?: AbortSignal,
+  ) => Promise<SessionStateLike>;
+  events?: (
+    request: {
+      address: { kind: 'session'; sessionId: string };
+      throughSeq?: number;
+      beforeSeq?: number;
+      maxMessages?: number;
+    },
+    signal?: AbortSignal,
+  ) => Promise<SessionEventsPageLike>;
+  cancel?: (
+    request: { sessionId: string },
+  ) => { accepted: true } | Promise<{ accepted: true } | void> | void;
 }
 
 export interface ToolDefinitionLike {

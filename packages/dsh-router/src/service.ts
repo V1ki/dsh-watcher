@@ -13,6 +13,8 @@ import type {
   ToolExecutionContext,
   TrustLevel,
   VaultVisibility,
+  WechatReceiptOrigin,
+  WechatSendResult,
 } from '@local/dsh-hub/contracts';
 import {
   RouterApprovals,
@@ -34,6 +36,10 @@ import type { ListDecisionsFilter, ListNotificationsFilter, RouterDb } from './d
 import {
   OwnerSessionBridge,
   extractShortId,
+  formatOutboundReceiptLine,
+  formatPushReceiptLine,
+  type OwnerActiveTaskSummary,
+  type OwnerReceiptBindingOptions,
   type OwnerSessionContextLike,
 } from './owner-session.js';
 import {
@@ -78,6 +84,32 @@ const DEFAULT_OWNER_ALERT_BURST_WINDOW_MS = 5 * 60_000;
 const DEFAULT_OWNER_ALERT_BURST_LIMIT = 5;
 
 const LIST_COMMANDS = new Set(['列表', '还有啥', '在忙啥', '任务', 'list']);
+const ACTIVE_STATUS_COMMANDS = new Set(['进度', '怎么样了']);
+
+function formatElapsedChinese(elapsedMs: number): string {
+  const totalSec = Math.max(1, Math.round(elapsedMs / 1000));
+  if (totalSec < 60) {
+    return `${totalSec} 秒`;
+  }
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  if (secs < 10 || mins >= 5) {
+    return `${mins} 分钟`;
+  }
+  return `${mins} 分 ${secs} 秒`;
+}
+
+function formatActiveOwnerTaskLine(summary: OwnerActiveTaskSummary): string {
+  const elapsed = formatElapsedChinese(summary.elapsedMs);
+  const stepPart = summary.step !== null ? `第 ${summary.step} 步，` : '';
+  if (summary.waitingApproval) {
+    return `正在处理你的私聊任务（${stepPart}等待你的操作确认，已用 ${elapsed}）。`;
+  }
+  if (summary.activeToolCategory) {
+    return `正在处理你的私聊任务（${stepPart}${summary.activeToolCategory}，已用 ${elapsed}）。`;
+  }
+  return `正在处理你的私聊任务（${stepPart}已用 ${elapsed}）。`;
+}
 
 const OWNER_SAFE_READ_TOOLS = new Set([
   'read',
@@ -197,8 +229,21 @@ export interface RouterRuntimeOptions {
   pendingMediaHoldMaxMs?: number;
   ownerPromptTimeoutMs?: number;
   ownerTurnWatchdogMs?: number;
+  ownerMemoTurnTimeoutMs?: number;
+  ownerLivenessPollMs?: number;
+  ownerLongTurnPollMs?: number;
+  ownerLongTurnWarnMs?: number;
+  ownerIdleRecheckMs?: number;
+  ownerStateQueryTimeoutMs?: number;
+  ownerNoEventReconcileMs?: number;
+  ownerProgressFirstDelayMs?: number;
+  ownerProgressRepeatDelayMs?: number;
+  ownerProgressFollowupDelayMs?: number;
+  ownerMaxProgressNotices?: number;
+  ownerSteerAckToolMinMs?: number;
   ownerMaxMessageRetries?: number;
   ownerMessageRetryDelayMs?: number;
+  ownerDeferredReceiptRetryBaseMs?: number;
   ownerAlertDedupeWindowMs?: number;
   ownerAlertBurstWindowMs?: number;
   ownerAlertBurstLimit?: number;
@@ -281,6 +326,28 @@ export class RouterRuntime {
       hub: this.hub,
       resolveOwnerId: () => this.resolveApprovalOwnerId(),
       resolveOwnerState: () => this.resolveApprovalOwnerState(),
+      getOwnerSessionId: () => this.ownerSession.getSessionId(),
+      pinApprovalReceiptBinding: (key, binding) =>
+        this.ownerSession.captureAndPinReceiptBinding(key, binding),
+      releaseApprovalReceiptCapture: (captureToken) =>
+        this.ownerSession.releaseReceiptCapture(captureToken),
+      injectApprovalReceipt: async (chatId, text, key, binding) => {
+        if (!chatId || chatId.endsWith('@chatroom')) {
+          return false;
+        }
+        return this.ownerSession.injectOutboundReceipt(text, key, {
+          expectedOwnerId: binding.expectedOwnerId,
+          expectedOwnerRevision: binding.expectedOwnerRevision,
+          expectedSessionId: binding.expectedSessionId,
+          requireExistingSession: binding.requireExistingSession,
+          ...(binding.idempotentReplay ? { idempotentReplay: true } : {}),
+          ...(binding.ledgerExistedBeforeCapture !== undefined
+            ? { ledgerExistedBeforeCapture: binding.ledgerExistedBeforeCapture }
+            : {}),
+          ...(binding.captureToken ? { captureToken: binding.captureToken } : {}),
+          ...(binding.receiptOrigin ? { receiptOrigin: binding.receiptOrigin } : {}),
+        });
+      },
       isRunActive: (runId) => this.ownerSession.getActiveRunId() === runId,
       now: () => this.nowFn().getTime(),
       ttlMs: options.approvalTtlMs,
@@ -296,10 +363,24 @@ export class RouterRuntime {
       pendingMediaHoldMaxMs: options.pendingMediaHoldMaxMs,
       promptTimeoutMs: options.ownerPromptTimeoutMs,
       turnWatchdogMs: options.ownerTurnWatchdogMs,
+      memoTurnTimeoutMs: options.ownerMemoTurnTimeoutMs,
+      livenessPollMs: options.ownerLivenessPollMs,
+      longTurnPollMs: options.ownerLongTurnPollMs,
+      longTurnWarnMs: options.ownerLongTurnWarnMs,
+      idleRecheckMs: options.ownerIdleRecheckMs,
+      stateQueryTimeoutMs: options.ownerStateQueryTimeoutMs,
+      noEventReconcileMs: options.ownerNoEventReconcileMs,
+      progressFirstDelayMs: options.ownerProgressFirstDelayMs,
+      progressRepeatDelayMs: options.ownerProgressRepeatDelayMs,
+      progressFollowupDelayMs: options.ownerProgressFollowupDelayMs,
+      maxProgressNotices: options.ownerMaxProgressNotices,
+      steerAckToolMinMs: options.ownerSteerAckToolMinMs,
       maxMessageRetries: options.ownerMaxMessageRetries,
       messageRetryDelayMs: options.ownerMessageRetryDelayMs,
+      deferredReceiptRetryBaseMs: options.ownerDeferredReceiptRetryBaseMs,
       resolveOwnerTarget: () => this.resolveApprovalOwnerId(),
       resolveOwnerState: () => this.resolveApprovalOwnerState(),
+      hasPendingApproval: (runId) => this.approvals.hasPendingForRun(runId),
       onTurnEnded: ({ runId }) => {
         this.approvals.revoke(runId);
       },
@@ -376,11 +457,120 @@ export class RouterRuntime {
 
     if (this.hub.registerOwnerWechatHooks) {
       this.disposers.push(this.hub.registerOwnerWechatHooks({
-        memo: (input, controllerId) => this.ownerSession.enqueueMemo(input, controllerId),
-        receipt: async (chatId, text, key) => {
-          const status = await this.hub.getWechatTransport()?.status();
-          if (!chatId || chatId !== status?.controllerId || chatId.endsWith('@chatroom')) return false;
-          return this.ownerSession.injectOutboundReceipt(text, key);
+        memo: (input, controllerId, signal) => this.ownerSession.enqueueMemo(input, controllerId, signal),
+        captureReceiptContext: (idempotencyKey, hints) =>
+          this.ownerSession.captureAndPinReceiptBinding(idempotencyKey, hints),
+        releaseReceiptCapture: (captureToken) =>
+          this.ownerSession.releaseReceiptCapture(captureToken),
+        receipt: async (chatId, text, key, context) => {
+          const hasExplicitPreSendBinding = Boolean(
+            context?.captureToken || context?.expectedSessionId !== undefined,
+          );
+          const rawSessionId =
+            context && context.expectedSessionId !== undefined
+              ? context.expectedSessionId
+              : this.ownerSession.getSessionId();
+          const rawRequireExisting =
+            context && context.requireExistingSession !== undefined
+              ? context.requireExistingSession
+              : Boolean(rawSessionId);
+          const rawOwnerRevision =
+            context && context.expectedOwnerRevision !== undefined
+              ? context.expectedOwnerRevision
+              : undefined;
+          const ownBinding = {
+            ...(context?.expectedOwnerId !== undefined
+              ? { expectedOwnerId: context.expectedOwnerId }
+              : chatId && !chatId.endsWith('@chatroom')
+                ? { expectedOwnerId: chatId }
+                : {}),
+            ...(rawOwnerRevision !== undefined ? { expectedOwnerRevision: rawOwnerRevision } : {}),
+            expectedSessionId: rawSessionId,
+            requireExistingSession: rawRequireExisting,
+          };
+          const receiptLine = formatOutboundReceiptLine(text);
+          const receiptGate = this.ownerSession.prepareReceiptEntry(key, {
+            idempotentReplay: context?.idempotentReplay,
+            ledgerExistedBeforeCapture: context?.ledgerExistedBeforeCapture,
+            captureToken: context?.captureToken,
+            ...(hasExplicitPreSendBinding ? { ownBinding } : {}),
+            ...(context?.receiptOrigin ? { receiptOrigin: context.receiptOrigin } : {}),
+            ...(receiptLine ? { originalLines: [receiptLine] } : {}),
+          });
+          if (receiptGate === 'rejected') {
+            return false;
+          }
+          if (receiptGate === 'already_injected') {
+            if (!this.ownerSession.needsAlreadyInjectedRecoveryCheck(key)) {
+              return true;
+            }
+            return this.ownerSession.injectOutboundReceipt(text, key, {
+              ...(context ?? {}),
+              ...(chatId && !chatId.endsWith('@chatroom') && context?.expectedOwnerId === undefined
+                ? { expectedOwnerId: chatId }
+                : {}),
+              idempotentReplay: true,
+            });
+          }
+          const pinned = this.ownerSession.pinOutboundReceiptBinding(
+            key,
+            ownBinding,
+            context?.idempotentReplay !== true,
+            context?.captureToken,
+            hasExplicitPreSendBinding,
+            context?.receiptOrigin,
+            receiptLine ? [receiptLine] : undefined,
+          );
+          const preLookupSessionId =
+            pinned.expectedSessionId !== undefined ? pinned.expectedSessionId : rawSessionId;
+          const requireExistingSession =
+            pinned.requireExistingSession !== undefined
+              ? pinned.requireExistingSession
+              : rawRequireExisting;
+          const pinnedOwnerId =
+            typeof pinned.expectedOwnerId === 'string' && pinned.expectedOwnerId.trim()
+              ? pinned.expectedOwnerId.trim()
+              : chatId;
+          const pinnedOwnerRevision =
+            pinned.expectedOwnerRevision !== undefined
+              ? pinned.expectedOwnerRevision
+              : rawOwnerRevision;
+          const ownerState = await this.resolveApprovalOwnerState();
+          if (ownerState.unavailable || ownerState.lookupError) {
+            return false;
+          }
+          if (
+            !chatId ||
+            chatId !== ownerState.ownerId ||
+            chatId !== pinnedOwnerId ||
+            chatId.endsWith('@chatroom')
+          ) {
+            this.ownerSession.rejectOutboundReceiptKey(key);
+            return false;
+          }
+          if (
+            pinnedOwnerRevision !== undefined &&
+            pinnedOwnerRevision !== null &&
+            ownerState.ownerRevision !== pinnedOwnerRevision
+          ) {
+            this.ownerSession.rejectOutboundReceiptKey(key);
+            return false;
+          }
+          return this.ownerSession.injectOutboundReceipt(text, key, {
+            expectedOwnerId: pinnedOwnerId,
+            expectedOwnerRevision:
+              pinnedOwnerRevision !== undefined && pinnedOwnerRevision !== null
+                ? pinnedOwnerRevision
+                : ownerState.ownerRevision,
+            expectedSessionId: preLookupSessionId,
+            requireExistingSession,
+            ...(context?.idempotentReplay ? { idempotentReplay: true } : {}),
+            ...(context?.ledgerExistedBeforeCapture !== undefined
+              ? { ledgerExistedBeforeCapture: context.ledgerExistedBeforeCapture }
+              : {}),
+            ...(context?.captureToken ? { captureToken: context.captureToken } : {}),
+            ...(context?.receiptOrigin ? { receiptOrigin: context.receiptOrigin } : {}),
+          });
         },
       }));
     }
@@ -453,12 +643,21 @@ export class RouterRuntime {
   private async resolveApprovalOwnerState(): Promise<{
     ownerId: string;
     ownerRevision: number | null;
+    unavailable?: boolean;
+    lookupError?: boolean;
   }> {
     try {
-      const status = await this.hub.getWechatTransport?.()?.status();
-      const controllerId = status?.controllerId?.trim() ?? '';
+      const transport = this.hub.getWechatTransport?.();
+      if (!transport || typeof transport.status !== 'function') {
+        return { ownerId: '', ownerRevision: null, unavailable: true };
+      }
+      const status = await transport.status();
+      if (!status || status.ok === false) {
+        return { ownerId: '', ownerRevision: null, unavailable: true, lookupError: true };
+      }
+      const controllerId = status.controllerId?.trim() ?? '';
       const ownerRevision =
-        typeof status?.ownerRevision === 'number' && Number.isFinite(status.ownerRevision)
+        typeof status.ownerRevision === 'number' && Number.isFinite(status.ownerRevision)
           ? status.ownerRevision
           : null;
       if (!controllerId || controllerId === 'filehelper' || controllerId.endsWith('@chatroom')) {
@@ -466,7 +665,7 @@ export class RouterRuntime {
       }
       return { ownerId: controllerId, ownerRevision };
     } catch {
-      return { ownerId: '', ownerRevision: null };
+      return { ownerId: '', ownerRevision: null, unavailable: true, lookupError: true };
     }
   }
 
@@ -515,6 +714,115 @@ export class RouterRuntime {
       target: configured || 'filehelper',
       dynamicOwner: false,
       ownerRevision: null,
+    };
+  }
+
+  private async capturePreSendReceiptBinding(
+    targetBinding: {
+      target: string;
+      dynamicOwner: boolean;
+      ownerRevision: number | null;
+    },
+    preLookupSessionId: string | null = this.ownerSession.getSessionId(),
+    idempotencyKey?: string,
+    originalLines?: string[],
+  ): Promise<OwnerReceiptBindingOptions | null> {
+    let base: OwnerReceiptBindingOptions;
+    if (targetBinding.dynamicOwner) {
+      base = {
+        expectedOwnerId: targetBinding.target,
+        expectedOwnerRevision: targetBinding.ownerRevision,
+        expectedSessionId: preLookupSessionId,
+        requireExistingSession: Boolean(preLookupSessionId),
+      };
+    } else {
+      const ownerState = await this.resolveApprovalOwnerState();
+      if (
+        ownerState.unavailable ||
+        ownerState.lookupError ||
+        !ownerState.ownerId ||
+        targetBinding.target !== ownerState.ownerId
+      ) {
+        return null;
+      }
+      base = {
+        expectedOwnerId: ownerState.ownerId,
+        expectedOwnerRevision: ownerState.ownerRevision,
+        expectedSessionId: preLookupSessionId,
+        requireExistingSession: Boolean(preLookupSessionId),
+      };
+    }
+    const normalizedKey = typeof idempotencyKey === 'string' ? idempotencyKey.trim() : '';
+    if (!normalizedKey) {
+      return {
+        ...base,
+        ...(originalLines && originalLines.length > 0 ? { originalLines } : {}),
+      };
+    }
+    const pinned = this.ownerSession.captureAndPinReceiptBinding(normalizedKey, {
+      ...base,
+      ...(originalLines && originalLines.length > 0 ? { originalLines } : {}),
+    });
+    return {
+      expectedOwnerId:
+        pinned.expectedOwnerId !== undefined ? pinned.expectedOwnerId : base.expectedOwnerId,
+      expectedOwnerRevision:
+        pinned.expectedOwnerRevision !== undefined
+          ? pinned.expectedOwnerRevision
+          : base.expectedOwnerRevision,
+      expectedSessionId:
+        pinned.expectedSessionId !== undefined
+          ? pinned.expectedSessionId
+          : base.expectedSessionId,
+      requireExistingSession:
+        pinned.requireExistingSession !== undefined
+          ? Boolean(pinned.requireExistingSession)
+          : base.requireExistingSession,
+      dedupeKey: normalizedKey,
+      ...(pinned.ledgerExistedBeforeCapture !== undefined
+        ? { ledgerExistedBeforeCapture: pinned.ledgerExistedBeforeCapture }
+        : {}),
+      ...(pinned.captureToken ? { captureToken: pinned.captureToken } : {}),
+      ...(pinned.originalLines && pinned.originalLines.length > 0
+        ? { originalLines: pinned.originalLines }
+        : originalLines && originalLines.length > 0
+          ? { originalLines }
+          : {}),
+    };
+  }
+
+  private buildReceiptOriginFromBinding(
+    binding: OwnerReceiptBindingOptions | null | undefined,
+    fallbackLines?: string[],
+  ): WechatReceiptOrigin | undefined {
+    if (!binding) return undefined;
+    const lines =
+      Array.isArray(binding.originalLines) && binding.originalLines.length > 0
+        ? binding.originalLines
+        : fallbackLines && fallbackLines.length > 0
+          ? fallbackLines
+          : undefined;
+    const ownerId =
+      typeof binding.expectedOwnerId === 'string' && binding.expectedOwnerId.trim()
+        ? binding.expectedOwnerId.trim()
+        : undefined;
+    const ownerRevision =
+      binding.expectedOwnerRevision !== undefined ? binding.expectedOwnerRevision : undefined;
+    const sessionId =
+      binding.expectedSessionId !== undefined ? binding.expectedSessionId : undefined;
+    if (
+      ownerId === undefined &&
+      ownerRevision === undefined &&
+      sessionId === undefined &&
+      !lines
+    ) {
+      return undefined;
+    }
+    return {
+      ...(ownerId !== undefined ? { ownerId } : {}),
+      ...(ownerRevision !== undefined ? { ownerRevision } : {}),
+      ...(sessionId !== undefined ? { sessionId } : {}),
+      ...(lines ? { lines } : {}),
     };
   }
 
@@ -1483,6 +1791,7 @@ export class RouterRuntime {
 
       const cmd = normalizeAdminCommand(rawText);
       if (LIST_COMMANDS.has(cmd)) {
+        const activeOwnerTask = this.ownerSession.getActiveTaskSummary();
         const active = this.listActiveDecisions(8);
         const queued = this.listQueuedDecisions(undefined, 8);
         const pendingDrafts = this.hub.listDrafts({ status: 'pending_approval' });
@@ -1496,13 +1805,18 @@ export class RouterRuntime {
           ordered.push(item);
         }
 
-        if (ordered.length === 0 && pendingDrafts.length === 0 && pendingApprovals.length === 0) {
+        const hasBackgroundItems =
+          ordered.length > 0 || pendingDrafts.length > 0 || pendingApprovals.length > 0;
+        if (!activeOwnerTask?.running && !hasBackgroundItems) {
           return {
             handled: true,
             replyText: '现在没有待处理任务或草稿，队列是空的。',
           };
         }
         const lines: string[] = [];
+        if (activeOwnerTask?.running) {
+          lines.push(formatActiveOwnerTaskLine(activeOwnerTask));
+        }
         if (ordered.length > 0) {
           lines.push('待处理任务：');
           for (const item of ordered.slice(0, 8)) {
@@ -1517,11 +1831,23 @@ export class RouterRuntime {
             `待确认操作：${pendingApprovals.map((a) => `${a.code}(${a.tool})`).join('、')}`,
           );
         }
-        lines.push('引用对应卡片或回 #编号 可直接继续处理。');
+        if (hasBackgroundItems) {
+          lines.push('引用对应卡片或回 #编号 可直接继续处理。');
+        }
         return {
           handled: true,
           replyText: lines.join('\n'),
         };
+      }
+
+      if (ACTIVE_STATUS_COMMANDS.has(cmd) && !hasMultimodal && !msg.quotedText?.trim()) {
+        const activeOwnerTask = this.ownerSession.getActiveTaskSummary();
+        if (activeOwnerTask?.running) {
+          return {
+            handled: true,
+            replyText: formatActiveOwnerTaskLine(activeOwnerTask),
+          };
+        }
       }
 
       const prefixRef = parsePrefixTaskRef(rawText);
@@ -1733,6 +2059,7 @@ export class RouterRuntime {
     let delivered = false;
 
     try {
+      const preLookupSessionId = this.ownerSession.getSessionId();
       const { ownerId: verifiedOwnerId, ownerRevision } = await this.resolveApprovalOwnerState();
       if (
         !verifiedOwnerId ||
@@ -1753,26 +2080,91 @@ export class RouterRuntime {
       const text = lines.join('\n');
       const bucket = Math.floor(nowMs / this.ownerAlertDedupeWindowMs);
       const idempotencyKey = `router-owner-alert:${dedupeKey}:${bucket}`;
-
-      const sent = await transport.send({
-        chatId: verifiedOwnerId,
-        text,
-        idempotencyKey,
-        mode: 'send',
-        reason: alert.code ? `owner_alert:${alert.code}` : 'owner_alert',
-        requireOwnerId: verifiedOwnerId,
-        ownerRevision,
+      const alertReceiptLine = formatOutboundReceiptLine(text);
+      const alertReceiptLines = alertReceiptLine ? [alertReceiptLine] : undefined;
+      const pinnedAlertBinding = this.ownerSession.captureAndPinReceiptBinding(idempotencyKey, {
+        expectedOwnerId: verifiedOwnerId,
+        expectedOwnerRevision: ownerRevision,
+        expectedSessionId: preLookupSessionId,
+        requireExistingSession: Boolean(preLookupSessionId),
+        ...(alertReceiptLines ? { originalLines: alertReceiptLines } : {}),
       });
-      if (sent.status === 'sent') {
-        delivered = true;
-        this.ownerAlertDedupe.set(dedupeKey, nowMs);
-        await this.ownerSession.injectOutboundReceipt(text, idempotencyKey).catch(() => false);
-        return true;
-      }
-      this.resolveLogger()?.warn?.(
-        `[dsh-router] owner alert not confirmed sent (status=${sent.status}): ${dedupeKey}`,
+      const alertReceiptOrigin = this.buildReceiptOriginFromBinding(
+        {
+          expectedOwnerId:
+            pinnedAlertBinding.expectedOwnerId !== undefined
+              ? pinnedAlertBinding.expectedOwnerId
+              : verifiedOwnerId,
+          expectedOwnerRevision:
+            pinnedAlertBinding.expectedOwnerRevision !== undefined
+              ? pinnedAlertBinding.expectedOwnerRevision
+              : ownerRevision,
+          expectedSessionId:
+            pinnedAlertBinding.expectedSessionId !== undefined
+              ? pinnedAlertBinding.expectedSessionId
+              : preLookupSessionId,
+          ...(pinnedAlertBinding.originalLines
+            ? { originalLines: pinnedAlertBinding.originalLines }
+            : {}),
+        },
+        alertReceiptLines,
       );
-      return false;
+
+      try {
+        const sent = await transport.send({
+          chatId: verifiedOwnerId,
+          text,
+          idempotencyKey,
+          mode: 'send',
+          reason: alert.code ? `owner_alert:${alert.code}` : 'owner_alert',
+          requireOwnerId: verifiedOwnerId,
+          ownerRevision,
+          ...(alertReceiptOrigin ? { receiptOrigin: alertReceiptOrigin } : {}),
+        });
+        if (sent.status === 'sent') {
+          delivered = true;
+          this.ownerAlertDedupe.set(dedupeKey, nowMs);
+          const replay =
+            sent.idempotentReplay === true ||
+            (typeof sent.detail === 'string' &&
+              sent.detail.includes('Idempotent replay: already sent'));
+          await this.ownerSession
+            .injectOutboundReceipt(text, idempotencyKey, {
+              expectedOwnerId:
+                pinnedAlertBinding.expectedOwnerId !== undefined
+                  ? pinnedAlertBinding.expectedOwnerId
+                  : verifiedOwnerId,
+              expectedOwnerRevision:
+                pinnedAlertBinding.expectedOwnerRevision !== undefined
+                  ? pinnedAlertBinding.expectedOwnerRevision
+                  : ownerRevision,
+              expectedSessionId:
+                pinnedAlertBinding.expectedSessionId !== undefined
+                  ? pinnedAlertBinding.expectedSessionId
+                  : preLookupSessionId,
+              requireExistingSession:
+                pinnedAlertBinding.requireExistingSession !== undefined
+                  ? Boolean(pinnedAlertBinding.requireExistingSession)
+                  : Boolean(preLookupSessionId),
+              ...(replay ? { idempotentReplay: true } : {}),
+              ...(pinnedAlertBinding.ledgerExistedBeforeCapture !== undefined
+                ? { ledgerExistedBeforeCapture: pinnedAlertBinding.ledgerExistedBeforeCapture }
+                : {}),
+              ...(pinnedAlertBinding.captureToken
+                ? { captureToken: pinnedAlertBinding.captureToken }
+                : {}),
+              ...(sent.receiptOrigin ? { receiptOrigin: sent.receiptOrigin } : {}),
+            })
+            .catch(() => false);
+          return true;
+        }
+        this.resolveLogger()?.warn?.(
+          `[dsh-router] owner alert not confirmed sent (status=${sent.status}): ${dedupeKey}`,
+        );
+        return false;
+      } finally {
+        this.ownerSession.releaseReceiptCapture(pinnedAlertBinding.captureToken);
+      }
     } catch (err) {
       this.resolveLogger()?.warn?.(
         `[dsh-router] owner alert send failed (${dedupeKey}): ${err instanceof Error ? err.message : String(err)}`,
@@ -1800,9 +2192,15 @@ export class RouterRuntime {
     reason: string,
     idempotencySuffix?: string,
     imagePath?: string,
-  ): Promise<boolean> {
+    receiptOrigin?: WechatReceiptOrigin,
+  ): Promise<{
+    delivered: boolean;
+    status?: WechatSendResult['status'];
+    idempotentReplay?: boolean;
+    receiptOrigin?: WechatReceiptOrigin;
+  }> {
     const transport = this.hub.getWechatTransport?.();
-    if (!transport) return false;
+    if (!transport) return { delivered: false };
     try {
       const key = idempotencySuffix
         ? `router-notify:${decision.id}:${idempotencySuffix}`
@@ -1821,10 +2219,21 @@ export class RouterRuntime {
               ownerRevision: targetBinding.ownerRevision,
             }
           : {}),
+        ...(receiptOrigin ? { receiptOrigin } : {}),
       });
-      return res.status === 'sent' || res.status === 'staged';
+      const delivered = res.status === 'sent' || res.status === 'staged';
+      const idempotentReplay =
+        res.idempotentReplay === true ||
+        (typeof res.detail === 'string' &&
+          res.detail.includes('Idempotent replay: already sent'));
+      return {
+        delivered,
+        status: res.status,
+        ...(idempotentReplay ? { idempotentReplay: true } : {}),
+        ...(res.receiptOrigin ? { receiptOrigin: res.receiptOrigin } : {}),
+      };
     } catch {
-      return false;
+      return { delivered: false };
     }
   }
 
@@ -1836,9 +2245,15 @@ export class RouterRuntime {
     },
     decisions: RouterDecisionRecord[],
     idempotencyKey: string,
-  ): Promise<boolean> {
+    receiptOrigin?: WechatReceiptOrigin,
+  ): Promise<{
+    delivered: boolean;
+    status?: WechatSendResult['status'];
+    idempotentReplay?: boolean;
+    receiptOrigin?: WechatReceiptOrigin;
+  }> {
     const transport = this.hub.getWechatTransport?.();
-    if (!transport) return false;
+    if (!transport) return { delivered: false };
     const lines: string[] = [`你有 ${decisions.length} 条待处理更新：`];
     for (const decision of decisions) {
       const prefix = this.shouldShowPublicTaintWarning(decision) ? '⚠️ ' : '';
@@ -1858,10 +2273,21 @@ export class RouterRuntime {
               ownerRevision: targetBinding.ownerRevision,
             }
           : {}),
+        ...(receiptOrigin ? { receiptOrigin } : {}),
       });
-      return res.status === 'sent' || res.status === 'staged';
+      const delivered = res.status === 'sent' || res.status === 'staged';
+      const idempotentReplay =
+        res.idempotentReplay === true ||
+        (typeof res.detail === 'string' &&
+          res.detail.includes('Idempotent replay: already sent'));
+      return {
+        delivered,
+        status: res.status,
+        ...(idempotentReplay ? { idempotentReplay: true } : {}),
+        ...(res.receiptOrigin ? { receiptOrigin: res.receiptOrigin } : {}),
+      };
     } catch {
-      return false;
+      return { delivered: false };
     }
   }
 
@@ -1925,49 +2351,72 @@ export class RouterRuntime {
     }
 
     if (attention.destination === 'wechat') {
+      const preLookupSessionId = this.ownerSession.getSessionId();
       const targetBinding = await this.resolveWechatTargetBinding();
       const target = targetBinding.target;
+      const notifyKey = options.idempotencySuffix
+        ? `router-notify:${decision.id}:${options.idempotencySuffix}`
+        : `router-notify:${decision.id}`;
+      const pushReceiptLines = [formatPushReceiptLine(decision)];
+      const receiptBinding = await this.capturePreSendReceiptBinding(
+        targetBinding,
+        preLookupSessionId,
+        notifyKey,
+        pushReceiptLines,
+      );
+      const receiptOrigin = this.buildReceiptOriginFromBinding(receiptBinding, pushReceiptLines);
       const text = this.formatNotificationText(decision);
       const imagePath = options.imagePath ?? decision.imagePath ?? undefined;
-      const sent = await this.deliverToWechat(
-        decision,
-        targetBinding,
-        text,
-        reason,
-        options.idempotencySuffix,
-        imagePath,
-      );
-      if (sent) {
-        this.markDecisionDeferredNotifications(decision.id, 'read', nowIso);
-        const notif = this.db.upsertNotification({
-          id: randomUUID(),
-          decisionId: decision.id,
+      try {
+        const delivery = await this.deliverToWechat(
+          decision,
+          targetBinding,
+          text,
+          reason,
+          options.idempotencySuffix,
+          imagePath,
+          receiptOrigin,
+        );
+        if (delivery.delivered) {
+          this.markDecisionDeferredNotifications(decision.id, 'read', nowIso);
+          const notif = this.db.upsertNotification({
+            id: randomUUID(),
+            decisionId: decision.id,
+            channel: 'wechat',
+            target,
+            title,
+            summary,
+            reason,
+            rawUrl: decision.rawUrl,
+            status: 'delivered',
+            dueAt: null,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          });
+          if (receiptBinding) {
+            await this.ownerSession.injectPushReceipt(decision, {
+              ...receiptBinding,
+              ...(delivery.idempotentReplay ? { idempotentReplay: true } : {}),
+              ...(delivery.receiptOrigin ? { receiptOrigin: delivery.receiptOrigin } : {}),
+            });
+          }
+          return { attention, notification: notif, deferred: false };
+        }
+        const fallbackDue = new Date(now.getTime() + WECHAT_INITIAL_RETRY_MS).toISOString();
+        const notif = this.upsertDeferredNotification({
+          decision,
           channel: 'wechat',
           target,
           title,
           summary,
-          reason,
-          rawUrl: decision.rawUrl,
-          status: 'delivered',
-          dueAt: null,
-          createdAt: nowIso,
-          updatedAt: nowIso,
+          reason: `${reason};wechat_unavailable_deferred`,
+          dueAt: fallbackDue,
+          nowIso,
         });
-        await this.ownerSession.injectPushReceipt(decision);
-        return { attention, notification: notif, deferred: false };
+        return { attention, notification: notif, deferred: true };
+      } finally {
+        this.ownerSession.releaseReceiptCapture(receiptBinding?.captureToken);
       }
-      const fallbackDue = new Date(now.getTime() + WECHAT_INITIAL_RETRY_MS).toISOString();
-      const notif = this.upsertDeferredNotification({
-        decision,
-        channel: 'wechat',
-        target,
-        title,
-        summary,
-        reason: `${reason};wechat_unavailable_deferred`,
-        dueAt: fallbackDue,
-        nowIso,
-      });
-      return { attention, notification: notif, deferred: true };
     }
 
     const notif = this.upsertDeferredNotification({
@@ -2483,6 +2932,7 @@ export class RouterRuntime {
 
     const wechatGroups = [...wechatGroupMap.values()];
     if (wechatGroups.length > 0) {
+      const preLookupSessionId = this.ownerSession.getSessionId();
       const targetBinding = await this.resolveWechatTargetBinding();
       const target = targetBinding.target;
       const retryDueIso = new Date(nowMs + WECHAT_TICK_RETRY_BACKOFF_MS).toISOString();
@@ -2492,73 +2942,120 @@ export class RouterRuntime {
         const allNotifs = wechatGroups.flatMap((g) => g.notifs);
         processed += allNotifs.length;
         const batchKey = `router-batch:${allNotifs.map((n) => n.id.slice(0, 6)).join(',')}:${nowMs}`;
-        const ok = await this.deliverBatchSummaryToWechat(targetBinding, batchDecisions, batchKey);
-        if (ok) {
-          delivered += batchDecisions.length;
-          for (const group of wechatGroups) {
-            for (const notif of group.notifs) {
-              this.db.upsertNotification({
-                ...notif,
-                channel: 'wechat',
-                target,
-                status: 'delivered',
-                dueAt: null,
-                updatedAt: nowIso,
-              });
-            }
-            if (group.decision.status === 'deferred') {
-              this.db.upsertDecision({
-                ...group.decision,
-                destination: 'wechat',
-                status: 'notified',
-                updatedAt: nowIso,
-              });
-            }
-          }
-          await this.ownerSession.injectReceiptLines(
-            batchDecisions.map(
-              (d) => `[已推送给主人] [#${extractShortId(d)}] ${shortLine(d.summary, 120)}`,
-            ),
+        const batchReceiptLines = batchDecisions.map(
+          (d) => `[已推送给主人] [#${extractShortId(d)}] ${shortLine(d.summary, 120)}`,
+        );
+        const batchReceiptBinding = await this.capturePreSendReceiptBinding(
+          targetBinding,
+          preLookupSessionId,
+          batchKey,
+          batchReceiptLines,
+        );
+        const batchReceiptOrigin = this.buildReceiptOriginFromBinding(
+          batchReceiptBinding,
+          batchReceiptLines,
+        );
+        try {
+          const delivery = await this.deliverBatchSummaryToWechat(
+            targetBinding,
+            batchDecisions,
+            batchKey,
+            batchReceiptOrigin,
           );
-        } else {
-          this.deferFailedWechatNotifications(allNotifs, target, retryDueIso, nowIso);
+          if (delivery.delivered) {
+            delivered += batchDecisions.length;
+            for (const group of wechatGroups) {
+              for (const notif of group.notifs) {
+                this.db.upsertNotification({
+                  ...notif,
+                  channel: 'wechat',
+                  target,
+                  status: 'delivered',
+                  dueAt: null,
+                  updatedAt: nowIso,
+                });
+              }
+              if (group.decision.status === 'deferred') {
+                this.db.upsertDecision({
+                  ...group.decision,
+                  destination: 'wechat',
+                  status: 'notified',
+                  updatedAt: nowIso,
+                });
+              }
+            }
+            if (batchReceiptBinding) {
+              await this.ownerSession.injectReceiptLines(batchReceiptLines, {
+                ...batchReceiptBinding,
+                ...(delivery.idempotentReplay ? { idempotentReplay: true } : {}),
+                ...(delivery.receiptOrigin ? { receiptOrigin: delivery.receiptOrigin } : {}),
+              });
+            }
+          } else {
+            this.deferFailedWechatNotifications(allNotifs, target, retryDueIso, nowIso);
+          }
+        } finally {
+          this.ownerSession.releaseReceiptCapture(batchReceiptBinding?.captureToken);
         }
       } else {
         for (const group of wechatGroups) {
           const primary = group.notifs[0]!;
           processed += group.notifs.length;
-          const text = this.formatNotificationText(group.decision);
-          const ok = await this.deliverToWechat(
-            group.decision,
+          const deferredSuffix = `deferred:${primary.id}`;
+          const pushReceiptLines = [formatPushReceiptLine(group.decision)];
+          const pushReceiptBinding = await this.capturePreSendReceiptBinding(
             targetBinding,
-            text,
-            primary.reason,
-            `deferred:${primary.id}`,
-            group.decision.imagePath ?? undefined,
+            preLookupSessionId,
+            `router-notify:${group.decision.id}:${deferredSuffix}`,
+            pushReceiptLines,
           );
-          if (ok) {
-            delivered += 1;
-            for (const notif of group.notifs) {
-              this.db.upsertNotification({
-                ...notif,
-                channel: 'wechat',
-                target,
-                status: 'delivered',
-                dueAt: null,
-                updatedAt: nowIso,
-              });
+          const pushReceiptOrigin = this.buildReceiptOriginFromBinding(
+            pushReceiptBinding,
+            pushReceiptLines,
+          );
+          const text = this.formatNotificationText(group.decision);
+          try {
+            const delivery = await this.deliverToWechat(
+              group.decision,
+              targetBinding,
+              text,
+              primary.reason,
+              `deferred:${primary.id}`,
+              group.decision.imagePath ?? undefined,
+              pushReceiptOrigin,
+            );
+            if (delivery.delivered) {
+              delivered += 1;
+              for (const notif of group.notifs) {
+                this.db.upsertNotification({
+                  ...notif,
+                  channel: 'wechat',
+                  target,
+                  status: 'delivered',
+                  dueAt: null,
+                  updatedAt: nowIso,
+                });
+              }
+              if (group.decision.status === 'deferred') {
+                this.db.upsertDecision({
+                  ...group.decision,
+                  destination: 'wechat',
+                  status: 'notified',
+                  updatedAt: nowIso,
+                });
+              }
+              if (pushReceiptBinding) {
+                await this.ownerSession.injectPushReceipt(group.decision, {
+                  ...pushReceiptBinding,
+                  ...(delivery.idempotentReplay ? { idempotentReplay: true } : {}),
+                  ...(delivery.receiptOrigin ? { receiptOrigin: delivery.receiptOrigin } : {}),
+                });
+              }
+            } else {
+              this.deferFailedWechatNotifications(group.notifs, target, retryDueIso, nowIso);
             }
-            if (group.decision.status === 'deferred') {
-              this.db.upsertDecision({
-                ...group.decision,
-                destination: 'wechat',
-                status: 'notified',
-                updatedAt: nowIso,
-              });
-            }
-            await this.ownerSession.injectPushReceipt(group.decision);
-          } else {
-            this.deferFailedWechatNotifications(group.notifs, target, retryDueIso, nowIso);
+          } finally {
+            this.ownerSession.releaseReceiptCapture(pushReceiptBinding?.captureToken);
           }
         }
       }

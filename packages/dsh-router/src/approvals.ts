@@ -1,6 +1,11 @@
 import { randomBytes } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import type { AdminWechatMessage, HubService } from '@local/dsh-hub/contracts';
+import type {
+  AdminWechatMessage,
+  HubService,
+  OwnerReceiptContext,
+  WechatReceiptOrigin,
+} from '@local/dsh-hub/contracts';
 import type { RouterDb } from './db.js';
 
 export interface RouterApprovalAgentLike {
@@ -71,12 +76,36 @@ export interface RouterApprovalOwnerState {
   ownerRevision?: number | null;
 }
 
+export interface RouterApprovalReceiptBinding {
+  expectedOwnerId: string;
+  expectedOwnerRevision: number | null;
+  expectedSessionId: string | null;
+  requireExistingSession: boolean;
+  idempotentReplay?: boolean;
+  ledgerExistedBeforeCapture?: boolean;
+  captureToken?: string;
+  originalLines?: string[];
+  receiptOrigin?: WechatReceiptOrigin;
+}
+
 export interface RouterApprovalsOptions {
   db: RouterDb;
   hub: HubService;
   resolveOwnerId: () => Promise<string>;
   resolveOwnerState?: () => Promise<RouterApprovalOwnerState>;
   getCurrentOwnerId?: () => string | null | undefined;
+  getOwnerSessionId?: () => string | null;
+  pinApprovalReceiptBinding?: (
+    key: string,
+    binding: RouterApprovalReceiptBinding,
+  ) => OwnerReceiptContext | null;
+  releaseApprovalReceiptCapture?: (captureToken: string) => void;
+  injectApprovalReceipt?: (
+    chatId: string,
+    text: string,
+    key: string,
+    binding: RouterApprovalReceiptBinding,
+  ) => Promise<boolean>;
   isRunActive?: (runId: string) => boolean;
   now?: () => number;
   ttlMs?: number;
@@ -188,6 +217,18 @@ export class RouterApprovals {
   private readonly resolveOwnerId: () => Promise<string>;
   private readonly resolveOwnerState?: () => Promise<RouterApprovalOwnerState>;
   private readonly getCurrentOwnerId?: () => string | null | undefined;
+  private readonly getOwnerSessionId?: () => string | null;
+  private readonly pinApprovalReceiptBinding?: (
+    key: string,
+    binding: RouterApprovalReceiptBinding,
+  ) => OwnerReceiptContext | null;
+  private readonly releaseApprovalReceiptCapture?: (captureToken: string) => void;
+  private readonly injectApprovalReceipt?: (
+    chatId: string,
+    text: string,
+    key: string,
+    binding: RouterApprovalReceiptBinding,
+  ) => Promise<boolean>;
   private readonly isRunActive?: (runId: string) => boolean;
   private readonly nowFn: () => number;
   private readonly ttlMs: number;
@@ -208,6 +249,10 @@ export class RouterApprovals {
     this.resolveOwnerId = options.resolveOwnerId;
     this.resolveOwnerState = options.resolveOwnerState;
     this.getCurrentOwnerId = options.getCurrentOwnerId;
+    this.getOwnerSessionId = options.getOwnerSessionId;
+    this.pinApprovalReceiptBinding = options.pinApprovalReceiptBinding;
+    this.releaseApprovalReceiptCapture = options.releaseApprovalReceiptCapture;
+    this.injectApprovalReceipt = options.injectApprovalReceipt;
     this.isRunActive = options.isRunActive;
     this.nowFn = options.now ?? (() => Date.now());
     this.ttlMs = options.ttlMs ?? 15 * 60_000;
@@ -371,6 +416,12 @@ export class RouterApprovals {
         .prepare("SELECT 1 FROM router_approvals WHERE status = 'pending' AND expires_at > ? LIMIT 1")
         .get(now),
     );
+  }
+
+  hasPendingForRun(runId: string): boolean {
+    const normalized = runId.trim();
+    if (!normalized) return false;
+    return this.hasPending(normalized);
   }
 
   capture(exec: RouterApprovalExecutionLike, runId?: string): void {
@@ -865,21 +916,81 @@ export class RouterApprovals {
       this.updateNoticeStatus(row.code, 'failed', 'wechat_transport_unavailable');
       return;
     }
+    const preSendSessionId = this.getOwnerSessionId?.() ?? null;
+    const preSendOwnerRevision = this.currentOwnerRevision;
+    const receiptKey = `router-approval:${row.code}`;
+    const receiptText = '已发送操作确认请求。';
+    const receiptLines = [`[微信已发出] ${receiptText}`];
+    const initialBinding: RouterApprovalReceiptBinding = {
+      expectedOwnerId: row.owner_id,
+      expectedOwnerRevision: preSendOwnerRevision,
+      expectedSessionId: preSendSessionId,
+      requireExistingSession: Boolean(preSendSessionId),
+      originalLines: receiptLines,
+    };
+    const pinnedContext =
+      this.pinApprovalReceiptBinding?.(receiptKey, initialBinding) ??
+      this.hub.captureOwnerReceiptContext?.(receiptKey, initialBinding) ??
+      null;
+    const effectiveBinding: RouterApprovalReceiptBinding = {
+      expectedOwnerId:
+        typeof pinnedContext?.expectedOwnerId === 'string' && pinnedContext.expectedOwnerId.trim()
+          ? pinnedContext.expectedOwnerId.trim()
+          : initialBinding.expectedOwnerId,
+      expectedOwnerRevision:
+        pinnedContext?.expectedOwnerRevision !== undefined
+          ? pinnedContext.expectedOwnerRevision
+          : initialBinding.expectedOwnerRevision,
+      expectedSessionId:
+        pinnedContext?.expectedSessionId !== undefined
+          ? pinnedContext.expectedSessionId
+          : initialBinding.expectedSessionId,
+      requireExistingSession:
+        pinnedContext?.requireExistingSession !== undefined
+          ? Boolean(pinnedContext.requireExistingSession)
+          : initialBinding.requireExistingSession,
+      ...(pinnedContext?.ledgerExistedBeforeCapture !== undefined
+        ? { ledgerExistedBeforeCapture: pinnedContext.ledgerExistedBeforeCapture }
+        : {}),
+      ...(pinnedContext?.captureToken ? { captureToken: pinnedContext.captureToken } : {}),
+    };
+    const approvalReceiptOrigin: WechatReceiptOrigin = {
+      ownerId: effectiveBinding.expectedOwnerId,
+      ownerRevision: effectiveBinding.expectedOwnerRevision,
+      sessionId: effectiveBinding.expectedSessionId,
+      lines: receiptLines,
+    };
     try {
       const res = await transport.send({
         chatId: row.owner_id,
         text: this.message(row),
-        idempotencyKey: `router-approval:${row.code}`,
+        idempotencyKey: receiptKey,
         mode: 'send',
         reason: 'router_approval_request',
         requireOwnerId: row.owner_id,
-        ownerRevision: this.currentOwnerRevision,
+        ownerRevision: preSendOwnerRevision,
+        receiptOrigin: approvalReceiptOrigin,
       });
       if (res.status === 'sent') {
         this.updateNoticeStatus(row.code, 'sent', '');
-        await this.hub
-          .injectOwnerReceipt?.(row.owner_id, '已发送操作确认请求。', `router-approval:${row.code}`)
-          .catch(() => false);
+        const replay =
+          res.idempotentReplay === true ||
+          (typeof res.detail === 'string' &&
+            res.detail.includes('Idempotent replay: already sent'));
+        const finalBinding: RouterApprovalReceiptBinding = {
+          ...effectiveBinding,
+          ...(replay ? { idempotentReplay: true } : {}),
+          ...(res.receiptOrigin ? { receiptOrigin: res.receiptOrigin } : {}),
+        };
+        if (this.injectApprovalReceipt) {
+          await this.injectApprovalReceipt(row.owner_id, receiptText, receiptKey, finalBinding).catch(
+            () => false,
+          );
+        } else {
+          await this.hub
+            .injectOwnerReceipt?.(row.owner_id, receiptText, receiptKey, finalBinding)
+            .catch(() => false);
+        }
       } else if (res.status === 'staged') {
         this.updateNoticeStatus(row.code, 'staged', res.detail ?? 'staged');
       } else {
@@ -887,6 +998,14 @@ export class RouterApprovals {
       }
     } catch (err) {
       this.updateNoticeStatus(row.code, 'failed', err instanceof Error ? err.message : String(err));
+    } finally {
+      if (pinnedContext?.captureToken) {
+        if (this.releaseApprovalReceiptCapture) {
+          this.releaseApprovalReceiptCapture(pinnedContext.captureToken);
+        } else {
+          this.hub.releaseOwnerReceiptCapture?.(pinnedContext.captureToken);
+        }
+      }
     }
   }
 

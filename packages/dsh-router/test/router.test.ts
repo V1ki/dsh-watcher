@@ -1704,6 +1704,10 @@ describe('@local/dsh-router backend', () => {
         data: { turn: 1, requestId: env.prompts[0].requestId },
       });
       env.emitEvent('session/event', { id: ownerSid }, {
+        type: 'user/message',
+        data: { turn: 1, source: { kind: 'user', rpcId: env.prompts[0].requestId } },
+      });
+      env.emitEvent('session/event', { id: ownerSid }, {
         type: 'assistant/message',
         data: { turn: 1, message: { content: [{ type: 'text', text: '收到，已经记好明天十点会议。' }] } },
       });
@@ -2486,6 +2490,10 @@ describe('@local/dsh-router backend', () => {
       env.emitEvent('session/event', { id: recreatedId }, {
         type: 'turn/start',
         data: { turn: 1, requestId: env.prompts[0].requestId },
+      });
+      env.emitEvent('session/event', { id: recreatedId }, {
+        type: 'user/message',
+        data: { turn: 1, source: { kind: 'user', rpcId: env.prompts[0].requestId } },
       });
       env.emitEvent('session/event', { id: recreatedId }, {
         type: 'assistant/message',

@@ -1,5 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import type {
   ActionSink,
   AdminWechatMessage,
@@ -263,6 +266,70 @@ test('Vault enforces four-tier visibility, double-lock filtering, snippet trunca
 
     offTier0();
     assert.equal(service.getSessionPrincipal('sess-ext-chat'), null);
+    service.registerSessionPrincipal({
+      sessionId: 'sess-owner-revoke',
+      role: 'owner_session',
+      tier: 3,
+      trustLevel: 'owner',
+      boundRoomKey: 'wechat:wxid_owner_old',
+    });
+    service.setSessionTurnOverride('sess-owner-revoke', 3, 60_000);
+    service.markTurnPrivateRead('sess-owner-revoke');
+    assert.equal(service.getSessionPrincipal('sess-owner-revoke')?.boundRoomKey, 'wechat:wxid_owner_old');
+    service.revokeSessionPrincipal('sess-owner-revoke');
+    assert.equal(service.getSessionPrincipal('sess-owner-revoke'), null);
+    assert.equal(service.isTurnPrivateRead('sess-owner-revoke'), false);
+    const hubInternal = service as unknown as {
+      sessionPrincipals: Map<string, unknown>;
+      sessionTurnOverrides: Map<string, unknown>;
+    };
+    assert.equal(hubInternal.sessionPrincipals.has('sess-owner-revoke'), false);
+    assert.equal(hubInternal.sessionTurnOverrides.has('sess-owner-revoke'), false);
+    service.markTurnPrivateRead('sess-owner-revoke');
+    assert.equal(service.isTurnPrivateRead('sess-owner-revoke'), false);
+    const revokedPrincipal = service.resolveSessionPrincipal(makeExec('sess-owner-revoke'));
+    assert.equal(revokedPrincipal.role, 'unknown');
+    assert.equal(revokedPrincipal.tier, 0);
+    assert.equal(revokedPrincipal.trustLevel, 'untrusted');
+    assert.deepEqual(revokedPrincipal.allowedCircles, []);
+    assert.equal(revokedPrincipal.boundRoomKey, undefined);
+    await assert.rejects(
+      () => service.vault.search({ query: 'plan' }, makeExec('sess-owner-revoke')),
+      (err: unknown) => err instanceof VaultError && err.code === 'VAULT_FORBIDDEN',
+    );
+    service.setSessionTurnOverride('sess-owner-revoke', 3, 60_000);
+    service.registerSessionPrincipal({
+      sessionId: 'sess-owner-revoke',
+      role: 'owner_session',
+      tier: 3,
+      trustLevel: 'owner',
+      boundRoomKey: 'wechat:wxid_owner_new',
+    });
+    assert.equal(hubInternal.sessionPrincipals.has('sess-owner-revoke'), false);
+    assert.equal(hubInternal.sessionTurnOverrides.has('sess-owner-revoke'), false);
+    const stillRevokedPrincipal = service.resolveSessionPrincipal(makeExec('sess-owner-revoke'));
+    assert.equal(stillRevokedPrincipal.tier, 0);
+    assert.deepEqual(stillRevokedPrincipal.allowedCircles, []);
+    await assert.rejects(
+      () => service.vault.search({ query: 'plan' }, makeExec('sess-owner-revoke')),
+      (err: unknown) => err instanceof VaultError && err.code === 'VAULT_FORBIDDEN',
+    );
+    const revokedSubagentPrincipal = service.resolveSessionPrincipal({
+      agent: {
+        id: 'sess-owner-revoke-sub',
+        session: {
+          id: 'sess-owner-revoke-sub',
+          header: {
+            origin: 'subagent',
+            delegationDepth: 1,
+            parentSessionId: 'sess-owner-revoke',
+            rootSessionId: 'sess-owner-revoke',
+          },
+        },
+      },
+    });
+    assert.equal(revokedSubagentPrincipal.tier, 0);
+    assert.deepEqual(revokedSubagentPrincipal.allowedCircles, []);
     offProvider();
     assert.equal(service.vault.listProviders().length, 0);
   } finally {
@@ -948,6 +1015,384 @@ test('Hub getThreadTerminalState delegates to source and registerSource reconcil
 
     offSource();
     assert.equal(service.getThreadTerminalState('github', 'github:org/repo#245'), null);
+  } finally {
+    db.close();
+  }
+});
+
+test('Pass-24 P0-3B: blocks in-flight Vault search/context on revocation, revokes grandchild subagents, and persists revoked sessions across Hub restart', async () => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-hub-p24-p03b-'));
+  const db1 = openHubDb({ stateDir });
+  try {
+    const rootAgent = {
+      id: 'sess-p24-s1',
+      session: {
+        id: 'sess-p24-s1',
+        header: {
+          delegationDepth: 0,
+        },
+      },
+    };
+    const childAgent = {
+      id: 'sess-p24-child',
+      session: {
+        id: 'sess-p24-child',
+        header: {
+          origin: 'subagent',
+          delegationDepth: 1,
+          parentSessionId: 'sess-p24-s1',
+          rootSessionId: 'sess-p24-s1',
+        },
+      },
+    };
+    const grandchildExec: ToolExecutionContext = {
+      agent: {
+        id: 'sess-p24-grandchild',
+        session: {
+          id: 'sess-p24-grandchild',
+          header: {
+            origin: 'subagent',
+            delegationDepth: 2,
+            parentSessionId: 'sess-p24-child',
+            rootSessionId: 'sess-p24-s1',
+          },
+        },
+      },
+    };
+    const hubCtx = {
+      agents: {
+        get: (id: string) =>
+          id === 'sess-p24-child'
+            ? childAgent
+            : id === 'sess-p24-s1'
+              ? rootAgent
+              : undefined,
+      },
+    };
+    const service1 = createHubService(hubCtx, { db: db1, guard: createDoorGuard() });
+
+    let enteredSearch!: () => void;
+    let releaseSearch!: () => void;
+    const searchEntered = new Promise<void>((resolve) => {
+      enteredSearch = resolve;
+    });
+    const searchGate = new Promise<void>((resolve) => {
+      releaseSearch = resolve;
+    });
+
+    let enteredContext!: () => void;
+    let releaseContext!: () => void;
+    const contextEntered = new Promise<void>((resolve) => {
+      enteredContext = resolve;
+    });
+    const contextGate = new Promise<void>((resolve) => {
+      releaseContext = resolve;
+    });
+
+    service1.registerVaultProvider({
+      id: 'private-delayed',
+      label: 'Private Delayed',
+      search: async () => {
+        enteredSearch();
+        await searchGate;
+        return [
+          {
+            source: 'private-delayed',
+            itemId: 'secret-1',
+            circle: 'owner_private',
+            occurredAt: '2026-12-17T00:00:00.000Z',
+            snippet: 'A-ONLY-PRIVATE-SECRET',
+          },
+        ];
+      },
+      context: async () => {
+        enteredContext();
+        await contextGate;
+        return {
+          source: 'private-delayed',
+          itemId: 'secret-1',
+          circle: 'owner_private',
+          items: [
+            {
+              itemId: 'secret-1',
+              circle: 'owner_private',
+              occurredAt: '2026-12-17T00:00:00.000Z',
+              text: 'A-ONLY-PRIVATE-SECRET',
+            },
+          ],
+        };
+      },
+    });
+
+    service1.registerSessionPrincipal({
+      sessionId: 'sess-p24-s1',
+      role: 'owner_session',
+      tier: 3,
+      trustLevel: 'owner',
+      boundRoomKey: 'wechat:wxid_owner_a',
+    });
+    service1.registerSessionPrincipal({
+      sessionId: 'sess-p24-child',
+      role: 'worker',
+      tier: 3,
+      trustLevel: 'owner',
+    });
+
+    const inFlightSearch = service1.vault.search(
+      { query: 'secret' },
+      makeExec('sess-p24-s1'),
+    );
+    await searchEntered;
+
+    const inFlightContext = service1.vault.context(
+      'private-delayed',
+      'secret-1',
+      { before: 1, after: 1 },
+      makeExec('sess-p24-s1'),
+    );
+    await contextEntered;
+
+    service1.revokeSessionPrincipal('  sess-p24-s1  ');
+    releaseSearch();
+    releaseContext();
+
+    await assert.rejects(
+      () => inFlightSearch,
+      (err: unknown) => err instanceof VaultError && err.code === 'VAULT_FORBIDDEN',
+    );
+    await assert.rejects(
+      () => inFlightContext,
+      (err: unknown) => err instanceof VaultError && err.code === 'VAULT_FORBIDDEN',
+    );
+    assert.equal(service1.isTurnPrivateRead('sess-p24-s1'), false);
+
+    const grandchildPrincipal = service1.resolveSessionPrincipal(grandchildExec);
+    assert.equal(grandchildPrincipal.role, 'unknown');
+    assert.equal(grandchildPrincipal.tier, 0);
+    assert.equal(grandchildPrincipal.trustLevel, 'untrusted');
+    assert.deepEqual(grandchildPrincipal.allowedCircles, []);
+    await assert.rejects(
+      () => service1.vault.search({ query: 'secret' }, grandchildExec),
+      (err: unknown) => err instanceof VaultError && err.code === 'VAULT_FORBIDDEN',
+    );
+    db1.close();
+
+    const db2 = openHubDb({ stateDir });
+    try {
+      const service2 = createHubService(hubCtx, { db: db2, guard: createDoorGuard() });
+      service2.registerVaultProvider({
+        id: 'private-restarted',
+        label: 'Private Restarted',
+        search: async () => [
+          {
+            source: 'private-restarted',
+            itemId: 'secret-2',
+            circle: 'owner_private',
+            occurredAt: '2026-12-17T00:01:00.000Z',
+            snippet: 'RESTART-SECRET',
+          },
+        ],
+      });
+      const restartedPrincipal = service2.resolveSessionPrincipal(makeExec('sess-p24-s1'));
+      assert.equal(restartedPrincipal.role, 'unknown');
+      assert.equal(restartedPrincipal.tier, 0);
+      assert.equal(restartedPrincipal.trustLevel, 'untrusted');
+      assert.deepEqual(restartedPrincipal.allowedCircles, []);
+      await assert.rejects(
+        () => service2.vault.search({ query: 'secret' }, makeExec('sess-p24-s1')),
+        (err: unknown) => err instanceof VaultError && err.code === 'VAULT_FORBIDDEN',
+      );
+      service2.registerSessionPrincipal({
+        sessionId: 'sess-p24-child',
+        role: 'worker',
+        tier: 3,
+        trustLevel: 'owner',
+      });
+      const restartedGrandchild = service2.resolveSessionPrincipal(grandchildExec);
+      assert.equal(restartedGrandchild.tier, 0);
+      assert.deepEqual(restartedGrandchild.allowedCircles, []);
+      await assert.rejects(
+        () => service2.vault.search({ query: 'secret' }, grandchildExec),
+        (err: unknown) => err instanceof VaultError && err.code === 'VAULT_FORBIDDEN',
+      );
+    } finally {
+      db2.close();
+    }
+  } finally {
+    try {
+      db1.close();
+    } catch {
+    }
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('Pass-25 P0-3B: surfaces revokeSessionPrincipal DB write failure and opportunistically persists pending revocations once writable', async () => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-hub-p25-ro-revoke-'));
+  const db1 = openHubDb({ stateDir });
+  const loggedErrors: unknown[] = [];
+  try {
+    const ctx = {
+      logger: {
+        error: (...args: unknown[]) => {
+          loggedErrors.push(args);
+        },
+      },
+    };
+    const service1 = createHubService(ctx, { db: db1, guard: createDoorGuard() });
+    service1.registerVaultProvider({
+      id: 'private-ro',
+      label: 'Private ReadOnly',
+      search: async () => [
+        {
+          source: 'private-ro',
+          itemId: 'secret-ro-1',
+          circle: 'owner_private',
+          occurredAt: '2026-12-17T00:05:00.000Z',
+          snippet: 'RO-PRIVATE-SECRET',
+        },
+      ],
+    });
+    service1.registerSessionPrincipal({
+      sessionId: 'sess-p25-ro-s1',
+      role: 'owner_session',
+      tier: 3,
+      trustLevel: 'owner',
+      boundRoomKey: 'wechat:wxid_owner_a',
+    });
+
+    db1.db.exec('PRAGMA query_only = ON;');
+    assert.throws(() => {
+      service1.revokeSessionPrincipal('sess-p25-ro-s1');
+    });
+    assert.ok(loggedErrors.length >= 1);
+
+    const revokedInMemory = service1.resolveSessionPrincipal(makeExec('sess-p25-ro-s1'));
+    assert.equal(revokedInMemory.tier, 0);
+    assert.equal(revokedInMemory.role, 'unknown');
+    assert.equal(service1.isSessionRevoked('sess-p25-ro-s1'), true);
+    await assert.rejects(
+      () => service1.vault.search({ query: 'secret' }, makeExec('sess-p25-ro-s1')),
+      (err: unknown) => err instanceof VaultError && err.code === 'VAULT_FORBIDDEN',
+    );
+
+    db1.db.exec('PRAGMA query_only = OFF;');
+    service1.resolveSessionPrincipal(makeExec('sess-p25-ro-other'));
+    db1.close();
+
+    const db2 = openHubDb({ stateDir });
+    try {
+      const service2 = createHubService({}, { db: db2, guard: createDoorGuard() });
+      service2.registerVaultProvider({
+        id: 'private-ro-restarted',
+        label: 'Private ReadOnly Restarted',
+        search: async () => [
+          {
+            source: 'private-ro-restarted',
+            itemId: 'secret-ro-2',
+            circle: 'owner_private',
+            occurredAt: '2026-12-17T00:06:00.000Z',
+            snippet: 'RO-RESTART-SECRET',
+          },
+        ],
+      });
+      const afterRestart = service2.resolveSessionPrincipal(makeExec('sess-p25-ro-s1'));
+      assert.equal(afterRestart.tier, 0);
+      assert.equal(afterRestart.role, 'unknown');
+      assert.deepEqual(afterRestart.allowedCircles, []);
+      assert.equal(service2.isSessionRevoked('sess-p25-ro-s1'), true);
+      await assert.rejects(
+        () => service2.vault.search({ query: 'secret' }, makeExec('sess-p25-ro-s1')),
+        (err: unknown) => err instanceof VaultError && err.code === 'VAULT_FORBIDDEN',
+      );
+    } finally {
+      db2.close();
+    }
+  } finally {
+    try {
+      db1.close();
+    } catch {
+    }
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('Pass-26 Hub ancestry registration parity: rejects setSessionTurnOverride, registerSessionPrincipal, and markTurnPrivateRead on a revoked root grandchild', () => {
+  const db = openHubDb({ inMemory: true });
+  try {
+    const rootAgent = {
+      id: 'sess-p26-root',
+      session: { id: 'sess-p26-root', header: { delegationDepth: 0 } },
+    };
+    const childAgent = {
+      id: 'sess-p26-child',
+      session: {
+        id: 'sess-p26-child',
+        header: {
+          origin: 'subagent',
+          delegationDepth: 1,
+          parentSessionId: 'sess-p26-root',
+          rootSessionId: 'sess-p26-root',
+        },
+      },
+    };
+    const grandchildAgent = {
+      id: 'sess-p26-grandchild',
+      session: {
+        id: 'sess-p26-grandchild',
+        header: {
+          origin: 'subagent',
+          delegationDepth: 2,
+          parentSessionId: 'sess-p26-child',
+          rootSessionId: 'sess-p26-root',
+        },
+      },
+    };
+    const agentsMap = new Map<string, unknown>([
+      ['sess-p26-root', rootAgent],
+      ['sess-p26-child', childAgent],
+      ['sess-p26-grandchild', grandchildAgent],
+    ]);
+    const service = createHubService(
+      {
+        agents: {
+          get: (id: string) => agentsMap.get(id),
+        },
+      },
+      { db, guard: createDoorGuard() },
+    );
+
+    service.registerSessionPrincipal({
+      sessionId: 'sess-p26-root',
+      role: 'owner_session',
+      tier: 3,
+      trustLevel: 'owner',
+    });
+    service.revokeSessionPrincipal('sess-p26-root');
+
+    service.setSessionTurnOverride('sess-p26-grandchild', 3, 60_000);
+    service.registerSessionPrincipal({
+      sessionId: 'sess-p26-grandchild',
+      role: 'worker',
+      tier: 3,
+      trustLevel: 'owner',
+    });
+    service.markTurnPrivateRead('sess-p26-grandchild');
+
+    const internals = service as unknown as {
+      sessionTurnOverrides: Map<string, unknown>;
+      sessionPrincipals: Map<string, unknown>;
+    };
+    assert.equal(internals.sessionTurnOverrides.has('sess-p26-grandchild'), false);
+    assert.equal(internals.sessionPrincipals.has('sess-p26-grandchild'), false);
+    assert.equal(service.isTurnPrivateRead('sess-p26-grandchild'), false);
+
+    const resolved = service.resolveSessionPrincipal({
+      agent: grandchildAgent as ToolExecutionContext['agent'],
+    });
+    assert.equal(resolved.tier, 0);
+    assert.equal(resolved.role, 'unknown');
+    assert.deepEqual(resolved.allowedCircles, []);
   } finally {
     db.close();
   }

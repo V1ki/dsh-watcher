@@ -477,6 +477,10 @@ describe('OwnerSessionBridge pending media hold and formatting', () => {
       const reqId = h.prompts[turn - 1]?.requestId;
       h.emitSessionEvent(id, { type: 'turn/start', data: { turn, requestId: reqId } });
       h.emitSessionEvent(id, {
+        type: 'user/message',
+        data: { turn, source: { kind: 'user', rpcId: reqId } },
+      });
+      h.emitSessionEvent(id, {
         type: 'assistant/message',
         data: { turn, message: { content: [{ type: 'text', text }] } },
       });

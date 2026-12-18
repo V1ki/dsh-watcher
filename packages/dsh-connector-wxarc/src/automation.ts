@@ -12,11 +12,13 @@ import type {
   MemoDeliveryOutcomeInput,
   MemoDeliveryStatus,
   MemoEligibilityResult,
+  OwnerReceiptContext,
   OwnerWechatHooks,
   WechatMemoJobStatusQuery,
   WechatMemoJobStatusResult,
   WechatMemoNudgeInput,
   WechatMemoNudgeResult,
+  WechatReceiptOrigin,
   WechatSendMemoRef,
 } from '@local/dsh-hub/contracts';
 import type { AdminEventLike, ChatOverrides } from './admin.js';
@@ -29,7 +31,12 @@ import {
   isShortSingleClarifyQuestion,
   needsAmbientDecision,
 } from './silence-gate.js';
-import { outboundReceiptText } from './transport.js';
+import {
+  formatOutboundReceiptLine,
+  normalizeWechatReceiptOrigin,
+  outboundReceiptText,
+  parseStoredReceiptOrigin,
+} from './transport.js';
 import type { AgentBridge, AgentRunRecord } from './agent.js';
 import type { WxarcEvent } from './core.js';
 import { ChatBatches, detectActiveHumanDyad, isClosing, messagesOf } from './batch.js';
@@ -140,13 +147,17 @@ export interface ProactiveSendInput {
   memoRef?: WechatSendMemoRef;
   requireOwnerId?: string | null;
   ownerRevision?: number | null;
+  receiptOrigin?: WechatReceiptOrigin;
   recordRecoveredMemoOutcome?: boolean;
+  skipOwnerReceipt?: boolean;
 }
 
 export interface ProactiveSendResult {
   status: ProactiveDeliveryStatus;
   deliveryId?: string;
   detail?: string;
+  idempotentReplay?: boolean;
+  receiptOrigin?: WechatReceiptOrigin;
 }
 
 export interface ProactiveDeliveryRow {
@@ -164,6 +175,7 @@ export interface ProactiveDeliveryRow {
   memo_ref_json?: string | null;
   require_owner_id?: string | null;
   owner_revision?: number | null;
+  origin_meta?: string | null;
 }
 
 export interface MemoOutcomeOutboxRow {
@@ -1185,8 +1197,14 @@ export class Automation {
   maxStickerHarvestPerMinute: number;
   resolveChatCircle?: (chatId: string) => string | null | undefined;
   adminWechatHandler?: AdminWechatHandler;
-  ownerMemoHandler?: OwnerWechatHooks['memo'];
+  ownerMemoHandler?: (
+    input: WechatMemoNudgeInput,
+    controllerId: string,
+    signal?: AbortSignal,
+  ) => Promise<WechatMemoNudgeResult | null>;
   ownerReceiptSink?: OwnerWechatHooks['receipt'];
+  captureOwnerReceiptContext?: HubService['captureOwnerReceiptContext'];
+  releaseOwnerReceiptCapture?: HubService['releaseOwnerReceiptCapture'];
   memoEligibilityChecker?: HubService['checkMemoDeliveryEligibility'];
   private _memoDeliveryOutcomeReporter?: HubService['reportMemoDeliveryOutcome'];
   adminMediaPendingNotifier?: (id: string, pending: boolean) => void;
@@ -1200,7 +1218,10 @@ export class Automation {
   private proactiveQueue: Promise<void>;
   private proactiveQueueDepth: number;
   private activeProactiveId: string | null;
-  private readonly inFlightProactive: Map<string, Promise<ProactiveSendResult>>;
+  private readonly inFlightProactive: Map<
+    string,
+    { session: string; promise: Promise<ProactiveSendResult> }
+  >;
   private readonly pendingAdminTasks: Set<Promise<void>>;
   private readonly pendingHarvestTasks: Set<Promise<void>>;
   private readonly harvestingSeqs: Set<number>;
@@ -1426,7 +1447,7 @@ export class Automation {
       'CREATE INDEX IF NOT EXISTS idx_proactive_deliveries_session_created ON proactive_deliveries (session, created_at DESC)',
     );
     const proactiveColumns = store.db.prepare('PRAGMA table_info(proactive_deliveries)').all();
-    for (const column of ['own_id', 'persona_id', 'memo_ref_json', 'require_owner_id']) {
+    for (const column of ['own_id', 'persona_id', 'memo_ref_json', 'require_owner_id', 'origin_meta']) {
       if (!proactiveColumns.some((item) => item.name === column)) {
         store.db.exec('ALTER TABLE proactive_deliveries ADD COLUMN ' + column + ' TEXT');
       }
@@ -4742,13 +4763,14 @@ export class Automation {
     memoRefJson?: string | null;
     requireOwnerId?: string | null;
     ownerRevision?: number | null;
+    originMetaJson?: string | null;
   }): void {
     this.store.db
       .prepare(
         `INSERT INTO proactive_deliveries (
            id, idempotency_key, session, parts_json, mode, status, detail, reason,
-           clicked_at, created_at, updated_at, memo_ref_json, require_owner_id, owner_revision
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           clicked_at, created_at, updated_at, memo_ref_json, require_owner_id, owner_revision, origin_meta
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(idempotency_key) DO UPDATE SET
            parts_json = excluded.parts_json,
            mode = excluded.mode,
@@ -4758,7 +4780,12 @@ export class Automation {
            updated_at = excluded.updated_at,
            memo_ref_json = COALESCE(excluded.memo_ref_json, proactive_deliveries.memo_ref_json),
            require_owner_id = COALESCE(excluded.require_owner_id, proactive_deliveries.require_owner_id),
-           owner_revision = COALESCE(excluded.owner_revision, proactive_deliveries.owner_revision)`,
+           owner_revision = COALESCE(excluded.owner_revision, proactive_deliveries.owner_revision),
+           origin_meta = CASE
+             WHEN proactive_deliveries.status IN ('sent', 'uncertain', 'sending')
+             THEN COALESCE(proactive_deliveries.origin_meta, excluded.origin_meta)
+             ELSE excluded.origin_meta
+           END`,
       )
       .run(
         params.id,
@@ -4775,6 +4802,7 @@ export class Automation {
         params.memoRefJson ?? null,
         params.requireOwnerId ?? null,
         params.ownerRevision ?? null,
+        params.originMetaJson ?? null,
       );
   }
 
@@ -6089,10 +6117,11 @@ export class Automation {
     const isOwnerChat = Boolean(ownerId && chatId === ownerId);
     if (this.ownerMemoHandler) {
       const { recentMessages: _droppedRecentMessages, ...forwardInput } = input;
-      const handled = await this.ownerMemoHandler(
-        { ...forwardInput, memoId, chatId, targetSessionId },
-        ownerId,
-      );
+      const forwardPayload = { ...forwardInput, memoId, chatId, targetSessionId };
+      const handled =
+        signal !== undefined
+          ? await this.ownerMemoHandler(forwardPayload, ownerId, signal)
+          : await this.ownerMemoHandler(forwardPayload, ownerId);
       if (handled) return handled;
     }
     if (isOwnerChat) {
@@ -6256,12 +6285,102 @@ export class Automation {
     input: ProactiveSendInput,
     signal?: AbortSignal,
   ): Promise<ProactiveSendResult> {
-    const result = await this.deliverProactive(input, signal);
-    if (result.status === 'sent' && this.ownerReceiptSink && input.session === resolveOwnerId(this.settings().policy)) {
-      const receipt = outboundReceiptText(input);
-      if (receipt) await this.ownerReceiptSink(input.session, receipt, input.idempotencyKey).catch(() => false);
+    const preSendSettings = this.settings();
+    const preSendOwnerId = resolveOwnerId(preSendSettings.policy);
+    const preSendOwnerRevision = preSendSettings.ownerRevision;
+    const preSendReceiptText =
+      !input.skipOwnerReceipt && this.ownerReceiptSink ? outboundReceiptText(input) : '';
+    const isPreSendOwner = Boolean(preSendOwnerId && input.session === preSendOwnerId);
+    const inputOwnerRevision =
+      typeof input.ownerRevision === 'number' && Number.isFinite(input.ownerRevision)
+        ? Math.trunc(input.ownerRevision)
+        : undefined;
+    const fallbackOwnerRevision =
+      typeof preSendOwnerRevision === 'number' && Number.isFinite(preSendOwnerRevision)
+        ? Math.trunc(preSendOwnerRevision)
+        : undefined;
+    const preSendHintOwnerRevision = inputOwnerRevision ?? fallbackOwnerRevision;
+    const preSendReceiptLine = preSendReceiptText
+      ? formatOutboundReceiptLine(preSendReceiptText)
+      : '';
+    const preSendCaptured =
+      preSendReceiptText && isPreSendOwner
+        ? (this.captureOwnerReceiptContext?.(input.idempotencyKey, {
+            expectedOwnerId: preSendOwnerId,
+            ...(preSendHintOwnerRevision !== undefined
+              ? { expectedOwnerRevision: preSendHintOwnerRevision }
+              : {}),
+            ...(preSendReceiptLine ? { originalLines: [preSendReceiptLine] } : {}),
+          }) ?? null)
+        : null;
+    const capturedOwnerRevision =
+      typeof preSendCaptured?.expectedOwnerRevision === 'number' &&
+      Number.isFinite(preSendCaptured.expectedOwnerRevision)
+        ? Math.trunc(preSendCaptured.expectedOwnerRevision)
+        : undefined;
+    const expectedOwnerRevision =
+      preSendCaptured?.ledgerExistedBeforeCapture === true
+        ? capturedOwnerRevision
+        : (capturedOwnerRevision ?? preSendHintOwnerRevision);
+    const explicitOrigin = normalizeWechatReceiptOrigin(input.receiptOrigin);
+    const derivedOrigin =
+      !explicitOrigin && preSendReceiptText && isPreSendOwner && preSendCaptured
+        ? normalizeWechatReceiptOrigin({
+            ...(preSendCaptured.expectedOwnerId !== undefined
+              ? { ownerId: preSendCaptured.expectedOwnerId }
+              : { ownerId: preSendOwnerId }),
+            ...(expectedOwnerRevision !== undefined
+              ? { ownerRevision: expectedOwnerRevision }
+              : {}),
+            ...(preSendCaptured.expectedSessionId !== undefined
+              ? { sessionId: preSendCaptured.expectedSessionId }
+              : {}),
+            ...(preSendReceiptLine ? { lines: [preSendReceiptLine] } : {}),
+          })
+        : null;
+    const effectiveInput: ProactiveSendInput =
+      explicitOrigin || !derivedOrigin
+        ? input
+        : {
+            ...input,
+            receiptOrigin: derivedOrigin,
+          };
+    try {
+      const result = await this.deliverProactive(effectiveInput, signal);
+      if (
+        result.status === 'sent' &&
+        !input.skipOwnerReceipt &&
+        this.ownerReceiptSink &&
+        preSendReceiptText &&
+        isPreSendOwner
+      ) {
+        const isReplay =
+          result.idempotentReplay === true ||
+          (typeof result.detail === 'string' &&
+            result.detail.includes('Idempotent replay: already sent'));
+        const returnedOrigin = normalizeWechatReceiptOrigin(result.receiptOrigin);
+        const preSendReceiptContext: OwnerReceiptContext | undefined =
+          preSendCaptured || expectedOwnerRevision !== undefined || isReplay || returnedOrigin
+            ? {
+                ...(preSendCaptured ?? {}),
+                ...(expectedOwnerRevision !== undefined ? { expectedOwnerRevision } : {}),
+                ...(isReplay ? { idempotentReplay: true } : {}),
+                ...(returnedOrigin ? { receiptOrigin: returnedOrigin } : {}),
+              }
+            : undefined;
+        await this.ownerReceiptSink(
+          input.session,
+          preSendReceiptText,
+          input.idempotencyKey,
+          preSendReceiptContext,
+        ).catch(() => false);
+      }
+      return result;
+    } finally {
+      if (preSendCaptured?.captureToken) {
+        this.releaseOwnerReceiptCapture?.(preSendCaptured.captureToken);
+      }
     }
-    return result;
   }
 
   private async deliverProactive(
@@ -6272,7 +6391,8 @@ export class Automation {
     const idempotencyKey = String(input?.idempotencyKey || '').trim();
     const mode: 'send' | 'draft' = input?.mode === 'draft' ? 'draft' : 'send';
     const reason = typeof input?.reason === 'string' ? input.reason.slice(0, 300) : '';
-    const skipPrepareRetry = input?.skipPrepareRetry === true;
+    const skipPrepareRetry =
+      input?.skipPrepareRetry === true || reason === 'owner_session_progress';
     const warnOutcome = (
       status: 'failed' | 'uncertain' | 'skipped',
       detail: string,
@@ -6352,17 +6472,31 @@ export class Automation {
     }
     const inFlight = this.inFlightProactive.get(idempotencyKey);
     if (inFlight) {
-      return inFlight;
+      if (inFlight.session && session && inFlight.session !== session) {
+        return warnOutcome('failed', 'idempotency_key_target_mismatch');
+      }
+      return inFlight.promise.then((res) =>
+        res.status === 'sent' || res.status === 'staged'
+          ? { ...res, idempotentReplay: true }
+          : res,
+      );
     }
     const existing = this.store.db
       .prepare('SELECT * FROM proactive_deliveries WHERE idempotency_key = ?')
       .get(idempotencyKey) as ProactiveDeliveryRow | undefined;
     if (existing) {
+      const existingSession = typeof existing.session === 'string' ? existing.session.trim() : '';
+      if (existingSession && session && existingSession !== session) {
+        return warnOutcome('failed', 'idempotency_key_target_mismatch');
+      }
+      const existingOrigin = parseStoredReceiptOrigin(existing.origin_meta);
       if (existing.status === 'sent') {
         return {
           status: 'sent',
           deliveryId: existing.id,
           detail: 'Idempotent replay: already sent',
+          idempotentReplay: true,
+          ...(existingOrigin ? { receiptOrigin: existingOrigin } : {}),
         };
       }
       if (existing.status === 'uncertain' || existing.status === 'sending') {
@@ -6377,11 +6511,46 @@ export class Automation {
           status: 'staged',
           deliveryId: existing.id,
           detail: existing.detail || 'Draft already staged',
+          idempotentReplay: true,
+          ...(existingOrigin ? { receiptOrigin: existingOrigin } : {}),
         };
       }
     }
     const nowMs = this.now();
     const deliveryId = existing?.id ?? `wxp_${randomUUID()}`;
+    const storedParts = [
+      ...normalized.parts,
+      ...(imageData ? [`[image:${imagePath}]`] : []),
+      ...(stickerItem ? [`[sticker:${stickerItem.id}]`] : []),
+    ];
+    const incomingReceiptOrigin = normalizeWechatReceiptOrigin(input.receiptOrigin);
+    const existingReceiptOrigin = parseStoredReceiptOrigin(existing?.origin_meta);
+    const existingFrozen =
+      existing?.status === 'sent' ||
+      existing?.status === 'uncertain' ||
+      existing?.status === 'sending';
+    const existingPartsUnchanged =
+      typeof existing?.parts_json === 'string' &&
+      existing.parts_json === JSON.stringify(storedParts);
+    const fallbackExistingOrigin = existingReceiptOrigin
+      ? existingPartsUnchanged
+        ? existingReceiptOrigin
+        : normalizeWechatReceiptOrigin({
+            ...(existingReceiptOrigin.ownerId !== undefined
+              ? { ownerId: existingReceiptOrigin.ownerId }
+              : {}),
+            ...(existingReceiptOrigin.ownerRevision !== undefined
+              ? { ownerRevision: existingReceiptOrigin.ownerRevision }
+              : {}),
+            ...(existingReceiptOrigin.sessionId !== undefined
+              ? { sessionId: existingReceiptOrigin.sessionId }
+              : {}),
+          })
+      : null;
+    const effectiveReceiptOrigin = existingFrozen
+      ? (existingReceiptOrigin ?? incomingReceiptOrigin)
+      : (incomingReceiptOrigin ?? fallbackExistingOrigin);
+    const originMetaJson = effectiveReceiptOrigin ? JSON.stringify(effectiveReceiptOrigin) : null;
     const effectiveMemoRef =
       normalizeProactiveMemoRef(input.memoRef) ?? parseStoredMemoRef(existing?.memo_ref_json);
     const memoRefJson = effectiveMemoRef ? JSON.stringify(effectiveMemoRef) : null;
@@ -6404,11 +6573,6 @@ export class Automation {
       typeof existing?.created_at === 'number' && Number.isFinite(existing.created_at)
         ? existing.created_at
         : nowMs;
-    const storedParts = [
-      ...normalized.parts,
-      ...(imageData ? [`[image:${imagePath}]`] : []),
-      ...(stickerItem ? [`[sticker:${stickerItem.id}]`] : []),
-    ];
     if (mode === 'draft') {
       this.upsertProactiveDelivery({
         id: deliveryId,
@@ -6424,6 +6588,7 @@ export class Automation {
         memoRefJson,
         requireOwnerId,
         ownerRevision: expectedOwnerRevision,
+        originMetaJson,
       });
       const extras = [
         ...(imageData ? ['1 image'] : []),
@@ -6436,6 +6601,7 @@ export class Automation {
           extras.length > 0
             ? `Staged ${normalized.parts.length} segment(s) and ${extras.join(' + ')} for ${session}`
             : `Staged ${normalized.parts.length} segment(s) for ${session}`,
+        ...(effectiveReceiptOrigin ? { receiptOrigin: effectiveReceiptOrigin } : {}),
       };
     }
     this.upsertProactiveDelivery({
@@ -6452,6 +6618,7 @@ export class Automation {
       memoRefJson,
       requireOwnerId,
       ownerRevision: expectedOwnerRevision,
+      originMetaJson,
     });
     let enqueuedMemoOutcome = false;
     const taskPromise = this.enqueueProactive(async (): Promise<ProactiveSendResult> => {
@@ -6459,13 +6626,32 @@ export class Automation {
       let abort: AbortController | null = null;
       try {
         const currentRow = this.store.db
-          .prepare('SELECT id, status, detail FROM proactive_deliveries WHERE idempotency_key = ?')
-          .get(idempotencyKey) as { id: string; status: string; detail: string } | undefined;
+          .prepare(
+            'SELECT id, session, status, detail, origin_meta FROM proactive_deliveries WHERE idempotency_key = ?',
+          )
+          .get(idempotencyKey) as
+          | {
+              id: string;
+              session?: string | null;
+              status: string;
+              detail: string;
+              origin_meta?: string | null;
+            }
+          | undefined;
+        const currentRowSession =
+          typeof currentRow?.session === 'string' ? currentRow.session.trim() : '';
+        if (currentRowSession && session && currentRowSession !== session) {
+          return warnOutcome('failed', 'idempotency_key_target_mismatch');
+        }
         if (currentRow?.status === 'sent') {
+          const currentOrigin =
+            parseStoredReceiptOrigin(currentRow.origin_meta) ?? effectiveReceiptOrigin;
           return {
             status: 'sent',
             deliveryId: currentRow.id,
             detail: 'Idempotent replay: already sent',
+            idempotentReplay: true,
+            ...(currentOrigin ? { receiptOrigin: currentOrigin } : {}),
           };
         }
         if (currentRow?.status === 'uncertain' || currentRow?.status === 'sending') {
@@ -7023,7 +7209,12 @@ export class Automation {
             },
           );
         }
-        return { status: 'sent', deliveryId, detail };
+        return {
+          status: 'sent',
+          deliveryId,
+          detail,
+          ...(effectiveReceiptOrigin ? { receiptOrigin: effectiveReceiptOrigin } : {}),
+        };
       } finally {
         if (abort && this.active === abort) {
           this.activeEvent = undefined;
@@ -7032,12 +7223,14 @@ export class Automation {
         this.activeProactiveId = null;
       }
     }).finally(() => {
-      this.inFlightProactive.delete(idempotencyKey);
+      if (this.inFlightProactive.get(idempotencyKey)?.promise === taskPromise) {
+        this.inFlightProactive.delete(idempotencyKey);
+      }
       if (enqueuedMemoOutcome) {
         this.scheduleMemoOutcomeOutboxFlush();
       }
     });
-    this.inFlightProactive.set(idempotencyKey, taskPromise);
+    this.inFlightProactive.set(idempotencyKey, { session, promise: taskPromise });
     return taskPromise;
   }
 

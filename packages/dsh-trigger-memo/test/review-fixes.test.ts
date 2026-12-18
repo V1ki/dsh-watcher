@@ -3639,4 +3639,228 @@ describe('Trigger-Memo P0/P1/P2 Review Regression Suite', () => {
       harness.close();
     }
   });
+
+  it('defers owner_session_busy cleanly without consecutiveErrors, clears pendingDispatch, preserves pendingCandidate, and delivers once idle', async () => {
+    let now = new Date('2026-12-21T10:00:00+08:00');
+    const harness = createHarness();
+    let ownerBusy = true;
+    let searchCalls = 0;
+
+    try {
+      const engine = new MemoEngine({
+        hub: harness.hub,
+        web: {
+          async search() {
+            searchCalls += 1;
+            return {
+              results: [
+                {
+                  title: 'Official Busy Release Note',
+                  url: 'https://official.example.org/busy-release',
+                  snippet: 'Official update ready while owner session was busy',
+                  publishedAt: '2026-12-21T02:00:00.000Z',
+                },
+              ],
+            };
+          },
+        },
+        now: () => now,
+        rng: () => 0.1,
+        logger: createSilentLogger(),
+      });
+
+      const windowMemo = engine.createMemo({
+        roomKey: 'wechat:wxid_owner',
+        targetChatId: 'wxid_owner',
+        kind: 'time_nudge',
+        title: '午饭前拉伸',
+        basis: '10:00 到 10:30 提醒我拉伸一下',
+        windowStart: '2026-12-21T10:00:00+08:00',
+        windowEnd: '2026-12-21T10:30:00+08:00',
+        expiresAt: '2026-12-21T10:45:00+08:00',
+        timeMode: 'window',
+      });
+      engine.store.updateMemoSchedule(windowMemo.id, {
+        nextCheckAt: '2026-12-21T10:00:00+08:00',
+        now,
+      });
+
+      const newsMemo = engine.createMemo({
+        roomKey: 'wechat:wxid_owner',
+        targetChatId: 'wxid_owner',
+        kind: 'news_followup',
+        title: '版本发布跟进',
+        basis: '有官方 release 说明就告诉我',
+        keywords: ['Busy', 'Release'],
+        officialDomains: ['official.example.org'],
+        acceptCriteria: '官方发布说明',
+        expiresAt: '2026-12-22T10:00:00+08:00',
+      });
+      engine.store.updateMemoSchedule(newsMemo.id, {
+        nextCheckAt: '2026-12-21T10:00:00+08:00',
+        now,
+      });
+
+      harness.setNudgeHandler(async (input) => {
+        if (ownerBusy) {
+          return { status: 'skipped', detail: 'owner_session_busy' };
+        }
+        return {
+          status: 'sent',
+          sentAt: now.toISOString(),
+          sessionId: input.targetSessionId ?? 'owner-session',
+        };
+      });
+
+      const busyTick = await engine.tick();
+      const windowBusyRes = busyTick.results.find((r) => r.memoId === windowMemo.id);
+      const newsBusyRes = busyTick.results.find((r) => r.memoId === newsMemo.id);
+      assert.equal(windowBusyRes?.action, 'deferred');
+      assert.equal(windowBusyRes?.status, 'active');
+      assert.equal(windowBusyRes?.reason, 'owner_session_busy');
+      assert.equal(newsBusyRes?.action, 'deferred');
+      assert.equal(newsBusyRes?.status, 'active');
+      assert.equal(newsBusyRes?.reason, 'owner_session_busy');
+
+      assert.equal(engine.asWatchSource().health?.().consecutiveErrors, 0);
+      assert.equal(searchCalls, 1);
+
+      const windowAfterBusy = engine.getMemo(windowMemo.id)!;
+      assert.equal(windowAfterBusy.status, 'active');
+      assert.equal(windowAfterBusy.reasonCode, 'owner_session_busy');
+      assert.equal(windowAfterBusy.metadata.pendingDispatch, null);
+      assert.equal(
+        Date.parse(windowAfterBusy.nextCheckAt!) - now.getTime(),
+        120_000,
+      );
+
+      const newsAfterBusy = engine.getMemo(newsMemo.id)!;
+      assert.equal(newsAfterBusy.status, 'active');
+      assert.equal(newsAfterBusy.reasonCode, 'owner_session_busy');
+      assert.equal(newsAfterBusy.metadata.pendingDispatch, null);
+      assert.equal(
+        (newsAfterBusy.metadata.pendingCandidate as { url?: string } | null)?.url,
+        'https://official.example.org/busy-release',
+      );
+
+      ownerBusy = false;
+      now = new Date('2026-12-21T10:02:00+08:00');
+      const retryTick = await engine.tick();
+      const windowSentRes = retryTick.results.find((r) => r.memoId === windowMemo.id);
+      const newsSentRes = retryTick.results.find((r) => r.memoId === newsMemo.id);
+      assert.equal(windowSentRes?.action, 'fired');
+      assert.equal(newsSentRes?.action, 'completed');
+      assert.equal(searchCalls, 1);
+      assert.equal(engine.getMemo(windowMemo.id)?.status, 'fired');
+      assert.equal(engine.getMemo(windowMemo.id)?.deliveryStatus, 'sent');
+      assert.equal(engine.getMemo(windowMemo.id)?.metadata.pendingDispatch, null);
+      assert.equal(engine.getMemo(newsMemo.id)?.status, 'completed');
+      assert.equal(engine.getMemo(newsMemo.id)?.deliveryStatus, 'sent');
+      assert.equal(engine.getMemo(newsMemo.id)?.metadata.pendingDispatch, null);
+      assert.equal(engine.asWatchSource().health?.().consecutiveErrors, 0);
+    } finally {
+      harness.close();
+    }
+  });
+
+  it('settles direct sent from triggerMemoNudge once and advances recurring plan while forwarding per-eval AbortSignal', async () => {
+    let now = new Date('2026-12-21T09:31:00+08:00');
+    const harness = createHarness();
+    const observedSignals: Array<AbortSignal | undefined> = [];
+    let sendCalls = 0;
+
+    try {
+      const engine = new MemoEngine({
+        hub: harness.hub,
+        now: () => now,
+        rng: () => 0.1,
+        config: { memoEvalTimeoutMs: 80 },
+        logger: createSilentLogger(),
+      });
+
+      const created = engine.createPlan({
+        roomKey: 'wechat:wxid_owner',
+        targetChatId: 'wxid_owner',
+        title: '喝水',
+        basis: '每天 09:31 提醒我喝水',
+        scheduleKind: 'daily',
+        timeMode: 'exact',
+        timezone: 'Asia/Shanghai',
+        rule: { targetLocal: '09:31', graceMinutes: 15 },
+      });
+      const occ1 = created.occurrence!;
+      const sentIso = '2026-12-21T01:31:02.000Z';
+
+      harness.setNudgeHandler(async (_input, signal) => {
+        observedSignals.push(signal);
+        sendCalls += 1;
+        return {
+          status: 'sent',
+          sentAt: sentIso,
+          sessionId: 'owner-session',
+          detail: 'owner_busy_direct_sent',
+        };
+      });
+
+      const firstTick = await engine.tick();
+      const firstRes = firstTick.results.find((r) => r.memoId === occ1.id);
+      assert.equal(firstRes?.action, 'fired');
+      assert.equal(firstRes?.status, 'fired');
+      assert.equal(sendCalls, 1);
+      assert.ok(observedSignals[0] instanceof AbortSignal);
+      assert.equal(observedSignals[0]?.aborted, false);
+
+      const settledOcc1 = engine.getMemo(occ1.id)!;
+      assert.equal(settledOcc1.status, 'fired');
+      assert.equal(settledOcc1.deliveryStatus, 'sent');
+      assert.equal(settledOcc1.metadata.pendingDispatch, null);
+
+      const nextOcc = engine.store.getActiveOccurrenceForPlan(created.plan.id)!;
+      assert.ok(nextOcc);
+      assert.equal(nextOcc.occurrenceSeq, 2);
+      assert.notEqual(nextOcc.id, occ1.id);
+      assert.equal(engine.getPlan(created.plan.id)?.metadata.completedOccurrences, 1);
+
+      now = new Date('2026-12-21T09:35:00+08:00');
+      const followTick = await engine.tick();
+      assert.equal(followTick.polled, 0);
+      assert.equal(sendCalls, 1);
+      assert.equal(engine.store.getActiveOccurrenceForPlan(created.plan.id)?.occurrenceSeq, 2);
+
+      const timeoutMemo = engine.createMemo({
+        roomKey: 'wechat:wxid_owner',
+        targetChatId: 'wxid_owner',
+        kind: 'time_nudge',
+        title: '超时信号测试',
+        basis: '测试评估超时 abort signal 传递',
+        windowStart: '2026-12-21T09:35:00+08:00',
+        windowEnd: '2026-12-21T10:00:00+08:00',
+        expiresAt: '2026-12-21T10:15:00+08:00',
+        timeMode: 'exact',
+        targetAt: '2026-12-21T09:35:00+08:00',
+      });
+      let evalSignal: AbortSignal | undefined;
+      harness.setNudgeHandler(
+        (_input, signal) =>
+          new Promise<WechatMemoNudgeResult>((resolve) => {
+            evalSignal = signal;
+            signal?.addEventListener(
+              'abort',
+              () => {
+                resolve({ status: 'failed', detail: 'aborted' });
+              },
+              { once: true },
+            );
+          }),
+      );
+
+      const timeoutRes = await engine.checkNow(timeoutMemo.id);
+      assert.equal(timeoutRes.action, 'deferred');
+      assert.equal(timeoutRes.reason, 'evaluation_timeout');
+      assert.ok(evalSignal instanceof AbortSignal);
+      assert.equal(evalSignal?.aborted, true);
+    } finally {
+      harness.close();
+    }
+  });
 });

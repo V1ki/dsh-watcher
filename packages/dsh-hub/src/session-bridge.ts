@@ -43,8 +43,16 @@ export interface SessionBridgeContext {
   get?: (name: string) => unknown;
   on?: (event: string, listener: (...args: unknown[]) => void) => (() => void) | void;
   logger?:
-    | ((name: string) => { info?: (...args: unknown[]) => void; warn?: (...args: unknown[]) => void })
-    | { info?: (...args: unknown[]) => void; warn?: (...args: unknown[]) => void };
+    | ((name: string) => {
+        info?: (...args: unknown[]) => void;
+        warn?: (...args: unknown[]) => void;
+        error?: (...args: unknown[]) => void;
+      })
+    | {
+        info?: (...args: unknown[]) => void;
+        warn?: (...args: unknown[]) => void;
+        error?: (...args: unknown[]) => void;
+      };
   agents?: {
     get?: (sessionId: string) => unknown;
     withoutInitiator?: <T>(fn: () => Promise<T> | T) => Promise<T> | T;

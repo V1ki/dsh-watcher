@@ -303,8 +303,17 @@ export class VaultRuntime implements VaultService {
       }),
     );
 
+    const { principal: postPrincipal } = this.assertAuthorizedPrincipal(exec);
+    const postAllowedSet = new Set<VaultVisibility>(postPrincipal.allowedCircles);
+
     collectedHits.sort(compareHits);
     const finalHits = collectedHits.slice(0, limit);
+    if (finalHits.some((hit) => !postAllowedSet.has(hit.circle))) {
+      throw new VaultError(
+        'VAULT_FORBIDDEN',
+        'Current session is not permitted to query the knowledge vault.',
+      );
+    }
 
     if (finalHits.some((hit) => hit.circle !== 'external')) {
       this.taintForPrivateRead(rootSessionId, sessionId, 'vault_search_non_external');
@@ -313,8 +322,8 @@ export class VaultRuntime implements VaultService {
     return {
       ok: true,
       query: queryText,
-      tier: principal.tier,
-      allowedCircles: [...principal.allowedCircles],
+      tier: postPrincipal.tier,
+      allowedCircles: [...postPrincipal.allowedCircles],
       tainted: this.deps.isSessionTainted(rootSessionId),
       total: finalHits.length,
       hits: finalHits,
@@ -361,7 +370,21 @@ export class VaultRuntime implements VaultService {
     };
 
     const rawResult = await provider.context(itemId, { before, after }, scope);
-    const allowedSet = new Set<VaultVisibility>(principal.allowedCircles);
+    const { principal: postPrincipal } = this.assertAuthorizedPrincipal(exec);
+    const allowedSet = new Set<VaultVisibility>(postPrincipal.allowedCircles);
+
+    if (
+      rawResult &&
+      typeof rawResult === 'object' &&
+      VALID_VAULT_CIRCLES.has(rawResult.circle) &&
+      !allowedSet.has(rawResult.circle) &&
+      principal.allowedCircles.includes(rawResult.circle)
+    ) {
+      throw new VaultError(
+        'VAULT_FORBIDDEN',
+        'Current session is not permitted to query the knowledge vault.',
+      );
+    }
 
     let filteredResult: VaultContextResult | null = null;
     if (rawResult && typeof rawResult === 'object') {
@@ -396,8 +419,8 @@ export class VaultRuntime implements VaultService {
       ok: true,
       source: provider.id,
       itemId,
-      tier: principal.tier,
-      allowedCircles: [...principal.allowedCircles],
+      tier: postPrincipal.tier,
+      allowedCircles: [...postPrincipal.allowedCircles],
       tainted: this.deps.isSessionTainted(rootSessionId),
       result: filteredResult,
     };
