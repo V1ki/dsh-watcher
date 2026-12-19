@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { PUBLIC_TAINT_WARNING_TEXT } from '@local/dsh-hub';
 import type {
   AdminWechatHandleResult,
@@ -49,6 +49,7 @@ import {
   resolveAttentionDestination,
 } from './policy.js';
 import {
+  hasMutatingCuaCommand,
   isEscalatedSandboxRequest,
   isReadOnlyBash,
   needsOperationConfirmation,
@@ -286,6 +287,7 @@ export class RouterRuntime {
   private readonly homeDir?: string;
   private readonly disposers: Array<() => void> = [];
   private readonly ownerAlertDedupe = new Map<string, number>();
+  private readonly ownerAlertFallbackDedupe = new Map<string, number>();
   private readonly ownerAlertInFlight = new Set<string>();
   private readonly ownerAlertWindowSlots: Array<{ ts: number }> = [];
   private readonly ownerAlertDedupeWindowMs: number;
@@ -1321,6 +1323,12 @@ export class RouterRuntime {
 
     if (exec.name === 'bash') {
       const command = exec.arguments?.command;
+      if (principal.role === 'owner_session' && hasMutatingCuaCommand(command)) {
+        return {
+          kind: 'deny',
+          reason: '禁止在主人会话的终端中执行会操作界面的 cua 命令；发送微信消息请使用 wxarc_proactive_send。',
+        };
+      }
       if (this.isExplicitTopLevelDangerFullAccess(principal, exec)) {
         return { kind: 'allow' };
       }
@@ -1518,7 +1526,7 @@ export class RouterRuntime {
 
     const deferredNotifs = this.db.listNotifications({ status: 'deferred', limit: 200, order: 'asc' });
     for (const notif of deferredNotifs) {
-      if (seen.has(notif.decisionId)) continue;
+      if (!notif.decisionId || seen.has(notif.decisionId)) continue;
       const decision = this.db.getDecision(notif.decisionId);
       if (!decision || decision.status === 'resolved' || decision.status === 'filtered') continue;
       seen.add(decision.id);
@@ -2045,10 +2053,21 @@ export class RouterRuntime {
       return false;
     }
 
+    const bucket = Math.floor(nowMs / this.ownerAlertDedupeWindowMs);
+
     const transport = this.hub.getWechatTransport?.();
     if (!transport) {
       this.resolveLogger()?.warn?.(
         `[dsh-router] owner alert skipped (wechat transport unavailable): ${dedupeKey}`,
+      );
+      this.persistOwnerAlertFallback(
+        alert,
+        dedupeKey,
+        title,
+        message,
+        nowMs,
+        bucket,
+        '微信私聊发送失败（wechat_transport_unavailable），已回落到网页提醒。',
       );
       return false;
     }
@@ -2069,6 +2088,15 @@ export class RouterRuntime {
         this.resolveLogger()?.warn?.(
           `[dsh-router] owner alert kept local (verified controllerId unavailable): ${dedupeKey}`,
         );
+        this.persistOwnerAlertFallback(
+          alert,
+          dedupeKey,
+          title,
+          message,
+          nowMs,
+          bucket,
+          '微信私聊发送失败（owner_id_unavailable），已回落到网页提醒。',
+        );
         return false;
       }
 
@@ -2078,7 +2106,6 @@ export class RouterRuntime {
         message && message !== title ? message : '',
       ].filter(Boolean);
       const text = lines.join('\n');
-      const bucket = Math.floor(nowMs / this.ownerAlertDedupeWindowMs);
       const idempotencyKey = `router-owner-alert:${dedupeKey}:${bucket}`;
       const alertReceiptLine = formatOutboundReceiptLine(text);
       const alertReceiptLines = alertReceiptLine ? [alertReceiptLine] : undefined;
@@ -2161,6 +2188,21 @@ export class RouterRuntime {
         this.resolveLogger()?.warn?.(
           `[dsh-router] owner alert not confirmed sent (status=${sent.status}): ${dedupeKey}`,
         );
+        if (sent.status !== 'staged') {
+          const safeDetail =
+            typeof sent.detail === 'string' && sent.detail.trim()
+              ? sent.detail.replace(/[\r\n]+/g, ' ').trim().slice(0, 120)
+              : `wechat_send_${sent.status}`;
+          this.persistOwnerAlertFallback(
+            alert,
+            dedupeKey,
+            title,
+            message,
+            nowMs,
+            bucket,
+            `微信私聊发送失败（${safeDetail}），已回落到网页提醒。`,
+          );
+        }
         return false;
       } finally {
         this.ownerSession.releaseReceiptCapture(pinnedAlertBinding.captureToken);
@@ -2168,6 +2210,15 @@ export class RouterRuntime {
     } catch (err) {
       this.resolveLogger()?.warn?.(
         `[dsh-router] owner alert send failed (${dedupeKey}): ${err instanceof Error ? err.message : String(err)}`,
+      );
+      this.persistOwnerAlertFallback(
+        alert,
+        dedupeKey,
+        title,
+        message,
+        nowMs,
+        bucket,
+        '微信私聊发送异常，已回落到网页提醒。',
       );
       return false;
     } finally {
@@ -2178,6 +2229,57 @@ export class RouterRuntime {
           this.ownerAlertWindowSlots.splice(idx, 1);
         }
       }
+    }
+  }
+
+  private persistOwnerAlertFallback(
+    alert: HubOwnerAlertInput,
+    dedupeKey: string,
+    title: string,
+    message: string,
+    nowMs: number,
+    bucket: number,
+    reason: string,
+  ): void {
+    for (const [key, ts] of this.ownerAlertFallbackDedupe.entries()) {
+      if (nowMs - ts >= this.ownerAlertDedupeWindowMs) {
+        this.ownerAlertFallbackDedupe.delete(key);
+      }
+    }
+    if (this.ownerAlertFallbackDedupe.has(dedupeKey)) {
+      return;
+    }
+    const hash = createHash('sha256').update(dedupeKey).digest('hex').slice(0, 16);
+    const id = `owner-alert:${hash}:${bucket}`;
+    const existing = this.db.getNotification(id);
+    if (existing) {
+      this.ownerAlertFallbackDedupe.set(dedupeKey, nowMs);
+      return;
+    }
+    const nowIso = new Date(nowMs).toISOString();
+    const source = (alert.source || 'system').trim() || 'system';
+    const displayTitle = title || '系统提醒';
+    const summary = message && message !== displayTitle ? message : displayTitle;
+    try {
+      this.db.upsertNotification({
+        id,
+        decisionId: null,
+        channel: 'web',
+        target: 'web',
+        title: `[${source}] ${displayTitle}`,
+        summary,
+        reason,
+        rawUrl: null,
+        status: 'failed',
+        dueAt: null,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      });
+      this.ownerAlertFallbackDedupe.set(dedupeKey, nowMs);
+    } catch (err) {
+      this.resolveLogger()?.warn?.(
+        `[dsh-router] owner alert fallback persist failed (${dedupeKey}): ${err instanceof Error ? err.message : String(err)}`,
+      );
     }
   }
 
@@ -2852,7 +2954,7 @@ export class RouterRuntime {
     >();
 
     for (const notif of deferredList) {
-      const decision = this.db.getDecision(notif.decisionId);
+      const decision = notif.decisionId ? this.db.getDecision(notif.decisionId) : null;
       if (!decision || decision.status === 'resolved' || decision.status === 'filtered') {
         this.db.upsertNotification({
           ...notif,
@@ -3128,6 +3230,7 @@ export class RouterRuntime {
     if (this.disposed) return;
     this.disposed = true;
     this.ownerAlertDedupe.clear();
+    this.ownerAlertFallbackDedupe.clear();
     this.ownerAlertInFlight.clear();
     this.ownerAlertWindowSlots.length = 0;
     this.ownerSession.dispose();

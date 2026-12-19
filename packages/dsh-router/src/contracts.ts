@@ -86,7 +86,7 @@ export interface RouterDecisionRecord {
 
 export interface RouterNotificationRecord {
   id: string;
-  decisionId: string;
+  decisionId: string | null;
   channel: NotifyChannel;
   target: string;
   title: string;

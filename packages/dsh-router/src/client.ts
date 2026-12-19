@@ -109,7 +109,7 @@ interface FloorInfo {
 
 interface NotificationView {
   id: string;
-  decisionId: string;
+  decisionId: string | null;
   channel: Channel;
   title: string;
   summary: string;
@@ -242,6 +242,9 @@ void (() => {
         weixin: { key: 'wechat', label: '微信' },
         wx: { key: 'wechat', label: '微信' },
         memo: { key: 'memo', label: '备忘' },
+        'trigger-memo': { key: 'memo', label: '备忘' },
+        router: { key: 'other', label: 'Router' },
+        system: { key: 'other', label: '系统' },
         tool: { key: 'other', label: '工具' },
       };
       const REC_MARK = '[(（\\[【]\\s*(?:recommended|推荐)\\s*[)）\\]】]';
@@ -1476,7 +1479,7 @@ void (() => {
         const threadByDecision = new Map<string, DecisionThread>();
         for (const t of threadsAll) for (const d of t.items) threadByDecision.set(d.id, t);
         const notifTimes = (n: NotificationView): ReactNodeLike => {
-          const d = decisionById.get(n.decisionId);
+          const d = n.decisionId ? decisionById.get(n.decisionId) : undefined;
           const t = d ? threadByDecision.get(d.id) : undefined;
           const f = d && t ? floorOf(t, d) : null;
           return h(Fragment, null,
@@ -1493,7 +1496,7 @@ void (() => {
         const unreadCount = notifications.filter(isUnread).length;
         const nq = notifQuery.trim().toLowerCase();
         const notifMeta = (n: NotificationView): { source: string; title: string; key: string; actor: string } => {
-          const d = decisionById.get(n.decisionId);
+          const d = n.decisionId ? decisionById.get(n.decisionId) : undefined;
           if (d) return { source: d.source, title: threadTitle(d.source, d.threadKey), key: threadKeyOf(d.source, d.threadKey, n.id), actor: d.actor || '' };
           const m = /^\s*\[([^\]]+)\]\s*(.+)$/.exec(n.title || '');
           if (m) return { source: m[1], title: threadTitle(m[1], m[2]), key: threadKeyOf(m[1], m[2], n.id), actor: '' };
@@ -1573,8 +1576,8 @@ void (() => {
 
         const renderNotifThread = (t: NotifThread): ReactNodeLike => {
           const n = t.primary;
-          const d = decisionById.get(n.decisionId);
-          const sid = d?.workerSessionId ?? t.items.map((x) => decisionById.get(x.decisionId)?.workerSessionId ?? '').find(Boolean) ?? null;
+          const d = n.decisionId ? decisionById.get(n.decisionId) : undefined;
+          const sid = d?.workerSessionId ?? t.items.map((x) => (x.decisionId ? decisionById.get(x.decisionId)?.workerSessionId : '') ?? '').find(Boolean) ?? null;
           const openKey = `nt:${t.key}`;
           const open = notifOpen(t);
           const pendingIds = t.items.filter((x) => x.status !== 'read').map((x) => x.id);

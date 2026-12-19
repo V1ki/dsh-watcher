@@ -90,7 +90,7 @@ CREATE INDEX IF NOT EXISTS idx_router_decisions_thread
 
 CREATE TABLE IF NOT EXISTS router_notifications (
   id TEXT PRIMARY KEY,
-  decision_id TEXT NOT NULL,
+  decision_id TEXT,
   channel TEXT NOT NULL,
   target TEXT NOT NULL,
   title TEXT NOT NULL,
@@ -212,7 +212,7 @@ function mapDecisionRow(row: SqlRow): RouterDecisionRecord {
 function mapNotificationRow(row: SqlRow): RouterNotificationRecord {
   return {
     id: String(row.id),
-    decisionId: String(row.decision_id),
+    decisionId: row.decision_id == null ? null : String(row.decision_id),
     channel: String(row.channel) as NotifyChannel,
     target: String(row.target),
     title: String(row.title),
@@ -243,6 +243,7 @@ export class RouterDb {
       this.db.exec(SCHEMA_SQL);
       this.ensureDecisionColumns();
       this.ensureApprovalColumns();
+      this.ensureNotificationSchema();
       this.cleanupLegacyMeta();
       this.cancelStalePendingApprovals();
       if (options.legacyWxarcDbPath) {
@@ -262,6 +263,7 @@ export class RouterDb {
     this.db.exec(SCHEMA_SQL);
     this.ensureDecisionColumns();
     this.ensureApprovalColumns();
+    this.ensureNotificationSchema();
     this.cleanupLegacyMeta();
     this.cancelStalePendingApprovals();
     const legacyPath =
@@ -305,6 +307,55 @@ export class RouterDb {
     const existing = new Set(cols.map((c) => String(c.name ?? '')));
     if (!existing.has('decision_fingerprint')) {
       this.db.exec('ALTER TABLE router_approvals ADD COLUMN decision_fingerprint TEXT');
+    }
+  }
+
+  private ensureNotificationSchema(): void {
+    const cols = this.db.prepare('PRAGMA table_info(router_notifications)').all() as Array<{
+      name?: string;
+      notnull?: number;
+    }>;
+    const decisionCol = cols.find((c) => String(c.name ?? '') === 'decision_id');
+    if (!decisionCol || Number(decisionCol.notnull ?? 0) === 0) {
+      return;
+    }
+    this.db.exec('PRAGMA foreign_keys = OFF;');
+    try {
+      this.transaction(() => {
+        this.db.exec(`
+          CREATE TABLE router_notifications_next (
+            id TEXT PRIMARY KEY,
+            decision_id TEXT,
+            channel TEXT NOT NULL,
+            target TEXT NOT NULL,
+            title TEXT NOT NULL,
+            summary TEXT NOT NULL,
+            reason TEXT NOT NULL,
+            raw_url TEXT,
+            status TEXT NOT NULL,
+            due_at TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            FOREIGN KEY (decision_id) REFERENCES router_decisions(id) ON DELETE CASCADE
+          ) STRICT;
+          INSERT INTO router_notifications_next (
+            id, decision_id, channel, target, title, summary, reason, raw_url,
+            status, due_at, created_at, updated_at
+          )
+          SELECT
+            id, decision_id, channel, target, title, summary, reason, raw_url,
+            status, due_at, created_at, updated_at
+          FROM router_notifications;
+          DROP TABLE router_notifications;
+          ALTER TABLE router_notifications_next RENAME TO router_notifications;
+          CREATE INDEX IF NOT EXISTS idx_router_notifications_status_due
+            ON router_notifications (status, due_at);
+          CREATE INDEX IF NOT EXISTS idx_router_notifications_decision
+            ON router_notifications (decision_id, created_at DESC);
+        `);
+      });
+    } finally {
+      this.db.exec('PRAGMA foreign_keys = ON;');
     }
   }
 
@@ -639,7 +690,7 @@ export class RouterDb {
       )
       .run(
         record.id,
-        record.decisionId,
+        record.decisionId ?? null,
         record.channel,
         record.target,
         record.title,
@@ -687,7 +738,7 @@ export class RouterDb {
 
   countUnreadNotifications(): number {
     const row = this.db
-      .prepare("SELECT COUNT(*) AS count FROM router_notifications WHERE channel IN ('web', 'wechat') AND status = 'delivered'")
+      .prepare("SELECT COUNT(*) AS count FROM router_notifications WHERE channel IN ('web', 'wechat') AND status IN ('delivered', 'failed')")
       .get() as { count?: number } | undefined;
     return Number(row?.count ?? 0);
   }
