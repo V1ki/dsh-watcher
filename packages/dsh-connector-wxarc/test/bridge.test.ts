@@ -1398,3 +1398,415 @@ test('recoverOwnerProactiveDeliveries flushes recent pre-send failed owner repli
   assert.equal(statusById('wxp_clicked'), 'failed');
   assert.equal(statusById('wxp_other_session'), 'failed');
 });
+
+test('processNative non-GUI LLM work does not block concurrent sendProactive while GUI delivery serializes cleanly', async (t) => {
+  const f = createAutomationFixture(t);
+  let releaseAudit!: () => void;
+  let auditEntered!: () => void;
+  const auditStarted = new Promise<void>((resolve) => {
+    auditEntered = resolve;
+  });
+  const auditGate = new Promise<void>((resolve) => {
+    releaseAudit = resolve;
+  });
+  f.auto.llm = {
+    prepareCall: async (config: Record<string, unknown>, signal?: AbortSignal) => ({
+      config,
+      stream: async function* () {
+        auditEntered();
+        await new Promise<void>((resolve, reject) => {
+          if (signal?.aborted) {
+            reject(signal.reason ?? new Error('aborted'));
+            return;
+          }
+          const onAbort = () => reject(signal?.reason ?? new Error('aborted'));
+          signal?.addEventListener('abort', onAbort, { once: true });
+          void auditGate.then(() => {
+            signal?.removeEventListener('abort', onAbort);
+            resolve();
+          });
+        });
+        yield {
+          type: 'text-delta',
+          text: '{"staleRisk":false,"identityRisk":false,"reason":"ok"}',
+        };
+        yield { type: 'finish', reason: { kind: 'stop' } };
+      },
+    }),
+  };
+
+  let inFlightGui = 0;
+  let maxConcurrentGui = 0;
+  const deliveryOrder: string[] = [];
+  let releaseGroupGui!: () => void;
+  let groupGuiEntered!: () => void;
+  const groupGuiStarted = new Promise<void>((resolve) => {
+    groupGuiEntered = resolve;
+  });
+  const groupGuiGate = new Promise<void>((resolve) => {
+    releaseGroupGui = resolve;
+  });
+  f.cua.prepare = async (job: Record<string, any>) => {
+    inFlightGui += 1;
+    maxConcurrentGui = Math.max(maxConcurrentGui, inFlightGui);
+    assert.ok(f.auto.active !== null);
+    if (job.event?.session === 'group_busy@chatroom') {
+      groupGuiEntered();
+      await groupGuiGate;
+    } else {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    return async () => {
+      deliveryOrder.push(`${job.event?.session}:${job.decision.text}`);
+      inFlightGui -= 1;
+      return { confirmed: true };
+    };
+  };
+
+  const nowMs = f.auto.now();
+  const groupEvent = {
+    id: 501,
+    seq: 501,
+    kind: 'text',
+    session: 'group_busy@chatroom',
+    sender: 'xienan',
+    senderId: 'wxid_xienan',
+    sourceKey: 'key-501',
+    local_type: 1,
+    text: '联系上下文，猜猜 @knight',
+    ts: Math.floor(nowMs / 1000),
+    dshRunId: 'run-501',
+    dshSessionId: 'sess-501',
+    dshAcceptedAt: nowMs,
+  };
+  const groupRule = {
+    kind: 'text',
+    sourceId: 'group_busy@chatroom',
+    title: 'AI群',
+    search: 'AI群',
+    wechatId: 'group_busy@chatroom',
+    uniqueTitle: true,
+  };
+  f.store.db.exec(`CREATE TABLE IF NOT EXISTS dsh_runs (
+    id TEXT PRIMARY KEY,
+    status TEXT NOT NULL,
+    preview INTEGER NOT NULL DEFAULT 0,
+    event TEXT NOT NULL DEFAULT '{}'
+  )`);
+  f.store.db
+    .prepare(
+      `INSERT INTO automation_jobs(event_seq, source_key, revision, event, rule, status, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, 'agent_running', ?, ?)`,
+    )
+    .run(
+      501,
+      'key-501',
+      f.auto.settings().revision,
+      JSON.stringify(groupEvent),
+      JSON.stringify(groupRule),
+      nowMs,
+      nowMs,
+    );
+
+  const runRecord = {
+    id: 'run-501',
+    session_id: 'sess-501',
+    status: 'ready',
+    detail: '',
+    manual: false,
+    preview: false,
+    decision: {
+      action: 'reply',
+      text: '这是一个超过六十字符的群聊长回复内容，用来触发同步的草稿时效与身份审计调用，验证不会阻塞私聊主动发送队列。',
+      reason: '回复群友提问',
+    },
+  };
+  f.auto.agentBridge = {
+    poll: async () => runRecord,
+    run: () => runRecord,
+    webSearchStats: () => ({ calls: 0, succeeded: 0 }),
+    update: () => {},
+    cancelAll: () => {},
+  } as unknown as AgentBridge;
+
+  const processPromise = f.auto.processNative();
+  await auditStarted;
+
+  assert.equal(f.auto.status().active, true);
+  assert.equal(f.auto.active, null);
+
+  const ownerRes = await f.auto.sendProactive({
+    session: 'wxid_owner',
+    text: '晚饭可以吃番茄炒蛋配米饭',
+    idempotencyKey: 'router-owner-reply:turn-concurrent-1',
+    mode: 'send',
+    reason: 'owner_session_reply',
+  });
+  assert.equal(ownerRes.status, 'sent');
+  assert.deepEqual(deliveryOrder, ['wxid_owner:晚饭可以吃番茄炒蛋配米饭']);
+
+  releaseAudit();
+  await groupGuiStarted;
+
+  const secondOwnerPromise = f.auto.sendProactive({
+    session: 'wxid_owner',
+    text: '饭后记得散散步',
+    idempotencyKey: 'router-owner-reply:turn-concurrent-2',
+    mode: 'send',
+    reason: 'owner_session_reply',
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(inFlightGui, 1);
+  releaseGroupGui();
+
+  const [, secondOwnerRes] = await Promise.all([processPromise, secondOwnerPromise]);
+  assert.equal(secondOwnerRes.status, 'sent');
+  assert.equal(maxConcurrentGui, 1);
+  assert.equal(deliveryOrder.length, 3);
+  assert.equal(deliveryOrder[1]!.startsWith('group_busy@chatroom:'), true);
+  assert.equal(deliveryOrder[2], 'wxid_owner:饭后记得散散步');
+  assert.equal(f.auto.active, null);
+  assert.equal(f.auto.status().active, false);
+});
+
+test('sendProactive waits cleanly on GUI lock, aborts immediately on caller signal, and recovers after wait-timeout skip', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'wxarc-guilock-'));
+  const store = new Store(dir);
+  const sent: string[] = [];
+  const cua = {
+    prepare: async (job: Record<string, any>) => async () => {
+      sent.push(job.decision.text);
+      return { confirmed: true };
+    },
+  };
+  const auto = new Automation({
+    store,
+    listener: { status: () => ({ healthy: true }), wechatRoot: '/data/wxid_bot_1234' },
+    cua,
+    wxarcHome: dir,
+    resolveTarget: async (e: Record<string, any>) => ({
+      kind: 'text',
+      sourceId: e.session,
+      title: e.session,
+      search: e.session,
+      wechatId: e.session,
+      uniqueTitle: true,
+    }),
+    proactiveGuiWaitTimeoutMs: 80,
+  });
+  auto.save(
+    {
+      ...auto.settings().policy,
+      enabled: true,
+      mode: 'send',
+      provider: 'test',
+      model: 'test',
+      ownId: 'wxid_bot',
+      instructions: '自然回复',
+      allChats: true,
+    },
+    0,
+  );
+  t.after(async () => {
+    await auto.close();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  let releaseHolder!: () => void;
+  const holderDone = auto.withGuiLock({}, async () => {
+    await new Promise<void>((resolve) => {
+      releaseHolder = resolve;
+    });
+  });
+
+  const abortCtrl = new AbortController();
+  const abortedStart = Date.now();
+  const abortedPromise = auto.sendProactive(
+    {
+      session: 'wxid_owner',
+      text: '取消等待测试',
+      idempotencyKey: 'gui-wait-abort-1',
+      mode: 'send',
+    },
+    abortCtrl.signal,
+  );
+  setTimeout(() => abortCtrl.abort(), 20);
+  const abortedRes = await abortedPromise;
+  assert.equal(abortedRes.status, 'failed');
+  assert.equal(abortedRes.detail, 'Aborted while waiting for GUI slot');
+  assert.ok(Date.now() - abortedStart < 500);
+
+  const timedOutRes = await auto.sendProactive({
+    session: 'wxid_owner',
+    text: '超时后重试测试',
+    idempotencyKey: 'gui-wait-timeout-1',
+    mode: 'send',
+  });
+  assert.equal(timedOutRes.status, 'skipped');
+  assert.equal(timedOutRes.detail, 'Automation GUI busy; skipped proactive send');
+
+  const queuedAfterTimeout = auto.sendProactive({
+    session: 'wxid_owner',
+    text: '超时后重试测试',
+    idempotencyKey: 'gui-wait-timeout-1',
+    mode: 'send',
+  });
+  setTimeout(() => releaseHolder(), 25);
+  await holderDone;
+  const retriedRes = await queuedAfterTimeout;
+  assert.equal(retriedRes.status, 'sent');
+  assert.deepEqual(sent, ['超时后重试测试']);
+  assert.equal(auto.active, null);
+});
+
+test('save() changing Chat A policy during concurrent processNative(Chat A) and sendProactive(Owner DM) aborts only Chat A', async (t) => {
+  const f = createAutomationFixture(t);
+  let auditAborted = false;
+  let auditEntered!: () => void;
+  const auditStarted = new Promise<void>((resolve) => {
+    auditEntered = resolve;
+  });
+  f.auto.llm = {
+    prepareCall: async (config: Record<string, unknown>, signal?: AbortSignal) => ({
+      config,
+      stream: async function* () {
+        auditEntered();
+        await new Promise<void>((_resolve, reject) => {
+          signal?.addEventListener(
+            'abort',
+            () => {
+              auditAborted = true;
+              reject(signal.reason ?? new Error('aborted'));
+            },
+            { once: true },
+          );
+        });
+        yield { type: 'finish', reason: { kind: 'stop' } };
+      },
+    }),
+  };
+
+  let ownerGuiEntered!: () => void;
+  let releaseOwnerGui!: () => void;
+  const ownerGuiStarted = new Promise<void>((resolve) => {
+    ownerGuiEntered = resolve;
+  });
+  const ownerGuiGate = new Promise<void>((resolve) => {
+    releaseOwnerGui = resolve;
+  });
+  f.cua.prepare = async (job: Record<string, any>, signal?: AbortSignal) => {
+    if (job.event?.session === 'wxid_owner') {
+      ownerGuiEntered();
+      await ownerGuiGate;
+      signal?.throwIfAborted();
+    }
+    return async () => {
+      f.committed.push(job.decision.text);
+      return { confirmed: true };
+    };
+  };
+
+  const nowMs = f.auto.now();
+  const groupEvent = {
+    id: 601,
+    seq: 601,
+    kind: 'text',
+    session: 'chat_a@chatroom',
+    sender: 'peer',
+    senderId: 'wxid_peer',
+    sourceKey: 'key-601',
+    local_type: 1,
+    text: '问一个问题 @knight',
+    ts: Math.floor(nowMs / 1000),
+    dshRunId: 'run-601',
+    dshSessionId: 'sess-601',
+    dshAcceptedAt: nowMs,
+  };
+  const groupRule = {
+    kind: 'text',
+    sourceId: 'chat_a@chatroom',
+    title: '群A',
+    search: '群A',
+    wechatId: 'chat_a@chatroom',
+    uniqueTitle: true,
+  };
+  f.store.db.exec(`CREATE TABLE IF NOT EXISTS dsh_runs (
+    id TEXT PRIMARY KEY,
+    status TEXT NOT NULL,
+    preview INTEGER NOT NULL DEFAULT 0,
+    event TEXT NOT NULL DEFAULT '{}'
+  )`);
+  f.store.db
+    .prepare(
+      `INSERT INTO automation_jobs(event_seq, source_key, revision, event, rule, status, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, 'agent_running', ?, ?)`,
+    )
+    .run(
+      601,
+      'key-601',
+      f.auto.settings().revision,
+      JSON.stringify(groupEvent),
+      JSON.stringify(groupRule),
+      nowMs,
+      nowMs,
+    );
+  const runRecord = {
+    id: 'run-601',
+    session_id: 'sess-601',
+    status: 'ready',
+    detail: '',
+    manual: false,
+    preview: false,
+    decision: {
+      action: 'reply',
+      text: '这是一段超过六十字符的回复，用来进入审计阶段，并在同时进行私聊发送时验证更新群A规则不会中断私聊发送。',
+      reason: '测试隔离',
+    },
+  };
+  f.auto.agentBridge = {
+    poll: async () => runRecord,
+    run: () => runRecord,
+    webSearchStats: () => ({ calls: 0, succeeded: 0 }),
+    update: () => {},
+    cancel: () => {},
+    cancelAll: () => {},
+  } as unknown as AgentBridge;
+
+  const procPromise = f.auto.processNative();
+  await auditStarted;
+
+  const ownerPromise = f.auto.sendProactive({
+    session: 'wxid_owner',
+    text: '私聊不受群A配置更新影响',
+    idempotencyKey: 'owner-isolated-from-chat-a',
+    mode: 'send',
+    reason: 'owner_session_reply',
+  });
+  await ownerGuiStarted;
+
+  const current = f.auto.settings();
+  f.auto.save(
+    {
+      ...current.policy,
+      rules: [
+        ...current.policy.rules,
+        {
+          kind: 'text',
+          sourceId: 'chat_a@chatroom',
+          title: '群A',
+          search: '群A',
+          wechatId: 'chat_a@chatroom',
+          instructions: '新的群A规则',
+        },
+      ],
+    },
+    current.revision,
+  );
+  releaseOwnerGui();
+
+  const [, ownerRes] = await Promise.all([procPromise, ownerPromise]);
+  assert.equal(auditAborted, true);
+  assert.equal(ownerRes.status, 'sent');
+  assert.deepEqual(f.committed, ['私聊不受群A配置更新影响']);
+});

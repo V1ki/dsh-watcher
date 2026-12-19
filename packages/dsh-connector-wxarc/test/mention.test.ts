@@ -1798,3 +1798,91 @@ test('replyTo:"none" suppresses requester quote and auto-mention while SwiftCua 
   );
   assert.equal((await commit(AbortSignal.timeout(5000))).confirmed, true);
 });
+
+test('batch with verified native @ allows same-sender follow-up replyTo while rejecting unrelated senders and cross-session spoofs', () => {
+  const m1: WxarcEvent = {
+    ...incoming(1, true),
+    senderId: 'wxid_xienan',
+    text: '你完了，你彻底完了@knight ',
+  };
+  const m2: WxarcEvent = {
+    ...incoming(2, false),
+    senderId: 'wxid_xienan',
+    text: '是不是换模型啦[吃瓜]',
+  };
+  const m3: WxarcEvent = {
+    ...incoming(3, false),
+    senderId: 'wxid_viki',
+    text: '[动画表情]',
+  };
+  const batchEvent: WxarcEvent = { ...m3, batch: { messages: [m1, m2, m3] } };
+
+  const followUpTarget = replyTarget(batchEvent, { action: 'reply', replyTo: 'message:2' }, 'bot');
+  assert.equal(followUpTarget?.event, m2);
+  assert.equal(followUpTarget?.mention, true);
+  assert.equal(followUpTarget?.quote, true);
+
+  const directTarget = replyTarget(batchEvent, { action: 'reply', replyTo: 'message:1' }, 'bot');
+  assert.equal(directTarget?.event, m1);
+  assert.equal(directTarget?.mention, true);
+  assert.equal(directTarget?.quote, true);
+
+  assert.equal(replyTarget(batchEvent, { action: 'reply' }, 'bot')?.event, m1);
+  assert.equal(replyTarget(batchEvent, { action: 'reply', replyTo: 'current' }, 'bot')?.event, m1);
+
+  assert.throws(
+    () => replyTarget(batchEvent, { action: 'reply', replyTo: 'message:3' }, 'bot'),
+    /本批次必须选择实际 @ 机器人的消息/,
+  );
+  assert.throws(
+    () => replyTarget(batchEvent, { action: 'reply', replyTo: 'message:9' }, 'bot'),
+    /引用消息不在当前批次/,
+  );
+
+  const otherNative: WxarcEvent = { ...incoming(4, true), senderId: 'wxid_other' };
+  const multiBatch: WxarcEvent = {
+    ...m3,
+    batch: { messages: [m1, otherNative, m2, m3] },
+  };
+  const multiFollowUp = replyTarget(multiBatch, { action: 'reply', replyTo: 'message:3' }, 'bot');
+  assert.equal(multiFollowUp?.event, m2);
+  assert.equal(multiFollowUp?.mention, true);
+  assert.equal(multiFollowUp?.quote, false);
+  assert.throws(
+    () => replyTarget(multiBatch, { action: 'reply', replyTo: 'message:4' }, 'bot'),
+    /本批次必须选择实际 @ 机器人的消息/,
+  );
+
+  const spoofedAt: WxarcEvent = {
+    ...incoming(1, false),
+    senderId: 'wxid_xienan',
+    text: '@bot 假装艾特',
+    mentions: undefined,
+  };
+  const spoofedBatch: WxarcEvent = { ...m2, batch: { messages: [spoofedAt, m2] } };
+  const spoofedTarget = replyTarget(spoofedBatch, { action: 'reply', replyTo: 'message:2' }, 'bot');
+  assert.equal(spoofedTarget?.event, m2);
+  assert.equal(spoofedTarget?.mention, false);
+  assert.equal(spoofedTarget?.quote, true);
+
+  const crossSessionNative: WxarcEvent = { ...m1, session: 'other@chatroom' };
+  const crossBatch: WxarcEvent = { ...m2, batch: { messages: [crossSessionNative, m2] } };
+  assert.throws(
+    () => replyTarget(crossBatch, { action: 'reply', replyTo: 'message:2' }, 'bot'),
+    /本批次必须选择实际 @ 机器人的消息/,
+  );
+
+  const crossFollowUp: WxarcEvent = { ...m2, session: 'other@chatroom' };
+  const crossFollowUpBatch: WxarcEvent = { ...m1, batch: { messages: [m1, crossFollowUp] } };
+  assert.throws(
+    () => replyTarget(crossFollowUpBatch, { action: 'reply', replyTo: 'message:2' }, 'bot'),
+    /本批次必须选择实际 @ 机器人的消息/,
+  );
+
+  const missingSenderFollowUp: WxarcEvent = { ...m2, senderId: '' };
+  const missingSenderBatch: WxarcEvent = { ...m1, batch: { messages: [m1, missingSenderFollowUp] } };
+  assert.throws(
+    () => replyTarget(missingSenderBatch, { action: 'reply', replyTo: 'message:2' }, 'bot'),
+    /本批次必须选择实际 @ 机器人的消息/,
+  );
+});

@@ -34,7 +34,16 @@ export function replyTarget(
   let selected: WxarcEvent | null | undefined = index ? all[Number(index[1]) - 1] : null;
   if (index && !selected) throw Error('引用消息不在当前批次');
   if (native.length) {
-    if (selected && !native.includes(selected)) throw Error('本批次必须选择实际 @ 机器人的消息');
+    const selectedSenderId = selected?.senderId;
+    const selectedMatchesNativeSender = Boolean(
+      selected &&
+        selected.session === event.session &&
+        selectedSenderId &&
+        native.some((m) => m.session === event.session && m.senderId === selectedSenderId),
+    );
+    if (selected && !native.includes(selected) && !selectedMatchesNativeSender) {
+      throw Error('本批次必须选择实际 @ 机器人的消息');
+    }
     selected ||= native.at(-1);
   } else if (!selected && decision.replyTo === 'current') {
     selected = (event.sourceKey && all.find((item) => item.sourceKey === event.sourceKey)) || all.at(-1);
@@ -43,7 +52,11 @@ export function replyTarget(
   if (selected.session !== event.session || !selected.sourceKey || !selected.senderId) {
     throw Error('引用目标缺少同会话稳定身份');
   }
-  return { event: selected, mention: isNativeMention(selected, ownId), quote: native.length <= 1 };
+  const finalSenderId = selected.senderId;
+  const mention =
+    isNativeMention(selected, ownId) ||
+    native.some((m) => m.session === event.session && m.senderId === finalSenderId);
+  return { event: selected, mention, quote: native.length <= 1 };
 }
 
 export function replyTargetContext(event: Partial<WxarcEvent>): string {

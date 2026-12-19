@@ -270,7 +270,25 @@ export interface AutomationOptions {
   logger?: { warn?: (...args: unknown[]) => void; info?: (...args: unknown[]) => void };
   now?: () => number;
   proactiveRetryDelaysMs?: readonly number[];
+  proactiveGuiWaitTimeoutMs?: number;
 }
+
+class GuiLockWaitError extends Error {
+  readonly code: 'aborted' | 'timeout';
+
+  constructor(code: 'aborted' | 'timeout', message: string) {
+    super(message);
+    this.code = code;
+  }
+}
+
+interface GuiLockWaiter {
+  event?: AdminEventLike;
+  grant: (abort: AbortController) => void;
+  isCancelled: () => boolean;
+}
+
+const DEFAULT_PROACTIVE_GUI_WAIT_MS = 60_000;
 
 const DEFAULT: AutomationPolicy = {
   enabled: false,
@@ -1178,9 +1196,12 @@ export class Automation {
   readonly directGroupDecision: boolean;
   lease: DatabaseSync | null;
   stopped: boolean;
-  active: AbortController | null;
+  private jobActive: AbortController | null = null;
+  private jobActiveEvent?: AdminEventLike;
+  private guiActive: AbortController | null = null;
+  private guiActiveEvent?: AdminEventLike;
+  private readonly guiWaiters: GuiLockWaiter[] = [];
   private activeJobId: number | null = null;
-  private activeEvent?: AdminEventLike;
   lastError: string | null;
   controller: AbortController;
   archiveHistory: typeof archiveHistory;
@@ -1213,6 +1234,7 @@ export class Automation {
   prepareOutgoingImage: typeof prepareImage;
   logger?: { warn?: (...args: unknown[]) => void; info?: (...args: unknown[]) => void };
   proactiveRetryDelaysMs: readonly number[];
+  private readonly proactiveGuiWaitTimeoutMs: number;
   manual?: Promise<unknown>;
   nextReceiptCheck = 0;
   private proactiveQueue: Promise<void>;
@@ -1232,6 +1254,140 @@ export class Automation {
   private outboxFlushRequested = false;
   private outboxFlushTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly outboxItemTimeoutMs: number;
+
+  get active(): AbortController | null {
+    return this.guiActive;
+  }
+
+  set active(value: AbortController | null) {
+    this.guiActive = value;
+    if (!value) {
+      this.guiActiveEvent = undefined;
+      this.drainGuiWaiters();
+    }
+  }
+
+  private isBusy(): boolean {
+    return Boolean(this.jobActive || this.guiActive);
+  }
+
+  private drainGuiWaiters(): void {
+    while (!this.guiActive && this.guiWaiters.length > 0) {
+      const next = this.guiWaiters.shift()!;
+      if (next.isCancelled()) {
+        continue;
+      }
+      const abort = new AbortController();
+      this.guiActive = abort;
+      this.guiActiveEvent = next.event;
+      next.grant(abort);
+      return;
+    }
+  }
+
+  private acquireGuiLock(options: {
+    event?: AdminEventLike;
+    signal?: AbortSignal;
+    waitTimeoutMs?: number;
+  }): Promise<{ abort: AbortController; release: () => void }> {
+    const { event, signal, waitTimeoutMs } = options;
+    if (this.stopped || signal?.aborted || this.controller.signal.aborted) {
+      return Promise.reject(new GuiLockWaitError('aborted', 'Aborted while waiting for GUI slot'));
+    }
+    const makeLease = (abort: AbortController): { abort: AbortController; release: () => void } => {
+      let released = false;
+      return {
+        abort,
+        release: () => {
+          if (released) return;
+          released = true;
+          if (this.guiActive === abort) {
+            this.guiActive = null;
+            this.guiActiveEvent = undefined;
+            this.drainGuiWaiters();
+          }
+        },
+      };
+    };
+    if (!this.guiActive && this.guiWaiters.length === 0) {
+      const abort = new AbortController();
+      this.guiActive = abort;
+      this.guiActiveEvent = event;
+      return Promise.resolve(makeLease(abort));
+    }
+    return new Promise<{ abort: AbortController; release: () => void }>((resolve, reject) => {
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const cleanup = (): void => {
+        if (timer !== undefined) {
+          clearTimeout(timer);
+          timer = undefined;
+        }
+        signal?.removeEventListener('abort', onAbort);
+        this.controller.signal.removeEventListener('abort', onAbort);
+      };
+      const removeWaiter = (): void => {
+        const idx = this.guiWaiters.indexOf(waiter);
+        if (idx >= 0) {
+          this.guiWaiters.splice(idx, 1);
+        }
+      };
+      const onAbort = (): void => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        removeWaiter();
+        reject(new GuiLockWaitError('aborted', 'Aborted while waiting for GUI slot'));
+      };
+      const onTimeout = (): void => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        removeWaiter();
+        reject(new GuiLockWaitError('timeout', 'Automation GUI busy; skipped proactive send'));
+      };
+      const waiter: GuiLockWaiter = {
+        event,
+        isCancelled: () =>
+          settled || this.stopped || Boolean(signal?.aborted) || this.controller.signal.aborted,
+        grant: (abort: AbortController) => {
+          settled = true;
+          cleanup();
+          resolve(makeLease(abort));
+        },
+      };
+      this.guiWaiters.push(waiter);
+      signal?.addEventListener('abort', onAbort, { once: true });
+      this.controller.signal.addEventListener('abort', onAbort, { once: true });
+      if (
+        typeof waitTimeoutMs === 'number' &&
+        Number.isFinite(waitTimeoutMs) &&
+        waitTimeoutMs >= 0
+      ) {
+        timer = setTimeout(onTimeout, waitTimeoutMs);
+        timer.unref?.();
+      }
+    });
+  }
+
+  async withGuiLock<T>(
+    options: {
+      event?: AdminEventLike;
+      signal?: AbortSignal;
+      waitTimeoutMs?: number;
+    },
+    task: (abort: AbortController) => Promise<T>,
+  ): Promise<T> {
+    const lease = await this.acquireGuiLock(options);
+    try {
+      if (this.stopped || options.signal?.aborted || this.controller.signal.aborted) {
+        throw new GuiLockWaitError('aborted', 'Aborted while waiting for GUI slot');
+      }
+      return await task(lease.abort);
+    } finally {
+      lease.release();
+    }
+  }
 
   get memoDeliveryOutcomeReporter(): HubService['reportMemoDeliveryOutcome'] | undefined {
     return this._memoDeliveryOutcomeReporter;
@@ -1284,6 +1440,7 @@ export class Automation {
     directGroupDecision = false,
     now = Date.now,
     proactiveRetryDelaysMs = DEFAULT_PROACTIVE_RETRY_DELAYS_MS,
+    proactiveGuiWaitTimeoutMs = DEFAULT_PROACTIVE_GUI_WAIT_MS,
   }: AutomationOptions) {
     this.store = store;
     this.listener = listener;
@@ -1346,6 +1503,12 @@ export class Automation {
     this.directGroupDecision = directGroupDecision;
     this.now = now;
     this.proactiveRetryDelaysMs = proactiveRetryDelaysMs;
+    this.proactiveGuiWaitTimeoutMs =
+      typeof proactiveGuiWaitTimeoutMs === 'number' &&
+      Number.isFinite(proactiveGuiWaitTimeoutMs) &&
+      proactiveGuiWaitTimeoutMs >= 0
+        ? Math.floor(proactiveGuiWaitTimeoutMs)
+        : DEFAULT_PROACTIVE_GUI_WAIT_MS;
     const leasePath = join(store.dir, 'automation-owner.sqlite');
     this.lease = new DatabaseSync(leasePath);
     chmodSync(leasePath, 0o600);
@@ -1358,7 +1521,8 @@ export class Automation {
       throw new Error('已有自动处理实例使用此目录，请勿同时启动多个实例', { cause: e });
     }
     this.stopped = false;
-    this.active = null;
+    this.jobActive = null;
+    this.guiActive = null;
     this.lastError = null;
     this.controller = new AbortController();
     this.proactiveQueue = Promise.resolve();
@@ -1589,7 +1753,8 @@ export class Automation {
       db.exec('ROLLBACK');
       throw error;
     }
-    if (this.activeEvent && changed(this.activeEvent)) this.active?.abort();
+    if (this.jobActiveEvent && changed(this.jobActiveEvent)) this.jobActive?.abort();
+    if (this.guiActiveEvent && changed(this.guiActiveEvent)) this.guiActive?.abort();
     for (const id of cancelledRuns) this.agentBridge?.cancel(id, '本会话设置已改变');
     this.agentBridge?.syncLoadedConversations?.();
     return this.settings();
@@ -1703,7 +1868,7 @@ export class Automation {
           (policy.rules.length || policy.allChats || policy.moments !== 'off') &&
           policy.instructions,
       ),
-      active: Boolean(this.active),
+      active: this.isBusy(),
       lastError: this.lastError,
       momentsNotBefore: policy.momentsNotBefore,
       momentsWaiting: policy.moments === 'send' && this.now() < policy.momentsNotBefore,
@@ -2488,7 +2653,7 @@ export class Automation {
   }
 
   previewArticle(seq: number, revision: number): Promise<Record<string, any>> {
-    if (this.active || this.stopped) {
+    if (this.jobActive || this.stopped) {
       return Promise.reject(new Error('当前已有任务正在处理或服务正在停止'));
     }
     const promise = this._previewArticle(seq, revision);
@@ -2531,8 +2696,8 @@ export class Automation {
       throw new Error('跳过本人发送的消息');
     }
     delete source.account;
-    this.activeEvent = selected;
-    const abort = (this.active = new AbortController());
+    this.jobActiveEvent = selected;
+    const abort = (this.jobActive = new AbortController());
     const signal = AbortSignal.any([
       abort.signal,
       this.controller.signal,
@@ -2577,8 +2742,8 @@ export class Automation {
         sent: false,
       };
     } finally {
-      this.activeEvent = undefined;
-      this.active = null;
+      this.jobActiveEvent = undefined;
+      this.jobActive = null;
     }
   }
 
@@ -2651,7 +2816,7 @@ export class Automation {
     if (this.agentBridge) {
       return this.processNative();
     }
-    if (this.active || !this.settings().policy.enabled) {
+    if (this.jobActive || !this.settings().policy.enabled) {
       return;
     }
     const raw = this.store.db
@@ -2662,9 +2827,9 @@ export class Automation {
     }
     const job = this.job(raw.id);
     const policy = resolveEffectiveChatPolicy(this.settings().policy, job.event);
-    this.activeEvent = job.event;
+    this.jobActiveEvent = job.event;
     this.activeJobId = job.id;
-    const abort = (this.active = new AbortController());
+    const abort = (this.jobActive = new AbortController());
     const signal = AbortSignal.any([
       abort.signal,
       this.controller.signal,
@@ -2802,9 +2967,9 @@ export class Automation {
       }
       this.lastError = '有处理记录需要检查';
     } finally {
-      this.activeEvent = undefined;
+      this.jobActiveEvent = undefined;
       this.activeJobId = null;
-      this.active = null;
+      this.jobActive = null;
     }
     if (!this.stopped) {
       await this.flushMemoOutcomeOutbox();
@@ -2878,17 +3043,25 @@ export class Automation {
   }
 
   async processNative(): Promise<void> {
-    if (this.active || !this.settings().policy.enabled || !this.agentBridge) {
+    if (this.jobActive || !this.settings().policy.enabled || !this.agentBridge) {
       return;
     }
-    const abort = (this.active = new AbortController());
+    const abort = (this.jobActive = new AbortController());
     const signal = AbortSignal.any([
       abort.signal,
       this.controller.signal,
       AbortSignal.timeout(120000),
     ]);
     try {
-      await this.stickers?.reconcile(signal);
+      if (this.stickers) {
+        if (this.stickers.panelOpen) {
+          await this.withGuiLock({ signal }, (guiAbort) =>
+            this.stickers.reconcile(AbortSignal.any([signal, guiAbort.signal])),
+          );
+        } else {
+          await this.stickers.reconcile(signal);
+        }
+      }
       const previewRuns = this.store.db
         .prepare("SELECT id FROM dsh_runs WHERE preview=1 AND status IN ('admitting','running','waiting')")
         .all() as unknown as Array<{ id: string }>;
@@ -2900,7 +3073,7 @@ export class Automation {
         .all() as unknown as Array<{ id: number }>;
       for (const row of activeJobs) {
         const job = this.job(row.id);
-        this.activeEvent = job.event;
+        this.jobActiveEvent = job.event;
         this.activeJobId = job.id;
         try {
           if (await this.batches.cancelRequested(job as any)) {
@@ -2942,8 +3115,14 @@ export class Automation {
           }
           const policy = this.assertCurrent(job, signal);
           const decision = run.decision!;
-          if (decision.action !== 'sticker' || decision.stickerId) {
-            await this.stickers?.release(signal);
+          if ((decision.action !== 'sticker' || decision.stickerId) && this.stickers) {
+            if (this.stickers.panelOpen || this.stickers.lease) {
+              await this.withGuiLock({ event: job.event, signal }, (guiAbort) =>
+                this.stickers.release(AbortSignal.any([signal, guiAbort.signal])),
+              );
+            } else {
+              await this.stickers.release(signal);
+            }
           }
           if (
             decision.action === 'reply' &&
@@ -3102,7 +3281,7 @@ export class Automation {
           break;
         }
         let job = this.job(row.id);
-        this.activeEvent = job.event;
+        this.jobActiveEvent = job.event;
         this.activeJobId = job.id;
         if (job.status !== 'queued') {
           continue;
@@ -3375,9 +3554,9 @@ export class Automation {
         }
       }
     } finally {
-      this.activeEvent = undefined;
+      this.jobActiveEvent = undefined;
       this.activeJobId = null;
-      this.active = null;
+      this.jobActive = null;
     }
     if (!this.stopped) {
       await this.flushMemoOutcomeOutbox();
@@ -3385,7 +3564,7 @@ export class Automation {
   }
 
   async resumeJob(id: number, revision: number): Promise<AutomationJob> {
-    if (this.active || this.stopped) {
+    if (this.jobActive || this.stopped) {
       throw new Error('当前正在处理任务，请稍后');
     }
     const job = this.job(id);
@@ -3416,9 +3595,9 @@ export class Automation {
     ) {
       throw new Error('任务来源或当前处理范围已改变，不能继续');
     }
-    this.activeEvent = job.event;
+    this.jobActiveEvent = job.event;
     this.activeJobId = job.id;
-    const abort = (this.active = new AbortController());
+    const abort = (this.jobActive = new AbortController());
     const signal = AbortSignal.any([
       abort.signal,
       this.controller.signal,
@@ -3451,9 +3630,9 @@ export class Automation {
       this.state(id, 'agent_running', '已从原 DSH 会话继续，先核对已有执行结果');
       return this.job(id);
     } finally {
-      this.activeEvent = undefined;
+      this.jobActiveEvent = undefined;
       this.activeJobId = null;
-      this.active = null;
+      this.jobActive = null;
     }
   }
 
@@ -3750,69 +3929,82 @@ export class Automation {
       throw Error('此任务已有发送记录，禁止整组重放');
     }
     let index = startPart;
+    const runLocked =
+      typeof this.withGuiLock === 'function'
+        ? (task: (guiAbort: AbortController) => Promise<void>) =>
+            this.withGuiLock({ event: job.event, signal }, task)
+        : (task: (guiAbort: AbortController) => Promise<void>) => task(new AbortController());
     try {
-      for (; index < parts.length; index++) {
-        const {
-          replyTo: _replyTo,
-          mentions: _mentions,
-          stickerId: _stickerId,
-          ...decision
-        } = job.decision!;
-        const piece: Record<string, any> = {
-          ...job,
-          event: this.job(job.id).event,
-          decision:
-            index === 0
-              ? { ...job.decision!, text: parts[index] }
-              : { ...decision, text: parts[index] },
-        };
-        if (isImage) {
-          if (index === parts.length - 1) {
-            piece.imageBytes = img;
-            piece.decision = { ...decision, text: '[图片]' };
-          } else {
-            piece.decision = {
-              action: 'reply',
-              text: parts[index],
-              replyTo: job.decision!.replyTo,
-              ...(job.decision!.mentions ? { mentions: job.decision!.mentions } : {}),
-            };
-          }
-        } else if (replyStickerItem) {
-          if (index === parts.length - 1) {
-            piece.librarySticker = replyStickerItem;
-            piece.decision = {
-              action: 'sticker',
-              stickerId: replyStickerItem.id,
-              text: '',
-              reason: job.decision!.reason || '',
-            };
-          } else {
-            piece.decision =
+      await runLocked(async (guiAbort) => {
+        const deliverySignal = AbortSignal.any([signal, guiAbort.signal]);
+        for (; index < parts.length; index++) {
+          const {
+            replyTo: _replyTo,
+            mentions: _mentions,
+            stickerId: _stickerId,
+            ...decision
+          } = job.decision!;
+          const piece: Record<string, any> = {
+            ...job,
+            event: this.job(job.id).event,
+            decision:
               index === 0
-                ? {
-                    ...decision,
-                    action: 'reply',
-                    text: parts[index],
-                    ...(job.decision!.replyTo ? { replyTo: job.decision!.replyTo } : {}),
-                    ...(job.decision!.mentions ? { mentions: job.decision!.mentions } : {}),
-                  }
-                : { ...decision, action: 'reply', text: parts[index] };
-          }
-        } else if (isStandaloneLibrarySticker) {
-          piece.decision = {
-            ...job.decision!,
-            text: typeof job.decision!.text === 'string' ? job.decision!.text : '',
+                ? { ...job.decision!, text: parts[index] }
+                : { ...decision, text: parts[index] },
           };
+          if (isImage) {
+            if (index === parts.length - 1) {
+              piece.imageBytes = img;
+              piece.decision = { ...decision, text: '[图片]' };
+            } else {
+              piece.decision = {
+                action: 'reply',
+                text: parts[index],
+                replyTo: job.decision!.replyTo,
+                ...(job.decision!.mentions ? { mentions: job.decision!.mentions } : {}),
+              };
+            }
+          } else if (replyStickerItem) {
+            if (index === parts.length - 1) {
+              piece.librarySticker = replyStickerItem;
+              piece.decision = {
+                action: 'sticker',
+                stickerId: replyStickerItem.id,
+                text: '',
+                reason: job.decision!.reason || '',
+              };
+            } else {
+              piece.decision =
+                index === 0
+                  ? {
+                      ...decision,
+                      action: 'reply',
+                      text: parts[index],
+                      ...(job.decision!.replyTo ? { replyTo: job.decision!.replyTo } : {}),
+                      ...(job.decision!.mentions ? { mentions: job.decision!.mentions } : {}),
+                    }
+                  : { ...decision, action: 'reply', text: parts[index] };
+            }
+          } else if (isStandaloneLibrarySticker) {
+            piece.decision = {
+              ...job.decision!,
+              text: typeof job.decision!.text === 'string' ? job.decision!.text : '',
+            };
+          }
+          const sent = await this.deliverOne(
+            { ...piece, retrying } as any,
+            deliverySignal,
+            index,
+            parts.length,
+          );
+          if (!sent) {
+            return;
+          }
+          if (index < parts.length - 1) {
+            await pause(350, undefined, { signal: deliverySignal });
+          }
         }
-        const sent = await this.deliverOne({ ...piece, retrying } as any, signal, index, parts.length);
-        if (!sent) {
-          return;
-        }
-        if (index < parts.length - 1) {
-          await pause(350, undefined, { signal });
-        }
-      }
+      });
     } catch (error) {
       const errMsg = error instanceof Error ? error.message : String(error);
       const rows = this.deliveryParts(job.id);
@@ -4551,7 +4743,7 @@ export class Automation {
   }
 
   sendDraft(id: number): Promise<AutomationJob> {
-    if (this.active) {
+    if (this.jobActive) {
       return Promise.reject(new Error('当前已有任务正在处理'));
     }
     const promise = this._sendDraft(id);
@@ -4560,7 +4752,7 @@ export class Automation {
   }
 
   async _sendDraft(id: number): Promise<AutomationJob> {
-    if (this.active) {
+    if (this.jobActive) {
       throw new Error('当前已有任务正在处理');
     }
     const job = this.job(id);
@@ -4576,9 +4768,9 @@ export class Automation {
     if (job.event.kind === 'sns' && this.now() < this.settings().policy.momentsNotBefore) {
       throw new Error('尚未到朋友圈自动评论的生效时间');
     }
-    this.activeEvent = job.event;
+    this.jobActiveEvent = job.event;
     this.activeJobId = job.id;
-    const abort = (this.active = new AbortController());
+    const abort = (this.jobActive = new AbortController());
     try {
       const s = AbortSignal.any([
         abort.signal,
@@ -4607,9 +4799,9 @@ export class Automation {
         },
       });
     } finally {
-      this.activeEvent = undefined;
+      this.jobActiveEvent = undefined;
       this.activeJobId = null;
-      this.active = null;
+      this.jobActive = null;
     }
     if (!this.stopped) {
       await this.flushMemoOutcomeOutbox();
@@ -5716,14 +5908,14 @@ export class Automation {
   }
 
   private scheduleMemoOutcomeOutboxFlush(): void {
-    if (this.stopped || !this._memoDeliveryOutcomeReporter || this.active || this.outboxFlushTimer) {
+    if (this.stopped || !this._memoDeliveryOutcomeReporter || this.isBusy() || this.outboxFlushTimer) {
       return;
     }
     const timer = setTimeout(() => {
       if (this.outboxFlushTimer === timer) {
         this.outboxFlushTimer = null;
       }
-      if (!this.stopped && !this.active && this._memoDeliveryOutcomeReporter) {
+      if (!this.stopped && !this.isBusy() && this._memoDeliveryOutcomeReporter) {
         void this.flushMemoOutcomeOutbox();
       }
     }, 0);
@@ -5798,7 +5990,7 @@ export class Automation {
       attempts: number;
     }>;
     for (const row of rows) {
-      if (this.stopped || !this._memoDeliveryOutcomeReporter || this.active) {
+      if (this.stopped || !this._memoDeliveryOutcomeReporter || this.isBusy()) {
         break;
       }
       if (blockedMemoIds.has(row.memo_id)) {
@@ -5851,7 +6043,7 @@ export class Automation {
       this.outboxFlushRequested = true;
       return this.outboxFlushInFlight;
     }
-    if (this.stopped || !this._memoDeliveryOutcomeReporter || this.active) {
+    if (this.stopped || !this._memoDeliveryOutcomeReporter || this.isBusy()) {
       return 0;
     }
     const force = options?.force === true;
@@ -5860,7 +6052,7 @@ export class Automation {
       let passForce = force;
       do {
         this.outboxFlushRequested = false;
-        if (this.stopped || !this._memoDeliveryOutcomeReporter || this.active) {
+        if (this.stopped || !this._memoDeliveryOutcomeReporter || this.isBusy()) {
           break;
         }
         totalAcked += await this.flushMemoOutcomeOutboxBatch(passForce);
@@ -5869,7 +6061,7 @@ export class Automation {
         this.outboxFlushRequested &&
         !this.stopped &&
         Boolean(this._memoDeliveryOutcomeReporter) &&
-        !this.active
+        !this.isBusy()
       );
       return totalAcked;
     };
@@ -6623,7 +6815,6 @@ export class Automation {
     let enqueuedMemoOutcome = false;
     const taskPromise = this.enqueueProactive(async (): Promise<ProactiveSendResult> => {
       this.activeProactiveId = deliveryId;
-      let abort: AbortController | null = null;
       try {
         const currentRow = this.store.db
           .prepare(
@@ -6662,28 +6853,7 @@ export class Automation {
               currentRow.detail || 'Previous delivery uncertain; never automatically replayed',
           };
         }
-        for (let i = 0; this.active && i < 200; i++) {
-          if (this.stopped || signal?.aborted || this.controller.signal.aborted) {
-            const detail = 'Aborted while waiting for GUI slot';
-            this.updateProactiveStatus(deliveryId, 'failed', detail);
-            return warnOutcome('failed', detail, deliveryId);
-          }
-          await pause(50, undefined, {
-            signal: signal
-              ? AbortSignal.any([signal, this.controller.signal])
-              : this.controller.signal,
-          }).catch(() => {});
-        }
-        if (this.stopped || signal?.aborted || this.controller.signal.aborted) {
-          const detail = 'Aborted before send started';
-          this.updateProactiveStatus(deliveryId, 'failed', detail);
-          return warnOutcome('failed', detail, deliveryId);
-        }
-        if (this.active) {
-          const detail = 'Automation GUI busy; skipped proactive send';
-          this.updateProactiveStatus(deliveryId, 'skipped', detail);
-          return warnOutcome('skipped', detail, deliveryId);
-        }
+        const executeWithGuiLock = async (abort: AbortController): Promise<ProactiveSendResult> => {
         if (this.hasActiveStickerPanelLease()) {
           const detail = 'Sticker panel lease active; skipped GUI conflict';
           this.updateProactiveStatus(deliveryId, 'skipped', detail);
@@ -6721,8 +6891,6 @@ export class Automation {
         if (postQueueOwnerFailure) {
           return postQueueOwnerFailure;
         }
-        this.activeEvent = { kind: 'text', session };
-        abort = this.active = new AbortController();
         const combinedSignal = AbortSignal.any([
           abort.signal,
           this.controller.signal,
@@ -7215,11 +7383,30 @@ export class Automation {
           detail,
           ...(effectiveReceiptOrigin ? { receiptOrigin: effectiveReceiptOrigin } : {}),
         };
-      } finally {
-        if (abort && this.active === abort) {
-          this.activeEvent = undefined;
-          this.active = null;
+        };
+        try {
+          return await this.withGuiLock(
+            {
+              event: { kind: 'text', session },
+              signal,
+              waitTimeoutMs: this.proactiveGuiWaitTimeoutMs,
+            },
+            executeWithGuiLock,
+          );
+        } catch (err) {
+          if (err instanceof GuiLockWaitError) {
+            if (err.code === 'aborted') {
+              const detail = 'Aborted while waiting for GUI slot';
+              this.updateProactiveStatus(deliveryId, 'failed', detail);
+              return warnOutcome('failed', detail, deliveryId);
+            }
+            const detail = 'Automation GUI busy; skipped proactive send';
+            this.updateProactiveStatus(deliveryId, 'skipped', detail);
+            return warnOutcome('skipped', detail, deliveryId);
+          }
+          throw err;
         }
+      } finally {
         this.activeProactiveId = null;
       }
     }).finally(() => {
@@ -7237,7 +7424,7 @@ export class Automation {
   async recoverOwnerProactiveDeliveries(): Promise<number> {
     if (
       this.stopped ||
-      this.active ||
+      this.isBusy() ||
       this.activeProactiveId ||
       this.proactiveQueueDepth > 0 ||
       this.hasActiveStickerPanelLease()
@@ -7420,7 +7607,8 @@ export class Automation {
       this.outboxFlushTimer = null;
     }
     this.controller.abort();
-    this.active?.abort();
+    this.jobActive?.abort();
+    this.guiActive?.abort();
   }
 
   async close(): Promise<void> {

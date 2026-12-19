@@ -322,6 +322,10 @@ export interface StickersCua {
 export interface StickersAutomation {
   cua: StickersCua;
   active?: AbortController | null;
+  withGuiLock?<T>(
+    options: { event?: Record<string, unknown>; signal?: AbortSignal; waitTimeoutMs?: number },
+    task: (abort: AbortController) => Promise<T>,
+  ): Promise<T>;
   controller?: AbortController;
   wxarcHome?: string;
   tail(): number;
@@ -614,6 +618,78 @@ export class Stickers {
     if (!model.inputModalities?.includes('image')) {
       throw Error('当前模型不能看表情候选图');
     }
+    const query = args.query.trim();
+    const runSearch = async (abort: AbortController): Promise<StickerSearchResult> => {
+      const signals = [abort.signal, exec.signal, AbortSignal.timeout(60000)];
+      if (this.auto.controller) signals.splice(2, 0, this.auto.controller.signal);
+      const signal = AbortSignal.any(signals);
+      try {
+        this.auto.assertCurrent?.(job, signal);
+        if (this.panelOpen) {
+          throw Error('另一个聊天正在选择表情，请使用文字回复');
+        }
+        const { state, layout } = await this.openSearchPanel(job.rule, query, signal, job.event);
+        const selectable: number[] = [];
+        for (let i = 0; i < layout.cells.length; i++) {
+          const cellShot = await this.shot(state, layout.cells[i], signal);
+          if (isNonBlankShot(cellShot)) selectable.push(i + 1);
+        }
+        const grid = await this.shot(state, layout.grid, signal);
+        if (!selectable.length) {
+          throw Error('未能检测到有效表情候选，请使用文字回复');
+        }
+        this.auto.assertCurrent?.(job, signal);
+        const now = Date.now();
+        const ticket = randomUUID();
+        const cached: StickerLease = {
+          ticket,
+          runId: run.id,
+          jobId: job.id,
+          query,
+          target: job.rule,
+          layout,
+          windowId: state.info?.window?.id,
+          stable: selectable,
+          candidates: selectable,
+          createdAt: now,
+          expires: now + 90000,
+        };
+        this.lease = cached;
+        this.tickets.set(ticket, cached);
+        this.pruneTickets(now);
+        await this.closePanel(query, AbortSignal.timeout(3000));
+        return {
+          ticket,
+          query,
+          selectable,
+          instructions:
+            '图片为两行五列，编号按从左到右、从上到下为 1–10。仅可选 selectable 中确实有内容、符合当前语境的表情。空白、加载中或不合适时改用文字。此工具没有发送。要发送请立即返回 action=sticker，sticker={ticket,index}，text 填搜索失败时可使用的自然文字回复。一次只发一个表情包。',
+          image: {
+            type: 'image',
+            mediaType: 'image/jpeg',
+            data: grid.url.split(',')[1],
+          },
+        };
+      } catch (e) {
+        await this.closePanel(query, AbortSignal.timeout(3000));
+        throw e;
+      } finally {
+        this.panelOpen = false;
+      }
+    };
+    if (typeof this.auto.withGuiLock === 'function') {
+      try {
+        return await this.auto.withGuiLock(
+          { event: job.event as Record<string, unknown>, signal: exec.signal, waitTimeoutMs: 10000 },
+          runSearch,
+        );
+      } catch (err) {
+        if ((err as { code?: string } | null)?.code === 'timeout') {
+          throw Error('微信界面正在处理其他任务，请先使用文字回复');
+        }
+        throw err;
+      }
+    }
     for (let i = 0; this.auto.active && i < 40; i++) {
       await this.cua.pause(250, exec.signal);
     }
@@ -621,62 +697,9 @@ export class Stickers {
       throw Error('微信界面正在处理其他任务，请先使用文字回复');
     }
     const abort = (this.auto.active = new AbortController());
-    const signals = [abort.signal, exec.signal, AbortSignal.timeout(60000)];
-    if (this.auto.controller) signals.splice(2, 0, this.auto.controller.signal);
-    const signal = AbortSignal.any(signals);
-    const query = args.query.trim();
     try {
-      this.auto.assertCurrent?.(job, signal);
-      if (this.panelOpen) {
-        throw Error('另一个聊天正在选择表情，请使用文字回复');
-      }
-      const { state, layout } = await this.openSearchPanel(job.rule, query, signal, job.event);
-      const selectable: number[] = [];
-      for (let i = 0; i < layout.cells.length; i++) {
-        const cellShot = await this.shot(state, layout.cells[i], signal);
-        if (isNonBlankShot(cellShot)) selectable.push(i + 1);
-      }
-      const grid = await this.shot(state, layout.grid, signal);
-      if (!selectable.length) {
-        throw Error('未能检测到有效表情候选，请使用文字回复');
-      }
-      this.auto.assertCurrent?.(job, signal);
-      const now = Date.now();
-      const ticket = randomUUID();
-      const cached: StickerLease = {
-        ticket,
-        runId: run.id,
-        jobId: job.id,
-        query,
-        target: job.rule,
-        layout,
-        windowId: state.info?.window?.id,
-        stable: selectable,
-        candidates: selectable,
-        createdAt: now,
-        expires: now + 90000,
-      };
-      this.lease = cached;
-      this.tickets.set(ticket, cached);
-      this.pruneTickets(now);
-      await this.closePanel(query, AbortSignal.timeout(3000));
-      return {
-        ticket,
-        query,
-        selectable,
-        instructions:
-          '图片为两行五列，编号按从左到右、从上到下为 1–10。仅可选 selectable 中确实有内容、符合当前语境的表情。空白、加载中或不合适时改用文字。此工具没有发送。要发送请立即返回 action=sticker，sticker={ticket,index}，text 填搜索失败时可使用的自然文字回复。一次只发一个表情包。',
-        image: {
-          type: 'image',
-          mediaType: 'image/jpeg',
-          data: grid.url.split(',')[1],
-        },
-      };
-    } catch (e) {
-      await this.closePanel(query, AbortSignal.timeout(3000));
-      throw e;
+      return await runSearch(abort);
     } finally {
-      this.panelOpen = false;
       if (this.auto.active === abort) this.auto.active = null;
     }
   }
