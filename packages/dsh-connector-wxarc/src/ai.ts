@@ -213,6 +213,7 @@ export function parseDecision(
   }
   if (
     value.replyTo !== undefined &&
+    value.replyTo !== null &&
     value.replyTo !== 'current' &&
     value.replyTo !== 'none' &&
     (typeof value.replyTo !== 'string' || !/^message:([1-9]|[1-4][0-9])$/.test(value.replyTo))

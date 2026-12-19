@@ -1232,3 +1232,325 @@ test('openChat automatically falls back to nativeUi when main window AX is chrom
   assert.equal(state.nativeUi?.session, 'wxid_peer');
   assert.equal(cua.chat(state, 'Peer').input.value, '');
 });
+
+test('openChat refocuses main window when detached chat window has chat_input_field and ignores detached draft', async () => {
+  const mainBounds = { x: 520, y: 28, width: 880, height: 1024 };
+  const detachedBounds = { x: 661, y: 220, width: 598, height: 640 };
+  const runScenario = async (options: {
+    detachedDraft?: string;
+    mainDraft?: string;
+    allowSwitch?: boolean;
+  }) => {
+    let activeWindowId = 1335;
+    let searchFocused = false;
+    let query = '';
+    let mainChat = 'Other';
+    const actions: RecordedAction[] = [];
+    const runner: CuaRunner = async (_path, args) => {
+      if (pathIsOsascript(_path)) {
+        return {
+          stdout: JSON.stringify({
+            bounds: mainBounds,
+            usable: [{ x: 0, y: 25, width: 1920, height: 1055 }],
+            covers: [detachedBounds],
+          }),
+        };
+      }
+      const method = args.at(-2) ?? '';
+      const params = JSON.parse(args.at(-1) ?? '{}') as Record<string, unknown>;
+      actions.push({ method, params });
+      if (method === 'getAppState') {
+        const wid = Number(params.windowId || activeWindowId);
+        const onMain = wid === 1327;
+        return {
+          stdout: JSON.stringify({
+            state: {
+              info: {
+                frontmostApp: 'com.tencent.xinWeChat',
+                permissions: { accessibility: true },
+                window: onMain
+                  ? { id: 1327, title: '微信', bounds: mainBounds }
+                  : { id: 1335, title: '相亲相爱', bounds: detachedBounds },
+              },
+              windows: [
+                {
+                  id: 1335,
+                  title: '相亲相爱',
+                  isOnScreen: true,
+                  isFocused: activeWindowId === 1335,
+                  layer: 0,
+                  bounds: detachedBounds,
+                },
+                {
+                  id: 1327,
+                  title: '微信',
+                  isOnScreen: true,
+                  isFocused: activeWindowId === 1327,
+                  layer: 0,
+                  bounds: mainBounds,
+                },
+              ],
+              accessibility: {
+                nodes: onMain
+                  ? [
+                      { role: 'AXWindow', index: 0, title: '微信' },
+                      {
+                        role: 'AXTextField',
+                        title: '搜索',
+                        states: searchFocused ? ['focused'] : [],
+                        value: query,
+                        frame: { x: 619, y: 51, width: 141, height: 26 },
+                      },
+                      { identifier: 'current_chat_name_label', value: mainChat },
+                      {
+                        identifier: 'chat_input_field',
+                        role: 'AXTextArea',
+                        value: options.mainDraft || '',
+                        states: [],
+                        frame: { x: 800, y: 920, width: 500, height: 40 },
+                      },
+                    ]
+                  : [
+                      { role: 'AXWindow', index: 0, title: '相亲相爱' },
+                      { identifier: 'current_chat_name_label', value: '相亲相爱' },
+                      {
+                        identifier: 'chat_input_field',
+                        role: 'AXTextArea',
+                        value: options.detachedDraft || '',
+                        states: [],
+                        frame: { x: 700, y: 780, width: 480, height: 40 },
+                      },
+                    ],
+              },
+            },
+          }),
+        };
+      }
+      if (method === 'axAction' && params.action === 'AXRaise' && params.windowId === 1327) {
+        if (options.allowSwitch !== false) activeWindowId = 1327;
+      }
+      if (method === 'click' && params.coordinateSpace === 'global' && params.windowId === 1327) {
+        if (options.allowSwitch !== false) activeWindowId = 1327;
+      }
+      if (method === 'click' && params.coordinateSpace === 'global' && !params.windowId) {
+        searchFocused = true;
+      }
+      if (method === 'typeText') {
+        query = String(params.text ?? '');
+      }
+      if (method === 'findText') {
+        return {
+          stdout: JSON.stringify({
+            matches: [
+              {
+                text: '微信号:viki_id',
+                source: 'ocr',
+                confidence: 0.99,
+                windowId: 1327,
+                rect: { x: 619, y: 120, width: 160, height: 24 },
+              },
+            ],
+          }),
+        };
+      }
+      if (method === 'click' && params.coordinateSpace === 'window' && params.windowId === 1327) {
+        mainChat = 'viki';
+      }
+      return { stdout: '{}' };
+    };
+    const cua = new SwiftCua('/test/cua', runner, async () => {});
+    const result = await cua.openChat(
+      { sourceId: 'wxid_viki', title: 'viki', search: 'viki_id', wechatId: 'viki_id' },
+      new AbortController().signal,
+    );
+    return { cua, result, actions };
+  };
+  const pathIsOsascript = (p: string): boolean => p === '/usr/bin/osascript';
+
+  const switched = await runScenario({ detachedDraft: '独立窗口草稿' });
+  assert.equal(switched.result.info?.window?.id, 1327);
+  assert.equal(switched.cua.chat(switched.result, 'viki').input.value, '');
+  assert.ok(!switched.actions.some((a) => a.method === 'pressKey' && a.params.key === 'Cmd+f'));
+
+  await assert.rejects(
+    runScenario({ mainDraft: '主窗口草稿' }),
+    /未发送草稿/,
+  );
+
+  let stuckCmdF = false;
+  const stuckRunner: CuaRunner = async (path, args) => {
+    if (path === '/usr/bin/osascript') {
+      return {
+        stdout: JSON.stringify({
+          bounds: mainBounds,
+          usable: [{ x: 0, y: 25, width: 1920, height: 1055 }],
+          covers: [detachedBounds],
+        }),
+      };
+    }
+    const method = args.at(-2) ?? '';
+    const params = JSON.parse(args.at(-1) ?? '{}') as Record<string, unknown>;
+    if (method === 'pressKey' && params.key === 'Cmd+f') stuckCmdF = true;
+    if (method === 'getAppState') {
+      if (params.windowId === 1327) {
+        throw Object.assign(new Error('not exposed'), {
+          code: 1,
+          stderr: '[1006] Requested window is not exposed in the app accessibility tree',
+        });
+      }
+      return {
+        stdout: JSON.stringify({
+          state: {
+            info: {
+              frontmostApp: 'com.tencent.xinWeChat',
+              permissions: { accessibility: true },
+              window: { id: 1335, title: '相亲相爱', bounds: detachedBounds },
+            },
+            windows: [
+              { id: 1335, title: '相亲相爱', isOnScreen: true, isFocused: true, layer: 0, bounds: detachedBounds },
+              { id: 1327, title: '微信', isOnScreen: true, isFocused: false, layer: 0, bounds: mainBounds },
+            ],
+            accessibility: {
+              nodes: [
+                { role: 'AXWindow', index: 0, title: '相亲相爱' },
+                { identifier: 'current_chat_name_label', value: '相亲相爱' },
+                { identifier: 'chat_input_field', role: 'AXTextArea', value: '', states: [] },
+              ],
+            },
+          },
+        }),
+      };
+    }
+    return { stdout: '{}' };
+  };
+  const stuckCua = new SwiftCua('/test/cua', stuckRunner, async () => {});
+  await assert.rejects(
+    stuckCua.openChat(
+      { sourceId: 'wxid_viki', title: 'viki', search: 'viki_id', wechatId: 'viki_id' },
+      new AbortController().signal,
+    ),
+    /找不到微信聊天入口（当前活动窗口为「相亲相爱」，请切回微信主窗口）/,
+  );
+  assert.equal(stuckCmdF, false);
+});
+
+test('recoverMainWindow cycles Cmd+backtick after failed titlebar click across multiple detached windows', async () => {
+  const mainBounds = { x: 520, y: 28, width: 880, height: 1024 };
+  const detachedA = { x: 661, y: 220, width: 598, height: 640 };
+  const detachedB = { x: 100, y: 120, width: 520, height: 600 };
+  const runCycle = async (order: number[]) => {
+    let idx = 0;
+    const actions: RecordedAction[] = [];
+    const runner: CuaRunner = async (path, args) => {
+      if (path === '/usr/bin/osascript') {
+        actions.push({ method: 'desktop-layout', params: {} });
+        return {
+          stdout: JSON.stringify({
+            bounds: mainBounds,
+            usable: [{ x: 0, y: 25, width: 1920, height: 1055 }],
+            covers: [detachedA],
+          }),
+        };
+      }
+      const method = args.at(-2) ?? '';
+      const params = JSON.parse(args.at(-1) ?? '{}') as Record<string, unknown>;
+      actions.push({ method, params });
+      if (method === 'getAppState') {
+        if (params.windowId === 1327) {
+          throw Object.assign(new Error('not exposed'), {
+            code: 1,
+            stderr: '[1006] Requested window is not exposed in the app accessibility tree',
+          });
+        }
+        const wid = order[idx % order.length];
+        const isMain = wid === 1327;
+        const title = wid === 1327 ? '微信' : wid === 1335 ? '相亲相爱' : 'viki';
+        const bounds = wid === 1327 ? mainBounds : wid === 1335 ? detachedA : detachedB;
+        return {
+          stdout: JSON.stringify({
+            state: {
+              info: {
+                frontmostApp: 'com.tencent.xinWeChat',
+                permissions: { accessibility: true },
+                window: { id: wid, title, bounds },
+              },
+              windows: [
+                { id: 1335, title: '相亲相爱', isOnScreen: true, isFocused: wid === 1335, layer: 0, bounds: detachedA },
+                { id: 1334, title: 'viki', isOnScreen: true, isFocused: wid === 1334, layer: 0, bounds: detachedB },
+                { id: 1327, title: '微信', isOnScreen: true, isFocused: isMain, layer: 0, bounds: mainBounds },
+              ],
+              accessibility: {
+                nodes: isMain
+                  ? [
+                      { role: 'AXWindow', index: 0, title: '微信' },
+                      { identifier: 'current_chat_name_label', value: 'Peer' },
+                      { identifier: 'chat_input_field', role: 'AXTextArea', value: '', states: [] },
+                    ]
+                  : [
+                      { role: 'AXWindow', index: 0, title },
+                      { identifier: 'current_chat_name_label', value: title },
+                      {
+                        identifier: 'chat_input_field',
+                        role: 'AXTextArea',
+                        value: '未发送草稿',
+                        states: [],
+                      },
+                    ],
+              },
+            },
+          }),
+        };
+      }
+      if (method === 'pressKey' && params.key === 'Cmd+`') {
+        idx += 1;
+      }
+      return { stdout: '{}' };
+    };
+    const cua = new SwiftCua('/test/cua', runner, async () => {});
+    const state = await cua.openChat(
+      { sourceId: 'peer', title: 'Peer', search: 'peer', wechatId: 'peer' },
+      new AbortController().signal,
+    );
+    return { cua, state, actions };
+  };
+
+  const ok = await runCycle([1335, 1334, 1327]);
+  assert.equal(ok.state.info?.window?.id, 1327);
+  assert.equal(ok.cua.chat(ok.state, 'Peer').input.value, '');
+  assert.equal(ok.actions.filter((a) => a.method === 'click' && a.params.windowId === 1327).length, 1);
+  assert.equal(ok.actions.filter((a) => a.method === 'pressKey' && a.params.key === 'Cmd+`').length, 2);
+
+  await assert.rejects(
+    runCycle([1335, 1334]),
+    /找不到微信聊天入口（当前活动窗口为「相亲相爱」，请切回微信主窗口）/,
+  );
+});
+
+test('waitChat rejects a detached single-chat window even when chat title matches', async () => {
+  const runner: CuaRunner = async () => ({
+    stdout: JSON.stringify({
+      state: {
+        info: {
+          frontmostApp: 'com.tencent.xinWeChat',
+          permissions: { accessibility: true },
+          window: { id: 1335, title: '相亲相爱', bounds: { x: 661, y: 220, width: 598, height: 640 } },
+        },
+        windows: [
+          { id: 1335, title: '相亲相爱', isOnScreen: true, isFocused: true, layer: 0 },
+          { id: 1327, title: '微信', isOnScreen: true, isFocused: false, layer: 0 },
+        ],
+        accessibility: {
+          nodes: [
+            { identifier: 'current_chat_name_label', value: '相亲相爱' },
+            { identifier: 'chat_input_field', role: 'AXTextArea', value: '', states: [] },
+          ],
+        },
+      },
+    }),
+  });
+  const cua = new SwiftCua('/test/cua', runner, async () => {});
+  await assert.rejects(
+    cua.waitChat('相亲相爱', new AbortController().signal, 2),
+    /找不到微信聊天入口（当前活动窗口为「相亲相爱」，请切回微信主窗口）/,
+  );
+});

@@ -35,8 +35,18 @@ interface ActionRecord {
 test('native quote protocol only permits current message for chat replies', () => {
   const decision = { action: 'reply', text: '可不是嘛', replyTo: 'current' };
   assert.equal(parseDecision(JSON.stringify(decision), 'text').replyTo, 'current');
+  const nullReplyTo = parseDecision(
+    JSON.stringify({ action: 'reply', text: '好嘞', replyTo: null }),
+    'text',
+  );
+  assert.equal('replyTo' in nullReplyTo, false);
   for (const bad of [
     { ...decision, replyTo: 'other-id' },
+    { ...decision, replyTo: '' },
+    { ...decision, replyTo: 123 },
+    { ...decision, replyTo: true },
+    { ...decision, replyTo: [] },
+    { ...decision, replyTo: {} },
     { ...decision, action: 'comment' },
     { ...decision, action: 'ignore' },
   ]) {

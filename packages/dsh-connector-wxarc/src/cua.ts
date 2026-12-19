@@ -195,6 +195,22 @@ const STATE_RETRY_DELAYS_MS = [150, 300] as const;
 const NON_TRANSIENT_STATE_ERROR_RE =
   /桌面已锁定|辅助功能权限|not exposed in the app accessibility tree/i;
 const MAIN_WINDOW_TITLES = new Set(['微信', 'WeChat']);
+
+const isMainWindowTitle = (title?: string): boolean =>
+  MAIN_WINDOW_TITLES.has((title ?? '').trim());
+
+const isNonMainWechatWindow = (state: CuaAppState): boolean => {
+  const title = (state.info?.window?.title ?? '').trim();
+  if (title && !isMainWindowTitle(title)) return true;
+  return !title && Boolean(resolveMainWechatWindow(state));
+};
+
+const nonMainWindowError = (state: CuaAppState): string => {
+  const title = (state.info?.window?.title ?? '').trim();
+  return title
+    ? `找不到微信聊天入口（当前活动窗口为「${title}」，请切回微信主窗口）`
+    : '找不到微信聊天入口（无法切回微信主窗口）';
+};
 const WINDOW_CHROME_SUBROLES = new Set([
   'AXCloseButton',
   'AXFullScreenButton',
@@ -918,6 +934,9 @@ export class SwiftCua {
     for (let i = 0; i < attempts; i++) {
       try {
         const state = await this.state(signal);
+        if (isNonMainWechatWindow(state)) {
+          throw new Error(nonMainWindowError(state));
+        }
         this.chat(state, title);
         return state;
       } catch (e) {
@@ -1015,14 +1034,20 @@ export class SwiftCua {
   private async recoverMainWindow(
     state: CuaAppState,
     mainWin: CuaWindowEntry,
-    hasTargetEntry: (nodes: CuaNode[]) => boolean,
+    hasTargetEntry: (s: CuaAppState) => boolean,
     checkSafe: (s: CuaAppState) => void,
     signal: AbortSignal,
   ): Promise<CuaAppState> {
     if (!mainWin.id) return state;
+    const isTargetWindow = (s: CuaAppState): boolean =>
+      s.info?.window?.id ? s.info.window.id === mainWin.id : !isNonMainWechatWindow(s);
+    const matchesTarget = (s: CuaAppState): boolean =>
+      isTargetWindow(s) && hasTargetEntry(s);
     try {
       const target = await this.state(signal, { windowId: mainWin.id });
-      checkSafe(target);
+      if (isTargetWindow(target)) {
+        checkSafe(target);
+      }
       const winNode = one(
         flatten(target.accessibility?.nodes),
         (n) => n.role === 'AXWindow',
@@ -1037,8 +1062,10 @@ export class SwiftCua {
         );
         await this.pause(200, signal);
         state = await this.state(signal);
-        checkSafe(state);
-        if (hasTargetEntry(flatten(state.accessibility?.nodes))) {
+        if (isTargetWindow(state)) {
+          checkSafe(state);
+        }
+        if (matchesTarget(state)) {
           return state;
         }
       }
@@ -1049,7 +1076,6 @@ export class SwiftCua {
     if (state.info?.window?.id === mainWin.id) {
       return state;
     }
-    let clickedTitlebar = false;
     try {
       const { stdout } = await this.runner(
         '/usr/bin/osascript',
@@ -1069,11 +1095,12 @@ export class SwiftCua {
           signal,
           true,
         );
-        clickedTitlebar = true;
         await this.pause(250, signal);
         state = await this.state(signal);
-        checkSafe(state);
-        if (hasTargetEntry(flatten(state.accessibility?.nodes))) {
+        if (isTargetWindow(state)) {
+          checkSafe(state);
+        }
+        if (matchesTarget(state)) {
           return state;
         }
       }
@@ -1081,19 +1108,46 @@ export class SwiftCua {
       const msg = e instanceof Error ? e.message : String(e);
       if (signal.aborted || /桌面已锁定|辅助功能权限|未发送草稿/.test(msg)) throw e;
     }
-    if (
-      !clickedTitlebar &&
-      state.info?.window?.id !== mainWin.id &&
-      state.info?.frontmostApp === APP
-    ) {
-      try {
-        await this.call('pressKey', { key: 'Cmd+`' }, signal, true);
-        await this.pause(250, signal);
-        state = await this.state(signal);
-        checkSafe(state);
-      } catch (e) {
-        const msg = e instanceof Error ? e.message : String(e);
-        if (signal.aborted || /桌面已锁定|辅助功能权限|未发送草稿/.test(msg)) throw e;
+    if (state.info?.window?.id !== mainWin.id && state.info?.frontmostApp === APP) {
+      const visibleCount = (state.windows || []).filter(
+        (w) => w.isOnScreen !== false && (w.layer === undefined || w.layer === 0),
+      ).length;
+      const maxCycles = Math.max(1, Math.min(8, visibleCount > 1 ? visibleCount : 4));
+      const seenWindowIds = new Set<number>();
+      if (typeof state.info?.window?.id === 'number') {
+        seenWindowIds.add(state.info.window.id);
+      }
+      for (let i = 0; i < maxCycles; i++) {
+        if (
+          state.info?.window?.id === mainWin.id ||
+          matchesTarget(state) ||
+          state.info?.frontmostApp !== APP
+        ) {
+          break;
+        }
+        try {
+          await this.call('pressKey', { key: 'Cmd+`' }, signal, true);
+          await this.pause(250, signal);
+          state = await this.state(signal);
+          if (isTargetWindow(state)) {
+            checkSafe(state);
+            break;
+          }
+          if (matchesTarget(state)) {
+            break;
+          }
+          const nextId = state.info?.window?.id;
+          if (typeof nextId === 'number') {
+            if (seenWindowIds.has(nextId)) {
+              break;
+            }
+            seenWindowIds.add(nextId);
+          }
+        } catch (e) {
+          const msg = e instanceof Error ? e.message : String(e);
+          if (signal.aborted || /桌面已锁定|辅助功能权限|未发送草稿/.test(msg)) throw e;
+          break;
+        }
       }
     }
     return state;
@@ -1101,7 +1155,7 @@ export class SwiftCua {
 
   private async focusMainWindow(
     state: CuaAppState,
-    hasTargetEntry: (nodes: CuaNode[]) => boolean,
+    hasTargetEntry: (s: CuaAppState) => boolean,
     checkSafe: (s: CuaAppState) => void,
     signal: AbortSignal,
   ): Promise<CuaAppState> {
@@ -1109,12 +1163,14 @@ export class SwiftCua {
     if (mainWin) {
       state = await this.recoverMainWindow(state, mainWin, hasTargetEntry, checkSafe, signal);
     }
-    if (!hasTargetEntry(flatten(state.accessibility?.nodes)) && state.info?.frontmostApp !== APP) {
+    if (!hasTargetEntry(state) && state.info?.frontmostApp !== APP) {
       await this.state(signal, {}, true);
       await this.pause(200, signal);
       state = await this.state(signal);
-      checkSafe(state);
-      if (!hasTargetEntry(flatten(state.accessibility?.nodes))) {
+      if (!isNonMainWechatWindow(state)) {
+        checkSafe(state);
+      }
+      if (!hasTargetEntry(state)) {
         const afterActivateMain = resolveMainWechatWindow(state);
         if (afterActivateMain) {
           state = await this.recoverMainWindow(
@@ -1139,6 +1195,11 @@ export class SwiftCua {
       }
       return { nodes, existing };
     };
+    const checkMainDraft = (s: CuaAppState): void => {
+      if (!isNonMainWechatWindow(s)) {
+        checkDraft(s);
+      }
+    };
     const hasEntry = (nodes: CuaNode[]): boolean =>
       nodes.some(
         (n) =>
@@ -1146,19 +1207,21 @@ export class SwiftCua {
           n.identifier === 'chat_input_field' ||
           (n.role === 'AXButton' && n.title === '微信'),
       );
+    const hasMainEntry = (s: CuaAppState): boolean =>
+      !isNonMainWechatWindow(s) && hasEntry(flatten(s.accessibility?.nodes));
     let state = await this.state(signal);
-    let { nodes, existing } = checkDraft(state);
-    if (!hasEntry(nodes)) {
+    if (!hasMainEntry(state)) {
       state = await this.focusMainWindow(
         state,
-        hasEntry,
-        (s) => {
-          checkDraft(s);
-        },
+        hasMainEntry,
+        checkMainDraft,
         signal,
       );
-      ({ nodes, existing } = checkDraft(state));
     }
+    if (isNonMainWechatWindow(state)) {
+      throw new Error(nonMainWindowError(state));
+    }
+    let { nodes, existing } = checkDraft(state);
     if (existing) {
       try {
         this.chat(state, rule.title);
@@ -1177,7 +1240,7 @@ export class SwiftCua {
       }
       const missing =
         winTitle && !MAIN_WINDOW_TITLES.has(winTitle)
-          ? `找不到微信聊天入口（当前活动窗口为「${winTitle}」，请切回微信主窗口）`
+          ? nonMainWindowError(state)
           : MAIN_WINDOW_TITLES.has(winTitle) && nodes.length === 0
             ? '找不到微信聊天入口（微信主窗口无障碍树为空 elements=0，请检查 SwiftCUA 无障碍唤醒或微信状态）'
             : MAIN_WINDOW_TITLES.has(winTitle) && isWindowChromeOnlyNodes(nodes)
@@ -1187,15 +1250,24 @@ export class SwiftCua {
       await this.clickFrame(tab.frame, signal);
       await this.pause(250, signal);
       state = await this.state(signal);
+      if (isNonMainWechatWindow(state)) {
+        throw new Error(nonMainWindowError(state));
+      }
       ({ nodes } = checkDraft(state));
     }
     let obstructedFallback = false;
     if (rule.uniqueTitle || rule.sourceId === 'filehelper') {
       state = await this.state(signal);
+      if (isNonMainWechatWindow(state)) {
+        throw new Error(nonMainWindowError(state));
+      }
       if (flatten(state.accessibility?.nodes).some((n) => n.title === '搜索' && n.value)) {
         await this.call('pressKey', { key: 'Escape' }, signal, true);
         await this.pause(200, signal);
         state = await this.state(signal);
+        if (isNonMainWechatWindow(state)) {
+          throw new Error(nonMainWindowError(state));
+        }
       }
       const rows = flatten(state.accessibility?.nodes).filter(
         (n) => n.identifier === `session_item_${rule.title}`,
@@ -1210,9 +1282,15 @@ export class SwiftCua {
           }
           obstructedFallback = true;
           state = await this.state(signal);
+          if (isNonMainWechatWindow(state)) {
+            throw new Error(nonMainWindowError(state));
+          }
           checkDraft(state);
         }
       }
+    }
+    if (isNonMainWechatWindow(state)) {
+      throw new Error(nonMainWindowError(state));
     }
     const isSearchField = (n: CuaNode): boolean =>
       n.title === '搜索' && ['AXTextArea', 'AXTextField'].includes(n.role ?? '');
@@ -1220,6 +1298,9 @@ export class SwiftCua {
     if (obstructedFallback || fields.length !== 1) {
       await this.call('pressKey', { key: 'Cmd+f' }, signal, true);
       state = await this.state(signal);
+      if (isNonMainWechatWindow(state)) {
+        throw new Error(nonMainWindowError(state));
+      }
       fields = flatten(state.accessibility?.nodes).filter(isSearchField);
     }
     const field =
@@ -1500,14 +1581,28 @@ export class SwiftCua {
         throw new Error('微信中已有未发送草稿');
       }
     };
-    const hasMomentEntry = (ns: CuaNode[]): boolean =>
-      ns.some((n) => n.identifier === 'sns_list' || (n.role === 'AXButton' && n.title === '发现'));
+    const hasMomentEntry = (s: CuaAppState): boolean =>
+      !isNonMainWechatWindow(s) &&
+      flatten(s.accessibility?.nodes).some(
+        (n) => n.identifier === 'sns_list' || (n.role === 'AXButton' && n.title === '发现'),
+      );
     let state = await this.state(signal);
-    checkMomentDraft(state);
-    if (!hasMomentEntry(flatten(state.accessibility?.nodes))) {
-      state = await this.focusMainWindow(state, hasMomentEntry, checkMomentDraft, signal);
-      checkMomentDraft(state);
+    if (!hasMomentEntry(state)) {
+      state = await this.focusMainWindow(
+        state,
+        hasMomentEntry,
+        (s) => {
+          if (!isNonMainWechatWindow(s)) {
+            checkMomentDraft(s);
+          }
+        },
+        signal,
+      );
     }
+    if (isNonMainWechatWindow(state)) {
+      throw new Error(nonMainWindowError(state));
+    }
+    checkMomentDraft(state);
     const tab = one(
       flatten(state.accessibility?.nodes),
       (n) => n.role === 'AXButton' && n.title === '发现',
