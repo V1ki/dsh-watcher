@@ -2067,7 +2067,7 @@ export class RouterRuntime {
         message,
         nowMs,
         bucket,
-        '微信私聊发送失败（wechat_transport_unavailable），已回落到网页提醒。',
+        '微信私聊发送失败（微信通道未连接），已回落到网页提醒。',
       );
       return false;
     }
@@ -2095,7 +2095,7 @@ export class RouterRuntime {
           message,
           nowMs,
           bucket,
-          '微信私聊发送失败（owner_id_unavailable），已回落到网页提醒。',
+          '微信私聊发送失败（未配置有效主人账号），已回落到网页提醒。',
         );
         return false;
       }
@@ -2151,6 +2151,7 @@ export class RouterRuntime {
         if (sent.status === 'sent') {
           delivered = true;
           this.ownerAlertDedupe.set(dedupeKey, nowMs);
+          this.resolveOwnerAlertFallback(dedupeKey, bucket, nowMs);
           const replay =
             sent.idempotentReplay === true ||
             (typeof sent.detail === 'string' &&
@@ -2189,10 +2190,18 @@ export class RouterRuntime {
           `[dsh-router] owner alert not confirmed sent (status=${sent.status}): ${dedupeKey}`,
         );
         if (sent.status !== 'staged') {
+          const statusLabel =
+            sent.status === 'failed'
+              ? '发送失败'
+              : sent.status === 'skipped'
+                ? '已跳过'
+                : sent.status === 'uncertain'
+                  ? '结果不确定'
+                  : sent.status;
           const safeDetail =
             typeof sent.detail === 'string' && sent.detail.trim()
               ? sent.detail.replace(/[\r\n]+/g, ' ').trim().slice(0, 120)
-              : `wechat_send_${sent.status}`;
+              : statusLabel;
           this.persistOwnerAlertFallback(
             alert,
             dedupeKey,
@@ -2229,6 +2238,28 @@ export class RouterRuntime {
           this.ownerAlertWindowSlots.splice(idx, 1);
         }
       }
+    }
+  }
+
+  private resolveOwnerAlertFallback(dedupeKey: string, bucket: number, nowMs: number): void {
+    const hash = createHash('sha256').update(dedupeKey).digest('hex').slice(0, 16);
+    const id = `owner-alert:${hash}:${bucket}`;
+    const existing = this.db.getNotification(id);
+    if (!existing || existing.status !== 'failed') {
+      return;
+    }
+    try {
+      this.db.upsertNotification({
+        ...existing,
+        status: 'read',
+        reason: '微信私聊重试已送达。',
+        updatedAt: new Date(nowMs).toISOString(),
+      });
+      this.ownerAlertFallbackDedupe.delete(dedupeKey);
+    } catch (err) {
+      this.resolveLogger()?.warn?.(
+        `[dsh-router] owner alert fallback resolve failed (${dedupeKey}): ${err instanceof Error ? err.message : String(err)}`,
+      );
     }
   }
 

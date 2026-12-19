@@ -71,6 +71,26 @@ describe('cua bash guard for owner_session', () => {
       '>/dev/null cua press-key cmd+w',
       'cua windows && cua press-key cmd+w',
       'cua --unknown-flag',
+      "# let's check\ncua press-key cmd+w",
+      "cat <<EOF\nlet's\nEOF\ncua press-key cmd+w",
+      "cat <<EOF\n$(cua press-key cmd+w)\nEOF",
+      "bash <<'EOF'\ncua press-key cmd+w\nEOF",
+      "env -u FOO bash <<'EOF'\ncua press-key cmd+w\nEOF",
+      "bash <<< 'cua press-key cmd+w'",
+      'CUA=~/Applications/SwiftCUA.app/Contents/MacOS/cua\n"$CUA" press-key cmd+w',
+      'BIN=cua; ${BIN} click 1 2',
+      'SUB=press-key; cua $SUB cmd+w',
+      "$'cua' press-key cmd+w",
+      "$'\\x63ua' click 1 2",
+      '$"cua" press-key cmd+w',
+      'cua state --activate --app com.tencent.xinWeChat',
+      'cua windows --activate',
+      'cua state --activate=true',
+      'env -iS "cua press-key cmd+w"',
+      'env -S"cua click 1 2"',
+      'find . -maxdepth 0 -exec cua press-key cmd+w \\;',
+      'find . -maxdepth 0 -execdir /usr/local/bin/cua click 1 2 +',
+      'ls &>>/tmp/out && cua click 1 2',
     ];
     for (const cmd of blocked) {
       assert.equal(hasMutatingCuaCommand(cmd), true, `expected blocked: ${cmd}`);
@@ -99,6 +119,13 @@ describe('cua bash guard for owner_session', () => {
       'ls /Applications/SwiftCUA.app/Contents/MacOS/cua',
       'git log --grep cua -n 5',
       'echo "$(echo ok)"',
+      '# note: (cua click)',
+      "# don't use `cua click`",
+      "cat <<'EOF'\ncua press-key cmd+w\nEOF",
+      "python3 - <<'PY'\n# cua click\nPY",
+      'ls &>/tmp/out cua',
+      'find . -maxdepth 0 -exec cua windows \\;',
+      'echo foo#bar',
       '',
     ];
     for (const cmd of allowed) {
@@ -115,6 +142,14 @@ describe('cua bash guard for owner_session', () => {
     );
     assert.equal(
       isReadOnlyBash('/Applications/SwiftCUA.app/Contents/MacOS/cua press-key cmd+w'),
+      false,
+    );
+    assert.equal(
+      isReadOnlyBash('/Applications/SwiftCUA.app/Contents/MacOS/cua state --activate --app com.tencent.xinWeChat'),
+      false,
+    );
+    assert.equal(
+      isReadOnlyBash('/Applications/SwiftCUA.app/Contents/MacOS/cua windows --activate'),
       false,
     );
   });
@@ -261,10 +296,11 @@ describe('owner alert non-WeChat fallback and finalizeTurn pre-send failure', ()
       );
       INSERT INTO router_notifications (
         id, decision_id, channel, target, title, summary, reason, status, created_at, updated_at
-      ) VALUES (
-        'n-1', 'dec-1', 'web', 'web', 'legacy title', 'legacy summary', 'why', 'delivered',
-        '2026-12-18T00:00:00.000Z', '2026-12-18T00:00:00.000Z'
-      );
+      ) VALUES
+        ('n-1', 'dec-1', 'web', 'web', 'legacy title 1', 'legacy summary 1', 'why', 'delivered',
+         '2026-12-18T00:00:00.000Z', '2026-12-18T00:00:00.000Z'),
+        ('n-2', 'dec-1', 'web', 'web', 'legacy title 2', 'legacy summary 2', 'why', 'delivered',
+         '2026-12-18T00:00:00.000Z', '2026-12-18T00:00:00.000Z');
     `);
     legacy.close();
 
@@ -280,7 +316,9 @@ describe('owner alert non-WeChat fallback and finalizeTurn pre-send failure', ()
 
     const existing = db.getNotification('n-1');
     assert.equal(existing?.decisionId, 'dec-1');
-    assert.equal(existing?.title, 'legacy title');
+    assert.equal(existing?.title, 'legacy title 1');
+    const orderedLegacy = db.listNotifications({ decisionId: 'dec-1' });
+    assert.deepEqual(orderedLegacy.map((n) => n.id), ['n-2', 'n-1']);
 
     db.upsertNotification({
       id: 'owner-alert:test:1',
@@ -297,7 +335,7 @@ describe('owner alert non-WeChat fallback and finalizeTurn pre-send failure', ()
       updatedAt: '2026-12-19T06:00:00.000Z',
     });
     assert.equal(db.getNotification('owner-alert:test:1')?.decisionId, null);
-    assert.equal(db.countUnreadNotifications(), 2);
+    assert.equal(db.countUnreadNotifications(), 3);
 
     assert.throws(() => {
       db.upsertNotification({
@@ -410,6 +448,8 @@ describe('owner alert non-WeChat fallback and finalizeTurn pre-send failure', ()
       await hub.emitOwnerAlert?.({ ...failAlert, dedupeKey: 'alert-bad-owner' }),
       false,
     );
+    const badOwnerRow = router.listNotifications({ channel: 'web' }).find((r) => r.reason.includes('主人账号'));
+    assert.ok(badOwnerRow);
     assert.equal(router.listNotifications({ channel: 'web' }).length, 3);
 
     unregister();
@@ -418,6 +458,7 @@ describe('owner alert non-WeChat fallback and finalizeTurn pre-send failure', ()
       false,
     );
     rows = router.listNotifications({ channel: 'web' });
+    assert.ok(rows.some((r) => r.reason.includes('微信通道未连接')));
     assert.equal(rows.length, 4);
     assert.equal(router.db.countUnreadNotifications(), 3);
 
@@ -426,7 +467,37 @@ describe('owner alert non-WeChat fallback and finalizeTurn pre-send failure', ()
 
     nowMs += 11 * 60_000;
     assert.equal(await hub.emitOwnerAlert?.(failAlert), false);
-    assert.equal(router.listNotifications({ channel: 'web' }).length, 5);
+    const newBucketRows = router.listNotifications({ channel: 'web' });
+    assert.equal(newBucketRows.length, 5);
+    const retryRow = newBucketRows[0]!;
+    assert.equal(retryRow.status, 'failed');
+
+    const reRegister = hub.registerWechatTransport({
+      send: async () => ({ status: 'sent', deliveryId: 'recovered-1' }),
+      recentMessages: async () => [],
+      getAtmosphere: async ({ chatId }) => ({
+        chatId,
+        healthy: true,
+        paused: false,
+        messageCount: 0,
+        lastMessageAt: null,
+        secondsSinceLastMessage: null,
+        ownSpokeSince: false,
+        quiet: true,
+        recentMessages: [],
+      }),
+      status: async () => ({
+        ok: true,
+        mode: 'cordis',
+        healthy: true,
+        controllerId: 'wxid_owner',
+        ownerRevision: 1,
+      }),
+    });
+    t.after(reRegister);
+    assert.equal(await hub.emitOwnerAlert?.(failAlert), true);
+    assert.equal(router.db.getNotification(retryRow.id)?.status, 'read');
+    assert.match(router.db.getNotification(retryRow.id)?.reason ?? '', /重试已送达/);
   });
 
   it('routes finalizeTurn pre-send failures to fallback notification without duplicate sends on uncertain', async (t) => {

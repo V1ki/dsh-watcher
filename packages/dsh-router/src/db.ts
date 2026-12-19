@@ -323,6 +323,7 @@ export class RouterDb {
     try {
       this.transaction(() => {
         this.db.exec(`
+          DROP TABLE IF EXISTS router_notifications_next;
           CREATE TABLE router_notifications_next (
             id TEXT PRIMARY KEY,
             decision_id TEXT,
@@ -339,13 +340,14 @@ export class RouterDb {
             FOREIGN KEY (decision_id) REFERENCES router_decisions(id) ON DELETE CASCADE
           ) STRICT;
           INSERT INTO router_notifications_next (
-            id, decision_id, channel, target, title, summary, reason, raw_url,
+            rowid, id, decision_id, channel, target, title, summary, reason, raw_url,
             status, due_at, created_at, updated_at
           )
           SELECT
-            id, decision_id, channel, target, title, summary, reason, raw_url,
+            rowid, id, decision_id, channel, target, title, summary, reason, raw_url,
             status, due_at, created_at, updated_at
-          FROM router_notifications;
+          FROM router_notifications
+          ORDER BY rowid ASC;
           DROP TABLE router_notifications;
           ALTER TABLE router_notifications_next RENAME TO router_notifications;
           CREATE INDEX IF NOT EXISTS idx_router_notifications_status_due

@@ -306,19 +306,146 @@ function readBacktickSubshell(input: string, openIdx: number): { body: string; n
   return { body, nextIndex: input.length - 1 };
 }
 
-function splitShellCommands(input: string): { segments: string[][]; nestedScripts: string[] } {
+function decodeAnsiCEscape(input: string, slashIdx: number): { value: string; nextIndex: number } {
+  const next = input[slashIdx + 1];
+  if (next === undefined) return { value: '\\', nextIndex: slashIdx };
+  if (next === 'n') return { value: '\n', nextIndex: slashIdx + 1 };
+  if (next === 'r') return { value: '\r', nextIndex: slashIdx + 1 };
+  if (next === 't') return { value: '\t', nextIndex: slashIdx + 1 };
+  if (next === 'b') return { value: '\b', nextIndex: slashIdx + 1 };
+  if (next === 'f') return { value: '\f', nextIndex: slashIdx + 1 };
+  if (next === 'v') return { value: '\v', nextIndex: slashIdx + 1 };
+  if (next === 'a') return { value: '\x07', nextIndex: slashIdx + 1 };
+  if (next === 'e' || next === 'E') return { value: '\x1b', nextIndex: slashIdx + 1 };
+  if (next === '\\' || next === "'" || next === '"' || next === '?') {
+    return { value: next, nextIndex: slashIdx + 1 };
+  }
+  if (next === 'x') {
+    const hex = input.slice(slashIdx + 2, slashIdx + 4).match(/^[0-9a-fA-F]{1,2}/)?.[0];
+    if (hex) {
+      return { value: String.fromCharCode(parseInt(hex, 16)), nextIndex: slashIdx + 1 + hex.length };
+    }
+  }
+  if (next === 'u' || next === 'U') {
+    const maxLen = next === 'u' ? 4 : 8;
+    const hex = input.slice(slashIdx + 2, slashIdx + 2 + maxLen).match(/^[0-9a-fA-F]+/)?.[0];
+    if (hex) {
+      const codePoint = parseInt(hex, 16);
+      if (Number.isFinite(codePoint) && codePoint <= 0x10ffff) {
+        return { value: String.fromCodePoint(codePoint), nextIndex: slashIdx + 1 + hex.length };
+      }
+    }
+  }
+  if (/[0-7]/.test(next)) {
+    const oct = input.slice(slashIdx + 1, slashIdx + 4).match(/^[0-7]{1,3}/)?.[0];
+    if (oct) {
+      return { value: String.fromCharCode(parseInt(oct, 8) & 0xff), nextIndex: slashIdx + oct.length };
+    }
+  }
+  return { value: '\\' + next, nextIndex: slashIdx + 1 };
+}
+
+function readHeredocDelimiter(
+  input: string,
+  startIdx: number,
+): { delimiter: string; isQuoted: boolean; nextIndex: number } {
+  let idx = startIdx;
+  while (idx < input.length && (input[idx] === ' ' || input[idx] === '\t')) {
+    idx += 1;
+  }
+  let delimiter = '';
+  let isQuoted = false;
+  let quote = '';
+  for (; idx < input.length; idx += 1) {
+    const c = input[idx]!;
+    if (quote) {
+      if (c === quote) {
+        quote = '';
+      } else if (quote === '"' && c === '\\' && idx + 1 < input.length) {
+        delimiter += input[++idx]!;
+      } else {
+        delimiter += c;
+      }
+      continue;
+    }
+    if (c === "'" || c === '"') {
+      isQuoted = true;
+      quote = c;
+      continue;
+    }
+    if (c === '\\' && idx + 1 < input.length) {
+      isQuoted = true;
+      delimiter += input[++idx]!;
+      continue;
+    }
+    if (/[\s;&|<>()]/.test(c)) {
+      break;
+    }
+    delimiter += c;
+  }
+  return { delimiter, isQuoted, nextIndex: idx - 1 };
+}
+
+function extractCommandSubstitutions(input: string): string[] {
+  const nested: string[] = [];
+  for (let i = 0; i < input.length; i += 1) {
+    const c = input[i]!;
+    if (c === '\\' && i + 1 < input.length) {
+      i += 1;
+      continue;
+    }
+    if (c === '$' && input[i + 1] === '(') {
+      const sub = readBalancedSubshell(input, i + 1);
+      nested.push(sub.body);
+      i = sub.nextIndex;
+      continue;
+    }
+    if (c === '`') {
+      const sub = readBacktickSubshell(input, i);
+      nested.push(sub.body);
+      i = sub.nextIndex;
+    }
+  }
+  return nested;
+}
+
+interface PendingHeredoc {
+  delimiter: string;
+  stripTabs: boolean;
+  isQuoted: boolean;
+  segmentRef: string[];
+  body?: string;
+}
+
+interface PendingHereString {
+  segmentRef: string[];
+  text: string;
+}
+
+function splitShellCommands(input: string): {
+  segments: string[][];
+  nestedScripts: string[];
+  heredocs: PendingHeredoc[];
+  hereStrings: PendingHereString[];
+} {
   const segments: string[][] = [];
   const nestedScripts: string[] = [];
+  const heredocs: PendingHeredoc[] = [];
+  const hereStrings: PendingHereString[] = [];
+  const pendingHeredocs: PendingHeredoc[] = [];
   let segment: string[] = [];
   let word = '';
   let started = false;
-  let quote = '';
-  let skipRedirectTarget = false;
+  let quote: '' | "'" | '"' | "$'" = '';
+  let redirectTargetMode: 'none' | 'drop' | 'herestring' = 'none';
 
   const pushWord = (): void => {
     if (!started) return;
-    if (skipRedirectTarget) {
-      skipRedirectTarget = false;
+    if (redirectTargetMode === 'drop') {
+      redirectTargetMode = 'none';
+    } else if (redirectTargetMode === 'herestring') {
+      redirectTargetMode = 'none';
+      hereStrings.push({ segmentRef: segment, text: word });
     } else {
       segment.push(word);
     }
@@ -328,15 +455,59 @@ function splitShellCommands(input: string): { segments: string[][]; nestedScript
 
   const pushSegment = (): void => {
     pushWord();
-    skipRedirectTarget = false;
+    redirectTargetMode = 'none';
     if (segment.length > 0) {
       segments.push(segment);
       segment = [];
     }
   };
 
+  const consumePendingHeredocs = (afterNewlineIdx: number): number => {
+    let cursor = afterNewlineIdx;
+    while (pendingHeredocs.length > 0) {
+      const hd = pendingHeredocs.shift()!;
+      const bodyLines: string[] = [];
+      while (cursor < input.length) {
+        let lineEnd = cursor;
+        while (lineEnd < input.length && input[lineEnd] !== '\n' && input[lineEnd] !== '\r') {
+          lineEnd += 1;
+        }
+        const rawLine = input.slice(cursor, lineEnd);
+        const cmpLine = hd.stripTabs ? rawLine.replace(/^\t+/, '') : rawLine;
+        cursor = lineEnd;
+        if (input[cursor] === '\r' && input[cursor + 1] === '\n') {
+          cursor += 2;
+        } else if (input[cursor] === '\n' || input[cursor] === '\r') {
+          cursor += 1;
+        }
+        if (hd.delimiter && cmpLine === hd.delimiter) {
+          break;
+        }
+        bodyLines.push(rawLine);
+      }
+      hd.body = bodyLines.join('\n');
+      heredocs.push(hd);
+      if (!hd.isQuoted) {
+        nestedScripts.push(...extractCommandSubstitutions(hd.body));
+      }
+    }
+    return cursor - 1;
+  };
+
   for (let i = 0; i < input.length; i += 1) {
-    const c = input[i];
+    const c = input[i]!;
+    if (quote === "$'") {
+      if (c === '\\' && i + 1 < input.length) {
+        const decoded = decodeAnsiCEscape(input, i);
+        word += decoded.value;
+        i = decoded.nextIndex;
+      } else if (c === "'") {
+        quote = '';
+      } else {
+        word += c;
+      }
+      continue;
+    }
     if (quote === "'") {
       if (c === "'") {
         quote = '';
@@ -347,7 +518,7 @@ function splitShellCommands(input: string): { segments: string[][]; nestedScript
     }
     if (quote === '"') {
       if (c === '\\' && i + 1 < input.length) {
-        const next = input[++i];
+        const next = input[++i]!;
         if (next === '\n') continue;
         if (next === '"' || next === '\\' || next === '$' || next === '`') {
           word += next;
@@ -375,11 +546,30 @@ function splitShellCommands(input: string): { segments: string[][]; nestedScript
       }
       continue;
     }
+    if (!started && c === '#') {
+      while (i < input.length && input[i] !== '\n' && input[i] !== '\r') {
+        i += 1;
+      }
+      i -= 1;
+      continue;
+    }
     if (c === '\\' && i + 1 < input.length) {
-      const next = input[++i];
+      const next = input[++i]!;
       if (next === '\n' || next === '\r') continue;
       word += next;
       started = true;
+      continue;
+    }
+    if (c === '$' && input[i + 1] === "'") {
+      quote = "$'";
+      started = true;
+      i += 1;
+      continue;
+    }
+    if (c === '$' && input[i + 1] === '"') {
+      quote = '"';
+      started = true;
+      i += 1;
       continue;
     }
     if (c === "'" || c === '"') {
@@ -399,7 +589,17 @@ function splitShellCommands(input: string): { segments: string[][]; nestedScript
       i = sub.nextIndex;
       continue;
     }
-    if (c === '\n' || c === '\r' || c === ';' || c === '(' || c === ')' || c === '|') {
+    if (c === '\n' || c === '\r') {
+      if (c === '\r' && input[i + 1] === '\n') {
+        i += 1;
+      }
+      pushSegment();
+      if (pendingHeredocs.length > 0) {
+        i = consumePendingHeredocs(i + 1);
+      }
+      continue;
+    }
+    if (c === ';' || c === '(' || c === ')' || c === '|') {
       if (c === '|' && input[i + 1] === '|') {
         i += 1;
       }
@@ -407,10 +607,40 @@ function splitShellCommands(input: string): { segments: string[][]; nestedScript
       continue;
     }
     if (c === '&') {
+      if (input[i + 1] === '>') {
+        pushWord();
+        i += input[i + 2] === '>' ? 2 : 1;
+        redirectTargetMode = 'drop';
+        continue;
+      }
       if (input[i + 1] === '&') {
         i += 1;
       }
       pushSegment();
+      continue;
+    }
+    if (c === '<' && input[i + 1] === '<') {
+      if (started && /^\d+$/.test(word)) {
+        word = '';
+        started = false;
+      } else {
+        pushWord();
+      }
+      if (input[i + 2] === '<') {
+        i += 2;
+        redirectTargetMode = 'herestring';
+        continue;
+      }
+      const stripTabs = input[i + 2] === '-';
+      i += stripTabs ? 2 : 1;
+      const hd = readHeredocDelimiter(input, i + 1);
+      pendingHeredocs.push({
+        delimiter: hd.delimiter,
+        stripTabs,
+        isQuoted: hd.isQuoted,
+        segmentRef: segment,
+      });
+      i = hd.nextIndex;
       continue;
     }
     if (c === '>' || c === '<') {
@@ -423,7 +653,7 @@ function splitShellCommands(input: string): { segments: string[][]; nestedScript
       if (input[i + 1] === c || (c === '>' && input[i + 1] === '&') || (c === '<' && input[i + 1] === '&')) {
         i += 1;
       }
-      skipRedirectTarget = true;
+      redirectTargetMode = 'drop';
       continue;
     }
     if (/\s/.test(c)) {
@@ -435,7 +665,7 @@ function splitShellCommands(input: string): { segments: string[][]; nestedScript
   }
 
   pushSegment();
-  return { segments, nestedScripts };
+  return { segments, nestedScripts, heredocs, hereStrings };
 }
 
 function commandBaseName(rawCmd: string): string {
@@ -447,41 +677,140 @@ function isEnvAssignment(word: string): boolean {
   return /^[A-Za-z_][A-Za-z0-9_]*=/.test(word);
 }
 
-function inspectSegmentForMutatingCua(words: string[], nestedScripts: string[]): boolean {
+function expandSimpleVars(word: string, vars: ReadonlyMap<string, string>): string {
+  if (!word.includes('$') || vars.size === 0) return word;
+  return word.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)/g, (match, braced, bare) => {
+    const key = String(braced ?? bare ?? '');
+    return vars.has(key) ? vars.get(key)! : match;
+  });
+}
+
+function isReadOnlyCuaArgs(args: string[]): boolean {
+  const subcommand = args[0] ?? '';
+  if (!READ_ONLY_CUA_SUBCOMMANDS.has(subcommand)) {
+    return false;
+  }
+  return !args.slice(1).some((arg) => arg === '--activate' || arg.startsWith('--activate='));
+}
+
+function resolveSegmentCommandBase(words: string[], vars: ReadonlyMap<string, string>): string {
   let idx = 0;
   while (idx < words.length) {
-    const raw = words[idx] ?? '';
-    if (!raw) {
+    const raw = expandSimpleVars(words[idx] ?? '', vars);
+    if (!raw || SHELL_RESERVED_WORDS.has(raw) || isEnvAssignment(raw)) {
       idx += 1;
       continue;
     }
-    if (SHELL_RESERVED_WORDS.has(raw)) {
+    const base = commandBaseName(raw);
+    const valueFlags =
+      base === 'env'
+        ? ENV_VALUE_FLAGS
+        : base === 'sudo'
+          ? SUDO_VALUE_FLAGS
+          : base === 'timeout'
+            ? TIMEOUT_VALUE_FLAGS
+            : base === 'stdbuf'
+              ? STDBUF_VALUE_FLAGS
+              : base === 'exec'
+                ? new Set(['-a'])
+                : base === 'nice'
+                  ? new Set(['-n', '--adjustment'])
+                  : base === 'caffeinate'
+                    ? new Set(['-t', '-w'])
+                    : null;
+    if (
+      valueFlags ||
+      base === 'command' ||
+      base === 'nohup' ||
+      base === 'builtin' ||
+      base === 'setsid' ||
+      base === 'time'
+    ) {
+      idx += 1;
+      while (idx < words.length) {
+        const arg = expandSimpleVars(words[idx] ?? '', vars);
+        if (arg === '--') {
+          idx += 1;
+          break;
+        }
+        if (valueFlags?.has(arg)) {
+          idx += 2;
+          continue;
+        }
+        if (arg.startsWith('-') || (base === 'env' || base === 'sudo' ? isEnvAssignment(arg) : false)) {
+          idx += 1;
+          continue;
+        }
+        break;
+      }
+      if (base === 'timeout' && idx < words.length) {
+        idx += 1;
+      }
+      continue;
+    }
+    return base.toLowerCase();
+  }
+  return '';
+}
+
+function inspectSegmentForMutatingCua(
+  words: string[],
+  nestedScripts: string[],
+  outerVars: Map<string, string>,
+): boolean {
+  const vars = new Map(outerVars);
+  let idx = 0;
+  let sawNonAssignment = false;
+  while (idx < words.length) {
+    const rawToken = words[idx] ?? '';
+    if (!rawToken) {
       idx += 1;
       continue;
     }
-    if (isEnvAssignment(raw)) {
+    if (SHELL_RESERVED_WORDS.has(rawToken)) {
       idx += 1;
       continue;
     }
+    if (isEnvAssignment(rawToken)) {
+      const eqIdx = rawToken.indexOf('=');
+      const varName = rawToken.slice(0, eqIdx);
+      const varValue = expandSimpleVars(rawToken.slice(eqIdx + 1), vars);
+      vars.set(varName, varValue);
+      idx += 1;
+      continue;
+    }
+    sawNonAssignment = true;
+    const raw = expandSimpleVars(rawToken, vars);
     const base = commandBaseName(raw);
     const lowerBase = base.toLowerCase();
     if (base === 'env') {
       idx += 1;
       while (idx < words.length) {
-        const arg = words[idx] ?? '';
+        const arg = expandSimpleVars(words[idx] ?? '', vars);
         if (arg === '--') {
           idx += 1;
           break;
         }
         if (arg === '-S' || arg === '--split-string') {
           if (words[idx + 1] !== undefined) {
-            nestedScripts.push(words[idx + 1]!);
+            nestedScripts.push(expandSimpleVars(words[idx + 1]!, vars));
           }
           idx += 2;
           continue;
         }
         if (arg.startsWith('--split-string=')) {
-          nestedScripts.push(arg.slice('--split-string='.length));
+          nestedScripts.push(expandSimpleVars(arg.slice('--split-string='.length), vars));
+          idx += 1;
+          continue;
+        }
+        if (/^-[^-]*S/.test(arg)) {
+          const attached = arg.slice(arg.indexOf('S') + 1);
+          if (attached) {
+            nestedScripts.push(attached);
+          } else if (words[idx + 1] !== undefined) {
+            nestedScripts.push(expandSimpleVars(words[idx + 1]!, vars));
+            idx += 1;
+          }
           idx += 1;
           continue;
         }
@@ -494,6 +823,8 @@ function inspectSegmentForMutatingCua(words: string[], nestedScripts: string[]):
           continue;
         }
         if (isEnvAssignment(arg)) {
+          const eqIdx = arg.indexOf('=');
+          vars.set(arg.slice(0, eqIdx), arg.slice(eqIdx + 1));
           idx += 1;
           continue;
         }
@@ -702,30 +1033,64 @@ function inspectSegmentForMutatingCua(words: string[], nestedScripts: string[]):
       }
       return false;
     }
+    if (lowerBase === 'find') {
+      for (let i = idx + 1; i < words.length; i += 1) {
+        const arg = words[i] ?? '';
+        if (arg === '-exec' || arg === '-execdir' || arg === '-ok' || arg === '-okdir') {
+          const execWords: string[] = [];
+          let j = i + 1;
+          while (j < words.length && words[j] !== ';' && words[j] !== '+') {
+            execWords.push(words[j]!);
+            j += 1;
+          }
+          if (execWords.length > 0 && inspectSegmentForMutatingCua(execWords, nestedScripts, vars)) {
+            return true;
+          }
+          i = j;
+        }
+      }
+      return false;
+    }
     if (lowerBase === 'cua') {
-      const subcommand = words[idx + 1] ?? '';
-      return !READ_ONLY_CUA_SUBCOMMANDS.has(subcommand);
+      const expandedArgs = words.slice(idx + 1).map((arg) => expandSimpleVars(arg, vars));
+      return !isReadOnlyCuaArgs(expandedArgs);
     }
     return false;
+  }
+  if (!sawNonAssignment) {
+    for (const [key, value] of vars.entries()) {
+      outerVars.set(key, value);
+    }
   }
   return false;
 }
 
-export function hasMutatingCuaCommand(command: unknown, depth = 0): boolean {
+export function hasMutatingCuaCommand(command: unknown, depth = 0, initialVars?: ReadonlyMap<string, string>): boolean {
   if (typeof command !== 'string' || !command.trim()) {
     return false;
   }
   if (depth >= 8) {
     return /\bcua\b/i.test(command);
   }
-  const { segments, nestedScripts } = splitShellCommands(command);
+  const { segments, nestedScripts, heredocs, hereStrings } = splitShellCommands(command);
+  const vars = new Map<string, string>(initialVars);
   for (const words of segments) {
-    if (inspectSegmentForMutatingCua(words, nestedScripts)) {
+    if (inspectSegmentForMutatingCua(words, nestedScripts, vars)) {
       return true;
     }
   }
+  for (const hd of heredocs) {
+    if (hd.body && SHELL_RUNNERS.has(resolveSegmentCommandBase(hd.segmentRef, vars))) {
+      nestedScripts.push(hd.body);
+    }
+  }
+  for (const hs of hereStrings) {
+    if (SHELL_RUNNERS.has(resolveSegmentCommandBase(hs.segmentRef, vars))) {
+      nestedScripts.push(hs.text);
+    }
+  }
   for (const script of nestedScripts) {
-    if (hasMutatingCuaCommand(script, depth + 1)) {
+    if (hasMutatingCuaCommand(script, depth + 1, vars)) {
       return true;
     }
   }
@@ -850,7 +1215,7 @@ export function isReadOnlyBash(
     if (cmdName === 'cua') {
       return (
         /^(?:~|\/Users\/[^/]+)?\/Applications\/SwiftCUA\.app\/Contents\/MacOS\/cua$/.test(rawCmd) &&
-        READ_ONLY_CUA_SUBCOMMANDS.has(cmdArgs[0] ?? '')
+        isReadOnlyCuaArgs(cmdArgs)
       );
     }
     if (rawCmd.includes('/') && !/^\/(?:usr\/)?bin\/[^/]+$/.test(rawCmd)) {
