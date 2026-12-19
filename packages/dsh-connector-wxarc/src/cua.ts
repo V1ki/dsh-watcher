@@ -934,11 +934,15 @@ export class SwiftCua {
     for (let i = 0; i < attempts; i++) {
       try {
         const state = await this.state(signal);
-        if (isNonMainWechatWindow(state)) {
-          throw new Error(nonMainWindowError(state));
+        try {
+          this.chat(state, title);
+          return state;
+        } catch (chatErr) {
+          if (isNonMainWechatWindow(state)) {
+            throw new Error(nonMainWindowError(state));
+          }
+          throw chatErr;
         }
-        this.chat(state, title);
-        return state;
       } catch (e) {
         error = e;
         await this.pause(250, signal);
@@ -979,15 +983,20 @@ export class SwiftCua {
       } catch {}
       let row = one(nodes, (n) => n.identifier === 'session_item_' + rule.title, '会话列表已改变');
       if (row.actions?.includes('AXPress') && attempt === 0) {
-        await this.call(
-          'axAction',
-          { elementIndex: row.index, windowId: id, action: 'AXPress' },
-          signal,
-          true,
-        );
         try {
+          await this.call(
+            'axAction',
+            { elementIndex: row.index, windowId: id, action: 'AXPress' },
+            signal,
+            true,
+          );
           return await this.waitChat(rule.title, signal, 3);
-        } catch {}
+        } catch (e) {
+          const msg = e instanceof Error ? e.message : String(e);
+          if (signal.aborted || /桌面已锁定|辅助功能权限/.test(msg)) {
+            throw e;
+          }
+        }
         state = await this.state(signal);
         if (state.info?.window?.id !== id) throw Error('微信窗口已改变');
         const refreshed = flatten(state.accessibility?.nodes);
@@ -1210,6 +1219,16 @@ export class SwiftCua {
     const hasMainEntry = (s: CuaAppState): boolean =>
       !isNonMainWechatWindow(s) && hasEntry(flatten(s.accessibility?.nodes));
     let state = await this.state(signal);
+    if (isNonMainWechatWindow(state) && (rule.uniqueTitle || rule.sourceId === 'filehelper')) {
+      try {
+        this.chat(state, rule.title);
+        checkDraft(state);
+        return state;
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        if (signal.aborted || /未发送草稿/.test(msg)) throw e;
+      }
+    }
     if (!hasMainEntry(state)) {
       state = await this.focusMainWindow(
         state,

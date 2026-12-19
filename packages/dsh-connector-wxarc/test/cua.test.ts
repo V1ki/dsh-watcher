@@ -1526,7 +1526,7 @@ test('recoverMainWindow cycles Cmd+backtick after failed titlebar click across m
   );
 });
 
-test('waitChat rejects a detached single-chat window even when chat title matches', async () => {
+test('waitChat accepts matching detached target chat and rejects mismatched detached windows', async () => {
   const runner: CuaRunner = async () => ({
     stdout: JSON.stringify({
       state: {
@@ -1549,8 +1549,187 @@ test('waitChat rejects a detached single-chat window even when chat title matche
     }),
   });
   const cua = new SwiftCua('/test/cua', runner, async () => {});
+  const matched = await cua.waitChat('相亲相爱', new AbortController().signal, 2);
+  assert.equal(matched.info?.window?.id, 1335);
+  assert.equal(cua.chat(matched, '相亲相爱').input.value, '');
+
   await assert.rejects(
-    cua.waitChat('相亲相爱', new AbortController().signal, 2),
+    cua.waitChat('viki', new AbortController().signal, 2),
     /找不到微信聊天入口（当前活动窗口为「相亲相爱」，请切回微信主窗口）/,
   );
+});
+
+test('openChat reuses matching detached chat with uniqueTitle and enforces its draft while ignoring non-unique', async () => {
+  const mainBounds = { x: 520, y: 28, width: 880, height: 1024 };
+  const detachedBounds = { x: 661, y: 220, width: 598, height: 640 };
+  const makeRunner =
+    (detachedDraft: string): CuaRunner =>
+    async (_path, args) => {
+      const method = args.at(-2) ?? '';
+      const params = JSON.parse(args.at(-1) ?? '{}') as Record<string, unknown>;
+      if (method === 'getAppState') {
+        if (params.windowId === 1327) {
+          throw Object.assign(new Error('not exposed'), {
+            code: 1,
+            stderr: '[1006] Requested window is not exposed in the app accessibility tree',
+          });
+        }
+        return {
+          stdout: JSON.stringify({
+            state: {
+              info: {
+                frontmostApp: 'com.tencent.xinWeChat',
+                permissions: { accessibility: true },
+                window: { id: 1335, title: '相亲相爱', bounds: detachedBounds },
+              },
+              windows: [
+                { id: 1335, title: '相亲相爱', isOnScreen: true, isFocused: true, layer: 0, bounds: detachedBounds },
+                { id: 1327, title: '微信', isOnScreen: true, isFocused: false, layer: 0, bounds: mainBounds },
+              ],
+              accessibility: {
+                nodes: [
+                  { role: 'AXWindow', index: 0, title: '相亲相爱' },
+                  { identifier: 'current_chat_name_label', value: '相亲相爱' },
+                  { identifier: 'chat_input_field', role: 'AXTextArea', value: detachedDraft, states: [] },
+                ],
+              },
+            },
+          }),
+        };
+      }
+      return { stdout: '{}' };
+    };
+
+  const reused = new SwiftCua('/test/cua', makeRunner(''), async () => {});
+  const state = await reused.openChat(
+    {
+      sourceId: '2585512030@chatroom',
+      title: '相亲相爱',
+      search: '相亲相爱',
+      wechatId: '',
+      uniqueTitle: true,
+    },
+    new AbortController().signal,
+  );
+  assert.equal(state.info?.window?.id, 1335);
+  assert.equal(reused.chat(state, '相亲相爱').input.value, '');
+
+  const drafted = new SwiftCua('/test/cua', makeRunner('群里未发草稿'), async () => {});
+  await assert.rejects(
+    drafted.openChat(
+      {
+        sourceId: '2585512030@chatroom',
+        title: '相亲相爱',
+        search: '相亲相爱',
+        wechatId: '',
+        uniqueTitle: true,
+      },
+      new AbortController().signal,
+    ),
+    /未发送草稿/,
+  );
+
+  const nonUnique = new SwiftCua('/test/cua', makeRunner(''), async () => {});
+  await assert.rejects(
+    nonUnique.openChat(
+      {
+        sourceId: '2585512030@chatroom',
+        title: '相亲相爱',
+        search: '相亲相爱',
+        wechatId: 'room_id',
+        uniqueTitle: false,
+      },
+      new AbortController().signal,
+    ),
+    /找不到微信聊天入口（当前活动窗口为「相亲相爱」，请切回微信主窗口）/,
+  );
+});
+
+test('selectSession falls back to coordinate click when AXPress fails with -25204 and propagates permission errors', async () => {
+  const win = { x: 100, y: 80, width: 900, height: 700 };
+  const row = { x: 120, y: 180, width: 220, height: 50 };
+  const runSelect = async (axPressStderr: string) => {
+    let selectedChat = 'Other';
+    const actions: RecordedAction[] = [];
+    const runner: CuaRunner = async (path, args) => {
+      if (path === '/usr/bin/osascript') {
+        return {
+          stdout: JSON.stringify({
+            bounds: win,
+            usable: [{ x: 0, y: 25, width: 1400, height: 900 }],
+            covers: [],
+          }),
+        };
+      }
+      const method = args.at(-2) ?? '';
+      const params = JSON.parse(args.at(-1) ?? '{}') as Record<string, unknown>;
+      actions.push({ method, params });
+      if (method === 'getAppState') {
+        return {
+          stdout: JSON.stringify({
+            state: {
+              info: {
+                frontmostApp: 'com.tencent.xinWeChat',
+                permissions: { accessibility: true },
+                window: { id: 73, title: '微信', bounds: win },
+              },
+              accessibility: {
+                nodes: [
+                  { role: 'AXWindow', index: 0, title: '微信' },
+                  { identifier: 'session_item_Peer', index: 12, actions: ['AXPress'], frame: row },
+                  { identifier: 'current_chat_name_label', value: selectedChat },
+                  { identifier: 'chat_input_field', role: 'AXTextArea', value: '', states: [] },
+                ],
+              },
+            },
+          }),
+        };
+      }
+      if (method === 'axAction' && params.action === 'AXPress') {
+        throw Object.assign(new Error('AXPress unsupported'), {
+          code: 1,
+          stderr: axPressStderr,
+        });
+      }
+      if (method === 'click' && params.coordinateSpace === 'global' && params.windowId === 73) {
+        selectedChat = 'Peer';
+      }
+      return { stdout: '{}' };
+    };
+    const cua = new SwiftCua('/test/cua', runner, async () => {});
+    const state = await cua.selectSession(
+      {
+        info: {
+          frontmostApp: 'com.tencent.xinWeChat',
+          permissions: { accessibility: true },
+          window: { id: 73, title: '微信', bounds: win },
+        },
+        accessibility: {
+          nodes: [
+            { role: 'AXWindow', index: 0, title: '微信' },
+            { identifier: 'session_item_Peer', index: 12, actions: ['AXPress'], frame: row },
+            { identifier: 'current_chat_name_label', value: 'Other' },
+            { identifier: 'chat_input_field', role: 'AXTextArea', value: '', states: [] },
+          ],
+        },
+      },
+      { title: 'Peer' },
+      new AbortController().signal,
+    );
+    return { cua, state, actions };
+  };
+
+  const fallback = await runSelect('[1007] AXPress: AX error -25204');
+  assert.equal(fallback.cua.chat(fallback.state, 'Peer').input.value, '');
+  assert.equal(
+    fallback.actions.filter((a) => a.method === 'axAction' && a.params.action === 'AXPress').length,
+    1,
+  );
+  assert.equal(
+    fallback.actions.filter((a) => a.method === 'click' && a.params.windowId === 73).length,
+    1,
+  );
+
+  await assert.rejects(runSelect('桌面已锁定'), /桌面已锁定/);
+  await assert.rejects(runSelect('辅助功能权限未开启'), /辅助功能权限/);
 });
