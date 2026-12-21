@@ -434,6 +434,12 @@ function optionalNumber(value: unknown): number | null {
   return null;
 }
 
+function parseOptionalPositiveLimit(raw: string | null): number | undefined {
+  if (!raw) return undefined;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
+}
+
 function normalizeWechatChatId(raw: string): string {
   const trimmed = raw.trim();
   if (trimmed.startsWith('wechat:')) return trimmed.slice('wechat:'.length).trim();
@@ -1075,17 +1081,12 @@ function buildRoutes(watcher: HubHttpTarget, options: HubHttpOptions): RouteDef[
       method: 'GET',
       path: '/local-watcher/memos',
       handle: (_req, _params, url) => {
-        const limitParam = url.searchParams.get('limit');
-        const parsedLimit = limitParam ? Number(limitParam) : undefined;
         const memos = listMemosFromDb(watcher.db, {
           status: url.searchParams.get('status') || undefined,
           kind: url.searchParams.get('kind') || undefined,
           roomKey: url.searchParams.get('roomKey') || undefined,
           sessionId: url.searchParams.get('sessionId') || undefined,
-          limit:
-            parsedLimit !== undefined && Number.isFinite(parsedLimit) && parsedLimit > 0
-              ? parsedLimit
-              : undefined,
+          limit: parseOptionalPositiveLimit(url.searchParams.get('limit')),
         });
         return { body: { memos } };
       },
@@ -1181,16 +1182,11 @@ function buildRoutes(watcher: HubHttpTarget, options: HubHttpOptions): RouteDef[
       method: 'GET',
       path: '/local-watcher/memo-plans',
       handle: async (_req, _params, url) => {
-        const limitParam = url.searchParams.get('limit');
-        const parsedLimit = limitParam ? Number(limitParam) : undefined;
         const filter = {
           status: url.searchParams.get('status') || undefined,
           roomKey: url.searchParams.get('roomKey') || undefined,
           sessionId: url.searchParams.get('sessionId') || undefined,
-          limit:
-            parsedLimit !== undefined && Number.isFinite(parsedLimit) && parsedLimit > 0
-              ? parsedLimit
-              : undefined,
+          limit: parseOptionalPositiveLimit(url.searchParams.get('limit')),
         };
         const engine = getMemoEngine();
         if (engine?.listPlans) {
@@ -1455,6 +1451,23 @@ function normalizeRoutePathname(pathname: string): string {
   return pathname.replace(/^\/local-hub(?=\/|$)/, '/local-watcher');
 }
 
+async function dispatchRoute(
+  route: RouteDef,
+  req: IncomingMessage,
+  res: ServerResponse,
+  params: Record<string, string>,
+  url?: URL,
+): Promise<void> {
+  try {
+    const resolvedUrl = url ?? new URL(req.url ?? '/', LOCAL_BASE_URL);
+    const result = await route.handle(req, params, resolvedUrl);
+    sendJson(res, result.status ?? 200, result.body);
+  } catch (err) {
+    const info = normalizeErrorStatus(err);
+    sendJson(res, info.status, info.body ?? { error: info.message });
+  }
+}
+
 export function createHubHttpHandler(
   watcher: HubHttpTarget,
   options: HubHttpOptions = {},
@@ -1493,13 +1506,7 @@ export function createHubHttpHandler(
       for (let i = 0; i < entry.paramNames.length; i += 1) {
         params[entry.paramNames[i]] = decodeURIComponent(match[i + 1] ?? '');
       }
-      try {
-        const result = await entry.route.handle(req, params, url);
-        sendJson(res, result.status ?? 200, result.body);
-      } catch (err) {
-        const info = normalizeErrorStatus(err);
-        sendJson(res, info.status, info.body ?? { error: info.message });
-      }
+      await dispatchRoute(entry.route, req, res, params, url);
       return;
     }
 
@@ -1580,14 +1587,7 @@ export function mountHttpRoutes(
         sendJson(res, gate.status, { error: gate.error ?? 'forbidden' });
         return;
       }
-      try {
-        const url = new URL(req.url ?? '/', LOCAL_BASE_URL);
-        const result = await route.handle(req, params ?? {}, url);
-        sendJson(res, result.status ?? 200, result.body);
-      } catch (err) {
-        const info = normalizeErrorStatus(err);
-        sendJson(res, info.status, info.body ?? { error: info.message });
-      }
+      await dispatchRoute(route, req, res, params ?? {});
     };
     const hubPath = route.path.replace(/^\/local-watcher(?=\/|$)/, '/local-hub');
     const offHub = registerMethod(route.method, hubPath, invokeRoute);

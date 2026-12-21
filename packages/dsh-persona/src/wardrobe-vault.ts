@@ -7,6 +7,7 @@ import type {
   VaultKnowledgeContextOptions,
   VaultKnowledgeContextResult,
   VaultKnowledgeHit,
+  VaultKnowledgeKind,
   VaultKnowledgeSearchQuery,
   VaultVisibility,
 } from './contracts.js';
@@ -268,20 +269,10 @@ export function searchVaultKnowledgeOp(
     }
     if (queryText && score <= 0) continue;
 
-    const roomKey = fact.roomChatId.trim() || undefined;
-    const roomName = resolveRoomName(store, roomKey);
-
     candidates.push({
       occurredAtMs,
       hit: {
-        source: 'persona',
-        itemId: `fact:${fact.id}`,
-        kind: 'event_fact',
-        circle,
-        ...(roomKey ? { roomKey } : {}),
-        ...(roomName ? { roomName } : {}),
-        ...(author ? { author } : {}),
-        occurredAt: toIsoTimestamp(occurredAtMs),
+        ...buildVaultItemEnvelope(store, `fact:${fact.id}`, 'event_fact', circle, fact.roomChatId, author, occurredAtMs),
         snippet: formatEventFactSnippet(fact),
         score,
       },
@@ -339,20 +330,10 @@ export function searchVaultKnowledgeOp(
     }
     if (queryText && score <= 0) continue;
 
-    const roomKey = card.roomChatId.trim() || undefined;
-    const roomName = resolveRoomName(store, roomKey);
-
     candidates.push({
       occurredAtMs,
       hit: {
-        source: 'persona',
-        itemId: `card:${card.id}`,
-        kind: 'reference_card',
-        circle,
-        ...(roomKey ? { roomKey } : {}),
-        ...(roomName ? { roomName } : {}),
-        ...(author ? { author } : {}),
-        occurredAt: toIsoTimestamp(occurredAtMs),
+        ...buildVaultItemEnvelope(store, `card:${card.id}`, 'reference_card', circle, card.roomChatId, author, occurredAtMs),
         snippet: formatReferenceCardSnippet(card),
         score,
       },
@@ -367,6 +348,29 @@ export function searchVaultKnowledgeOp(
   );
 
   return candidates.slice(0, limit).map((entry) => entry.hit);
+}
+
+function buildVaultItemEnvelope(
+  store: PersonaDb,
+  itemId: string,
+  kind: VaultKnowledgeKind,
+  circle: VaultVisibility,
+  roomChatId: string,
+  author: string | undefined,
+  occurredAtMs: number,
+): Omit<VaultKnowledgeHit, 'snippet' | 'score'> {
+  const roomKey = roomChatId.trim() || undefined;
+  const roomName = resolveRoomName(store, roomKey);
+  return {
+    source: 'persona',
+    itemId,
+    kind,
+    circle,
+    ...(roomKey ? { roomKey } : {}),
+    ...(roomName ? { roomName } : {}),
+    ...(author ? { author } : {}),
+    occurredAt: toIsoTimestamp(occurredAtMs),
+  };
 }
 
 function isNeighborCirclePermitted(
@@ -516,20 +520,11 @@ function buildEventFactContext(
     text: formatEventFactSnippet(item.fact),
   });
 
-  const roomKey = fact.roomChatId.trim() || undefined;
-  const roomName = resolveRoomName(store, roomKey);
   const author = fact.subjectName.trim() || fact.subjectWxid.trim() || undefined;
   const firstExcerpt = evidence.find((ev) => ev.excerpt.trim())?.excerpt.trim();
 
   return {
-    source: 'persona',
-    itemId: `fact:${fact.id}`,
-    kind: 'event_fact',
-    circle,
-    ...(roomKey ? { roomKey } : {}),
-    ...(roomName ? { roomName } : {}),
-    ...(author ? { author } : {}),
-    occurredAt: toIsoTimestamp(fact.updatedAt || fact.createdAt),
+    ...buildVaultItemEnvelope(store, `fact:${fact.id}`, 'event_fact', circle, fact.roomChatId, author, fact.updatedAt || fact.createdAt),
     title: `${fact.predicate}: ${fact.objectName}`,
     content: fact.statement,
     ...(firstExcerpt ? { quote: firstExcerpt } : {}),
@@ -611,8 +606,6 @@ function buildReferenceCardContext(
     }
   }
 
-  const roomKey = card.roomChatId.trim() || undefined;
-  const roomName = resolveRoomName(store, roomKey);
   const author = card.entityName.trim() || card.subjectWxid.trim() || undefined;
   const contentParts = [`[${card.entityType}] ${card.entityName}`];
   if (card.aliases.length > 0) contentParts.push(`别名: ${card.aliases.join(', ')}`);
@@ -620,14 +613,7 @@ function buildReferenceCardContext(
   if (card.tags.length > 0) contentParts.push(`标签: ${card.tags.join(', ')}`);
 
   return {
-    source: 'persona',
-    itemId: `card:${card.id}`,
-    kind: 'reference_card',
-    circle,
-    ...(roomKey ? { roomKey } : {}),
-    ...(roomName ? { roomName } : {}),
-    ...(author ? { author } : {}),
-    occurredAt: toIsoTimestamp(card.updatedAt || card.createdAt),
+    ...buildVaultItemEnvelope(store, `card:${card.id}`, 'reference_card', circle, card.roomChatId, author, card.updatedAt || card.createdAt),
     title: card.entityName,
     content: contentParts.join('\n'),
     metadata: {

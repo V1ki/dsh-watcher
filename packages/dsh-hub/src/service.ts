@@ -157,6 +157,24 @@ function parseJson<T>(raw: unknown, fallback: T): T {
   }
 }
 
+function buildEqWhere(entries: ReadonlyArray<readonly [string, string | undefined]>): {
+  where: string;
+  params: string[];
+} {
+  const clauses: string[] = [];
+  const params: string[] = [];
+  for (const [column, value] of entries) {
+    if (value) {
+      clauses.push(`${column} = ?`);
+      params.push(value);
+    }
+  }
+  return {
+    where: clauses.length ? `WHERE ${clauses.join(' AND ')}` : '',
+    params,
+  };
+}
+
 function previewOf(action: string, payload: Record<string, unknown>): string {
   const mentionsPrefix =
     Array.isArray(payload.mentions) && payload.mentions.length > 0
@@ -196,6 +214,8 @@ function parsePositiveInt(value: unknown): number | null {
   return null;
 }
 
+const GITHUB_THREAD_REPO_RE = /^github:([^#\s]+)#\d+$/;
+
 function extractGitHubRepo(event: NormalizedEvent): string | null {
   if (typeof event.rawRef?.repo === 'string' && event.rawRef.repo.trim()) {
     return event.rawRef.repo.trim();
@@ -204,7 +224,7 @@ function extractGitHubRepo(event: NormalizedEvent): string | null {
   if (typeof payloadRepo === 'string' && payloadRepo.trim()) {
     return payloadRepo.trim();
   }
-  const match = /^github:([^#\s]+)#\d+$/.exec(event.threadKey);
+  const match = GITHUB_THREAD_REPO_RE.exec(event.threadKey);
   return match?.[1]?.trim() || null;
 }
 
@@ -431,17 +451,10 @@ export class HubRuntime implements HubService {
   }
 
   listSubscriptions(filter?: { source?: string; status?: string }): ThreadSubscription[] {
-    const clauses: string[] = [];
-    const params: string[] = [];
-    if (filter?.source) {
-      clauses.push('source = ?');
-      params.push(filter.source);
-    }
-    if (filter?.status) {
-      clauses.push('status = ?');
-      params.push(filter.status);
-    }
-    const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
+    const { where, params } = buildEqWhere([
+      ['source', filter?.source],
+      ['status', filter?.status],
+    ]);
     const rows = this.db.db
       .prepare(`SELECT * FROM thread_subscriptions ${where} ORDER BY updated_at DESC`)
       .all(...params) as SqlRow[];
@@ -696,10 +709,7 @@ export class HubRuntime implements HubService {
       };
 
       let ancestryBroken = false;
-      const directParent =
-        (typeof header?.parentSessionId === 'string' && header.parentSessionId.trim()) ||
-        (typeof header?.parentSession === 'string' && header.parentSession.trim()) ||
-        null;
+      const directParent = readAgentParentId(exec?.agent);
       const explicitRoot =
         typeof header?.rootSessionId === 'string' && header.rootSessionId.trim()
           ? header.rootSessionId.trim()
@@ -1230,14 +1240,20 @@ export class HubRuntime implements HubService {
     if (this.memoEngineRef?.checkDeliveryEligibility) {
       return this.memoEngineRef.checkDeliveryEligibility(memoId, planId, planRevision);
     }
+    const deny = (
+      reasonCode: string,
+      detail: string,
+      extra?: Pick<MemoEligibilityResult, 'memoStatus' | 'planStatus' | 'currentPlanRevision'>,
+    ): MemoEligibilityResult => ({
+      eligible: false,
+      reasonCode,
+      detail,
+      memoStatus: null,
+      ...extra,
+    });
     const trimmedMemoId = typeof memoId === 'string' ? memoId.trim() : '';
     if (!trimmedMemoId) {
-      return {
-        eligible: false,
-        reasonCode: 'memo_not_found',
-        detail: 'memo id is required',
-        memoStatus: null,
-      };
+      return deny('memo_not_found', 'memo id is required');
     }
     try {
       const memoRow = this.db.db
@@ -1256,20 +1272,12 @@ export class HubRuntime implements HubService {
           }
         | undefined;
       if (!memoRow) {
-        return {
-          eligible: false,
-          reasonCode: 'memo_not_found',
-          detail: 'memo not found',
-          memoStatus: null,
-        };
+        return deny('memo_not_found', 'memo not found');
       }
       if (memoRow.status !== 'active') {
-        return {
-          eligible: false,
-          reasonCode: `memo_${memoRow.status}`,
-          detail: `memo status is ${memoRow.status}`,
+        return deny(`memo_${memoRow.status}`, `memo status is ${memoRow.status}`, {
           memoStatus: memoRow.status,
-        };
+        });
       }
       if (
         memoRow.delivery_status === 'sent' ||
@@ -1278,12 +1286,9 @@ export class HubRuntime implements HubService {
         memoRow.delivery_status === 'uncertain' ||
         memoRow.delivery_status === 'cancelled'
       ) {
-        return {
-          eligible: false,
-          reasonCode: 'memo_already_settled',
-          detail: `delivery status is ${memoRow.delivery_status}`,
+        return deny('memo_already_settled', `delivery status is ${memoRow.delivery_status}`, {
           memoStatus: memoRow.status,
-        };
+        });
       }
       const nowDate = new Date();
       const nowMs = nowDate.getTime();
@@ -1300,12 +1305,9 @@ export class HubRuntime implements HubService {
       if (expiryIso) {
         const expiresMs = Date.parse(expiryIso);
         if (Number.isFinite(expiresMs) && expiresMs <= nowMs) {
-          return {
-            eligible: false,
-            reasonCode: 'memo_expired',
-            detail: 'memo expired before delivery',
+          return deny('memo_expired', 'memo expired before delivery', {
             memoStatus: memoRow.status,
-          };
+          });
         }
       }
       const memoPlanId =
@@ -1315,12 +1317,11 @@ export class HubRuntime implements HubService {
       const requestedPlanId =
         typeof planId === 'string' && planId.trim() ? planId.trim() : null;
       if (planId !== undefined && requestedPlanId !== memoPlanId) {
-        return {
-          eligible: false,
-          reasonCode: 'plan_id_mismatch',
-          detail: `memo belongs to plan ${memoPlanId ?? 'none'}, not ${requestedPlanId ?? 'none'}`,
-          memoStatus: memoRow.status,
-        };
+        return deny(
+          'plan_id_mismatch',
+          `memo belongs to plan ${memoPlanId ?? 'none'}, not ${requestedPlanId ?? 'none'}`,
+          { memoStatus: memoRow.status },
+        );
       }
       const effectivePlanId = memoPlanId;
       if (effectivePlanId) {
@@ -1339,35 +1340,23 @@ export class HubRuntime implements HubService {
             }
           | undefined;
         if (!planRow) {
-          return {
-            eligible: false,
-            reasonCode: 'plan_not_found',
-            detail: 'memo plan not found',
+          return deny('plan_not_found', 'memo plan not found', {
             memoStatus: memoRow.status,
             planStatus: null,
-          };
+          });
         }
+        const planMeta = {
+          memoStatus: memoRow.status,
+          planStatus: planRow.status,
+          currentPlanRevision: planRow.revision,
+        };
         if (planRow.status !== 'active') {
-          return {
-            eligible: false,
-            reasonCode: `plan_${planRow.status}`,
-            detail: `plan status is ${planRow.status}`,
-            memoStatus: memoRow.status,
-            planStatus: planRow.status,
-            currentPlanRevision: planRow.revision,
-          };
+          return deny(`plan_${planRow.status}`, `plan status is ${planRow.status}`, planMeta);
         }
         if (typeof planRow.paused_until === 'string' && planRow.paused_until.trim()) {
           const pausedUntilMs = Date.parse(planRow.paused_until);
           if (Number.isFinite(pausedUntilMs) && pausedUntilMs > nowMs) {
-            return {
-              eligible: false,
-              reasonCode: 'plan_paused',
-              detail: 'plan is temporarily paused',
-              memoStatus: memoRow.status,
-              planStatus: planRow.status,
-              currentPlanRevision: planRow.revision,
-            };
+            return deny('plan_paused', 'plan is temporarily paused', planMeta);
           }
         }
         if (
@@ -1375,28 +1364,22 @@ export class HubRuntime implements HubService {
           Number.isFinite(planRevision) &&
           planRow.revision !== planRevision
         ) {
-          return {
-            eligible: false,
-            reasonCode: 'plan_revision_mismatch',
-            detail: `expected revision ${planRevision}, current ${planRow.revision}`,
-            memoStatus: memoRow.status,
-            planStatus: planRow.status,
-            currentPlanRevision: planRow.revision,
-          };
+          return deny(
+            'plan_revision_mismatch',
+            `expected revision ${planRevision}, current ${planRow.revision}`,
+            planMeta,
+          );
         }
         if (
           typeof memoRow.plan_revision === 'number' &&
           Number.isFinite(memoRow.plan_revision) &&
           planRow.revision !== memoRow.plan_revision
         ) {
-          return {
-            eligible: false,
-            reasonCode: 'plan_revision_mismatch',
-            detail: `memo revision ${memoRow.plan_revision}, current ${planRow.revision}`,
-            memoStatus: memoRow.status,
-            planStatus: planRow.status,
-            currentPlanRevision: planRow.revision,
-          };
+          return deny(
+            'plan_revision_mismatch',
+            `memo revision ${memoRow.plan_revision}, current ${planRow.revision}`,
+            planMeta,
+          );
         }
         const planRule = parseJson<Record<string, unknown>>(planRow.rule_json, {});
         const allowDoneBlock =
@@ -1417,32 +1400,13 @@ export class HubRuntime implements HubService {
         for (const factRow of factRows) {
           if (!isFactActive(factRow.expires_at, nowMs, nowIsoStr)) continue;
           if (factRow.fact_kind === 'skip') {
-            return {
-              eligible: false,
-              reasonCode: 'fact_skip',
-              detail: factRow.note ?? 'already skipped today',
-              memoStatus: memoRow.status,
-              planStatus: planRow.status,
-              currentPlanRevision: planRow.revision,
-            };
+            return deny('fact_skip', factRow.note ?? 'already skipped today', planMeta);
           }
           if (factRow.fact_kind === 'done' && allowDoneBlock) {
-            return {
-              eligible: false,
-              reasonCode: 'fact_done',
-              detail: factRow.note ?? 'already completed today',
-              memoStatus: memoRow.status,
-              planStatus: planRow.status,
-              currentPlanRevision: planRow.revision,
-            };
+            return deny('fact_done', factRow.note ?? 'already completed today', planMeta);
           }
         }
-        return {
-          eligible: true,
-          memoStatus: memoRow.status,
-          planStatus: planRow.status,
-          currentPlanRevision: planRow.revision,
-        };
+        return { eligible: true, ...planMeta };
       }
       return {
         eligible: true,
@@ -1451,12 +1415,7 @@ export class HubRuntime implements HubService {
         currentPlanRevision: null,
       };
     } catch (err) {
-      return {
-        eligible: false,
-        reasonCode: 'eligibility_check_failed',
-        detail: err instanceof Error ? err.message : String(err),
-        memoStatus: null,
-      };
+      return deny('eligibility_check_failed', err instanceof Error ? err.message : String(err));
     }
   }
 
@@ -1557,6 +1516,47 @@ export class HubRuntime implements HubService {
       this.removeSubscription(event.source, event.threadKey);
     };
 
+    const insertInboxItem = (fields: {
+      entityKey?: string | null;
+      workstreamId?: string | null;
+      sessionId?: string | null;
+      tier: ActionTier;
+      preGateTags?: string[];
+      status: InboxItem['status'];
+    }): void => {
+      this.db.db
+        .prepare(
+          `INSERT INTO inbox_items (
+             id, event_id, dedupe_key, thread_key, source, type, entity_key,
+             workstream_id, session_id, actor, actor_is_bot, trust_level, summary,
+             payload_json, tier, pre_gate_tags, status, raw_url, occurred_at, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          inboxId,
+          event.id,
+          event.dedupeKey,
+          event.threadKey,
+          event.source,
+          event.type,
+          fields.entityKey === undefined ? (event.entityKey ?? null) : fields.entityKey,
+          fields.workstreamId ?? null,
+          fields.sessionId ?? null,
+          actorLabel,
+          event.actor.isBot ? 1 : 0,
+          event.trustLevel,
+          event.summary,
+          JSON.stringify(event.payload ?? {}),
+          fields.tier,
+          JSON.stringify(fields.preGateTags ?? []),
+          fields.status,
+          event.rawRef?.url ?? null,
+          event.occurredAt,
+          now,
+          now,
+        );
+    };
+
     if (event.payload?.handledByWechatSession === true) {
       const handledSessionId =
         typeof event.payload.handledSessionId === 'string' && event.payload.handledSessionId.trim()
@@ -1564,67 +1564,19 @@ export class HubRuntime implements HubService {
           : typeof event.payload.targetSessionId === 'string' && event.payload.targetSessionId.trim()
             ? event.payload.targetSessionId.trim()
             : null;
-      this.db.db
-        .prepare(
-          `INSERT INTO inbox_items (
-             id, event_id, dedupe_key, thread_key, source, type, entity_key,
-             workstream_id, session_id, actor, actor_is_bot, trust_level, summary,
-             payload_json, tier, pre_gate_tags, status, raw_url, occurred_at, created_at, updated_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, 'inbox-only', '[]', 'resolved', ?, ?, ?, ?)`,
-        )
-        .run(
-          inboxId,
-          event.id,
-          event.dedupeKey,
-          event.threadKey,
-          event.source,
-          event.type,
-          event.entityKey ?? null,
-          handledSessionId,
-          actorLabel,
-          event.actor.isBot ? 1 : 0,
-          event.trustLevel,
-          event.summary,
-          JSON.stringify(event.payload ?? {}),
-          event.rawRef?.url ?? null,
-          event.occurredAt,
-          now,
-          now,
-        );
+      insertInboxItem({ sessionId: handledSessionId, tier: 'inbox-only', status: 'resolved' });
       await emitLifecycle(null);
       return { accepted: true, inboxId, routedVia: 'inbox' };
     }
 
     if (lifecycle?.lifecycleOnly === true) {
       const existingSub = this.resolveSubscription(event.source, event.threadKey);
-      this.db.db
-        .prepare(
-          `INSERT INTO inbox_items (
-             id, event_id, dedupe_key, thread_key, source, type, entity_key,
-             workstream_id, session_id, actor, actor_is_bot, trust_level, summary,
-             payload_json, tier, pre_gate_tags, status, raw_url, occurred_at, created_at, updated_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'inbox-only', '[]', 'resolved', ?, ?, ?, ?)`,
-        )
-        .run(
-          inboxId,
-          event.id,
-          event.dedupeKey,
-          event.threadKey,
-          event.source,
-          event.type,
-          event.entityKey ?? null,
-          existingSub?.workstreamId ?? null,
-          existingSub?.sessionId ?? null,
-          actorLabel,
-          event.actor.isBot ? 1 : 0,
-          event.trustLevel,
-          event.summary,
-          JSON.stringify(event.payload ?? {}),
-          event.rawRef?.url ?? null,
-          event.occurredAt,
-          now,
-          now,
-        );
+      insertInboxItem({
+        workstreamId: existingSub?.workstreamId ?? null,
+        sessionId: existingSub?.sessionId ?? null,
+        tier: 'inbox-only',
+        status: 'resolved',
+      });
       await emitLifecycle(existingSub);
       return { accepted: true, inboxId, routedVia: 'lifecycle' };
     }
@@ -1670,35 +1622,12 @@ export class HubRuntime implements HubService {
             workstreamKey: subscription.threadKey,
           });
         }
-        this.db.db
-          .prepare(
-            `INSERT INTO inbox_items (
-               id, event_id, dedupe_key, thread_key, source, type, entity_key,
-               workstream_id, session_id, actor, actor_is_bot, trust_level, summary,
-               payload_json, tier, pre_gate_tags, status, raw_url, occurred_at, created_at, updated_at
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', 'unread', ?, ?, ?, ?)`,
-          )
-          .run(
-            inboxId,
-            event.id,
-            event.dedupeKey,
-            event.threadKey,
-            event.source,
-            event.type,
-            event.entityKey ?? null,
-            subscription.workstreamId,
-            subSessionId,
-            actorLabel,
-            event.actor.isBot ? 1 : 0,
-            event.trustLevel,
-            event.summary,
-            JSON.stringify(event.payload ?? {}),
-            tier,
-            event.rawRef?.url ?? null,
-            event.occurredAt,
-            now,
-            now,
-          );
+        insertInboxItem({
+          workstreamId: subscription.workstreamId,
+          sessionId: subSessionId,
+          tier,
+          status: 'unread',
+        });
 
         if (subSessionId && this.sessionBridge) {
           const scopeKey = subscription.workstreamId ?? `${subscription.source}:${subscription.threadKey}`;
@@ -1751,32 +1680,7 @@ export class HubRuntime implements HubService {
 
     let inboxInserted = false;
     if (this.unclaimedHandlers.size > 0) {
-      this.db.db
-        .prepare(
-          `INSERT INTO inbox_items (
-             id, event_id, dedupe_key, thread_key, source, type, entity_key,
-             actor, actor_is_bot, trust_level, summary, payload_json, tier,
-             pre_gate_tags, status, raw_url, occurred_at, created_at, updated_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'inbox-only', '[]', 'unread', ?, ?, ?, ?)`,
-        )
-        .run(
-          inboxId,
-          event.id,
-          event.dedupeKey,
-          event.threadKey,
-          event.source,
-          event.type,
-          event.entityKey ?? null,
-          actorLabel,
-          event.actor.isBot ? 1 : 0,
-          event.trustLevel,
-          event.summary,
-          JSON.stringify(event.payload ?? {}),
-          event.rawRef?.url ?? null,
-          event.occurredAt,
-          now,
-          now,
-        );
+      insertInboxItem({ tier: 'inbox-only', status: 'unread' });
       inboxInserted = true;
 
       for (const handler of [...this.unclaimedHandlers]) {
@@ -1809,34 +1713,12 @@ export class HubRuntime implements HubService {
         .prepare('UPDATE inbox_items SET entity_key = ?, tier = ?, pre_gate_tags = ?, updated_at = ? WHERE id = ?')
         .run(entityKey, tier, JSON.stringify(resolved?.preGateTags ?? []), nowIso(), inboxId);
     } else {
-      this.db.db
-        .prepare(
-          `INSERT INTO inbox_items (
-             id, event_id, dedupe_key, thread_key, source, type, entity_key,
-             actor, actor_is_bot, trust_level, summary, payload_json, tier,
-             pre_gate_tags, status, raw_url, occurred_at, created_at, updated_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'unread', ?, ?, ?, ?)`,
-        )
-        .run(
-          inboxId,
-          event.id,
-          event.dedupeKey,
-          event.threadKey,
-          event.source,
-          event.type,
-          entityKey,
-          actorLabel,
-          event.actor.isBot ? 1 : 0,
-          event.trustLevel,
-          event.summary,
-          JSON.stringify(event.payload ?? {}),
-          tier,
-          JSON.stringify(resolved?.preGateTags ?? []),
-          event.rawRef?.url ?? null,
-          event.occurredAt,
-          now,
-          now,
-        );
+      insertInboxItem({
+        entityKey,
+        tier,
+        preGateTags: resolved?.preGateTags ?? [],
+        status: 'unread',
+      });
     }
 
     if (tier === 'inbox-only' || rule.handler.sessionPolicy === 'none' || !resolved?.workspacePath) {
@@ -2076,6 +1958,26 @@ export class HubRuntime implements HubService {
     }
   }
 
+  private findActiveSubscriptionsForDowngrade(
+    subscriptionId: string | null,
+    sessionId: string | null,
+  ): Array<{ id?: string; metadata_json?: string }> {
+    if (!subscriptionId && !sessionId) return [];
+    return this.db.db
+      .prepare(
+        `SELECT id, metadata_json FROM thread_subscriptions
+         WHERE status = 'active'
+           AND (
+             (? IS NOT NULL AND id = ?)
+             OR (? IS NOT NULL AND session_id = ?)
+           )`,
+      )
+      .all(subscriptionId, subscriptionId, sessionId, sessionId) as Array<{
+      id?: string;
+      metadata_json?: string;
+    }>;
+  }
+
   private isSessionOrWorkstreamDowngraded(input: {
     workstreamId?: string | null;
     workstreamKey?: string | null;
@@ -2104,23 +2006,9 @@ export class HubRuntime implements HubService {
       | { downgraded?: number }
       | undefined;
     if (row?.downgraded) return true;
-    if (subscriptionId || sessionId) {
-      const subRows = this.db.db
-        .prepare(
-          `SELECT metadata_json FROM thread_subscriptions
-           WHERE status = 'active'
-             AND (
-               (? IS NOT NULL AND id = ?)
-               OR (? IS NOT NULL AND session_id = ?)
-             )`,
-        )
-        .all(subscriptionId, subscriptionId, sessionId, sessionId) as Array<{
-        metadata_json?: string;
-      }>;
-      for (const subRow of subRows) {
-        const meta = parseJson<Record<string, unknown>>(subRow.metadata_json, {});
-        if (meta.downgraded === true) return true;
-      }
+    for (const subRow of this.findActiveSubscriptionsForDowngrade(subscriptionId, sessionId)) {
+      const meta = parseJson<Record<string, unknown>>(subRow.metadata_json, {});
+      if (meta.downgraded === true) return true;
     }
     return false;
   }
@@ -2150,29 +2038,14 @@ export class HubRuntime implements HubService {
            )`,
       )
       .run(now, workstreamId, workstreamId, workstreamKey, workstreamKey, sessionId, sessionId);
-    if (subscriptionId || sessionId) {
-      const subRows = this.db.db
-        .prepare(
-          `SELECT id, metadata_json FROM thread_subscriptions
-           WHERE status = 'active'
-             AND (
-               (? IS NOT NULL AND id = ?)
-               OR (? IS NOT NULL AND session_id = ?)
-             )`,
-        )
-        .all(subscriptionId, subscriptionId, sessionId, sessionId) as Array<{
-        id?: string;
-        metadata_json?: string;
-      }>;
-      for (const subRow of subRows) {
-        if (!subRow.id) continue;
-        const meta = parseJson<Record<string, unknown>>(subRow.metadata_json, {});
-        if (meta.tier !== 'triage' || meta.downgraded !== true) {
-          const nextMeta = { ...meta, tier: 'triage', downgraded: true };
-          this.db.db
-            .prepare('UPDATE thread_subscriptions SET metadata_json = ?, updated_at = ? WHERE id = ?')
-            .run(JSON.stringify(nextMeta), now, subRow.id);
-        }
+    for (const subRow of this.findActiveSubscriptionsForDowngrade(subscriptionId, sessionId)) {
+      if (!subRow.id) continue;
+      const meta = parseJson<Record<string, unknown>>(subRow.metadata_json, {});
+      if (meta.tier !== 'triage' || meta.downgraded !== true) {
+        const nextMeta = { ...meta, tier: 'triage', downgraded: true };
+        this.db.db
+          .prepare('UPDATE thread_subscriptions SET metadata_json = ?, updated_at = ? WHERE id = ?')
+          .run(JSON.stringify(nextMeta), now, subRow.id);
       }
     }
   }
@@ -2272,8 +2145,8 @@ export class HubRuntime implements HubService {
     const primaryKey = meta.primaryEntityKey ?? meta.workstreamKey ?? null;
     const ghMatch =
       source === 'github'
-        ? ((primaryKey ? /^github:([^#\s]+)#\d+$/.exec(primaryKey) : null) ??
-          (meta.workstreamKey ? /^github:([^#\s]+)#\d+$/.exec(meta.workstreamKey) : null))
+        ? ((primaryKey ? GITHUB_THREAD_REPO_RE.exec(primaryKey) : null) ??
+          (meta.workstreamKey ? GITHUB_THREAD_REPO_RE.exec(meta.workstreamKey) : null))
         : null;
     const parsedRepo = ghMatch?.[1]?.trim() || null;
     const cap = this.persistRestrictedSessionCap(key, maxTier, parsedRepo);
@@ -2393,6 +2266,11 @@ export class HubRuntime implements HubService {
     effectiveTier: ActionTier,
   ): Promise<{ sessionId: string | null; readOnlyBlocked: boolean }> {
     const shouldEnforceReadOnly = effectiveTier !== 'autonomous' || workstream.trustMode !== 'autonomous';
+    const wsMeta = {
+      source: workstream.source,
+      primaryEntityKey: workstream.primaryEntityKey,
+      workstreamKey: workstream.workstreamKey,
+    };
     if (
       (handler.sessionPolicy !== 'ephemeral-review' && workstream.sessionId) ||
       handler.sessionPolicy === 'reuse-only' ||
@@ -2401,11 +2279,7 @@ export class HubRuntime implements HubService {
       this.countAutoSessionsThisHour() + this.inFlightAutoSessions >= this.maxAutoSessionsPerHour
     ) {
       if (shouldEnforceReadOnly && workstream.sessionId) {
-        this.registerRestrictedWorkstreamPrincipal(workstream.sessionId, {
-          source: workstream.source,
-          primaryEntityKey: workstream.primaryEntityKey,
-          workstreamKey: workstream.workstreamKey,
-        });
+        this.registerRestrictedWorkstreamPrincipal(workstream.sessionId, wsMeta);
       }
       return { sessionId: workstream.sessionId, readOnlyBlocked: false };
     }
@@ -2432,11 +2306,7 @@ export class HubRuntime implements HubService {
               .prepare(`INSERT INTO circuit_breaker_log (bucket, ref_key, created_at) VALUES ('auto_session', ?, ?)`)
               .run(createdSessionId, nowIso());
             if (shouldEnforceReadOnly) {
-              this.registerRestrictedWorkstreamPrincipal(createdSessionId, {
-                source: workstream.source,
-                primaryEntityKey: workstream.primaryEntityKey,
-                workstreamKey: workstream.workstreamKey,
-              });
+              this.registerRestrictedWorkstreamPrincipal(createdSessionId, wsMeta);
             }
             releaseInFlight();
           },
@@ -2447,15 +2317,7 @@ export class HubRuntime implements HubService {
     } catch (err) {
       if (shouldEnforceReadOnly) {
         if (spawnedSessionId) {
-          this.registerRestrictedWorkstreamPrincipal(
-            spawnedSessionId,
-            {
-              source: workstream.source,
-              primaryEntityKey: workstream.primaryEntityKey,
-              workstreamKey: workstream.workstreamKey,
-            },
-            0,
-          );
+          this.registerRestrictedWorkstreamPrincipal(spawnedSessionId, wsMeta, 0);
         }
         return { sessionId: null, readOnlyBlocked: true };
       }
@@ -2464,11 +2326,7 @@ export class HubRuntime implements HubService {
       releaseInFlight();
     }
     if (shouldEnforceReadOnly) {
-      this.registerRestrictedWorkstreamPrincipal(created.sessionId, {
-        source: workstream.source,
-        primaryEntityKey: workstream.primaryEntityKey,
-        workstreamKey: workstream.workstreamKey,
-      });
+      this.registerRestrictedWorkstreamPrincipal(created.sessionId, wsMeta);
     }
     if (handler.sessionPolicy !== 'ephemeral-review') {
       this.db.db
@@ -2505,15 +2363,8 @@ export class HubRuntime implements HubService {
       | { id?: string; status?: StagedDraft['status']; target_json?: string }
       | undefined;
     if (existing?.id) {
-      let existingChatId = '';
-      if (typeof existing.target_json === 'string' && existing.target_json.trim()) {
-        try {
-          const parsedTarget = JSON.parse(existing.target_json) as Record<string, unknown>;
-          existingChatId = String(parsedTarget?.chatId ?? parsedTarget?.session ?? '').trim();
-        } catch {
-          existingChatId = '';
-        }
-      }
+      const parsedTarget = parseJson<Record<string, unknown>>(existing.target_json, {});
+      const existingChatId = String(parsedTarget?.chatId ?? parsedTarget?.session ?? '').trim();
       const incomingTarget = input.target as Record<string, unknown> | undefined;
       const incomingChatId = String(incomingTarget?.chatId ?? incomingTarget?.session ?? '').trim();
       if (existingChatId && incomingChatId && existingChatId !== incomingChatId) {
@@ -2657,17 +2508,10 @@ export class HubRuntime implements HubService {
   }
 
   listInbox(filter?: { source?: string; status?: InboxItem['status']; limit?: number }): InboxItem[] {
-    const clauses: string[] = [];
-    const params: (string | number)[] = [];
-    if (filter?.source) {
-      clauses.push('source = ?');
-      params.push(filter.source);
-    }
-    if (filter?.status) {
-      clauses.push('status = ?');
-      params.push(filter.status);
-    }
-    const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
+    const { where, params } = buildEqWhere([
+      ['source', filter?.source],
+      ['status', filter?.status],
+    ]);
     const limit = Math.max(1, Math.min(500, filter?.limit ?? 100));
     const rows = this.db.db
       .prepare(`SELECT * FROM inbox_items ${where} ORDER BY created_at DESC LIMIT ?`)
@@ -2694,17 +2538,10 @@ export class HubRuntime implements HubService {
   }
 
   listWorkstreams(filter?: { sessionId?: string; status?: WatchStatus }): WorkstreamRecord[] {
-    const clauses: string[] = [];
-    const params: string[] = [];
-    if (filter?.sessionId) {
-      clauses.push('session_id = ?');
-      params.push(filter.sessionId);
-    }
-    if (filter?.status) {
-      clauses.push('status = ?');
-      params.push(filter.status);
-    }
-    const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
+    const { where, params } = buildEqWhere([
+      ['session_id', filter?.sessionId],
+      ['status', filter?.status],
+    ]);
     const rows = this.db.db
       .prepare(`SELECT * FROM workstreams ${where} ORDER BY updated_at DESC`)
       .all(...params) as SqlRow[];

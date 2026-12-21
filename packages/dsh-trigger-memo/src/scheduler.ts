@@ -5,7 +5,6 @@ import type {
   HubMemoPlanActionOptions,
   HubService,
   MemoDeliveryOutcomeInput,
-  MemoDeliveryStatus,
   MemoEligibilityResult,
   MemoFactRecord,
   MemoIntent,
@@ -52,9 +51,11 @@ import {
   type ProactiveBudgetMode,
   type RecordPlanDoneOptions,
   type RecordPlanDoneResult,
+  type SettleOccurrenceOptions,
 } from './store.js';
 import {
   WebScout,
+  type ScoutCandidate,
   type ScoutOutcome,
   type WebSearchClient,
 } from './web-scout.js';
@@ -307,6 +308,74 @@ function resolveWechatChatId(memo: Pick<MemoRecord, 'roomKey' | 'targetChatId'>)
   return null;
 }
 
+function resolveMemoExpiryIso(
+  memo: Pick<MemoRecord, 'kind' | 'expiresAt' | 'windowEnd'>,
+): string | null {
+  return memo.expiresAt ?? (memo.kind === 'time_nudge' ? memo.windowEnd : null);
+}
+
+function parsePositiveInt(value: unknown): number | null {
+  return typeof value === 'number' && Number.isInteger(value) && value > 0 ? value : null;
+}
+
+function memoIdentityFence(
+  target: Pick<MemoRecord, 'planId' | 'occurrenceSeq' | 'planRevision'> | ExecutionIdentity,
+): {
+  expectedPlanId: string | null;
+  expectedOccurrenceSeq: number | null;
+  expectedPlanRevision: number | null;
+} {
+  return {
+    expectedPlanId: target.planId ?? null,
+    expectedOccurrenceSeq: target.occurrenceSeq ?? null,
+    expectedPlanRevision: target.planRevision ?? null,
+  };
+}
+
+function extractPendingCandidate(
+  metadata: Record<string, unknown> | null | undefined,
+): ScoutCandidate | null {
+  const raw = metadata?.pendingCandidate as Partial<ScoutCandidate> | null | undefined;
+  if (raw && typeof raw.url === 'string' && raw.url && typeof raw.title === 'string' && raw.title) {
+    return raw as ScoutCandidate;
+  }
+  return null;
+}
+
+function computeQuietHoursExtendedExpiry(
+  memo: MemoRecord,
+  intent: MemoIntent,
+  chatId: string | null,
+  current: Date,
+  quietEnd: Date,
+): string | undefined {
+  if (
+    intent !== 'explicit' ||
+    memo.metadata?.explicitExpiresAt === true ||
+    !chatId?.endsWith('@chatroom') ||
+    !isEarlyMorningBeforeQuietEnd(current)
+  ) {
+    return undefined;
+  }
+  const existingExpiryMs = memo.expiresAt ? Date.parse(memo.expiresAt) : NaN;
+  const floorMs = quietEnd.getTime() + 25 * 60_000;
+  const targetExpiryMs = Number.isFinite(existingExpiryMs)
+    ? Math.max(existingExpiryMs, floorMs)
+    : floorMs;
+  return new Date(targetExpiryMs).toISOString();
+}
+
+function isIdempotentReplayResponse(
+  res: { idempotentReplay?: boolean; detail?: string } | null | undefined,
+): boolean {
+  return Boolean(
+    res &&
+      (res.idempotentReplay === true ||
+        (typeof res.detail === 'string' &&
+          res.detail.includes('Idempotent replay: already sent'))),
+  );
+}
+
 function extractLastHumanMessageMs(atmosphere: WechatAtmosphere): number | null {
   if (typeof atmosphere.lastHumanMessageAt === 'string' && atmosphere.lastHumanMessageAt.trim()) {
     const parsed = Date.parse(atmosphere.lastHumanMessageAt);
@@ -396,10 +465,7 @@ function validateDeliveryReceiptIdentity(
   }
 
   const hasRawJobId = input.jobId !== undefined && input.jobId !== null;
-  const inputJobId =
-    typeof input.jobId === 'number' && Number.isInteger(input.jobId) && input.jobId > 0
-      ? input.jobId
-      : null;
+  const inputJobId = parsePositiveInt(input.jobId);
   if (hasRawJobId && inputJobId === null) {
     return { ok: false, reason: 'wechat_job_id_mismatch' };
   }
@@ -486,10 +552,7 @@ function verifyRemoteJobStatusIdentity(
   }
   const hasRemoteMemoId = typeof remote.memoId === 'string' && remote.memoId.trim().length > 0;
   const hasRawRemoteJobId = remote.jobId !== undefined && remote.jobId !== null;
-  const remoteJobId =
-    typeof remote.jobId === 'number' && Number.isInteger(remote.jobId) && remote.jobId > 0
-      ? remote.jobId
-      : null;
+  const remoteJobId = parsePositiveInt(remote.jobId);
   if (hasRawRemoteJobId && remoteJobId === null) {
     return { ok: false, reason: 'wechat_job_id_mismatch' };
   }
@@ -575,10 +638,7 @@ function buildExpectedIdentity(input: MemoDeliveryOutcomeInput): {
               : null,
         }
       : {}),
-    expectedWechatJobId:
-      typeof input.jobId === 'number' && Number.isInteger(input.jobId) && input.jobId > 0
-        ? input.jobId
-        : null,
+    expectedWechatJobId: parsePositiveInt(input.jobId),
     ...(receiptRoom !== null
       ? { expectedRoomKey: receiptRoom ? canonicalizeWechatRoomKey(receiptRoom) : '' }
       : {}),
@@ -591,7 +651,6 @@ export class MemoEngine implements HubMemoEngineLike {
   readonly config: MemoEngineConfig;
   readonly store: MemoStore;
   readonly hub: HubService;
-  private readonly watcher: HubService;
   private readonly explicitScout: WebScout | null;
   private readonly staticWeb: WebSearchClient | null;
   private readonly getWebClient?: () => WebSearchClient | null | undefined;
@@ -622,7 +681,6 @@ export class MemoEngine implements HubMemoEngineLike {
     }
     this.config = normalizeMemoConfig(options.config);
     this.hub = hub;
-    this.watcher = hub;
     this.store =
       options.store ??
       new MemoStore(hub.db, {
@@ -671,6 +729,115 @@ export class MemoEngine implements HubMemoEngineLike {
     if ((latest.planRevision ?? null) !== expected.planRevision) return null;
     if (canonicalizeWechatRoomKey(latest.roomKey) !== expected.roomKey) return null;
     return latest;
+  }
+
+  private skipResult(
+    memo: Pick<MemoRecord, 'id' | 'kind' | 'status'>,
+    reason: string,
+    status?: MemoStatus,
+  ): MemoCheckResult {
+    return {
+      memoId: memo.id,
+      kind: memo.kind,
+      action: 'skipped',
+      status: status ?? memo.status,
+      reason,
+    };
+  }
+
+  private mutatedResult(
+    memo: Pick<MemoRecord, 'id' | 'kind' | 'status'>,
+    fallbackStatus?: MemoStatus,
+  ): MemoCheckResult {
+    return this.skipResult(
+      memo,
+      'memo_mutated_mid_flight',
+      fallbackStatus ?? this.store.getMemo(memo.id)?.status ?? memo.status,
+    );
+  }
+
+  private verifyActiveRun(
+    memo: MemoRecord,
+    expected: ExecutionIdentity,
+    runGen: number,
+    signal?: AbortSignal,
+  ): { ok: true; memo: MemoRecord } | { ok: false; result: MemoCheckResult } {
+    if (this.isStaleRun(runGen, signal)) {
+      return { ok: false, result: this.skipResult(memo, 'execution_aborted') };
+    }
+    const verified = this.isMemoIdentityValid(expected);
+    if (!verified) {
+      return { ok: false, result: this.mutatedResult(memo) };
+    }
+    return { ok: true, memo: verified };
+  }
+
+  private computeQueuedWatchdogIso(nowMs: number, expiryMs: number): string {
+    const watchdogMs = nowMs + this.config.staleQueuedTimeoutMs;
+    const reconcileMs =
+      Number.isFinite(expiryMs) && expiryMs > nowMs ? Math.min(watchdogMs, expiryMs) : watchdogMs;
+    return new Date(reconcileMs).toISOString();
+  }
+
+  private findBlockingPlanFact(
+    plan: MemoPlanRecord,
+    now: Date,
+  ): { fact: MemoFactRecord; localToday: string } | null {
+    const localToday = formatLocalDateKey(now, plan.timezone);
+    const skipFact = this.store.hasFact(plan.id, localToday, ['skip'], now);
+    const fact =
+      skipFact ??
+      ((plan.scheduleKind === 'daily' || plan.scheduleKind === 'weekly') &&
+      plan.rule.skipIfDone !== false
+        ? this.store.hasFact(plan.id, localToday, ['done'], now)
+        : null);
+    return fact ? { fact, localToday } : null;
+  }
+
+  private buildDeliveryEvent(
+    memo: MemoRecord,
+    opts: {
+      nowIso: string;
+      chatId: string | null;
+      sessionId: string | null;
+      candidate: ScoutCandidate | null;
+      query?: string;
+    },
+  ): NormalizedEvent {
+    const { nowIso, chatId, sessionId, candidate, query } = opts;
+    return this.buildMemoEvent(memo, {
+      eventType: candidate ? `memo.${memo.kind}.matched` : 'memo.time_nudge.due',
+      nowIso,
+      summary: candidate
+        ? `${memo.title}: ${candidate.title} (${candidate.url})`
+        : memo.title || memo.basis,
+      rawUrl: candidate?.url,
+      extraPayload: {
+        randomFireAt: memo.randomFireAt,
+        windowStart: memo.windowStart,
+        windowEnd: memo.windowEnd,
+        wechatPingSent: Boolean(chatId),
+        wechatSessionQueued: Boolean(chatId),
+        ...(chatId
+          ? {
+              handledByWechatSession: true,
+              ...(sessionId ? { handledSessionId: sessionId } : {}),
+            }
+          : {}),
+        ...(candidate
+          ? {
+              ...(query !== undefined ? { query } : {}),
+              matchedTitle: candidate.title,
+              matchedUrl: candidate.url,
+              matchedSnippet: candidate.snippet,
+              matchedDomain: candidate.domain,
+              publishedAt: candidate.publishedAt,
+              reasons: candidate.reasons,
+              acceptCriteria: memo.acceptCriteria,
+            }
+          : {}),
+      },
+    });
   }
 
   private flushPendingAlerts(alerts: PendingOwnerAlert[]): void {
@@ -1053,61 +1220,53 @@ export class MemoEngine implements HubMemoEngineLike {
       if (!reqRoom || existing.roomKey !== reqRoom) return null;
     }
     const current = this.now();
+    const commonPatch = {
+      roomKey: input.roomKey,
+      allowCrossRoom,
+      now: current,
+      rng: this.rng,
+      tickIntervalMs: this.config.tickIntervalMs,
+    };
 
     let res: { plan: MemoPlanRecord; occurrence: MemoRecord | null } | null = null;
-    if (input.action === 'set_interval') {
+    if (input.action === 'set_interval' || input.action === 'temporary_override') {
       if (existing.scheduleKind !== 'interval') {
-        throw new TypeError('set_interval is only supported for interval plans');
+        throw new TypeError(`${input.action} is only supported for interval plans`);
       }
       if (typeof input.everyMinutes !== 'number' || !Number.isFinite(input.everyMinutes)) {
-        throw new TypeError('set_interval requires everyMinutes');
+        throw new TypeError(`${input.action} requires everyMinutes`);
       }
-      res = this.store.updatePlanSchedule(planId, {
-        rule: { ...existing.rule, everyMinutes: input.everyMinutes, intervalMinutes: input.everyMinutes },
-        roomKey: input.roomKey,
-        allowCrossRoom: input.allowCrossRoom ?? true,
-        now: current,
-        rng: this.rng,
-        tickIntervalMs: this.config.tickIntervalMs,
-      });
-    } else if (input.action === 'temporary_override') {
-      if (existing.scheduleKind !== 'interval') {
-        throw new TypeError('temporary_override is only supported for interval plans');
+      if (input.action === 'set_interval') {
+        res = this.store.updatePlanSchedule(planId, {
+          ...commonPatch,
+          rule: {
+            ...existing.rule,
+            everyMinutes: input.everyMinutes,
+            intervalMinutes: input.everyMinutes,
+          },
+        });
+      } else {
+        if (!input.expiresAt) {
+          throw new TypeError('temporary_override requires expiresAt');
+        }
+        const override = normalizeTemporaryOverride(
+          {
+            everyMinutes: input.everyMinutes,
+            expiresAt: input.expiresAt,
+            reason: input.reason,
+          },
+          existing.timezone,
+        );
+        if (Date.parse(override.expiresAt) <= current.getTime()) {
+          throw new RangeError('temporary_override expiresAt must be in the future');
+        }
+        res = this.store.updatePlanSchedule(planId, { ...commonPatch, override });
       }
-      if (typeof input.everyMinutes !== 'number' || !Number.isFinite(input.everyMinutes)) {
-        throw new TypeError('temporary_override requires everyMinutes');
-      }
-      if (!input.expiresAt) {
-        throw new TypeError('temporary_override requires expiresAt');
-      }
-      const override = normalizeTemporaryOverride(
-        {
-          everyMinutes: input.everyMinutes,
-          expiresAt: input.expiresAt,
-          reason: input.reason,
-        },
-        existing.timezone,
-      );
-      if (Date.parse(override.expiresAt) <= current.getTime()) {
-        throw new RangeError('temporary_override expiresAt must be in the future');
-      }
-      res = this.store.updatePlanSchedule(planId, {
-        override,
-        roomKey: input.roomKey,
-        allowCrossRoom: input.allowCrossRoom ?? true,
-        now: current,
-        rng: this.rng,
-        tickIntervalMs: this.config.tickIntervalMs,
-      });
     } else if (input.action === 'reanchor') {
       res = this.store.updatePlanSchedule(planId, {
+        ...commonPatch,
         resetStreak: true,
         reanchorFrom: current,
-        roomKey: input.roomKey,
-        allowCrossRoom: input.allowCrossRoom ?? true,
-        now: current,
-        rng: this.rng,
-        tickIntervalMs: this.config.tickIntervalMs,
       });
     }
 
@@ -1217,7 +1376,7 @@ export class MemoEngine implements HubMemoEngineLike {
       };
     }
     const now = this.now();
-    const expiryIso = memo.expiresAt ?? (memo.kind === 'time_nudge' ? memo.windowEnd : null);
+    const expiryIso = resolveMemoExpiryIso(memo);
     if (expiryIso) {
       const expiryMs = Date.parse(expiryIso);
       if (Number.isFinite(expiryMs) && now.getTime() >= expiryMs) {
@@ -1256,14 +1415,17 @@ export class MemoEngine implements HubMemoEngineLike {
           planStatus: null,
         };
       }
+      const planContext = {
+        memoStatus: memo.status,
+        planStatus: plan.status,
+        currentPlanRevision: plan.revision,
+      };
       if (plan.status !== 'active') {
         return {
           eligible: false,
           reasonCode: `plan_${plan.status}`,
           detail: `plan status is ${plan.status}`,
-          memoStatus: memo.status,
-          planStatus: plan.status,
-          currentPlanRevision: plan.revision,
+          ...planContext,
         };
       }
       if (plan.pausedUntil && Date.parse(plan.pausedUntil) > now.getTime()) {
@@ -1271,9 +1433,7 @@ export class MemoEngine implements HubMemoEngineLike {
           eligible: false,
           reasonCode: 'plan_paused',
           detail: `plan paused until ${plan.pausedUntil}`,
-          memoStatus: memo.status,
-          planStatus: plan.status,
-          currentPlanRevision: plan.revision,
+          ...planContext,
         };
       }
       const expectedRev = planRevision ?? memo.planRevision ?? null;
@@ -1282,36 +1442,24 @@ export class MemoEngine implements HubMemoEngineLike {
           eligible: false,
           reasonCode: 'plan_revision_mismatch',
           detail: `expected revision ${expectedRev}, current ${plan.revision}`,
-          memoStatus: memo.status,
-          planStatus: plan.status,
-          currentPlanRevision: plan.revision,
+          ...planContext,
         };
       }
-      const localToday = formatLocalDateKey(now, plan.timezone);
-      const skipFact = this.store.hasFact(plan.id, localToday, ['skip'], now);
-      const fact =
-        skipFact ??
-        ((plan.scheduleKind === 'daily' || plan.scheduleKind === 'weekly') &&
-        plan.rule.skipIfDone !== false
-          ? this.store.hasFact(plan.id, localToday, ['done'], now)
-          : null);
-      if (fact) {
+      const blocking = this.findBlockingPlanFact(plan, now);
+      if (blocking) {
+        const { fact } = blocking;
         return {
           eligible: false,
           reasonCode: fact.factKind === 'skip' ? 'fact_skip' : 'fact_done',
           detail:
             fact.note ??
             (fact.factKind === 'skip' ? 'skipped today' : 'already completed today'),
-          memoStatus: memo.status,
-          planStatus: plan.status,
-          currentPlanRevision: plan.revision,
+          ...planContext,
         };
       }
       return {
         eligible: true,
-        memoStatus: memo.status,
-        planStatus: plan.status,
-        currentPlanRevision: plan.revision,
+        ...planContext,
       };
     }
 
@@ -1417,25 +1565,12 @@ export class MemoEngine implements HubMemoEngineLike {
     const nowIso = current.toISOString();
     const intent = memoIntent(latest);
     const chatId = resolveWechatChatId(latest);
-    const rawPending = latest.metadata?.pendingCandidate as
-      | Partial<NonNullable<ScoutOutcome['topCandidate']>>
-      | null
-      | undefined;
-    const candidate =
-      rawPending &&
-      typeof rawPending.url === 'string' &&
-      rawPending.url &&
-      typeof rawPending.title === 'string' &&
-      rawPending.title
-        ? (rawPending as NonNullable<ScoutOutcome['topCandidate']>)
-        : null;
+    const candidate = extractPendingCandidate(latest.metadata);
 
     const extra = input as MemoDeliveryOutcomeInput & { retryable?: boolean };
     const outcome = input.outcome;
-    const jobId =
-      typeof input.jobId === 'number' && Number.isInteger(input.jobId) && input.jobId > 0
-        ? input.jobId
-        : (latest.wechatJobId ?? null);
+    const jobId = parsePositiveInt(input.jobId) ?? latest.wechatJobId ?? null;
+    const fence = memoIdentityFence(latest);
 
     const queuedStreak =
       typeof latest.metadata?.queuedUnansweredStreak === 'number'
@@ -1448,20 +1583,23 @@ export class MemoEngine implements HubMemoEngineLike {
     const streakPlanPatch =
       queuedObservedSeq !== undefined ? { unansweredCountedForSeq: queuedObservedSeq } : undefined;
 
-    if (outcome === 'queued' || outcome === 'awaiting_confirmation') {
+    if (
+      outcome === 'queued' ||
+      outcome === 'awaiting_confirmation' ||
+      (outcome === 'skipped' && (input.reasonCode ?? input.detail) === 'staged_draft')
+    ) {
       const rc = input.reasonCode ?? input.detail ?? outcome;
-      const isDraft = outcome === 'awaiting_confirmation' || rc === 'staged_draft';
+      const isDraft = outcome !== 'queued' || rc === 'staged_draft';
       this.store.updateMemoSchedule(latest.id, {
         deliveryStatus: isDraft ? 'awaiting_confirmation' : 'queued',
         wechatJobId: jobId,
         reasonCode: isDraft ? 'staged_draft' : rc,
-        resultSummary: input.detail ?? (isDraft ? 'staged_draft' : rc),
+        resultSummary:
+          outcome === 'skipped' ? 'staged_draft' : (input.detail ?? (isDraft ? 'staged_draft' : rc)),
         ...(isDraft ? { nextCheckAt: null } : {}),
         ...(jobId !== null ? { metadata: { pendingDispatch: null } } : {}),
         onlyIfActive: true,
-        expectedPlanId: latest.planId ?? null,
-        expectedOccurrenceSeq: latest.occurrenceSeq ?? null,
-        expectedPlanRevision: latest.planRevision ?? null,
+        ...fence,
         now: current,
       });
       this.scheduleNextWakeup();
@@ -1503,39 +1641,13 @@ export class MemoEngine implements HubMemoEngineLike {
         (typeof latest.metadata?.queuedSessionId === 'string'
           ? latest.metadata.queuedSessionId
           : latest.targetSessionId);
-      const event = this.buildMemoEvent(latest, {
-        eventType: candidate ? `memo.${latest.kind}.matched` : 'memo.time_nudge.due',
+      const event = this.buildDeliveryEvent(latest, {
         nowIso,
-        summary: candidate
-          ? `${latest.title}: ${candidate.title} (${candidate.url})`
-          : latest.title || latest.basis,
-        rawUrl: candidate?.url,
-        extraPayload: {
-          randomFireAt: latest.randomFireAt,
-          windowStart: latest.windowStart,
-          windowEnd: latest.windowEnd,
-          wechatPingSent: Boolean(chatId),
-          wechatSessionQueued: Boolean(chatId),
-          ...(chatId
-            ? {
-                handledByWechatSession: true,
-                ...(sessionId ? { handledSessionId: sessionId } : {}),
-              }
-            : {}),
-          ...(candidate
-            ? {
-                matchedTitle: candidate.title,
-                matchedUrl: candidate.url,
-                matchedSnippet: candidate.snippet,
-                matchedDomain: candidate.domain,
-                publishedAt: candidate.publishedAt,
-                reasons: candidate.reasons,
-                acceptCriteria: latest.acceptCriteria,
-              }
-            : {}),
-        },
+        chatId,
+        sessionId,
+        candidate,
       });
-      await this.watcher.ingest(event).catch(() => null);
+      await this.hub.ingest(event).catch(() => null);
       if (this.isStaleRun(runGen)) {
         throw new Error('memo_engine_disposed_retryable');
       }
@@ -1578,23 +1690,67 @@ export class MemoEngine implements HubMemoEngineLike {
       return;
     }
 
-    if (outcome === 'ignored') {
-      const settled = this.store.settleOccurrenceAndAdvancePlan({
+    const settleOutcome = (patch: Omit<SettleOccurrenceOptions, 'memoId' | 'current'>) =>
+      this.store.settleOccurrenceAndAdvancePlan({
         memoId: latest.id,
-        status: 'completed',
-        deliveryStatus: 'ignored',
-        wechatJobId: jobId,
-        reasonCode: input.reasonCode ?? 'already_addressed',
-        resultSummary: input.detail ?? 'already_addressed',
         current,
+        ...expectedIdentity,
+        rng: this.rng,
+        tickIntervalMs: this.config.tickIntervalMs,
+        ...patch,
+      });
+
+    const settleCompletedOutcome = (
+      deliveryStatus: 'ignored' | 'skipped',
+      reasonCode: string,
+      resultSummary: string,
+    ) =>
+      settleOutcome({
+        status: 'completed',
+        deliveryStatus,
+        wechatJobId: jobId,
+        reasonCode,
+        resultSummary,
         metadataPatch: { pendingCandidate: null },
         advancePlan: true,
         markCompleted: true,
         unansweredStreak: 0,
-        ...expectedIdentity,
-        rng: this.rng,
-        tickIntervalMs: this.config.tickIntervalMs,
       });
+
+    const settleExpiredOutcome = (opts: {
+      deliveryStatus: 'skipped' | 'failed';
+      wechatJobId: number | null;
+      reasonCode: string;
+      resultSummary: string;
+      alertCode: string;
+      alertMessage: string;
+    }): void => {
+      const settled = settleOutcome({
+        status: 'expired',
+        deliveryStatus: opts.deliveryStatus,
+        wechatJobId: opts.wechatJobId,
+        reasonCode: opts.reasonCode,
+        resultSummary: opts.resultSummary,
+        metadataPatch: { pendingCandidate: null },
+        advancePlan: true,
+      });
+      if (!settled.settled) return;
+      if (intent === 'explicit') {
+        pendingAlerts.push({
+          memo: latest,
+          code: opts.alertCode,
+          message: opts.alertMessage,
+        });
+      }
+      this.scheduleNextWakeup();
+    };
+
+    if (outcome === 'ignored') {
+      const settled = settleCompletedOutcome(
+        'ignored',
+        input.reasonCode ?? 'already_addressed',
+        input.detail ?? 'already_addressed',
+      );
       if (!settled.settled) return;
       this.logger.info?.('memo.delivery_outcome', {
         memoId: latest.id,
@@ -1607,19 +1763,14 @@ export class MemoEngine implements HubMemoEngineLike {
     }
 
     if (outcome === 'uncertain') {
-      const settled = this.store.settleOccurrenceAndAdvancePlan({
-        memoId: latest.id,
+      const settled = settleOutcome({
         status: 'fired',
         deliveryStatus: 'uncertain',
         wechatJobId: jobId,
         reasonCode: input.reasonCode ?? 'delivery_uncertain',
         resultSummary: input.detail ?? 'delivery_uncertain',
-        current,
         advancePlan: true,
         markTriggered: false,
-        ...expectedIdentity,
-        rng: this.rng,
-        tickIntervalMs: this.config.tickIntervalMs,
       });
       if (!settled.settled) return;
       this.logger.warn?.('memo.delivery_uncertain', {
@@ -1640,74 +1791,27 @@ export class MemoEngine implements HubMemoEngineLike {
 
     if (outcome === 'skipped') {
       const rc = input.reasonCode ?? input.detail ?? 'skipped';
-      if (rc === 'staged_draft') {
-        this.store.updateMemoSchedule(latest.id, {
-          deliveryStatus: 'awaiting_confirmation',
-          wechatJobId: jobId,
-          reasonCode: 'staged_draft',
-          resultSummary: 'staged_draft',
-          nextCheckAt: null,
-          ...(jobId !== null ? { metadata: { pendingDispatch: null } } : {}),
-          onlyIfActive: true,
-          expectedPlanId: latest.planId ?? null,
-          expectedOccurrenceSeq: latest.occurrenceSeq ?? null,
-          expectedPlanRevision: latest.planRevision ?? null,
-          now: current,
-        });
-        this.scheduleNextWakeup();
-        return;
-      }
       if (TRANSIENT_SKIP_REASONS.has(rc)) {
         const jitter = 1 + Math.floor(clampNumber(this.rng(), 0, 0.999999) * 15);
         const nextDeferAt =
           rc === 'quiet_hours'
             ? (quietHoursEnd(current, jitter) ?? new Date(current.getTime() + 120_000))
             : new Date(current.getTime() + 120_000);
-        let extendedExpiresAt: string | undefined;
-        const explicitCustomExpiry = latest.metadata?.explicitExpiresAt === true;
-        if (
-          rc === 'quiet_hours' &&
-          intent === 'explicit' &&
-          !explicitCustomExpiry &&
-          chatId?.endsWith('@chatroom') &&
-          isEarlyMorningBeforeQuietEnd(current)
-        ) {
-          const existingExpiryMs = latest.expiresAt ? Date.parse(latest.expiresAt) : NaN;
-          const floorMs = nextDeferAt.getTime() + 25 * 60_000;
-          const targetExpiryMs = Number.isFinite(existingExpiryMs)
-            ? Math.max(existingExpiryMs, floorMs)
-            : floorMs;
-          extendedExpiresAt = new Date(targetExpiryMs).toISOString();
-        }
-        const effectiveExpiryIso =
-          extendedExpiresAt ??
-          latest.expiresAt ??
-          (latest.kind === 'time_nudge' ? latest.windowEnd : null);
+        const extendedExpiresAt =
+          rc === 'quiet_hours'
+            ? computeQuietHoursExtendedExpiry(latest, intent, chatId, current, nextDeferAt)
+            : undefined;
+        const effectiveExpiryIso = extendedExpiresAt ?? resolveMemoExpiryIso(latest);
         const effectiveExpiryMs = effectiveExpiryIso ? Date.parse(effectiveExpiryIso) : NaN;
         if (Number.isFinite(effectiveExpiryMs) && current.getTime() >= effectiveExpiryMs) {
-          const settled = this.store.settleOccurrenceAndAdvancePlan({
-            memoId: latest.id,
-            status: 'expired',
+          settleExpiredOutcome({
             deliveryStatus: 'skipped',
             wechatJobId: null,
             reasonCode: rc,
             resultSummary: input.detail ?? rc,
-            current,
-            metadataPatch: { pendingCandidate: null },
-            advancePlan: true,
-            ...expectedIdentity,
-            rng: this.rng,
-            tickIntervalMs: this.config.tickIntervalMs,
+            alertCode: rc,
+            alertMessage: '提醒在发送前已超过有效期。',
           });
-          if (!settled.settled) return;
-          if (intent === 'explicit') {
-            pendingAlerts.push({
-              memo: latest,
-              code: rc,
-              message: '提醒在发送前已超过有效期。',
-            });
-          }
-          this.scheduleNextWakeup();
           return;
         }
         const releasedJobIds = appendReleasedWechatJobId(latest.metadata, jobId);
@@ -1721,9 +1825,7 @@ export class MemoEngine implements HubMemoEngineLike {
             ...(releasedJobIds.length > 0 ? { releasedWechatJobIds: releasedJobIds } : {}),
           },
           onlyIfActive: true,
-          expectedPlanId: latest.planId ?? null,
-          expectedOccurrenceSeq: latest.occurrenceSeq ?? null,
-          expectedPlanRevision: latest.planRevision ?? null,
+          ...fence,
           now: current,
         });
         if (cleared) {
@@ -1733,65 +1835,34 @@ export class MemoEngine implements HubMemoEngineLike {
         return;
       }
       if (rc === 'fact_done' || rc === 'fact_skip' || rc === 'already_addressed') {
-        const settled = this.store.settleOccurrenceAndAdvancePlan({
-          memoId: latest.id,
-          status: 'completed',
-          deliveryStatus: 'skipped',
-          wechatJobId: jobId,
-          reasonCode: rc,
-          resultSummary: input.detail ?? rc,
-          current,
-          metadataPatch: { pendingCandidate: null },
-          advancePlan: true,
-          markCompleted: true,
-          unansweredStreak: 0,
-          ...expectedIdentity,
-          rng: this.rng,
-          tickIntervalMs: this.config.tickIntervalMs,
-        });
+        const settled = settleCompletedOutcome('skipped', rc, input.detail ?? rc);
         if (!settled.settled) return;
-      } else if (rc === 'memo_expired' || rc === 'draft_expired_unconfirmed') {
-        const settled = this.store.settleOccurrenceAndAdvancePlan({
-          memoId: latest.id,
-          status: 'expired',
+        this.scheduleNextWakeup();
+        return;
+      }
+      if (rc === 'memo_expired' || rc === 'draft_expired_unconfirmed') {
+        settleExpiredOutcome({
           deliveryStatus: 'skipped',
           wechatJobId: null,
           reasonCode: rc,
           resultSummary: input.detail ?? rc,
-          current,
-          metadataPatch: { pendingCandidate: null },
-          advancePlan: true,
-          ...expectedIdentity,
-          rng: this.rng,
-          tickIntervalMs: this.config.tickIntervalMs,
+          alertCode: rc,
+          alertMessage:
+            rc === 'draft_expired_unconfirmed'
+              ? '草稿提醒在有效期内未确认发送，已过期。'
+              : '提醒在发送前已超过有效期。',
         });
-        if (!settled.settled) return;
-        if (intent === 'explicit') {
-          pendingAlerts.push({
-            memo: latest,
-            code: rc,
-            message:
-              rc === 'draft_expired_unconfirmed'
-                ? '草稿提醒在有效期内未确认发送，已过期。'
-                : '提醒在发送前已超过有效期。',
-          });
-        }
-      } else {
-        const settled = this.store.settleOccurrenceAndAdvancePlan({
-          memoId: latest.id,
-          status: 'torn',
-          deliveryStatus: 'skipped',
-          wechatJobId: jobId,
-          reasonCode: rc,
-          resultSummary: input.detail ?? rc,
-          current,
-          advancePlan: Boolean(latest.planId),
-          ...expectedIdentity,
-          rng: this.rng,
-          tickIntervalMs: this.config.tickIntervalMs,
-        });
-        if (!settled.settled) return;
+        return;
       }
+      const settled = settleOutcome({
+        status: 'torn',
+        deliveryStatus: 'skipped',
+        wechatJobId: jobId,
+        reasonCode: rc,
+        resultSummary: input.detail ?? rc,
+        advancePlan: Boolean(latest.planId),
+      });
+      if (!settled.settled) return;
       this.scheduleNextWakeup();
       return;
     }
@@ -1802,7 +1873,7 @@ export class MemoEngine implements HubMemoEngineLike {
         input.reasonCode !== 'non_retryable' &&
         input.reasonCode !== 'memo_expired' &&
         input.reasonCode !== 'chat_not_found';
-      const expiryIso = latest.expiresAt ?? (latest.kind === 'time_nudge' ? latest.windowEnd : null);
+      const expiryIso = resolveMemoExpiryIso(latest);
       const expiryMs = expiryIso ? Date.parse(expiryIso) : NaN;
       if (retryable && (!Number.isFinite(expiryMs) || current.getTime() < expiryMs)) {
         const releasedJobIds = appendReleasedWechatJobId(latest.metadata, jobId);
@@ -1815,9 +1886,7 @@ export class MemoEngine implements HubMemoEngineLike {
             ...(releasedJobIds.length > 0 ? { releasedWechatJobIds: releasedJobIds } : {}),
           },
           onlyIfActive: true,
-          expectedPlanId: latest.planId ?? null,
-          expectedOccurrenceSeq: latest.occurrenceSeq ?? null,
-          expectedPlanRevision: latest.planRevision ?? null,
+          ...fence,
           now: current,
         });
         if (!updated) return;
@@ -1830,29 +1899,14 @@ export class MemoEngine implements HubMemoEngineLike {
         this.scheduleNextWakeup();
         return;
       }
-      const settled = this.store.settleOccurrenceAndAdvancePlan({
-        memoId: latest.id,
-        status: 'expired',
+      settleExpiredOutcome({
         deliveryStatus: 'failed',
         wechatJobId: jobId,
         reasonCode: input.reasonCode ?? 'delivery_failed',
         resultSummary: input.detail ?? 'delivery_failed',
-        current,
-        metadataPatch: { pendingCandidate: null },
-        advancePlan: true,
-        ...expectedIdentity,
-        rng: this.rng,
-        tickIntervalMs: this.config.tickIntervalMs,
+        alertCode: 'delivery_failed',
+        alertMessage: '提醒发送失败且已超过有效期。',
       });
-      if (!settled.settled) return;
-      if (intent === 'explicit') {
-        pendingAlerts.push({
-          memo: latest,
-          code: 'delivery_failed',
-          message: '提醒发送失败且已超过有效期。',
-        });
-      }
-      this.scheduleNextWakeup();
     }
   }
 
@@ -2350,6 +2404,7 @@ export class MemoEngine implements HubMemoEngineLike {
   > {
     const initialDeliveryStatus = memo.deliveryStatus;
     const expected = captureExecutionIdentity(memo);
+    const fence = memoIdentityFence(expected);
     const nowMs = current.getTime();
     const nowIso = current.toISOString();
     const deliveryKey = buildNudgeIdempotencyKey(memo);
@@ -2364,22 +2419,11 @@ export class MemoEngine implements HubMemoEngineLike {
         lastCheckedAt: nowIso,
         reasonCode: reason,
         onlyIfActive: true,
-        expectedPlanId: expected.planId,
-        expectedOccurrenceSeq: expected.occurrenceSeq,
-        expectedPlanRevision: expected.planRevision,
+        ...fence,
         now: current,
       });
       if (!updated) {
-        return {
-          kind: 'handled',
-          result: {
-            memoId: targetMemo.id,
-            kind: targetMemo.kind,
-            action: 'skipped',
-            status: this.store.getMemo(targetMemo.id)?.status ?? targetMemo.status,
-            reason: 'memo_mutated_mid_flight',
-          },
-        };
+        return { kind: 'handled', result: this.mutatedResult(targetMemo) };
       }
       return {
         kind: 'handled',
@@ -2393,7 +2437,7 @@ export class MemoEngine implements HubMemoEngineLike {
       };
     };
 
-    const transport = this.watcher.getWechatTransport();
+    const transport = this.hub.getWechatTransport();
     if (typeof transport?.queryMemoJobStatus !== 'function') {
       this.logger.warn?.('memo.reconciliation_deferred', {
         memoId: memo.id,
@@ -2420,33 +2464,17 @@ export class MemoEngine implements HubMemoEngineLike {
       jobStatus = null;
     }
 
-    if (this.isStaleRun(runGen, signal)) {
+    const activeCheck = this.verifyActiveRun(memo, expected, runGen, signal);
+    if (!activeCheck.ok) {
+      return { kind: 'handled', result: activeCheck.result };
+    }
+    if (activeCheck.memo.deliveryStatus !== initialDeliveryStatus) {
       return {
         kind: 'handled',
-        result: {
-          memoId: memo.id,
-          kind: memo.kind,
-          action: 'skipped',
-          status: memo.status,
-          reason: 'execution_aborted',
-        },
+        result: this.mutatedResult(memo, activeCheck.memo.status),
       };
     }
-
-    const verifiedAfterQuery = this.isMemoIdentityValid(expected);
-    if (!verifiedAfterQuery || verifiedAfterQuery.deliveryStatus !== initialDeliveryStatus) {
-      return {
-        kind: 'handled',
-        result: {
-          memoId: memo.id,
-          kind: memo.kind,
-          action: 'skipped',
-          status: verifiedAfterQuery?.status ?? this.store.getMemo(memo.id)?.status ?? memo.status,
-          reason: 'memo_mutated_mid_flight',
-        },
-      };
-    }
-    memo = verifiedAfterQuery;
+    memo = activeCheck.memo;
 
     if (queryFailed || !jobStatus) {
       this.logger.warn?.('memo.reconciliation_deferred', {
@@ -2458,18 +2486,36 @@ export class MemoEngine implements HubMemoEngineLike {
       return deferReconciliation(memo, 'reconciliation_pending');
     }
 
+    const logIdentityMismatch = (reason: string): void => {
+      this.logger.warn?.('memo.reconciliation_identity_mismatch', {
+        memoId: memo.id,
+        reason,
+        expectedPlanId: memo.planId ?? null,
+        remotePlanId: jobStatus!.planId ?? null,
+        expectedOccurrenceSeq: memo.occurrenceSeq ?? null,
+        remoteOccurrenceSeq: jobStatus!.occurrenceSeq ?? null,
+        expectedPlanRevision: memo.planRevision ?? null,
+        remotePlanRevision: jobStatus!.planRevision ?? null,
+        expectedWechatJobId: memo.wechatJobId ?? null,
+        remoteJobId: jobStatus!.jobId ?? null,
+        expectedRoomKey: memo.roomKey,
+        remoteRoomKey: jobStatus!.roomKey ?? null,
+        remoteMemoId: jobStatus!.memoId ?? null,
+        remoteDeliveryKey: jobStatus!.deliveryKey ?? null,
+        remoteStatus: jobStatus!.status,
+      });
+    };
+
     if (jobStatus.found) {
       if (!jobStatus.status || jobStatus.status === 'queued' || jobStatus.status === 'draft') {
         const hasPendingDispatch =
           memo.wechatJobId === null && extractPendingDispatchToken(memo.metadata) !== null;
+        const remoteJobId = parsePositiveInt(jobStatus.jobId);
         if (
           hasPendingDispatch &&
           (jobStatus.status === 'queued' || jobStatus.status === 'draft') &&
-          typeof jobStatus.jobId === 'number' &&
-          Number.isInteger(jobStatus.jobId) &&
-          jobStatus.jobId > 0
+          remoteJobId !== null
         ) {
-          const remoteJobId = jobStatus.jobId;
           const canBindPending =
             !isReleasedWechatJobId(memo, remoteJobId) &&
             matchesPendingDispatchToken(memo, {
@@ -2482,20 +2528,14 @@ export class MemoEngine implements HubMemoEngineLike {
             });
           if (canBindPending) {
             const isDraft = jobStatus.status === 'draft';
-            const expiryIso =
-              memo.expiresAt ?? (memo.kind === 'time_nudge' ? memo.windowEnd : null);
+            const expiryIso = resolveMemoExpiryIso(memo);
             const expiryMs = expiryIso ? Date.parse(expiryIso) : NaN;
             const isExpired = Number.isFinite(expiryMs) && nowMs >= expiryMs;
-            const watchdogMs = nowMs + this.config.staleQueuedTimeoutMs;
             const nextCheckAt = isExpired
               ? new Date(nowMs + QUEUED_RECONCILE_INTERVAL_MS).toISOString()
               : isDraft
                 ? null
-                : new Date(
-                    Number.isFinite(expiryMs) && expiryMs > nowMs
-                      ? Math.min(watchdogMs, expiryMs)
-                      : watchdogMs,
-                  ).toISOString();
+                : this.computeQueuedWatchdogIso(nowMs, expiryMs);
             const bound = this.store.updateMemoSchedule(memo.id, {
               deliveryStatus: isDraft ? 'awaiting_confirmation' : 'queued',
               wechatJobId: remoteJobId,
@@ -2512,22 +2552,11 @@ export class MemoEngine implements HubMemoEngineLike {
                 ...(isDraft ? {} : { queuedAt: nowIso }),
               },
               onlyIfActive: true,
-              expectedPlanId: expected.planId,
-              expectedOccurrenceSeq: expected.occurrenceSeq,
-              expectedPlanRevision: expected.planRevision,
+              ...fence,
               now: current,
             });
             if (!bound) {
-              return {
-                kind: 'handled',
-                result: {
-                  memoId: memo.id,
-                  kind: memo.kind,
-                  action: 'skipped',
-                  status: this.store.getMemo(memo.id)?.status ?? memo.status,
-                  reason: 'memo_mutated_mid_flight',
-                },
-              };
+              return { kind: 'handled', result: this.mutatedResult(memo) };
             }
             this.logger.info?.('memo.pending_dispatch_bound', {
               memoId: memo.id,
@@ -2546,65 +2575,88 @@ export class MemoEngine implements HubMemoEngineLike {
               },
             };
           }
-          this.logger.warn?.('memo.reconciliation_identity_mismatch', {
-            memoId: memo.id,
-            reason: 'wechat_job_id_mismatch',
-            expectedPlanId: memo.planId ?? null,
-            remotePlanId: jobStatus.planId ?? null,
-            expectedOccurrenceSeq: memo.occurrenceSeq ?? null,
-            remoteOccurrenceSeq: jobStatus.occurrenceSeq ?? null,
-            expectedPlanRevision: memo.planRevision ?? null,
-            remotePlanRevision: jobStatus.planRevision ?? null,
-            expectedWechatJobId: memo.wechatJobId ?? null,
-            remoteJobId: jobStatus.jobId ?? null,
-            expectedRoomKey: memo.roomKey,
-            remoteRoomKey: jobStatus.roomKey ?? null,
-            remoteMemoId: jobStatus.memoId ?? null,
-            remoteDeliveryKey: jobStatus.deliveryKey ?? null,
-            remoteStatus: jobStatus.status,
-          });
+          logIdentityMismatch('wechat_job_id_mismatch');
         }
         return deferReconciliation(memo, 'reconciliation_pending');
       }
 
       const verifiedRemote = verifyRemoteJobStatusIdentity(memo, jobStatus);
       if (!verifiedRemote.ok) {
-        this.logger.warn?.('memo.reconciliation_identity_mismatch', {
-          memoId: memo.id,
-          reason: verifiedRemote.reason,
-          expectedPlanId: memo.planId ?? null,
-          remotePlanId: jobStatus.planId ?? null,
-          expectedOccurrenceSeq: memo.occurrenceSeq ?? null,
-          remoteOccurrenceSeq: jobStatus.occurrenceSeq ?? null,
-          expectedPlanRevision: memo.planRevision ?? null,
-          remotePlanRevision: jobStatus.planRevision ?? null,
-          expectedWechatJobId: memo.wechatJobId ?? null,
-          remoteJobId: jobStatus.jobId ?? null,
-          expectedRoomKey: memo.roomKey,
-          remoteRoomKey: jobStatus.roomKey ?? null,
-          remoteMemoId: jobStatus.memoId ?? null,
-          remoteDeliveryKey: jobStatus.deliveryKey ?? null,
-          remoteStatus: jobStatus.status,
-        });
+        logIdentityMismatch(verifiedRemote.reason);
         return deferReconciliation(memo, 'reconciliation_pending');
       }
 
       const remoteIdentity = verifiedRemote.identity;
+      const remoteStatus = jobStatus.status as string;
+      const expiredReason =
+        jobStatus.detail === 'draft_expired_unconfirmed'
+          ? 'draft_expired_unconfirmed'
+          : 'memo_expired';
 
-      if (jobStatus.status === 'sent') {
-        await this.applyDeliveryOutcomeInRoom(
-          memo.id,
-          {
-            ...remoteIdentity,
-            outcome: 'sent',
-            detail: jobStatus.detail ?? 'reconciled_from_job_status',
-            occurredAt: jobStatus.sentAt ?? nowIso,
-          },
-          runGen,
-          pendingAlerts,
-          'active_reconciliation',
-        );
-        const settledAfter = this.store.getMemo(memo.id);
+      let outcomeInput: MemoDeliveryOutcomeInput | null = null;
+      if (remoteStatus === 'sent') {
+        outcomeInput = {
+          ...remoteIdentity,
+          outcome: 'sent',
+          detail: jobStatus.detail ?? 'reconciled_from_job_status',
+          occurredAt: jobStatus.sentAt ?? nowIso,
+        };
+      } else if (remoteStatus === 'ignored') {
+        outcomeInput = {
+          ...remoteIdentity,
+          outcome: 'ignored',
+          reasonCode: jobStatus.detail ?? 'already_addressed',
+          detail: jobStatus.detail ?? 'already_addressed',
+          occurredAt: nowIso,
+        };
+      } else if (remoteStatus === 'uncertain') {
+        outcomeInput = {
+          ...remoteIdentity,
+          outcome: 'uncertain',
+          reasonCode: 'delivery_uncertain',
+          detail: jobStatus.detail ?? 'delivery_uncertain',
+          occurredAt: nowIso,
+        };
+      } else if (remoteStatus === 'failed') {
+        outcomeInput = {
+          ...remoteIdentity,
+          outcome: 'failed',
+          reasonCode: jobStatus.detail ?? 'delivery_failed',
+          detail: jobStatus.detail ?? 'reconciled_failed',
+          occurredAt: nowIso,
+        };
+      } else if (remoteStatus === 'cancelled') {
+        outcomeInput = {
+          ...remoteIdentity,
+          outcome: 'skipped',
+          reasonCode: jobStatus.detail ?? 'cancelled',
+          detail: jobStatus.detail ?? 'reconciled_cancelled',
+          occurredAt: nowIso,
+        };
+      } else if (remoteStatus === 'expired') {
+        outcomeInput = {
+          ...remoteIdentity,
+          outcome: 'skipped',
+          reasonCode: expiredReason,
+          detail: jobStatus.detail ?? expiredReason,
+          occurredAt: nowIso,
+        };
+      }
+
+      if (!outcomeInput) {
+        return deferReconciliation(memo, 'reconciliation_pending');
+      }
+
+      await this.applyDeliveryOutcomeInRoom(
+        memo.id,
+        outcomeInput,
+        runGen,
+        pendingAlerts,
+        'active_reconciliation',
+      );
+      const settledAfter = this.store.getMemo(memo.id);
+
+      if (remoteStatus === 'sent') {
         return {
           kind: 'handled',
           result: {
@@ -2616,21 +2668,7 @@ export class MemoEngine implements HubMemoEngineLike {
           },
         };
       }
-
-      if (jobStatus.status === 'ignored') {
-        await this.applyDeliveryOutcomeInRoom(
-          memo.id,
-          {
-            ...remoteIdentity,
-            outcome: 'ignored',
-            reasonCode: jobStatus.detail ?? 'already_addressed',
-            detail: jobStatus.detail ?? 'already_addressed',
-            occurredAt: nowIso,
-          },
-          runGen,
-          pendingAlerts,
-          'active_reconciliation',
-        );
+      if (remoteStatus === 'ignored') {
         return {
           kind: 'handled',
           result: {
@@ -2642,21 +2680,7 @@ export class MemoEngine implements HubMemoEngineLike {
           },
         };
       }
-
-      if (jobStatus.status === 'uncertain') {
-        await this.applyDeliveryOutcomeInRoom(
-          memo.id,
-          {
-            ...remoteIdentity,
-            outcome: 'uncertain',
-            reasonCode: 'delivery_uncertain',
-            detail: jobStatus.detail ?? 'delivery_uncertain',
-            occurredAt: nowIso,
-          },
-          runGen,
-          pendingAlerts,
-          'active_reconciliation',
-        );
+      if (remoteStatus === 'uncertain') {
         return {
           kind: 'handled',
           result: {
@@ -2668,22 +2692,7 @@ export class MemoEngine implements HubMemoEngineLike {
           },
         };
       }
-
-      if (jobStatus.status === 'failed') {
-        await this.applyDeliveryOutcomeInRoom(
-          memo.id,
-          {
-            ...remoteIdentity,
-            outcome: 'failed',
-            reasonCode: jobStatus.detail ?? 'delivery_failed',
-            detail: jobStatus.detail ?? 'reconciled_failed',
-            occurredAt: nowIso,
-          },
-          runGen,
-          pendingAlerts,
-          'active_reconciliation',
-        );
-        const settledAfter = this.store.getMemo(memo.id);
+      if (remoteStatus === 'failed') {
         return {
           kind: 'handled',
           result: {
@@ -2695,22 +2704,7 @@ export class MemoEngine implements HubMemoEngineLike {
           },
         };
       }
-
-      if (jobStatus.status === 'cancelled') {
-        await this.applyDeliveryOutcomeInRoom(
-          memo.id,
-          {
-            ...remoteIdentity,
-            outcome: 'skipped',
-            reasonCode: jobStatus.detail ?? 'cancelled',
-            detail: jobStatus.detail ?? 'reconciled_cancelled',
-            occurredAt: nowIso,
-          },
-          runGen,
-          pendingAlerts,
-          'active_reconciliation',
-        );
-        const settledAfter = this.store.getMemo(memo.id);
+      if (remoteStatus === 'cancelled') {
         return {
           kind: 'handled',
           result: {
@@ -2732,39 +2726,16 @@ export class MemoEngine implements HubMemoEngineLike {
           },
         };
       }
-
-      if ((jobStatus.status as string) === 'expired') {
-        const expiredReason =
-          jobStatus.detail === 'draft_expired_unconfirmed'
-            ? 'draft_expired_unconfirmed'
-            : 'memo_expired';
-        await this.applyDeliveryOutcomeInRoom(
-          memo.id,
-          {
-            ...remoteIdentity,
-            outcome: 'skipped',
-            reasonCode: expiredReason,
-            detail: jobStatus.detail ?? expiredReason,
-            occurredAt: nowIso,
-          },
-          runGen,
-          pendingAlerts,
-          'active_reconciliation',
-        );
-        const settledAfter = this.store.getMemo(memo.id);
-        return {
-          kind: 'handled',
-          result: {
-            memoId: memo.id,
-            kind: memo.kind,
-            action: settledAfter?.status === 'expired' ? 'expired' : 'skipped',
-            status: settledAfter?.status ?? 'expired',
-            reason: settledAfter?.reasonCode ?? expiredReason,
-          },
-        };
-      }
-
-      return deferReconciliation(memo, 'reconciliation_pending');
+      return {
+        kind: 'handled',
+        result: {
+          memoId: memo.id,
+          kind: memo.kind,
+          action: settledAfter?.status === 'expired' ? 'expired' : 'skipped',
+          status: settledAfter?.status ?? 'expired',
+          reason: settledAfter?.reasonCode ?? expiredReason,
+        },
+      };
     }
 
     const queuedAtRaw =
@@ -2790,22 +2761,11 @@ export class MemoEngine implements HubMemoEngineLike {
       resultSummary: clearReason,
       ...(hasPendingDispatch ? { metadata: { pendingDispatch: null } } : {}),
       onlyIfActive: true,
-      expectedPlanId: expected.planId,
-      expectedOccurrenceSeq: expected.occurrenceSeq,
-      expectedPlanRevision: expected.planRevision,
+      ...fence,
       now: current,
     });
     if (!cleared) {
-      return {
-        kind: 'handled',
-        result: {
-          memoId: memo.id,
-          kind: memo.kind,
-          action: 'skipped',
-          status: this.store.getMemo(memo.id)?.status ?? memo.status,
-          reason: 'memo_mutated_mid_flight',
-        },
-      };
+      return { kind: 'handled', result: this.mutatedResult(memo) };
     }
     return { kind: 'confirmed_absent', memo: cleared };
   }
@@ -2816,55 +2776,31 @@ export class MemoEngine implements HubMemoEngineLike {
     pendingAlerts: PendingOwnerAlert[],
   ): Promise<MemoCheckResult> {
     if (this.isStaleRun(opts.runGen, opts.signal)) {
-      return {
-        memoId: memo.id,
-        kind: memo.kind,
-        action: 'skipped',
-        status: memo.status,
-        reason: 'execution_aborted',
-      };
+      return this.skipResult(memo, 'execution_aborted');
     }
     const current = this.now();
     const nowMs = current.getTime();
     const nowIso = current.toISOString();
     const intent = memoIntent(memo);
     const expected = captureExecutionIdentity(memo);
+    const fence = memoIdentityFence(expected);
 
-    const expiryIso = memo.expiresAt ?? (memo.kind === 'time_nudge' ? memo.windowEnd : null);
+    const expiryIso = resolveMemoExpiryIso(memo);
     const expiryMs = expiryIso ? Date.parse(expiryIso) : NaN;
-    let reconciledBeforeExpiry = false;
+    const isExpired = Boolean(expiryIso && Number.isFinite(expiryMs) && nowMs >= expiryMs);
+    let needsReconcile = false;
 
     if (memo.deliveryStatus === 'awaiting_confirmation') {
-      if (!Number.isFinite(expiryMs) || nowMs < expiryMs) {
-        return {
-          memoId: memo.id,
-          kind: memo.kind,
-          action: 'skipped',
-          status: 'active',
-          reason: 'awaiting_confirmation',
-        };
+      if (!isExpired) {
+        return this.skipResult(memo, 'awaiting_confirmation', 'active');
       }
-      const reconciled = await this.reconcileRemoteMemoJob(
-        memo,
-        current,
-        opts.signal,
-        opts.runGen,
-        pendingAlerts,
-      );
-      if (reconciled.kind === 'handled') {
-        return reconciled.result;
-      }
-      memo = reconciled.memo;
-      reconciledBeforeExpiry = true;
-    }
-
-    if (memo.deliveryStatus === 'queued') {
+      needsReconcile = true;
+    } else if (memo.deliveryStatus === 'queued') {
       const queuedAtRaw =
         typeof memo.metadata?.queuedAt === 'string' ? memo.metadata.queuedAt : memo.updatedAt;
       const queuedAtMs = Date.parse(queuedAtRaw);
       const isStaleWatchdog =
         !Number.isFinite(queuedAtMs) || nowMs - queuedAtMs >= this.config.staleQueuedTimeoutMs;
-      const isExpired = Boolean(expiryIso && Number.isFinite(expiryMs) && nowMs >= expiryMs);
 
       if (!isStaleWatchdog && !isExpired) {
         const nextReconcileMs = Math.min(
@@ -2879,43 +2815,25 @@ export class MemoEngine implements HubMemoEngineLike {
           this.store.updateMemoSchedule(memo.id, {
             nextCheckAt: new Date(targetNextMs).toISOString(),
             onlyIfActive: true,
-            expectedPlanId: expected.planId,
-            expectedOccurrenceSeq: expected.occurrenceSeq,
-            expectedPlanRevision: expected.planRevision,
+            ...fence,
             now: current,
           });
         }
-        return {
-          memoId: memo.id,
-          kind: memo.kind,
-          action: 'skipped',
-          status: 'active',
-          reason: 'already_queued',
-        };
+        return this.skipResult(memo, 'already_queued', 'active');
       }
-
-      const reconciled = await this.reconcileRemoteMemoJob(
-        memo,
-        current,
-        opts.signal,
-        opts.runGen,
-        pendingAlerts,
-      );
-      if (reconciled.kind === 'handled') {
-        return reconciled.result;
-      }
-      memo = reconciled.memo;
-      reconciledBeforeExpiry = true;
-    }
-
-    if (
-      !reconciledBeforeExpiry &&
+      needsReconcile = true;
+    } else if (
       memo.wechatJobId === null &&
       extractPendingDispatchToken(memo.metadata) !== null &&
       Boolean(resolveWechatChatId(memo)) &&
-      (typeof this.watcher.getWechatTransport()?.queryMemoJobStatus === 'function' ||
-        (Boolean(expiryIso) && Number.isFinite(expiryMs) && nowMs >= expiryMs))
+      (typeof this.hub.getWechatTransport()?.queryMemoJobStatus === 'function' || isExpired)
     ) {
+      needsReconcile = true;
+    } else if (isExpired && Boolean(resolveWechatChatId(memo)) && (memo.attemptCount ?? 0) > 0) {
+      needsReconcile = true;
+    }
+
+    if (needsReconcile) {
       const reconciled = await this.reconcileRemoteMemoJob(
         memo,
         current,
@@ -2927,24 +2845,10 @@ export class MemoEngine implements HubMemoEngineLike {
         return reconciled.result;
       }
       memo = reconciled.memo;
-      reconciledBeforeExpiry = true;
     }
 
-    if (expiryIso && Number.isFinite(expiryMs) && nowMs >= expiryMs) {
+    if (isExpired) {
       const attemptCount = memo.attemptCount ?? 0;
-      if (!reconciledBeforeExpiry && Boolean(resolveWechatChatId(memo)) && attemptCount > 0) {
-        const reconciled = await this.reconcileRemoteMemoJob(
-          memo,
-          current,
-          opts.signal,
-          opts.runGen,
-          pendingAlerts,
-        );
-        if (reconciled.kind === 'handled') {
-          return reconciled.result;
-        }
-        memo = reconciled.memo;
-      }
       const graceMs = this.resolveGraceMinutes({ metadata: memo.metadata }) * 60_000;
       const explicitCustomExpiry = memo.metadata?.explicitExpiresAt === true;
       const allowGraceAttempt =
@@ -2961,19 +2865,11 @@ export class MemoEngine implements HubMemoEngineLike {
           expiresAt: effectiveExpiresAt,
           metadata: { graceApplied: true },
           onlyIfActive: true,
-          expectedPlanId: expected.planId,
-          expectedOccurrenceSeq: expected.occurrenceSeq,
-          expectedPlanRevision: expected.planRevision,
+          ...fence,
           now: current,
         });
         if (!updated) {
-          return {
-            memoId: memo.id,
-            kind: memo.kind,
-            action: 'skipped',
-            status: this.store.getMemo(memo.id)?.status ?? memo.status,
-            reason: 'memo_mutated_mid_flight',
-          };
+          return this.mutatedResult(memo);
         }
         memo = updated;
       } else {
@@ -2988,21 +2884,13 @@ export class MemoEngine implements HubMemoEngineLike {
           current,
           metadataPatch: { pendingCandidate: null },
           advancePlan: true,
-          expectedPlanId: expected.planId,
-          expectedOccurrenceSeq: expected.occurrenceSeq,
-          expectedPlanRevision: expected.planRevision,
+          ...fence,
           expectedRoomKey: expected.roomKey,
           rng: this.rng,
           tickIntervalMs: this.config.tickIntervalMs,
         });
         if (!settled.settled) {
-          return {
-            memoId: memo.id,
-            kind: memo.kind,
-            action: 'skipped',
-            status: settled.memo?.status ?? memo.status,
-            reason: 'memo_mutated_mid_flight',
-          };
+          return this.mutatedResult(memo, settled.memo?.status ?? memo.status);
         }
         this.logger.warn?.('memo.expired', {
           memoId: memo.id,
@@ -3031,35 +2919,22 @@ export class MemoEngine implements HubMemoEngineLike {
     if (memo.planId) {
       const plan = this.store.getPlan(memo.planId);
       if (!plan || plan.status !== 'active') {
+        const reason = plan ? `plan_${plan.status}` : 'plan_not_found';
         this.store.updateMemoStatus(memo.id, 'torn', {
           deliveryStatus: 'skipped',
-          reasonCode: plan ? `plan_${plan.status}` : 'plan_not_found',
-          resultSummary: plan ? `plan_${plan.status}` : 'plan_not_found',
+          reasonCode: reason,
+          resultSummary: reason,
           lastCheckedAt: nowIso,
           nextCheckAt: null,
           expectedStatus: 'active',
-          expectedPlanId: expected.planId,
-          expectedOccurrenceSeq: expected.occurrenceSeq,
-          expectedPlanRevision: expected.planRevision,
+          ...fence,
           now: current,
         });
-        return {
-          memoId: memo.id,
-          kind: memo.kind,
-          action: 'skipped',
-          status: 'torn',
-          reason: plan ? `plan_${plan.status}` : 'plan_not_found',
-        };
+        return this.skipResult(memo, reason, 'torn');
       }
-      const localToday = formatLocalDateKey(current, plan.timezone);
-      const skipFact = this.store.hasFact(plan.id, localToday, ['skip'], current);
-      const fact =
-        skipFact ??
-        ((plan.scheduleKind === 'daily' || plan.scheduleKind === 'weekly') &&
-        plan.rule.skipIfDone !== false
-          ? this.store.hasFact(plan.id, localToday, ['done'], current)
-          : null);
-      if (fact) {
+      const blocking = this.findBlockingPlanFact(plan, current);
+      if (blocking) {
+        const { fact, localToday } = blocking;
         const reasonCode = fact.factKind === 'skip' ? 'fact_skip' : 'fact_done';
         const settled = this.store.settleOccurrenceAndAdvancePlan({
           memoId: memo.id,
@@ -3072,21 +2947,13 @@ export class MemoEngine implements HubMemoEngineLike {
           advancePlan: true,
           markCompleted: true,
           unansweredStreak: 0,
-          expectedPlanId: expected.planId,
-          expectedOccurrenceSeq: expected.occurrenceSeq,
-          expectedPlanRevision: expected.planRevision,
+          ...fence,
           expectedRoomKey: expected.roomKey,
           rng: this.rng,
           tickIntervalMs: this.config.tickIntervalMs,
         });
         if (!settled.settled) {
-          return {
-            memoId: memo.id,
-            kind: memo.kind,
-            action: 'skipped',
-            status: settled.memo?.status ?? memo.status,
-            reason: 'memo_mutated_mid_flight',
-          };
+          return this.mutatedResult(memo, settled.memo?.status ?? memo.status);
         }
         this.logger.info?.('memo.skipped_by_fact', {
           memoId: memo.id,
@@ -3147,21 +3014,13 @@ export class MemoEngine implements HubMemoEngineLike {
       resultSummary: `deferred:${reason}`,
       reasonCode: reason,
       onlyIfActive: true,
-      expectedPlanId: memo.planId ?? null,
-      expectedOccurrenceSeq: memo.occurrenceSeq ?? null,
-      expectedPlanRevision: memo.planRevision ?? null,
+      ...memoIdentityFence(memo),
       ...(options.expiresAt ? { expiresAt: options.expiresAt } : {}),
       ...(options.metadata ? { metadata: options.metadata } : {}),
       now: current,
     });
     if (!updated) {
-      return {
-        memoId: memo.id,
-        kind: memo.kind,
-        action: 'skipped',
-        status: this.store.getMemo(memo.id)?.status ?? memo.status,
-        reason: 'memo_mutated_mid_flight',
-      };
+      return this.mutatedResult(memo);
     }
     this.logger.info?.('memo.deferred', {
       memoId: memo.id,
@@ -3182,15 +3041,10 @@ export class MemoEngine implements HubMemoEngineLike {
     outcome?: ScoutOutcome,
   ): Promise<MemoCheckResult> {
     if (this.isStaleRun(runGen, signal)) {
-      return {
-        memoId: memo.id,
-        kind: memo.kind,
-        action: 'skipped',
-        status: memo.status,
-        reason: 'execution_aborted',
-      };
+      return this.skipResult(memo, 'execution_aborted');
     }
     const expected = captureExecutionIdentity(memo);
+    const fence = memoIdentityFence(expected);
     const nowMs = current.getTime();
     const nowIso = current.toISOString();
     const chatId = resolveWechatChatId(memo);
@@ -3199,7 +3053,7 @@ export class MemoEngine implements HubMemoEngineLike {
     const pendingMeta = top ? { pendingCandidate: top } : undefined;
     const defer = (reason: string, next: Date, expiresAt?: string) =>
       this.defer(memo, current, reason, next, { metadata: pendingMeta, expiresAt });
-    const transport = this.watcher.getWechatTransport();
+    const transport = this.hub.getWechatTransport();
     const retryAt = new Date(nowMs + 120_000);
     const jitter = 1 + Math.floor(clampNumber(this.rng(), 0, 0.999999) * 15);
     const budget = {
@@ -3215,65 +3069,24 @@ export class MemoEngine implements HubMemoEngineLike {
     if (quietEnd && !chatId?.endsWith('@chatroom') && intent === 'explicit' && transport) {
       try {
         const status = await transport.status(signal);
-        if (this.isStaleRun(runGen, signal)) {
-          return {
-            memoId: memo.id,
-            kind: memo.kind,
-            action: 'skipped',
-            status: memo.status,
-            reason: 'execution_aborted',
-          };
-        }
-        const verified = this.isMemoIdentityValid(expected);
-        if (!verified) {
-          return {
-            memoId: memo.id,
-            kind: memo.kind,
-            action: 'skipped',
-            status: this.store.getMemo(memo.id)?.status ?? memo.status,
-            reason: 'memo_mutated_mid_flight',
-          };
-        }
-        memo = verified;
+        const check = this.verifyActiveRun(memo, expected, runGen, signal);
+        if (!check.ok) return check.result;
+        memo = check.memo;
         ownerSchedule = chatId === status.controllerId;
       } catch {
-        if (this.isStaleRun(runGen, signal)) {
-          return {
-            memoId: memo.id,
-            kind: memo.kind,
-            action: 'skipped',
-            status: memo.status,
-            reason: 'execution_aborted',
-          };
-        }
-        if (!this.isMemoIdentityValid(expected)) {
-          return {
-            memoId: memo.id,
-            kind: memo.kind,
-            action: 'skipped',
-            status: this.store.getMemo(memo.id)?.status ?? memo.status,
-            reason: 'memo_mutated_mid_flight',
-          };
-        }
+        const check = this.verifyActiveRun(memo, expected, runGen, signal);
+        if (!check.ok) return check.result;
         return defer('wechat_transport_unavailable', retryAt);
       }
     }
     if (quietEnd && !ownerSchedule) {
-      let extendedExpiresAt: string | undefined;
-      const explicitCustomExpiry = memo.metadata?.explicitExpiresAt === true;
-      if (
-        intent === 'explicit' &&
-        !explicitCustomExpiry &&
-        chatId?.endsWith('@chatroom') &&
-        isEarlyMorningBeforeQuietEnd(current)
-      ) {
-        const existingExpiryMs = memo.expiresAt ? Date.parse(memo.expiresAt) : NaN;
-        const floorMs = quietEnd.getTime() + 25 * 60_000;
-        const targetExpiryMs = Number.isFinite(existingExpiryMs)
-          ? Math.max(existingExpiryMs, floorMs)
-          : floorMs;
-        extendedExpiresAt = new Date(targetExpiryMs).toISOString();
-      }
+      const extendedExpiresAt = computeQuietHoursExtendedExpiry(
+        memo,
+        intent,
+        chatId,
+        current,
+        quietEnd,
+      );
       return defer('quiet_hours', quietEnd, extendedExpiresAt);
     }
 
@@ -3307,26 +3120,9 @@ export class MemoEngine implements HubMemoEngineLike {
           },
           signal,
         );
-        if (this.isStaleRun(runGen, signal)) {
-          return {
-            memoId: memo.id,
-            kind: memo.kind,
-            action: 'skipped',
-            status: memo.status,
-            reason: 'execution_aborted',
-          };
-        }
-        const verifiedAfterAtmos = this.isMemoIdentityValid(expected);
-        if (!verifiedAfterAtmos) {
-          return {
-            memoId: memo.id,
-            kind: memo.kind,
-            action: 'skipped',
-            status: this.store.getMemo(memo.id)?.status ?? memo.status,
-            reason: 'memo_mutated_mid_flight',
-          };
-        }
-        memo = verifiedAfterAtmos;
+        const atmosCheck = this.verifyActiveRun(memo, expected, runGen, signal);
+        if (!atmosCheck.ok) return atmosCheck.result;
+        memo = atmosCheck.memo;
 
         if (!atmosphere.healthy || atmosphere.paused) {
           return defer(
@@ -3401,13 +3197,7 @@ export class MemoEngine implements HubMemoEngineLike {
             : {}),
         };
         if (this.isStaleRun(runGen, signal)) {
-          return {
-            memoId: memo.id,
-            kind: memo.kind,
-            action: 'skipped',
-            status: memo.status,
-            reason: 'execution_aborted',
-          };
+          return this.skipResult(memo, 'execution_aborted');
         }
         const pendingDispatch: PendingDispatchToken = {
           deliveryKey: nudgeInput.idempotencyKey!,
@@ -3419,41 +3209,16 @@ export class MemoEngine implements HubMemoEngineLike {
         };
         const nextAttempt = this.store.incrementAttemptCount(memo.id, current, {
           onlyIfActive: true,
-          expectedPlanId: expected.planId,
-          expectedOccurrenceSeq: expected.occurrenceSeq,
-          expectedPlanRevision: expected.planRevision,
+          ...fence,
           pendingDispatch,
         });
         if (nextAttempt === 0) {
-          return {
-            memoId: memo.id,
-            kind: memo.kind,
-            action: 'skipped',
-            status: this.store.getMemo(memo.id)?.status ?? memo.status,
-            reason: 'memo_mutated_mid_flight',
-          };
+          return this.mutatedResult(memo);
         }
         const result = await transport.triggerMemoNudge(nudgeInput, signal);
-        if (this.isStaleRun(runGen, signal)) {
-          return {
-            memoId: memo.id,
-            kind: memo.kind,
-            action: 'skipped',
-            status: memo.status,
-            reason: 'execution_aborted',
-          };
-        }
-        const verifiedAfterNudge = this.isMemoIdentityValid(expected);
-        if (!verifiedAfterNudge) {
-          return {
-            memoId: memo.id,
-            kind: memo.kind,
-            action: 'skipped',
-            status: this.store.getMemo(memo.id)?.status ?? memo.status,
-            reason: 'memo_mutated_mid_flight',
-          };
-        }
-        memo = verifiedAfterNudge;
+        const nudgeCheck = this.verifyActiveRun(memo, expected, runGen, signal);
+        if (!nudgeCheck.ok) return nudgeCheck.result;
+        memo = nudgeCheck.memo;
 
         if (result.status === 'skipped' && result.detail === 'already_addressed') {
           const settled = this.store.settleOccurrenceAndAdvancePlan({
@@ -3467,21 +3232,13 @@ export class MemoEngine implements HubMemoEngineLike {
             advancePlan: true,
             markCompleted: true,
             unansweredStreak: 0,
-            expectedPlanId: expected.planId,
-            expectedOccurrenceSeq: expected.occurrenceSeq,
-            expectedPlanRevision: expected.planRevision,
+            ...fence,
             expectedRoomKey: expected.roomKey,
             rng: this.rng,
             tickIntervalMs: this.config.tickIntervalMs,
           });
           if (!settled.settled) {
-            return {
-              memoId: memo.id,
-              kind: memo.kind,
-              action: 'skipped',
-              status: settled.memo?.status ?? memo.status,
-              reason: 'memo_mutated_mid_flight',
-            };
+            return this.mutatedResult(memo, settled.memo?.status ?? memo.status);
           }
           this.logger.info?.('memo.completed', {
             memoId: memo.id,
@@ -3508,21 +3265,13 @@ export class MemoEngine implements HubMemoEngineLike {
             metadataPatch: top ? { pendingCandidate: top } : undefined,
             advancePlan: true,
             markTriggered: false,
-            expectedPlanId: expected.planId,
-            expectedOccurrenceSeq: expected.occurrenceSeq,
-            expectedPlanRevision: expected.planRevision,
+            ...fence,
             expectedRoomKey: expected.roomKey,
             rng: this.rng,
             tickIntervalMs: this.config.tickIntervalMs,
           });
           if (!settled.settled) {
-            return {
-              memoId: memo.id,
-              kind: memo.kind,
-              action: 'skipped',
-              status: settled.memo?.status ?? memo.status,
-              reason: 'memo_mutated_mid_flight',
-            };
+            return this.mutatedResult(memo, settled.memo?.status ?? memo.status);
           }
           this.logger.warn?.('memo.delivery_uncertain', {
             memoId: memo.id,
@@ -3603,13 +3352,8 @@ export class MemoEngine implements HubMemoEngineLike {
         } else {
           sessionId = result.sessionId ?? sessionId;
           if (typeof result.jobId === 'number' && Number.isFinite(result.jobId)) {
-            const watchdogMs = nowMs + this.config.staleQueuedTimeoutMs;
             const memoExpiryMs = memo.expiresAt ? Date.parse(memo.expiresAt) : NaN;
-            const reconcileMs =
-              Number.isFinite(memoExpiryMs) && memoExpiryMs > nowMs
-                ? Math.min(watchdogMs, memoExpiryMs)
-                : watchdogMs;
-            const watchdogAt = new Date(reconcileMs).toISOString();
+            const watchdogAt = this.computeQueuedWatchdogIso(nowMs, memoExpiryMs);
             const queuedMetadata: Record<string, unknown> = {
               ...(pendingMeta ?? {}),
               ...(updatedStreak !== undefined ? { queuedUnansweredStreak: updatedStreak } : {}),
@@ -3620,19 +3364,11 @@ export class MemoEngine implements HubMemoEngineLike {
               sessionId,
               nextCheckAt: watchdogAt,
               metadata: queuedMetadata,
-              expectedPlanId: expected.planId,
-              expectedOccurrenceSeq: expected.occurrenceSeq,
-              expectedPlanRevision: expected.planRevision,
+              ...fence,
               now: current,
             });
             if (!queuedMemo) {
-              return {
-                memoId: memo.id,
-                kind: memo.kind,
-                action: 'skipped',
-                status: this.store.getMemo(memo.id)?.status ?? memo.status,
-                reason: 'memo_mutated_mid_flight',
-              };
+              return this.mutatedResult(memo);
             }
             this.logger.info?.('memo.queued', {
               memoId: memo.id,
@@ -3653,81 +3389,29 @@ export class MemoEngine implements HubMemoEngineLike {
           }
         }
       } catch {
-        if (this.isStaleRun(runGen, signal)) {
-          return {
-            memoId: memo.id,
-            kind: memo.kind,
-            action: 'skipped',
-            status: memo.status,
-            reason: 'execution_aborted',
-          };
-        }
-        if (!this.isMemoIdentityValid(expected)) {
-          return {
-            memoId: memo.id,
-            kind: memo.kind,
-            action: 'skipped',
-            status: this.store.getMemo(memo.id)?.status ?? memo.status,
-            reason: 'memo_mutated_mid_flight',
-          };
-        }
+        const errCheck = this.verifyActiveRun(memo, expected, runGen, signal);
+        if (!errCheck.ok) return errCheck.result;
         return defer('wechat_delivery_failed', retryAt);
       }
     }
 
     const deliveryNowIso = deliveryTime.toISOString();
-    const event = this.buildMemoEvent(memo, {
-      eventType: top ? `memo.${memo.kind}.matched` : 'memo.time_nudge.due',
+    const event = this.buildDeliveryEvent(memo, {
       nowIso: deliveryNowIso,
-      summary: top ? `${memo.title}: ${top.title} (${top.url})` : memo.title || memo.basis,
-      rawUrl: top?.url,
-      extraPayload: {
-        randomFireAt: memo.randomFireAt,
-        windowStart: memo.windowStart,
-        windowEnd: memo.windowEnd,
-        wechatPingSent: Boolean(chatId),
-        wechatSessionQueued: Boolean(chatId),
-        ...(chatId
-          ? {
-              handledByWechatSession: true,
-              ...(sessionId ? { handledSessionId: sessionId } : {}),
-            }
-          : {}),
-        ...(top
-          ? {
-              query: outcome?.query,
-              matchedTitle: top.title,
-              matchedUrl: top.url,
-              matchedSnippet: top.snippet,
-              matchedDomain: top.domain,
-              publishedAt: top.publishedAt,
-              reasons: top.reasons,
-              acceptCriteria: memo.acceptCriteria,
-            }
-          : {}),
-      },
+      chatId,
+      sessionId,
+      candidate: top ?? null,
+      ...(top ? { query: outcome?.query } : {}),
     });
-    const ingested = await this.watcher.ingest(event).catch(() => null);
-    if (directSent ? this.isStaleRun(runGen) : this.isStaleRun(runGen, signal)) {
-      return {
-        memoId: memo.id,
-        kind: memo.kind,
-        action: 'skipped',
-        status: memo.status,
-        reason: 'execution_aborted',
-      };
-    }
-    const verifiedAfterIngest = this.isMemoIdentityValid(expected);
-    if (!verifiedAfterIngest) {
-      return {
-        memoId: memo.id,
-        kind: memo.kind,
-        action: 'skipped',
-        status: this.store.getMemo(memo.id)?.status ?? memo.status,
-        reason: 'memo_mutated_mid_flight',
-      };
-    }
-    memo = verifiedAfterIngest;
+    const ingested = await this.hub.ingest(event).catch(() => null);
+    const ingestCheck = this.verifyActiveRun(
+      memo,
+      expected,
+      runGen,
+      directSent ? undefined : signal,
+    );
+    if (!ingestCheck.ok) return ingestCheck.result;
+    memo = ingestCheck.memo;
     if (!directSent && !ingested?.accepted && !ingested?.deduped) {
       return defer('room_delivery_failed', retryAt);
     }
@@ -3739,26 +3423,9 @@ export class MemoEngine implements HubMemoEngineLike {
       secondarySent = await this.inRoom(`wechat:${notify}`, () =>
         this.sendCrossChannelWechatPing(memo, notify, top.title, top.url, deliveryTime, runGen, signal),
       ).catch(() => false);
-      if (this.isStaleRun(runGen, signal)) {
-        return {
-          memoId: memo.id,
-          kind: memo.kind,
-          action: 'skipped',
-          status: memo.status,
-          reason: 'execution_aborted',
-        };
-      }
-      const verifiedAfterSecondary = this.isMemoIdentityValid(expected);
-      if (!verifiedAfterSecondary) {
-        return {
-          memoId: memo.id,
-          kind: memo.kind,
-          action: 'skipped',
-          status: this.store.getMemo(memo.id)?.status ?? memo.status,
-          reason: 'memo_mutated_mid_flight',
-        };
-      }
-      memo = verifiedAfterSecondary;
+      const secondaryCheck = this.verifyActiveRun(memo, expected, runGen, signal);
+      if (!secondaryCheck.ok) return secondaryCheck.result;
+      memo = secondaryCheck.memo;
     }
     const status = top ? 'completed' : 'fired';
     const settled = this.store.confirmDelivery(memo, {
@@ -3781,21 +3448,13 @@ export class MemoEngine implements HubMemoEngineLike {
         observedTriggerSeq !== undefined
           ? { unansweredCountedForSeq: observedTriggerSeq }
           : undefined,
-      expectedPlanId: expected.planId,
-      expectedOccurrenceSeq: expected.occurrenceSeq,
-      expectedPlanRevision: expected.planRevision,
+      ...fence,
       expectedRoomKey: expected.roomKey,
       rng: this.rng,
       tickIntervalMs: this.config.tickIntervalMs,
     });
     if (!settled.settled) {
-      return {
-        memoId: memo.id,
-        kind: memo.kind,
-        action: 'skipped',
-        status: settled.memo?.status ?? memo.status,
-        reason: 'memo_mutated_mid_flight',
-      };
+      return this.mutatedResult(memo, settled.memo?.status ?? memo.status);
     }
     this.logger.info?.('memo.fired', {
       memoId: memo.id,
@@ -3829,6 +3488,49 @@ export class MemoEngine implements HubMemoEngineLike {
     };
   }
 
+  private recordWebSearchFailure(
+    memo: MemoRecord,
+    expected: ExecutionIdentity,
+    current: Date,
+    params: {
+      logEvent: string;
+      reason: string;
+      resultSummary: string;
+      lastWebError: string;
+      action: 'skipped' | 'deferred';
+      extraLog?: Record<string, unknown>;
+    },
+  ): MemoCheckResult {
+    const { next, nextErrorCount } = this.computeWebBackoffDate(memo, current);
+    this.logger.warn?.(params.logEvent, {
+      memoId: memo.id,
+      roomKey: memo.roomKey,
+      ...(params.extraLog ?? {}),
+      nextCheckAt: next.toISOString(),
+      webErrorCount: nextErrorCount,
+    });
+    this.webHealthy = false;
+    this.webConsecutiveErrors = Math.max(1, this.webConsecutiveErrors + 1);
+    this.lastWebError = params.lastWebError;
+    this.store.updateMemoSchedule(memo.id, {
+      lastCheckedAt: current.toISOString(),
+      nextCheckAt: next.toISOString(),
+      resultSummary: params.resultSummary,
+      reasonCode: params.reason,
+      metadata: { webErrorCount: nextErrorCount },
+      onlyIfActive: true,
+      ...memoIdentityFence(expected),
+      now: current,
+    });
+    return {
+      memoId: memo.id,
+      kind: memo.kind,
+      action: params.action,
+      status: 'active',
+      reason: params.reason,
+    };
+  }
+
   private async evaluateWebMemo(
     memo: MemoRecord,
     current: Date,
@@ -3836,28 +3538,11 @@ export class MemoEngine implements HubMemoEngineLike {
     pendingAlerts: PendingOwnerAlert[],
   ): Promise<MemoCheckResult> {
     if (this.isStaleRun(opts.runGen, opts.signal)) {
-      return {
-        memoId: memo.id,
-        kind: memo.kind,
-        action: 'skipped',
-        status: memo.status,
-        reason: 'execution_aborted',
-      };
+      return this.skipResult(memo, 'execution_aborted');
     }
     const expected = captureExecutionIdentity(memo);
     const nowIso = current.toISOString();
-    const rawPending = memo.metadata?.pendingCandidate as
-      | Partial<ScoutOutcome['topCandidate'] & object>
-      | null
-      | undefined;
-    const cachedCandidate =
-      rawPending &&
-      typeof rawPending.url === 'string' &&
-      rawPending.url &&
-      typeof rawPending.title === 'string' &&
-      rawPending.title
-        ? (rawPending as NonNullable<ScoutOutcome['topCandidate']>)
-        : null;
+    const cachedCandidate = extractPendingCandidate(memo.metadata);
 
     if (cachedCandidate) {
       const outcome: ScoutOutcome = {
@@ -3874,35 +3559,13 @@ export class MemoEngine implements HubMemoEngineLike {
 
     const scout = this.resolveScout();
     if (!scout) {
-      const { next, nextErrorCount } = this.computeWebBackoffDate(memo, current);
-      this.logger.warn?.('memo.web_search_unavailable', {
-        memoId: memo.id,
-        roomKey: memo.roomKey,
-        nextCheckAt: next.toISOString(),
-        webErrorCount: nextErrorCount,
-      });
-      this.webHealthy = false;
-      this.webConsecutiveErrors = Math.max(1, this.webConsecutiveErrors + 1);
-      this.lastWebError = 'web_search_unavailable';
-      this.store.updateMemoSchedule(memo.id, {
-        lastCheckedAt: nowIso,
-        nextCheckAt: next.toISOString(),
-        resultSummary: 'web_search_unavailable',
-        reasonCode: 'web_search_unavailable',
-        metadata: { webErrorCount: nextErrorCount },
-        onlyIfActive: true,
-        expectedPlanId: expected.planId,
-        expectedOccurrenceSeq: expected.occurrenceSeq,
-        expectedPlanRevision: expected.planRevision,
-        now: current,
-      });
-      return {
-        memoId: memo.id,
-        kind: memo.kind,
-        action: 'skipped',
-        status: 'active',
+      return this.recordWebSearchFailure(memo, expected, current, {
+        logEvent: 'memo.web_search_unavailable',
         reason: 'web_search_unavailable',
-      };
+        resultSummary: 'web_search_unavailable',
+        lastWebError: 'web_search_unavailable',
+        action: 'skipped',
+      });
     }
 
     const intervalHours =
@@ -3916,78 +3579,22 @@ export class MemoEngine implements HubMemoEngineLike {
     try {
       outcome = await scout.scout(memo, opts.signal);
     } catch (err) {
-      if (this.isStaleRun(opts.runGen, opts.signal)) {
-        return {
-          memoId: memo.id,
-          kind: memo.kind,
-          action: 'skipped',
-          status: memo.status,
-          reason: 'execution_aborted',
-        };
-      }
-      if (!this.isMemoIdentityValid(expected)) {
-        return {
-          memoId: memo.id,
-          kind: memo.kind,
-          action: 'skipped',
-          status: this.store.getMemo(memo.id)?.status ?? memo.status,
-          reason: 'memo_mutated_mid_flight',
-        };
-      }
+      const errCheck = this.verifyActiveRun(memo, expected, opts.runGen, opts.signal);
+      if (!errCheck.ok) return errCheck.result;
       const info = formatErrorInfo(err);
-      const { next, nextErrorCount } = this.computeWebBackoffDate(memo, current);
-      this.logger.warn?.('memo.web_search_failed', {
-        memoId: memo.id,
-        roomKey: memo.roomKey,
-        code: info.code,
-        message: info.message,
-        nextCheckAt: next.toISOString(),
-        webErrorCount: nextErrorCount,
-      });
-      this.webHealthy = false;
-      this.webConsecutiveErrors = Math.max(1, this.webConsecutiveErrors + 1);
-      this.lastWebError = info.code ? `${info.code}: ${info.message}` : info.message;
-      this.store.updateMemoSchedule(memo.id, {
-        lastCheckedAt: nowIso,
-        nextCheckAt: next.toISOString(),
-        resultSummary: `web_search_failed:${info.message}`,
-        reasonCode: 'web_search_failed',
-        metadata: { webErrorCount: nextErrorCount },
-        onlyIfActive: true,
-        expectedPlanId: expected.planId,
-        expectedOccurrenceSeq: expected.occurrenceSeq,
-        expectedPlanRevision: expected.planRevision,
-        now: current,
-      });
-      return {
-        memoId: memo.id,
-        kind: memo.kind,
-        action: 'deferred',
-        status: 'active',
+      return this.recordWebSearchFailure(memo, expected, current, {
+        logEvent: 'memo.web_search_failed',
         reason: 'web_search_failed',
-      };
+        resultSummary: `web_search_failed:${info.message}`,
+        lastWebError: info.code ? `${info.code}: ${info.message}` : info.message,
+        action: 'deferred',
+        extraLog: { code: info.code, message: info.message },
+      });
     }
 
-    if (this.isStaleRun(opts.runGen, opts.signal)) {
-      return {
-        memoId: memo.id,
-        kind: memo.kind,
-        action: 'skipped',
-        status: memo.status,
-        reason: 'execution_aborted',
-      };
-    }
-    const verifiedAfterScout = this.isMemoIdentityValid(expected);
-    if (!verifiedAfterScout) {
-      return {
-        memoId: memo.id,
-        kind: memo.kind,
-        action: 'skipped',
-        status: this.store.getMemo(memo.id)?.status ?? memo.status,
-        reason: 'memo_mutated_mid_flight',
-      };
-    }
-    memo = verifiedAfterScout;
+    const scoutCheck = this.verifyActiveRun(memo, expected, opts.runGen, opts.signal);
+    if (!scoutCheck.ok) return scoutCheck.result;
+    memo = scoutCheck.memo;
 
     this.webHealthy = true;
     this.webConsecutiveErrors = 0;
@@ -4000,9 +3607,7 @@ export class MemoEngine implements HubMemoEngineLike {
         resultSummary: outcome.summary,
         metadata: { webErrorCount: 0 },
         onlyIfActive: true,
-        expectedPlanId: expected.planId,
-        expectedOccurrenceSeq: expected.occurrenceSeq,
-        expectedPlanRevision: expected.planRevision,
+        ...memoIdentityFence(expected),
         now: current,
       });
       return {
@@ -4029,8 +3634,8 @@ export class MemoEngine implements HubMemoEngineLike {
   ): Promise<boolean> {
     if (this.isStaleRun(runGen, signal)) return false;
     if (notifyChatId.endsWith('@chatroom') || quietHoursEnd(current, 1)) return false;
-    const preStatusCaptured = this.watcher.captureOwnerReceiptContext?.() ?? null;
-    const transport = this.watcher.getWechatTransport();
+    const preStatusCaptured = this.hub.captureOwnerReceiptContext?.() ?? null;
+    const transport = this.hub.getWechatTransport();
     const status = await transport?.status(signal);
     if (this.isStaleRun(runGen, signal)) return false;
     if (!status?.healthy || notifyChatId !== status.controllerId?.trim()) return false;
@@ -4066,7 +3671,7 @@ export class MemoEngine implements HubMemoEngineLike {
         : null;
     const hintOwnerRevision = preStatusOwnerRevision ?? ownerRevision;
     const capturedContext =
-      this.watcher.captureOwnerReceiptContext?.(idempotencyKey, {
+      this.hub.captureOwnerReceiptContext?.(idempotencyKey, {
         expectedOwnerId: notifyChatId,
         ...(hintOwnerRevision !== null ? { expectedOwnerRevision: hintOwnerRevision } : {}),
         ...(preStatusCaptured?.expectedSessionId !== undefined
@@ -4101,7 +3706,7 @@ export class MemoEngine implements HubMemoEngineLike {
 
     let delivered = false;
     try {
-      const sink = await this.watcher.invokeSink(
+      const sink = await this.hub.invokeSink(
         'wxarc.send',
         {
           action: 'send',
@@ -4122,14 +3727,10 @@ export class MemoEngine implements HubMemoEngineLike {
       );
       if (this.isStaleRun(runGen, signal)) return false;
       delivered = sink.status === 'executed';
-      let idempotentReplay =
-        sink.status === 'executed' &&
-        (sink.idempotentReplay === true ||
-          (typeof sink.detail === 'string' &&
-            sink.detail.includes('Idempotent replay: already sent')));
-      let returnedReceiptOrigin = sink.status === 'executed' ? sink.receiptOrigin : undefined;
+      let idempotentReplay = delivered && isIdempotentReplayResponse(sink);
+      let returnedReceiptOrigin = delivered ? sink.receiptOrigin : undefined;
       if (sink.status === 'failed' && sink.detail === 'sink_not_found:wxarc.send') {
-        const sent = await this.watcher.getWechatTransport()?.send(
+        const sent = await this.hub.getWechatTransport()?.send(
           {
             chatId: notifyChatId,
             text,
@@ -4143,12 +3744,8 @@ export class MemoEngine implements HubMemoEngineLike {
         );
         if (this.isStaleRun(runGen, signal)) return false;
         delivered = sent?.status === 'sent';
-        idempotentReplay =
-          sent?.status === 'sent' &&
-          (sent.idempotentReplay === true ||
-            (typeof sent.detail === 'string' &&
-              sent.detail.includes('Idempotent replay: already sent')));
-        returnedReceiptOrigin = sent?.status === 'sent' ? sent.receiptOrigin : undefined;
+        idempotentReplay = delivered && isIdempotentReplayResponse(sent);
+        returnedReceiptOrigin = delivered ? sent?.receiptOrigin : undefined;
       }
       if (delivered) {
         const preSendReceiptContext =
@@ -4166,18 +3763,18 @@ export class MemoEngine implements HubMemoEngineLike {
               }
             : undefined;
         if (preSendReceiptContext) {
-          await this.watcher
+          await this.hub
             .injectOwnerReceipt?.(notifyChatId, text, idempotencyKey, preSendReceiptContext)
             .catch(() => false);
         } else {
-          await this.watcher
+          await this.hub
             .injectOwnerReceipt?.(notifyChatId, text, idempotencyKey)
             .catch(() => false);
         }
       }
     } finally {
       if (capturedContext?.captureToken) {
-        this.watcher.releaseOwnerReceiptCapture?.(capturedContext.captureToken);
+        this.hub.releaseOwnerReceiptCapture?.(capturedContext.captureToken);
       }
     }
     if (this.isStaleRun(runGen, signal)) return false;

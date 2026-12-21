@@ -10,7 +10,6 @@ import type {
   HubOwnerAlertInput,
   MemoPlanRecord,
   MemoRecord,
-  ToolExecutionContext,
   WechatSendInput,
 } from '@local/dsh-hub/contracts';
 import {
@@ -28,36 +27,29 @@ import {
   MemoEngine,
   apply as applyMemo,
   registerMemoTools,
-  type MemoLogger,
   type MemoToolDefinition,
   type WebSearchClient,
   type WebSearchResultItem,
 } from '@local/dsh-trigger-memo';
-
-const OWNER_ID = 'wxid_owner';
-const BOT_ID = 'wxid_bot';
-
-function createSilentLogger(): MemoLogger {
-  return {
-    info: () => undefined,
-    warn: () => undefined,
-    error: () => undefined,
-    debug: () => undefined,
-  };
-}
-
-function makeExec(sessionId: string): ToolExecutionContext {
-  return {
-    agent: {
-      id: sessionId,
-      session: {
-        header: {
-          delegationDepth: 0,
-        },
-      },
-    },
-  };
-}
+import {
+  BOT_ID,
+  OWNER_ID,
+  clearOwnerSessionBinding,
+  createClickController,
+  createInjectedSessionRegistry,
+  createMockHttpBridgeFetch,
+  createReceiptTestEnv,
+  createResponseGate,
+  createSilentLogger,
+  createSimpleRouterRuntime,
+  createStubPersonas,
+  createTestDeferredNotification,
+  createTestRouterDecision,
+  evictReceiptCaptures,
+  extractInjectText,
+  makeExec,
+  type RouterRuntimeInstance,
+} from './recurring-memo-test-helpers.js';
 
 interface OwnerPromptHandlerContext {
   sessionId: string;
@@ -163,38 +155,21 @@ function createClosedLoopStack(t: TestContext, options: StackOptions) {
     },
   };
 
-  const personas: any = {
-    context: () => ({
-      id: 'p1',
-      name: '小岚',
-      kind: 'double',
-      definition: '',
-      work: '',
-      character: '',
-      style: '',
-      learning: false,
-      memory: [],
-    }),
-    get: () => ({ id: 'p1', name: '小岚', revision: 1 }),
-    ready: () => ({ id: 'p1', name: '小岚', revision: 1 }),
-    remember: () => {},
-  };
+  const personas: any = createStubPersonas('小岚');
 
   const committed: Array<{ session: string; text: string }> = [];
   const discarded: string[] = [];
-
-  const createCommitHandle = (session: string, text: string) => {
-    const fn: any = async (_signal?: AbortSignal, cb?: { onBeforeClick?: () => void }) => {
-      cb?.onBeforeClick?.();
+  const click = createClickController({
+    onBeforeClick: (session, text) => {
       committed.push({ session, text });
-      return { confirmed: true, detail: 'ok' };
-    };
-    fn.supportsBeforeClickCallback = true;
-    fn.discard = async () => {
+    },
+    onDiscard: (text) => {
       discarded.push(text);
-    };
-    return fn;
-  };
+    },
+  });
+
+  const createCommitHandle = (session: string, text: string) =>
+    click.commitHandle(session, text);
 
   let prepareImpl: (job: Record<string, any>) => Promise<any> = async (job) => {
     const session = String(job.session ?? job.event?.session ?? '');
@@ -953,7 +928,7 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
       },
     });
 
-    const reminder = s.engine.createMemo({
+    s.engine.createMemo({
       kind: 'time_nudge',
       timeMode: 'exact',
       roomKey: `wechat:${OWNER_ID}`,
@@ -4226,40 +4201,23 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
       return origEmitOwnerAlert(alert);
     };
 
-    const personas: any = {
-      context: () => ({
-        id: 'p1',
-        name: '小岚',
-        kind: 'double',
-        definition: '',
-        work: '',
-        character: '',
-        style: '',
-        learning: false,
-        memory: [],
-      }),
-      get: () => ({ id: 'p1', name: '小岚', revision: 1 }),
-      ready: () => ({ id: 'p1', name: '小岚', revision: 1 }),
-      remember: () => {},
-    };
+    const personas: any = createStubPersonas('小岚');
 
     const committed: Array<{ session: string; text: string }> = [];
     const discarded: string[] = [];
     const ownerReceiptSinkCalls: Array<{ session: string; text: string; key?: string }> = [];
     const sentTransportInputs: WechatSendInput[] = [];
-
-    const createCommitHandle = (session: string, text: string) => {
-      const fn: any = async (_signal?: AbortSignal, cb?: { onBeforeClick?: () => void }) => {
-        cb?.onBeforeClick?.();
+    const click = createClickController({
+      onBeforeClick: (session, text) => {
         committed.push({ session, text });
-        return { confirmed: true, detail: 'ok' };
-      };
-      fn.supportsBeforeClickCallback = true;
-      fn.discard = async () => {
+      },
+      onDiscard: (text) => {
         discarded.push(text);
-      };
-      return fn;
-    };
+      },
+    });
+
+    const createCommitHandle = (session: string, text: string) =>
+      click.commitHandle(session, text);
 
     let prepareImpl: (job: Record<string, any>) => Promise<any> = async (job) => {
       const session = String(job.session ?? job.event?.session ?? '');
@@ -5166,6 +5124,18 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
     assert.equal(s.committed[2]!.text, '好嘞，记下你刚喝过水了。');
     assert.equal(s.engine.store.getActiveOccurrenceForPlan(exactPlan.plan.id)?.occurrenceSeq, 2);
     assert.equal(s.alerts.length, 0);
+    assert.equal(
+      s.engine.pausePlan(exactPlan.plan.id, { reason: 'pause_same_window' })?.status,
+      'paused',
+    );
+    assert.equal(
+      s.engine.resumePlan(exactPlan.plan.id, { reason: 'resume_same_window' })?.status,
+      'active',
+    );
+    const resumedOcc = s.engine.store.getActiveOccurrenceForPlan(exactPlan.plan.id);
+    assert.equal(resumedOcc?.targetAt, '2026-12-22T07:00:00.000Z');
+    assert.equal((await s.engine.tick()).results.some((r) => r.memoId === resumedOcc?.id), false);
+    assert.equal(s.committed.length, 3);
   });
 
   it('z4. Lost turn/end recovery via events() delivers exact completed reply once via real wxarc', async (t) => {
@@ -5282,110 +5252,42 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
     ] as const;
 
     for (const scenario of scenarios) {
-      const rootDir = mkdtempSync(join(tmpdir(), `p28-alert-${scenario}-`));
-      const wxDir = join(rootDir, 'wxarc');
-      const routerHome = join(rootDir, 'router');
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const routerDb = openRouterDb({ inMemory: true });
-      const wxStore = new Store(wxDir);
-
       const ownerA = 'wxid_owner_a4';
       const ownerB = 'wxid_owner_b5';
       const nowMs = Date.parse('2026-12-21T16:00:00+08:00');
       const committed: Array<{ session: string; text: string }> = [];
       const ownerReceiptSinkCalls: Array<{ session: string; text: string; key: string }> = [];
-      const createdSessions: string[] = [];
-      const injectedSessions: Array<{ sessionId: string; text: string }> = [];
       let ensureSessionCalls = 0;
       let clearDuringSendArmed = false;
+      let routerRef: RouterRuntimeInstance | null = null;
 
-      const personas = {
-        get: () => ({ id: 'p1', name: '测试人格', revision: 1 }),
-        ready: () => ({ id: 'p1', name: '测试人格', revision: 1 }),
-        defaultId: () => 'p1',
-      } as any;
-
-      let routerRef: ReturnType<typeof createRouterRuntime> | null = null;
-
-      const auto = new Automation({
-        store: wxStore as any,
-        listener: { status: () => ({ healthy: true }), wechatRoot: join(rootDir, 'wxid_bot_root') },
-        personas,
-        cua: {
-          prepare: async (job: Record<string, any>) => {
-            const session = String(job.session ?? job.event?.session ?? '');
-            const text = String(job.decision?.text ?? job.text ?? '');
-            if (clearDuringSendArmed && routerRef) {
-              clearDuringSendArmed = false;
-              (
-                routerRef.ownerSession as unknown as {
-                  clearOwnerSessionBinding: (id?: string) => void;
-                }
-              ).clearOwnerSessionBinding('sess-p28-alert-1');
-            }
-            const commitFn: any = async (
-              _signal?: AbortSignal,
-              cb?: { onBeforeClick?: () => void },
-            ) => {
-              cb?.onBeforeClick?.();
-              committed.push({ session, text });
-              return { confirmed: true, detail: 'ok' };
-            };
-            commitFn.supportsBeforeClickCallback = true;
-            commitFn.discard = async () => {};
-            return commitFn;
+      const env = createReceiptTestEnv({
+        tempPrefix: `p28-alert-${scenario}-`,
+        controllerId: ownerA,
+        now: () => nowMs,
+        silentLogger: false,
+        wireReceiptHooks: false,
+        clickOptions: {
+          onBeforeClick: (session, text) => {
+            committed.push({ session, text });
           },
         },
-        wxarcHome: wxDir,
-        now: () => nowMs,
-        proactiveRetryDelaysMs: [0],
-        resolveTarget: async (ev: Record<string, any>) => {
-          const session = String(ev.session || '');
-          return {
-            kind: 'text',
-            sourceId: session,
-            title: session,
-            search: session,
-            wechatId: session,
-            route: 'dm',
-            uniqueTitle: true,
-          };
+        prepare: async (job, { click }) => {
+          const session = String(job.session ?? (job.event as { session?: unknown } | undefined)?.session ?? '');
+          const text = String((job.decision as { text?: unknown } | undefined)?.text ?? job.text ?? '');
+          if (clearDuringSendArmed && routerRef) {
+            clearDuringSendArmed = false;
+            clearOwnerSessionBinding(routerRef, 'sess-p28-alert-1');
+          }
+          return click.commitHandle(session, text);
         },
-        enrich: async (ev: any) => ev,
-        identify: async (ev: any) => ev,
       });
-
-      auto.save(
-        {
-          ...auto.settings().policy,
-          enabled: true,
-          allChats: true,
-          mode: 'send',
-          provider: 'test',
-          model: 'test',
-          ownId: BOT_ID,
-          instructions: '自然简短回复',
-          personaId: 'p1',
-          controllerId: ownerA,
-        },
-        auto.settings().revision,
-      );
-
+      const { hub, auto } = env;
       auto.ownerReceiptSink = async (session, text, key) => {
         ownerReceiptSinkCalls.push({ session, text, key });
         return hub.injectOwnerReceipt(session, text, key);
       };
-
-      const wxBridge = createWxarcBridge({
-        automation: auto,
-        listener: { status: () => ({ healthy: true }) },
-      });
-
-      const transport = createWechatTransport({
-        hub,
-        cordisBridge: wxBridge,
-        config: { mode: 'cordis' },
-      });
+      const transport = env.makeCordisTransport();
 
       let mutateOnNextStatus = false;
       const origStatus = transport.status.bind(transport);
@@ -5393,11 +5295,7 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
         if (mutateOnNextStatus && routerRef) {
           mutateOnNextStatus = false;
           if (scenario === 'clear_during_lookup') {
-            (
-              routerRef.ownerSession as unknown as {
-                clearOwnerSessionBinding: (id?: string) => void;
-              }
-            ).clearOwnerSessionBinding('sess-p28-alert-1');
+            clearOwnerSessionBinding(routerRef, 'sess-p28-alert-1');
           } else if (scenario === 'swap_owner_during_lookup') {
             auto.save(
               {
@@ -5413,54 +5311,11 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
 
       hub.registerWechatTransport(transport);
 
-      const agentsById = new Map<string, { id: string; session: { id: string }; inject: (raw: unknown) => Promise<void> }>();
-      const makeAgent = (sessionId: string) => {
-        const existing = agentsById.get(sessionId);
-        if (existing) return existing;
-        const created = {
-          id: sessionId,
-          session: { id: sessionId },
-          inject: async (raw: unknown) => {
-            const msg = (raw && typeof raw === 'object' ? raw : {}) as Record<string, any>;
-            const text =
-              (msg.content as Array<{ text?: string }>)?.map((p) => p.text ?? '').join('\n') ?? '';
-            injectedSessions.push({ sessionId, text });
-          },
-        };
-        agentsById.set(sessionId, created);
-        return created;
-      };
-
-      let sessionSeq = 0;
-      const router = createRouterRuntime({
-        hub,
-        db: routerDb,
-        homeDir: routerHome,
-        llm: null,
-        ownerDebounceMs: 0,
-        ctx: {
-          on: () => () => {},
-          workspaceController: {
-            create: async () => ({ workspace: { workspaceId: 'ws-p28-alert' } }),
-          },
-          sessionController: {
-            create: async () => {
-              sessionSeq += 1;
-              const id = `sess-p28-alert-${sessionSeq}`;
-              createdSessions.push(id);
-              makeAgent(id);
-              return { sessionId: id };
-            },
-            resolveAgent: async (sessionId: string) =>
-              agentsById.has(sessionId)
-                ? { agent: agentsById.get(sessionId) }
-                : { error: { code: 'session/not-found' } },
-          },
-          agents: {
-            withoutInitiator: <T>(fn: () => T): T => fn(),
-            get: (id: string) => agentsById.get(id),
-          },
-        },
+      const registry = createInjectedSessionRegistry('sess-p28-alert');
+      const { createdSessions, injectedSessions } = registry;
+      const router = createSimpleRouterRuntime(env, registry, {
+        workspaceId: 'ws-p28-alert',
+        includeAgents: true,
       });
       routerRef = router;
 
@@ -5543,11 +5398,7 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
           assert.equal(committed.length, 1, `${scenario} alert send dedupe preserved`);
         }
       } finally {
-        router.dispose();
-        await auto.close();
-        wxStore.close();
-        routerDb.close();
-        rmSync(rootDir, { recursive: true, force: true });
+        await env.cleanup(router);
       }
     }
     void t;
@@ -5568,95 +5419,38 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
     ] as const;
 
     for (const scenario of scenarios) {
-      const rootDir = mkdtempSync(join(tmpdir(), `p29-receipt-${scenario}-`));
-      const wxDir = join(rootDir, 'wxarc');
-      const routerHome = join(rootDir, 'router');
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const routerDb = openRouterDb({ inMemory: true });
-      const wxStore = new Store(wxDir);
-
       const ownerA = 'wxid_owner_p29_a';
       const ownerB = 'wxid_owner_p29_b';
       const nowMs = Date.parse('2026-12-21T18:00:00+08:00');
       const committed: Array<{ session: string; text: string }> = [];
       const ownerReceiptSinkCalls: Array<{ session: string; text: string; key: string }> = [];
       const hubReceiptCalls: Array<{ session: string; text: string; key: string }> = [];
-      const createdSessions: string[] = [];
-      const injectedSessions: Array<{ sessionId: string; text: string }> = [];
       let ensureSessionCalls = 0;
       let clearDuringSendArmed = false;
+      let routerRef: RouterRuntimeInstance | null = null;
 
-      const personas = {
-        get: () => ({ id: 'p1', name: '测试人格', revision: 1 }),
-        ready: () => ({ id: 'p1', name: '测试人格', revision: 1 }),
-        defaultId: () => 'p1',
-      } as any;
-
-      let routerRef: ReturnType<typeof createRouterRuntime> | null = null;
-
-      const auto = new Automation({
-        store: wxStore as any,
-        listener: { status: () => ({ healthy: true }), wechatRoot: join(rootDir, 'wxid_bot_root') },
-        personas,
-        cua: {
-          prepare: async (job: Record<string, any>) => {
-            const session = String(job.session ?? job.event?.session ?? '');
-            const text = String(job.decision?.text ?? job.text ?? '');
-            if (clearDuringSendArmed && routerRef) {
-              clearDuringSendArmed = false;
-              (
-                routerRef.ownerSession as unknown as {
-                  clearOwnerSessionBinding: (id?: string) => void;
-                }
-              ).clearOwnerSessionBinding('sess-p29-receipt-1');
-            }
-            const commitFn: any = async (
-              _signal?: AbortSignal,
-              cb?: { onBeforeClick?: () => void },
-            ) => {
-              cb?.onBeforeClick?.();
-              committed.push({ session, text });
-              return { confirmed: true, detail: 'ok' };
-            };
-            commitFn.supportsBeforeClickCallback = true;
-            commitFn.discard = async () => {};
-            return commitFn;
+      const env = createReceiptTestEnv({
+        tempPrefix: `p29-receipt-${scenario}-`,
+        controllerId: ownerA,
+        now: () => nowMs,
+        silentLogger: false,
+        wireReceiptHooks: false,
+        clickOptions: {
+          onBeforeClick: (session, text) => {
+            committed.push({ session, text });
           },
         },
-        wxarcHome: wxDir,
-        now: () => nowMs,
-        proactiveRetryDelaysMs: [0],
-        resolveTarget: async (ev: Record<string, any>) => {
-          const session = String(ev.session || '');
-          return {
-            kind: 'text',
-            sourceId: session,
-            title: session,
-            search: session,
-            wechatId: session,
-            route: 'dm',
-            uniqueTitle: true,
-          };
+        prepare: async (job, { click }) => {
+          const session = String(job.session ?? (job.event as { session?: unknown } | undefined)?.session ?? '');
+          const text = String((job.decision as { text?: unknown } | undefined)?.text ?? job.text ?? '');
+          if (clearDuringSendArmed && routerRef) {
+            clearDuringSendArmed = false;
+            clearOwnerSessionBinding(routerRef, 'sess-p29-receipt-1');
+          }
+          return click.commitHandle(session, text);
         },
-        enrich: async (ev: any) => ev,
-        identify: async (ev: any) => ev,
       });
-
-      auto.save(
-        {
-          ...auto.settings().policy,
-          enabled: true,
-          allChats: true,
-          mode: 'send',
-          provider: 'test',
-          model: 'test',
-          ownId: BOT_ID,
-          instructions: '自然简短回复',
-          personaId: 'p1',
-          controllerId: ownerA,
-        },
-        auto.settings().revision,
-      );
+      const { hub, routerDb, auto } = env;
 
       const origInjectOwnerReceipt = hub.injectOwnerReceipt.bind(hub);
       hub.injectOwnerReceipt = async (chatId, text, key, context) => {
@@ -5670,27 +5464,14 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
       };
       auto.captureOwnerReceiptContext = () => hub.captureOwnerReceiptContext?.() ?? null;
 
-      const wxBridge = createWxarcBridge({
-        automation: auto,
-        listener: { status: () => ({ healthy: true }) },
-      });
-
-      const transport = createWechatTransport({
-        hub,
-        cordisBridge: wxBridge,
-        config: { mode: 'cordis' },
-      });
+      const transport = env.makeCordisTransport();
 
       let mutateStatusMode: 'none' | 'clear' | 'flip_aba' | 'pure_rev_bump_same_s1' = 'none';
       const origStatus = transport.status.bind(transport);
       transport.status = async () => {
         if (mutateStatusMode === 'clear' && routerRef) {
           mutateStatusMode = 'none';
-          (
-            routerRef.ownerSession as unknown as {
-              clearOwnerSessionBinding: (id?: string) => void;
-            }
-          ).clearOwnerSessionBinding('sess-p29-receipt-1');
+          clearOwnerSessionBinding(routerRef, 'sess-p29-receipt-1');
         } else if (mutateStatusMode === 'flip_aba' && routerRef) {
           mutateStatusMode = 'none';
           auto.save(
@@ -5700,11 +5481,7 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
             },
             auto.settings().revision,
           );
-          (
-            routerRef.ownerSession as unknown as {
-              clearOwnerSessionBinding: (id?: string) => void;
-            }
-          ).clearOwnerSessionBinding('sess-p29-receipt-1');
+          clearOwnerSessionBinding(routerRef, 'sess-p29-receipt-1');
           const bStatus = await origStatus();
           auto.save(
             {
@@ -5737,57 +5514,11 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
 
       hub.registerWechatTransport(transport);
 
-      const agentsById = new Map<
-        string,
-        { id: string; session: { id: string }; inject: (raw: unknown) => Promise<void> }
-      >();
-      const makeAgent = (sessionId: string) => {
-        const existing = agentsById.get(sessionId);
-        if (existing) return existing;
-        const created = {
-          id: sessionId,
-          session: { id: sessionId },
-          inject: async (raw: unknown) => {
-            const msg = (raw && typeof raw === 'object' ? raw : {}) as Record<string, any>;
-            const text =
-              (msg.content as Array<{ text?: string }>)?.map((p) => p.text ?? '').join('\n') ?? '';
-            injectedSessions.push({ sessionId, text });
-          },
-        };
-        agentsById.set(sessionId, created);
-        return created;
-      };
-
-      let sessionSeq = 0;
-      const router = createRouterRuntime({
-        hub,
-        db: routerDb,
-        homeDir: routerHome,
-        llm: null,
-        ownerDebounceMs: 0,
-        ctx: {
-          on: () => () => {},
-          workspaceController: {
-            create: async () => ({ workspace: { workspaceId: 'ws-p29-receipt' } }),
-          },
-          sessionController: {
-            create: async () => {
-              sessionSeq += 1;
-              const id = `sess-p29-receipt-${sessionSeq}`;
-              createdSessions.push(id);
-              makeAgent(id);
-              return { sessionId: id };
-            },
-            resolveAgent: async (sessionId: string) =>
-              agentsById.has(sessionId)
-                ? { agent: agentsById.get(sessionId) }
-                : { error: { code: 'session/not-found' } },
-          },
-          agents: {
-            withoutInitiator: <T>(fn: () => T): T => fn(),
-            get: (id: string) => agentsById.get(id),
-          },
-        },
+      const registry = createInjectedSessionRegistry('sess-p29-receipt');
+      const { createdSessions, injectedSessions } = registry;
+      const router = createSimpleRouterRuntime(env, registry, {
+        workspaceId: 'ws-p29-receipt',
+        includeAgents: true,
       });
       routerRef = router;
 
@@ -5938,11 +5669,7 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
           }
         }
       } finally {
-        router.dispose();
-        await auto.close();
-        wxStore.close();
-        routerDb.close();
-        rmSync(rootDir, { recursive: true, force: true });
+        await env.cleanup(router);
       }
     }
     void t;
@@ -5959,149 +5686,38 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
 
     for (const tc of cases) {
       const label = `${tc.entry}:${tc.mutation}`;
-      const rootDir = mkdtempSync(join(tmpdir(), `p30-2-${tc.entry}-${tc.mutation}-`));
-      const wxDir = join(rootDir, 'wxarc');
-      const routerHome = join(rootDir, 'router');
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const routerDb = openRouterDb({ inMemory: true });
-      const wxStore = new Store(wxDir);
       const ownerA = 'wxid_owner_p30_2';
       const nowMs = Date.parse('2026-12-21T18:00:00+08:00');
-      const createdSessions: string[] = [];
-      const injectedSessions: Array<{ sessionId: string; text: string }> = [];
       let ensureSessionCalls = 0;
-      let routerRef: ReturnType<typeof createRouterRuntime> | null = null;
+      let routerRef: RouterRuntimeInstance | null = null;
       let armedMutation: 'none' | 'clear' | 'revoke_recover_s2' = 'none';
 
-      const personas = {
-        get: () => ({ id: 'p1', name: '测试人格', revision: 1 }),
-        ready: () => ({ id: 'p1', name: '测试人格', revision: 1 }),
-        defaultId: () => 'p1',
-      } as any;
-
-      const auto = new Automation({
-        store: wxStore as any,
-        listener: { status: () => ({ healthy: true }), wechatRoot: join(rootDir, 'wxid_bot_root') },
-        personas,
-        cua: {
-          prepare: async () => {
-            if (armedMutation === 'clear' && routerRef) {
-              armedMutation = 'none';
-              (
-                routerRef.ownerSession as unknown as {
-                  clearOwnerSessionBinding: (id?: string) => void;
-                }
-              ).clearOwnerSessionBinding('sess-p30-2-1');
-            } else if (armedMutation === 'revoke_recover_s2' && routerRef) {
-              armedMutation = 'none';
-              hub.revokeSessionPrincipal!('sess-p30-2-1');
-              await routerRef.ownerSession.ensureSession({ forceResolve: true });
-            }
-            const commitFn: any = async (
-              _signal?: AbortSignal,
-              cb?: { onBeforeClick?: () => void },
-            ) => {
-              cb?.onBeforeClick?.();
-              return { confirmed: true, detail: 'ok' };
-            };
-            commitFn.supportsBeforeClickCallback = true;
-            commitFn.discard = async () => {};
-            return commitFn;
-          },
-        },
-        wxarcHome: wxDir,
+      const env = createReceiptTestEnv({
+        tempPrefix: `p30-2-${tc.entry}-${tc.mutation}-`,
+        controllerId: ownerA,
         now: () => nowMs,
-        proactiveRetryDelaysMs: [0],
-        resolveTarget: async (ev: Record<string, any>) => ({
-          kind: 'text',
-          sourceId: String(ev.session || ''),
-          title: String(ev.session || ''),
-          search: String(ev.session || ''),
-          wechatId: String(ev.session || ''),
-          route: 'dm',
-          uniqueTitle: true,
-        }),
-        enrich: async (ev: any) => ev,
-        identify: async (ev: any) => ev,
-      });
-
-      auto.save(
-        {
-          ...auto.settings().policy,
-          enabled: true,
-          allChats: true,
-          mode: 'send',
-          provider: 'test',
-          model: 'test',
-          ownId: BOT_ID,
-          instructions: '自然简短回复',
-          personaId: 'p1',
-          controllerId: ownerA,
+        silentLogger: false,
+        wireReceiptRelease: false,
+        prepare: async (_job, { click }) => {
+          if (armedMutation === 'clear' && routerRef) {
+            armedMutation = 'none';
+            clearOwnerSessionBinding(routerRef, 'sess-p30-2-1');
+          } else if (armedMutation === 'revoke_recover_s2' && routerRef) {
+            armedMutation = 'none';
+            hub.revokeSessionPrincipal!('sess-p30-2-1');
+            await routerRef.ownerSession.ensureSession({ forceResolve: true });
+          }
+          return click.commitHandle();
         },
-        auto.settings().revision,
-      );
-
-      auto.ownerReceiptSink = (session, text, key, context) =>
-        hub.injectOwnerReceipt!(session, text, key, context);
-      auto.captureOwnerReceiptContext = () => hub.captureOwnerReceiptContext?.() ?? null;
-
-      const wxBridge = createWxarcBridge({
-        automation: auto,
-        listener: { status: () => ({ healthy: true }) },
       });
+      const { hub, auto, wxBridge } = env;
+      hub.registerWechatTransport(env.makeCordisTransport());
 
-      const localTransport = createWechatTransport({
-        hub,
-        cordisBridge: wxBridge,
-        config: { mode: 'cordis' },
-      });
-      hub.registerWechatTransport(localTransport);
-
-      const agentsById = new Map<
-        string,
-        { id: string; session: { id: string }; inject: (raw: unknown) => Promise<void> }
-      >();
-      let sessionSeq = 0;
-      const router = createRouterRuntime({
-        hub,
-        db: routerDb,
-        homeDir: routerHome,
-        llm: null,
-        ownerDebounceMs: 0,
-        ctx: {
-          on: () => () => {},
-          workspaceController: {
-            create: async () => ({ workspace: { workspaceId: 'ws-p30-2' } }),
-          },
-          sessionController: {
-            create: async () => {
-              sessionSeq += 1;
-              const id = `sess-p30-2-${sessionSeq}`;
-              createdSessions.push(id);
-              agentsById.set(id, {
-                id,
-                session: { id },
-                inject: async (raw: unknown) => {
-                  const msg = (raw && typeof raw === 'object' ? raw : {}) as Record<string, any>;
-                  const text =
-                    (msg.content as Array<{ text?: string }>)
-                      ?.map((p) => p.text ?? '')
-                      .join('\n') ?? '';
-                  injectedSessions.push({ sessionId: id, text });
-                },
-              });
-              return { sessionId: id };
-            },
-            resolveAgent: async (sessionId: string) =>
-              agentsById.has(sessionId)
-                ? { agent: agentsById.get(sessionId) }
-                : { error: { code: 'session/not-found' } },
-          },
-          agents: {
-            withoutInitiator: <T>(fn: () => T): T => fn(),
-            get: (id: string) => agentsById.get(id),
-          },
-        },
+      const registry = createInjectedSessionRegistry('sess-p30-2');
+      const { createdSessions, injectedSessions } = registry;
+      const router = createSimpleRouterRuntime(env, registry, {
+        workspaceId: 'ws-p30-2',
+        includeAgents: true,
       });
       routerRef = router;
 
@@ -6193,11 +5809,7 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
         assert.equal(secondOk, false, `${label} 2nd entry blocked`);
         assert.deepEqual(injectedSessions, [], `${label} 2nd entry inject S2 must be 0`);
       } finally {
-        router.dispose();
-        await auto.close();
-        wxStore.close();
-        routerDb.close();
-        rmSync(rootDir, { recursive: true, force: true });
+        await env.cleanup(router);
       }
     }
     void t;
@@ -6214,100 +5826,45 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
     ] as const;
 
     for (const scenario of crossChannelScenarios) {
-      const rootDir = mkdtempSync(join(tmpdir(), `p30-3-memo-${scenario}-`));
-      const wxDir = join(rootDir, 'wxarc');
-      const routerHome = join(rootDir, 'router');
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const routerDb = openRouterDb({ inMemory: true });
-      const wxStore = new Store(wxDir);
       const ownerA = 'wxid_owner_p30_3_a';
       const ownerB = 'wxid_owner_p30_3_b';
       const nowMs = Date.parse('2026-12-21T15:00:00+08:00');
       const hubReceiptCalls: Array<{ chatId: string; key: string }> = [];
-      const createdSessions: string[] = [];
-      const injectedSessions: Array<{ sessionId: string; text: string }> = [];
-      let routerRef: ReturnType<typeof createRouterRuntime> | null = null;
+      let routerRef: RouterRuntimeInstance | null = null;
       let statusAction: 'none' | 'clear_on_pre_send' | 'fail_once_receipt' = 'none';
       let sendAction: 'none' | 'clear' | 'revoke_recover_s2' | 'flip_aba' = 'none';
 
-      const personas = {
-        get: () => ({ id: 'p1', name: '测试人格', revision: 1 }),
-        ready: () => ({ id: 'p1', name: '测试人格', revision: 1 }),
-        defaultId: () => 'p1',
-      } as any;
-
-      const auto = new Automation({
-        store: wxStore as any,
-        listener: { status: () => ({ healthy: true }), wechatRoot: join(rootDir, 'wxid_bot_root') },
-        personas,
-        cua: {
-          prepare: async () => {
-            if (sendAction === 'clear' && routerRef) {
-              sendAction = 'none';
-              (
-                routerRef.ownerSession as unknown as {
-                  clearOwnerSessionBinding: (id?: string) => void;
-                }
-              ).clearOwnerSessionBinding('sess-p30-3-1');
-            } else if (sendAction === 'revoke_recover_s2' && routerRef) {
-              sendAction = 'none';
-              hub.revokeSessionPrincipal!('sess-p30-3-1');
-              await routerRef.ownerSession.ensureSession({ forceResolve: true });
-            }
-            const commitFn: any = async (
-              _signal?: AbortSignal,
-              cb?: { onBeforeClick?: () => void },
-            ) => {
-              cb?.onBeforeClick?.();
-              if (sendAction === 'flip_aba') {
-                sendAction = 'none';
-                auto.save(
-                  { ...auto.settings().policy, controllerId: ownerB },
-                  auto.settings().revision,
-                );
-                auto.save(
-                  { ...auto.settings().policy, controllerId: ownerA },
-                  auto.settings().revision,
-                );
-              }
-              return { confirmed: true, detail: 'ok' };
-            };
-            commitFn.supportsBeforeClickCallback = true;
-            commitFn.discard = async () => {};
-            return commitFn;
-          },
-        },
-        wxarcHome: wxDir,
+      const env = createReceiptTestEnv({
+        tempPrefix: `p30-3-memo-${scenario}-`,
+        controllerId: ownerA,
         now: () => nowMs,
-        proactiveRetryDelaysMs: [0],
-        resolveTarget: async (ev: Record<string, any>) => ({
-          kind: 'text',
-          sourceId: String(ev.session || ''),
-          title: String(ev.session || ''),
-          search: String(ev.session || ''),
-          wechatId: String(ev.session || ''),
-          route: 'dm',
-          uniqueTitle: true,
-        }),
-        enrich: async (ev: any) => ev,
-        identify: async (ev: any) => ev,
-      });
-
-      auto.save(
-        {
-          ...auto.settings().policy,
-          enabled: true,
-          allChats: true,
-          mode: 'send',
-          provider: 'test',
-          model: 'test',
-          ownId: BOT_ID,
-          instructions: '自然简短回复',
-          personaId: 'p1',
-          controllerId: ownerA,
+        silentLogger: false,
+        wireReceiptHooks: false,
+        prepare: async (_job, { click }) => {
+          if (sendAction === 'clear' && routerRef) {
+            sendAction = 'none';
+            clearOwnerSessionBinding(routerRef, 'sess-p30-3-1');
+          } else if (sendAction === 'revoke_recover_s2' && routerRef) {
+            sendAction = 'none';
+            hub.revokeSessionPrincipal!('sess-p30-3-1');
+            await routerRef.ownerSession.ensureSession({ forceResolve: true });
+          }
+          return click.commitHandle('', '', () => {
+            if (sendAction === 'flip_aba') {
+              sendAction = 'none';
+              auto.save(
+                { ...auto.settings().policy, controllerId: ownerB },
+                auto.settings().revision,
+              );
+              auto.save(
+                { ...auto.settings().policy, controllerId: ownerA },
+                auto.settings().revision,
+              );
+            }
+          });
         },
-        auto.settings().revision,
-      );
+      });
+      const { hub, auto } = env;
 
       const origInjectOwnerReceipt = hub.injectOwnerReceipt!.bind(hub);
       hub.injectOwnerReceipt = async (chatId, text, key, context) => {
@@ -6318,26 +5875,14 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
         hub.injectOwnerReceipt!(session, text, key, context);
       auto.captureOwnerReceiptContext = () => hub.captureOwnerReceiptContext?.() ?? null;
 
-      const wxBridge = createWxarcBridge({
-        automation: auto,
-        listener: { status: () => ({ healthy: true }) },
-      });
-      const transport = createWechatTransport({
-        hub,
-        cordisBridge: wxBridge,
-        config: { mode: 'cordis' },
-      });
+      const transport = env.makeCordisTransport();
 
       const origStatus = transport.status.bind(transport);
       let receiptLookupPhase = false;
       transport.status = async () => {
         if (statusAction === 'clear_on_pre_send' && !receiptLookupPhase && routerRef) {
           statusAction = 'none';
-          (
-            routerRef.ownerSession as unknown as {
-              clearOwnerSessionBinding: (id?: string) => void;
-            }
-          ).clearOwnerSessionBinding('sess-p30-3-1');
+          clearOwnerSessionBinding(routerRef, 'sess-p30-3-1');
           return origStatus();
         }
         if (statusAction === 'fail_once_receipt' && receiptLookupPhase) {
@@ -6363,51 +5908,11 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
         );
       }
 
-      const agentsById = new Map<
-        string,
-        { id: string; session: { id: string }; inject: (raw: unknown) => Promise<void> }
-      >();
-      let sessionSeq = 0;
-      const router = createRouterRuntime({
-        hub,
-        db: routerDb,
-        homeDir: routerHome,
-        llm: null,
-        ownerDebounceMs: 0,
-        ctx: {
-          on: () => () => {},
-          workspaceController: {
-            create: async () => ({ workspace: { workspaceId: 'ws-p30-3' } }),
-          },
-          sessionController: {
-            create: async () => {
-              sessionSeq += 1;
-              const id = `sess-p30-3-${sessionSeq}`;
-              createdSessions.push(id);
-              agentsById.set(id, {
-                id,
-                session: { id },
-                inject: async (raw: unknown) => {
-                  const msg = (raw && typeof raw === 'object' ? raw : {}) as Record<string, any>;
-                  const text =
-                    (msg.content as Array<{ text?: string }>)
-                      ?.map((p) => p.text ?? '')
-                      .join('\n') ?? '';
-                  injectedSessions.push({ sessionId: id, text });
-                },
-              });
-              return { sessionId: id };
-            },
-            resolveAgent: async (sessionId: string) =>
-              agentsById.has(sessionId)
-                ? { agent: agentsById.get(sessionId) }
-                : { error: { code: 'session/not-found' } },
-          },
-          agents: {
-            withoutInitiator: <T>(fn: () => T): T => fn(),
-            get: (id: string) => agentsById.get(id),
-          },
-        },
+      const registry = createInjectedSessionRegistry('sess-p30-3');
+      const { createdSessions, injectedSessions } = registry;
+      const router = createSimpleRouterRuntime(env, registry, {
+        workspaceId: 'ws-p30-3',
+        includeAgents: true,
       });
       routerRef = router;
 
@@ -6515,11 +6020,7 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
         }
       } finally {
         engine.stop();
-        router.dispose();
-        await auto.close();
-        wxStore.close();
-        routerDb.close();
-        rmSync(rootDir, { recursive: true, force: true });
+        await env.cleanup(router);
       }
     }
 
@@ -6528,88 +6029,17 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
       'retry_after_clear_s1_blocked',
       'concurrent_retry_after_revoke_s1_recover_s2_blocked',
     ] as const) {
-      const rootDir = mkdtempSync(join(tmpdir(), `p30-3-retry-${retryMode}-`));
-      const wxDir = join(rootDir, 'wxarc');
-      const routerHome = join(rootDir, 'router');
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const routerDb = openRouterDb({ inMemory: true });
-      const wxStore = new Store(wxDir);
       const ownerA = 'wxid_owner_p30_3_retry';
       const nowMs = Date.parse('2026-12-21T16:00:00+08:00');
-      let actualSendCount = 0;
-      const createdSessions: string[] = [];
-      const injectedSessions: Array<{ sessionId: string; text: string }> = [];
-
-      const personas = {
-        get: () => ({ id: 'p1', name: '测试人格', revision: 1 }),
-        ready: () => ({ id: 'p1', name: '测试人格', revision: 1 }),
-        defaultId: () => 'p1',
-      } as any;
-
-      const auto = new Automation({
-        store: wxStore as any,
-        listener: { status: () => ({ healthy: true }), wechatRoot: join(rootDir, 'wxid_bot_root') },
-        personas,
-        cua: {
-          prepare: async () => {
-            const commitFn: any = async (
-              _signal?: AbortSignal,
-              cb?: { onBeforeClick?: () => void },
-            ) => {
-              cb?.onBeforeClick?.();
-              actualSendCount += 1;
-              return { confirmed: true, detail: 'ok' };
-            };
-            commitFn.supportsBeforeClickCallback = true;
-            commitFn.discard = async () => {};
-            return commitFn;
-          },
-        },
-        wxarcHome: wxDir,
+      const env = createReceiptTestEnv({
+        tempPrefix: `p30-3-retry-${retryMode}-`,
+        controllerId: ownerA,
         now: () => nowMs,
-        proactiveRetryDelaysMs: [0],
-        resolveTarget: async (ev: Record<string, any>) => ({
-          kind: 'text',
-          sourceId: String(ev.session || ''),
-          title: String(ev.session || ''),
-          search: String(ev.session || ''),
-          wechatId: String(ev.session || ''),
-          route: 'dm',
-          uniqueTitle: true,
-        }),
-        enrich: async (ev: any) => ev,
-        identify: async (ev: any) => ev,
+        silentLogger: false,
+        wireReceiptRelease: false,
       });
-
-      auto.save(
-        {
-          ...auto.settings().policy,
-          enabled: true,
-          allChats: true,
-          mode: 'send',
-          provider: 'test',
-          model: 'test',
-          ownId: BOT_ID,
-          instructions: '自然简短回复',
-          personaId: 'p1',
-          controllerId: ownerA,
-        },
-        auto.settings().revision,
-      );
-
-      auto.ownerReceiptSink = (session, text, key, context) =>
-        hub.injectOwnerReceipt!(session, text, key, context);
-      auto.captureOwnerReceiptContext = () => hub.captureOwnerReceiptContext?.() ?? null;
-
-      const wxBridge = createWxarcBridge({
-        automation: auto,
-        listener: { status: () => ({ healthy: true }) },
-      });
-      const transport = createWechatTransport({
-        hub,
-        cordisBridge: wxBridge,
-        config: { mode: 'cordis' },
-      });
+      const { hub, click } = env;
+      const transport = env.makeCordisTransport();
 
       const origStatus = transport.status.bind(transport);
       let failNextStatus = false;
@@ -6636,51 +6066,11 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
       };
       hub.registerWechatTransport(transport);
 
-      const agentsById = new Map<
-        string,
-        { id: string; session: { id: string }; inject: (raw: unknown) => Promise<void> }
-      >();
-      let sessionSeq = 0;
-      const router = createRouterRuntime({
-        hub,
-        db: routerDb,
-        homeDir: routerHome,
-        llm: null,
-        ownerDebounceMs: 0,
-        ctx: {
-          on: () => () => {},
-          workspaceController: {
-            create: async () => ({ workspace: { workspaceId: 'ws-p30-3-retry' } }),
-          },
-          sessionController: {
-            create: async () => {
-              sessionSeq += 1;
-              const id = `sess-p30-3-r${sessionSeq}`;
-              createdSessions.push(id);
-              agentsById.set(id, {
-                id,
-                session: { id },
-                inject: async (raw: unknown) => {
-                  const msg = (raw && typeof raw === 'object' ? raw : {}) as Record<string, any>;
-                  const text =
-                    (msg.content as Array<{ text?: string }>)
-                      ?.map((p) => p.text ?? '')
-                      .join('\n') ?? '';
-                  injectedSessions.push({ sessionId: id, text });
-                },
-              });
-              return { sessionId: id };
-            },
-            resolveAgent: async (sessionId: string) =>
-              agentsById.has(sessionId)
-                ? { agent: agentsById.get(sessionId) }
-                : { error: { code: 'session/not-found' } },
-          },
-          agents: {
-            withoutInitiator: <T>(fn: () => T): T => fn(),
-            get: (id: string) => agentsById.get(id),
-          },
-        },
+      const registry = createInjectedSessionRegistry('sess-p30-3-r', { separator: '' });
+      const { createdSessions, injectedSessions } = registry;
+      const router = createSimpleRouterRuntime(env, registry, {
+        workspaceId: 'ws-p30-3-retry',
+        includeAgents: true,
       });
 
       try {
@@ -6717,7 +6107,7 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
           const firstRes = await firstPromise;
           assert.equal(firstRes.status, 'sent', retryMode);
 
-          assert.equal(actualSendCount, 1, retryMode);
+          assert.equal(click.getCount(), 1, retryMode);
           assert.deepEqual(injectedSessions, [], `${retryMode} zero stale S2 injects`);
         } else {
           failNextStatus = true;
@@ -6729,15 +6119,11 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
             reason: 'manual',
           });
           assert.equal(firstRes.status, 'sent', retryMode);
-          assert.equal(actualSendCount, 1, retryMode);
+          assert.equal(click.getCount(), 1, retryMode);
           assert.deepEqual(injectedSessions, [], retryMode);
 
           if (retryMode === 'retry_after_clear_s1_blocked') {
-            (
-              router.ownerSession as unknown as {
-                clearOwnerSessionBinding: (id?: string) => void;
-              }
-            ).clearOwnerSessionBinding('sess-p30-3-r1');
+            clearOwnerSessionBinding(router, 'sess-p30-3-r1');
           }
 
           const retryRes = await transport.send({
@@ -6748,7 +6134,7 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
             reason: 'manual',
           });
           assert.equal(retryRes.status, 'sent', retryMode);
-          assert.equal(actualSendCount, 1, `${retryMode} idempotent replay does not resend`);
+          assert.equal(click.getCount(), 1, `${retryMode} idempotent replay does not resend`);
 
           if (retryMode === 'retry_same_s1_succeeds') {
             const entries = injectedSessions as Array<{ sessionId: string; text: string }>;
@@ -6760,11 +6146,7 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
           }
         }
       } finally {
-        router.dispose();
-        await auto.close();
-        wxStore.close();
-        routerDb.close();
-        rmSync(rootDir, { recursive: true, force: true });
+        await env.cleanup(router);
       }
     }
     void t;
@@ -6779,175 +6161,39 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
     ] as const;
 
     for (const scenario of scenarios) {
-      const rootDir = mkdtempSync(join(tmpdir(), `p31-1-ooo-${scenario}-`));
-      const wxDir = join(rootDir, 'wxarc');
-      const routerHome = join(rootDir, 'router');
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const routerDb = openRouterDb({ inMemory: true });
-      const wxStore = new Store(wxDir);
       const ownerA = 'wxid_owner_p31_1_a';
       const ownerB = 'wxid_owner_p31_1_b';
       const nowMs = Date.parse('2026-12-21T17:00:00+08:00');
-      let actualSendCount = 0;
-      const createdSessions: string[] = [];
-      const injectedSessions: Array<{ sessionId: string; text: string }> = [];
-
-      const personas = {
-        get: () => ({ id: 'p1', name: '测试人格', revision: 1 }),
-        ready: () => ({ id: 'p1', name: '测试人格', revision: 1 }),
-        defaultId: () => 'p1',
-      } as any;
-
-      const auto = new Automation({
-        store: wxStore as any,
-        listener: { status: () => ({ healthy: true }), wechatRoot: join(rootDir, 'wxid_bot_root') },
-        cua: {
-          prepare: async () => {
-            const commitFn: any = async (
-              _signal?: AbortSignal,
-              cb?: { onBeforeClick?: () => void },
-            ) => {
-              cb?.onBeforeClick?.();
-              actualSendCount += 1;
-              return { confirmed: true, detail: 'ok' };
-            };
-            commitFn.supportsBeforeClickCallback = true;
-            commitFn.discard = async () => {};
-            return commitFn;
-          },
-        },
-        personas,
-        wxarcHome: wxDir,
-        now: () => nowMs,
-        proactiveRetryDelaysMs: [0],
-        resolveTarget: async (ev: Record<string, any>) => ({
-          kind: 'text',
-          sourceId: String(ev.session || ''),
-          title: String(ev.session || ''),
-          search: String(ev.session || ''),
-          wechatId: String(ev.session || ''),
-          route: 'dm',
-          uniqueTitle: true,
-        }),
-        enrich: async (ev: any) => ev,
-        identify: async (ev: any) => ev,
-        logger: createSilentLogger(),
-      });
-      auto.save(
-        {
-          ...auto.settings().policy,
-          enabled: true,
-          allChats: true,
-          mode: 'send',
-          provider: 'test',
-          model: 'test',
-          ownId: BOT_ID,
-          instructions: '自然简短回复',
-          personaId: 'p1',
-          controllerId: ownerA,
-        },
-        auto.settings().revision,
-      );
-
-      const wxBridge = createWxarcBridge({
-        automation: auto,
-        listener: { status: () => ({ healthy: true }) },
-      });
-
       let holdFirstHttpResponse = true;
-      const firstHttpGate: { release: (() => void) | null } = { release: null };
-      let firstHttpSentResolve: (() => void) | null = null;
-      const firstHttpSent = new Promise<void>((resolve) => {
-        firstHttpSentResolve = resolve;
-      });
+      const firstHttpGate = createResponseGate();
+      const firstHttpSent = firstHttpGate.arm(1);
 
-      const httpTransport = createWechatTransport({
-        hub,
-        config: {
-          mode: 'http',
-          remoteBaseUrl: 'http://127.0.0.1:18799',
-          bridgeToken: 'tok-p31-1',
-        },
-        fetchImpl: async (url, init) => {
-          const urlStr = String(url);
-          if (urlStr.endsWith('/wxarc/bridge/status')) {
-            const st = await wxBridge.status();
-            return new Response(JSON.stringify(st), {
-              status: 200,
-              headers: { 'content-type': 'application/json' },
-            });
-          }
-          const payload = JSON.parse(String(init?.body ?? '{}')) as Record<string, any>;
-          const res = await wxBridge.send({
-            chatId: String(payload.chatId || ''),
-            text: payload.text as string | string[],
-            idempotencyKey: String(payload.idempotencyKey || ''),
-            mode: payload.mode === 'draft' ? 'draft' : 'send',
-            reason: typeof payload.reason === 'string' ? payload.reason : undefined,
-            skipOwnerReceipt: payload.skipOwnerReceipt === true,
-          });
-          if (holdFirstHttpResponse) {
-            holdFirstHttpResponse = false;
-            firstHttpSentResolve?.();
-            await new Promise<void>((resolve) => {
-              firstHttpGate.release = resolve;
-            });
-          }
-          return new Response(JSON.stringify(res), {
-            status: 200,
-            headers: { 'content-type': 'application/json' },
-          });
+      const env = createReceiptTestEnv({
+        tempPrefix: `p31-1-ooo-${scenario}-`,
+        controllerId: ownerA,
+        now: () => nowMs,
+        wireReceiptRelease: false,
+      });
+      const { hub, auto, click } = env;
+      const httpTransport = env.makeHttpTransport({
+        token: 'tok-p31-1',
+        mockOptions: {
+          preserveMode: true,
+          onAfterSend: async () => {
+            if (holdFirstHttpResponse) {
+              holdFirstHttpResponse = false;
+              await firstHttpGate.maybeHold();
+            }
+          },
         },
       });
       hub.registerWechatTransport(httpTransport);
-      auto.ownerReceiptSink = hub.injectOwnerReceipt?.bind(hub);
-      auto.captureOwnerReceiptContext = hub.captureOwnerReceiptContext?.bind(hub);
 
-      const agentsById = new Map<
-        string,
-        { id: string; session: { id: string }; inject: (raw: unknown) => Promise<void> }
-      >();
-      let sessionSeq = 0;
-      const router = createRouterRuntime({
-        hub,
-        db: routerDb,
-        homeDir: routerHome,
-        llm: null,
-        ownerDebounceMs: 0,
-        ctx: {
-          on: () => () => {},
-          workspaceController: {
-            create: async () => ({ workspace: { workspaceId: 'ws-p31-1' } }),
-          },
-          sessionController: {
-            create: async () => {
-              sessionSeq += 1;
-              const id = `sess-p31-1-${sessionSeq}`;
-              createdSessions.push(id);
-              agentsById.set(id, {
-                id,
-                session: { id },
-                inject: async (raw: unknown) => {
-                  const msg = (raw && typeof raw === 'object' ? raw : {}) as Record<string, any>;
-                  const text =
-                    (msg.content as Array<{ text?: string }>)
-                      ?.map((p) => p.text ?? '')
-                      .join('\n') ?? '';
-                  injectedSessions.push({ sessionId: id, text });
-                },
-              });
-              return { sessionId: id };
-            },
-            resolveAgent: async (sessionId: string) =>
-              agentsById.has(sessionId)
-                ? { agent: agentsById.get(sessionId) }
-                : { error: { code: 'session/not-found' } },
-          },
-          agents: {
-            withoutInitiator: <T>(fn: () => T): T => fn(),
-            get: (id: string) => agentsById.get(id),
-          },
-        },
+      const registry = createInjectedSessionRegistry('sess-p31-1');
+      const { createdSessions, injectedSessions } = registry;
+      const router = createSimpleRouterRuntime(env, registry, {
+        workspaceId: 'ws-p31-1',
+        includeAgents: true,
       });
 
       try {
@@ -6963,18 +6209,14 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
           reason: 'manual',
         });
         await firstHttpSent;
-        assert.equal(actualSendCount, 1, scenario);
+        assert.equal(click.getCount(), 1, scenario);
 
         if (scenario === 'revoke_recover_s2') {
           hub.revokeSessionPrincipal!('sess-p31-1-1');
           const s2 = await router.ownerSession.ensureSession({ forceResolve: true });
           assert.equal(s2, 'sess-p31-1-2', scenario);
         } else if (scenario === 'clear_no_recover') {
-          (
-            router.ownerSession as unknown as {
-              clearOwnerSessionBinding: (id?: string) => void;
-            }
-          ).clearOwnerSessionBinding('sess-p31-1-1');
+          clearOwnerSessionBinding(router, 'sess-p31-1-1');
         } else if (scenario === 'flip_aba_rev_1_to_3') {
           auto.save({ ...auto.settings().policy, controllerId: ownerB }, auto.settings().revision);
           auto.save({ ...auto.settings().policy, controllerId: ownerA }, auto.settings().revision);
@@ -6991,10 +6233,10 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
         assert.equal(retryRes.status, 'sent', scenario);
         assert.equal(retryRes.idempotentReplay, true, scenario);
 
-        firstHttpGate.release?.();
+        firstHttpGate.releaseAll();
         const firstRes = await firstPromise;
         assert.equal(firstRes.status, 'sent', scenario);
-        assert.equal(actualSendCount, 1, scenario);
+        assert.equal(click.getCount(), 1, scenario);
 
         if (scenario === 'normal_control') {
           assert.equal(injectedSessions.length, 1, scenario);
@@ -7010,12 +6252,8 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
           }
         }
       } finally {
-        firstHttpGate.release?.();
-        router.dispose();
-        await auto.close();
-        wxStore.close();
-        routerDb.close();
-        rmSync(rootDir, { recursive: true, force: true });
+        firstHttpGate.releaseAll();
+        await env.cleanup(router);
       }
     }
 
@@ -7032,178 +6270,35 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
 
     for (const pair of crossPairs) {
       const label = `${pair.first}__vs__${pair.second}`;
-      const rootDir = mkdtempSync(join(tmpdir(), `p31-1-x-${label}-`));
-      const wxDir = join(rootDir, 'wxarc');
-      const routerHome = join(rootDir, 'router');
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const routerDb = openRouterDb({ inMemory: true });
-      const wxStore = new Store(wxDir);
       const ownerA = 'wxid_owner_p31_x';
       const nowMs = Date.parse('2026-12-21T17:10:00+08:00');
-      let actualSendCount = 0;
-      const injectedSessions: Array<{ sessionId: string; text: string }> = [];
-
-      let holdFirstCommit = true;
-      const firstCommitGate: { release: (() => void) | null } = { release: null };
-      let firstCommitEnteredResolve: (() => void) | null = null;
-      const firstCommitEntered = new Promise<void>((resolve) => {
-        firstCommitEnteredResolve = resolve;
-      });
-
-      const personas = {
-        get: () => ({ id: 'p1', name: '测试人格', revision: 1 }),
-        ready: () => ({ id: 'p1', name: '测试人格', revision: 1 }),
-        defaultId: () => 'p1',
-      } as any;
-
-      const auto = new Automation({
-        store: wxStore as any,
-        listener: { status: () => ({ healthy: true }), wechatRoot: join(rootDir, 'wxid_bot_root') },
-        cua: {
-          prepare: async () => {
-            const commitFn: any = async (
-              _signal?: AbortSignal,
-              cb?: { onBeforeClick?: () => void },
-            ) => {
-              cb?.onBeforeClick?.();
-              actualSendCount += 1;
-              if (holdFirstCommit) {
-                holdFirstCommit = false;
-                firstCommitEnteredResolve?.();
-                await new Promise<void>((resolve) => {
-                  firstCommitGate.release = resolve;
-                });
-              }
-              return { confirmed: true, detail: 'ok' };
-            };
-            commitFn.supportsBeforeClickCallback = true;
-            commitFn.discard = async () => {};
-            return commitFn;
-          },
-        },
-        personas,
-        wxarcHome: wxDir,
+      const env = createReceiptTestEnv({
+        tempPrefix: `p31-1-x-${label}-`,
+        controllerId: ownerA,
         now: () => nowMs,
-        proactiveRetryDelaysMs: [0],
-        resolveTarget: async (ev: Record<string, any>) => ({
-          kind: 'text',
-          sourceId: String(ev.session || ''),
-          title: String(ev.session || ''),
-          search: String(ev.session || ''),
-          wechatId: String(ev.session || ''),
-          route: 'dm',
-          uniqueTitle: true,
-        }),
-        enrich: async (ev: any) => ev,
-        identify: async (ev: any) => ev,
-        logger: createSilentLogger(),
+        wireReceiptRelease: false,
       });
-      auto.save(
-        {
-          ...auto.settings().policy,
-          enabled: true,
-          allChats: true,
-          mode: 'send',
-          provider: 'test',
-          model: 'test',
-          ownId: BOT_ID,
-          instructions: '自然简短回复',
-          personaId: 'p1',
-          controllerId: ownerA,
-        },
-        auto.settings().revision,
-      );
+      const { hub, auto, wxBridge, click } = env;
+      const firstCommitEntered = click.armPause();
+      const makeHttpFetch = () => createMockHttpBridgeFetch(wxBridge, { preserveMode: true });
 
-      const wxBridge = createWxarcBridge({
-        automation: auto,
-        listener: { status: () => ({ healthy: true }) },
-      });
-
-      const makeHttpFetch = () => async (url: unknown, init?: { body?: unknown }) => {
-        const urlStr = String(url);
-        if (urlStr.endsWith('/wxarc/bridge/status')) {
-          return new Response(JSON.stringify(await wxBridge.status()), {
-            status: 200,
-            headers: { 'content-type': 'application/json' },
-          });
-        }
-        const payload = JSON.parse(String(init?.body ?? '{}')) as Record<string, any>;
-        const res = await wxBridge.send({
-          chatId: String(payload.chatId || ''),
-          text: payload.text as string | string[],
-          idempotencyKey: String(payload.idempotencyKey || ''),
-          mode: payload.mode === 'draft' ? 'draft' : 'send',
-          reason: typeof payload.reason === 'string' ? payload.reason : undefined,
-          skipOwnerReceipt: payload.skipOwnerReceipt === true,
-        });
-        return new Response(JSON.stringify(res), {
-          status: 200,
-          headers: { 'content-type': 'application/json' },
-        });
-      };
-
-      const cordisTransport = createWechatTransport({
-        hub,
-        cordisBridge: wxBridge,
-        config: { mode: 'cordis' },
-      });
+      const cordisTransport = env.makeCordisTransport();
       const httpWithHub = createWechatTransport({
         hub,
         config: { mode: 'http', remoteBaseUrl: 'http://127.0.0.1:18799', bridgeToken: 'tok-x' },
-        fetchImpl: makeHttpFetch() as any,
+        fetchImpl: makeHttpFetch(),
       });
       const httpNoHub = createWechatTransport({
         config: { mode: 'http', remoteBaseUrl: 'http://127.0.0.1:18799', bridgeToken: 'tok-x' },
-        fetchImpl: makeHttpFetch() as any,
+        fetchImpl: makeHttpFetch(),
       });
       hub.registerWechatTransport(cordisTransport);
-      auto.ownerReceiptSink = hub.injectOwnerReceipt?.bind(hub);
-      auto.captureOwnerReceiptContext = hub.captureOwnerReceiptContext?.bind(hub);
 
-      const agentsById = new Map<
-        string,
-        { id: string; session: { id: string }; inject: (raw: unknown) => Promise<void> }
-      >();
-      let sessionSeq = 0;
-      const router = createRouterRuntime({
-        hub,
-        db: routerDb,
-        homeDir: routerHome,
-        llm: null,
-        ownerDebounceMs: 0,
-        ctx: {
-          on: () => () => {},
-          workspaceController: {
-            create: async () => ({ workspace: { workspaceId: 'ws-p31-x' } }),
-          },
-          sessionController: {
-            create: async () => {
-              sessionSeq += 1;
-              const id = `sess-p31-x-${sessionSeq}`;
-              agentsById.set(id, {
-                id,
-                session: { id },
-                inject: async (raw: unknown) => {
-                  const msg = (raw && typeof raw === 'object' ? raw : {}) as Record<string, any>;
-                  const text =
-                    (msg.content as Array<{ text?: string }>)
-                      ?.map((p) => p.text ?? '')
-                      .join('\n') ?? '';
-                  injectedSessions.push({ sessionId: id, text });
-                },
-              });
-              return { sessionId: id };
-            },
-            resolveAgent: async (sessionId: string) =>
-              agentsById.has(sessionId)
-                ? { agent: agentsById.get(sessionId) }
-                : { error: { code: 'session/not-found' } },
-          },
-          agents: {
-            withoutInitiator: <T>(fn: () => T): T => fn(),
-            get: (id: string) => agentsById.get(id),
-          },
-        },
+      const registry = createInjectedSessionRegistry('sess-p31-x');
+      const { injectedSessions } = registry;
+      const router = createSimpleRouterRuntime(env, registry, {
+        workspaceId: 'ws-p31-x',
+        includeAgents: true,
       });
 
       const sendVia = (
@@ -7267,19 +6362,14 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
         assert.equal(s2, 'sess-p31-x-2', label);
 
         const p2 = sendVia(pair.second, key);
-        firstCommitGate.release?.();
+        click.release();
         const [r1, r2] = await Promise.all([p1, p2]);
         assert.equal(r1.status, 'sent', label);
         assert.equal(r2.status, 'sent', label);
-        assert.equal(actualSendCount, 1, label);
+        assert.equal(click.getCount(), 1, label);
         assert.deepEqual(injectedSessions, [], `${label} must have 0 stale S2 injects`);
       } finally {
-        firstCommitGate.release?.();
-        router.dispose();
-        await auto.close();
-        wxStore.close();
-        routerDb.close();
-        rmSync(rootDir, { recursive: true, force: true });
+        await env.cleanup(router);
       }
     }
     void t;
@@ -7296,79 +6386,17 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
     for (const priorState of priorStates) {
       for (const entrypoint of entrypoints) {
         const label = `${priorState}__${entrypoint}`;
-        const rootDir = mkdtempSync(join(tmpdir(), `p31-2-recreate-${label}-`));
-        const wxDir = join(rootDir, 'wxarc');
-        const routerHome = join(rootDir, 'router');
-        const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-        const routerDb = openRouterDb({ inMemory: true });
-        const wxStore = new Store(wxDir);
         const ownerA = 'wxid_owner_p31_2';
         const nowMs = Date.parse('2026-12-21T18:00:00+08:00');
-        let actualSendCount = 0;
         let failStatusOnce = false;
-        const injectedSessions: Array<{ sessionId: string; text: string }> = [];
 
-        const personas = {
-          get: () => ({ id: 'p1', name: '测试人格', revision: 1 }),
-          ready: () => ({ id: 'p1', name: '测试人格', revision: 1 }),
-          defaultId: () => 'p1',
-        } as any;
-
-        const auto = new Automation({
-          store: wxStore as any,
-          listener: { status: () => ({ healthy: true }), wechatRoot: join(rootDir, 'wxid_bot_root') },
-          cua: {
-            prepare: async () => {
-              const commitFn: any = async (
-                _signal?: AbortSignal,
-                cb?: { onBeforeClick?: () => void },
-              ) => {
-                cb?.onBeforeClick?.();
-                actualSendCount += 1;
-                return { confirmed: true, detail: 'ok' };
-              };
-              commitFn.supportsBeforeClickCallback = true;
-              commitFn.discard = async () => {};
-              return commitFn;
-            },
-          },
-          personas,
-          wxarcHome: wxDir,
+        const env = createReceiptTestEnv({
+          tempPrefix: `p31-2-recreate-${label}-`,
+          controllerId: ownerA,
           now: () => nowMs,
-          proactiveRetryDelaysMs: [0],
-          resolveTarget: async (ev: Record<string, any>) => ({
-            kind: 'text',
-            sourceId: String(ev.session || ''),
-            title: String(ev.session || ''),
-            search: String(ev.session || ''),
-            wechatId: String(ev.session || ''),
-            route: 'dm',
-            uniqueTitle: true,
-          }),
-          enrich: async (ev: any) => ev,
-          identify: async (ev: any) => ev,
-          logger: createSilentLogger(),
+          wireReceiptRelease: false,
         });
-        auto.save(
-          {
-            ...auto.settings().policy,
-            enabled: true,
-            allChats: true,
-            mode: 'send',
-            provider: 'test',
-            model: 'test',
-            ownId: BOT_ID,
-            instructions: '自然简短回复',
-            personaId: 'p1',
-            controllerId: ownerA,
-          },
-          auto.settings().revision,
-        );
-
-        const wxBridge = createWxarcBridge({
-          automation: auto,
-          listener: { status: () => ({ healthy: true }) },
-        });
+        const { hub, wxStore, auto, wxBridge, click } = env;
 
         const baseStatus = wxBridge.status.bind(wxBridge);
         wxBridge.status = () => {
@@ -7379,83 +6407,20 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
           return baseStatus();
         };
 
-        const cordisTransport = createWechatTransport({
-          hub,
-          cordisBridge: wxBridge,
-          config: { mode: 'cordis' },
-        });
-        const httpTransport = createWechatTransport({
-          hub,
-          config: {
-            mode: 'http',
-            remoteBaseUrl: 'http://127.0.0.1:18799',
-            bridgeToken: 'tok-p31-2',
-          },
-          fetchImpl: async (url, init) => {
-            const urlStr = String(url);
-            if (urlStr.endsWith('/wxarc/bridge/status')) {
-              return new Response(JSON.stringify(await wxBridge.status()), {
-                status: 200,
-                headers: { 'content-type': 'application/json' },
-              });
-            }
-            const payload = JSON.parse(String(init?.body ?? '{}')) as Record<string, any>;
-            const res = await wxBridge.send({
-              chatId: String(payload.chatId || ''),
-              text: payload.text as string | string[],
-              idempotencyKey: String(payload.idempotencyKey || ''),
-              mode: payload.mode === 'draft' ? 'draft' : 'send',
-              reason: typeof payload.reason === 'string' ? payload.reason : undefined,
-              skipOwnerReceipt: payload.skipOwnerReceipt === true,
-            });
-            return new Response(JSON.stringify(res), {
-              status: 200,
-              headers: { 'content-type': 'application/json' },
-            });
-          },
+        const cordisTransport = env.makeCordisTransport();
+        const httpTransport = env.makeHttpTransport({
+          token: 'tok-p31-2',
+          mockOptions: { preserveMode: true },
         });
         hub.registerWechatTransport(entrypoint === 'http_transport' ? httpTransport : cordisTransport);
-        auto.ownerReceiptSink = hub.injectOwnerReceipt?.bind(hub);
-        auto.captureOwnerReceiptContext = hub.captureOwnerReceiptContext?.bind(hub);
 
-        const agentsById = new Map<
-          string,
-          { id: string; session: { id: string }; inject: (raw: unknown) => Promise<void> }
-        >();
-        let sessionSeq = 0;
-        const makeRouterCtx = () => ({
-          on: () => () => {},
-          workspaceController: {
-            create: async () => ({ workspace: { workspaceId: 'ws-p31-2' } }),
-          },
-          sessionController: {
-            create: async () => {
-              sessionSeq += 1;
-              const id = `sess-p31-2-${sessionSeq}`;
-              agentsById.set(id, {
-                id,
-                session: { id },
-                inject: async (raw: unknown) => {
-                  const msg = (raw && typeof raw === 'object' ? raw : {}) as Record<string, any>;
-                  const text =
-                    (msg.content as Array<{ text?: string }>)
-                      ?.map((p) => p.text ?? '')
-                      .join('\n') ?? '';
-                  injectedSessions.push({ sessionId: id, text });
-                },
-              });
-              return { sessionId: id };
-            },
-            resolveAgent: async (sessionId: string) =>
-              agentsById.has(sessionId)
-                ? { agent: agentsById.get(sessionId) }
-                : { error: { code: 'session/not-found' } },
-          },
-          agents: {
-            withoutInitiator: <T>(fn: () => T): T => fn(),
-            get: (id: string) => agentsById.get(id),
-          },
-        });
+        const registry = createInjectedSessionRegistry('sess-p31-2');
+        const { injectedSessions } = registry;
+        const makeRouter = () =>
+          createSimpleRouterRuntime(env, registry, {
+            workspaceId: 'ws-p31-2',
+            includeAgents: true,
+          });
 
         const sendOnce = (key: string) => {
           if (entrypoint === 'direct_automation') {
@@ -7485,15 +6450,8 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
           });
         };
 
-        let router1 = createRouterRuntime({
-          hub,
-          db: routerDb,
-          homeDir: routerHome,
-          llm: null,
-          ownerDebounceMs: 0,
-          ctx: makeRouterCtx(),
-        });
-        let router2: ReturnType<typeof createRouterRuntime> | null = null;
+        let router1 = makeRouter();
+        let router2: RouterRuntimeInstance | null = null;
 
         try {
           const s1 = await router1.ownerSession.ensureSession();
@@ -7529,21 +6487,14 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
           assert.equal(s2BeforeRecreate, 'sess-p31-2-2', label);
 
           router1.dispose();
-          router2 = createRouterRuntime({
-            hub,
-            db: routerDb,
-            homeDir: routerHome,
-            llm: null,
-            ownerDebounceMs: 0,
-            ctx: makeRouterCtx(),
-          });
+          router2 = makeRouter();
           auto.ownerReceiptSink = hub.injectOwnerReceipt?.bind(hub);
           auto.captureOwnerReceiptContext = hub.captureOwnerReceiptContext?.bind(hub);
 
           const replayRes = await sendOnce(key);
           assert.equal(replayRes.status, 'sent', label);
           assert.equal(replayRes.idempotentReplay, true, label);
-          assert.equal(actualSendCount, 1, `${label} must only send once to WeChat`);
+          assert.equal(click.getCount(), 1, `${label} must only send once to WeChat`);
 
           const s2Injects = injectedSessions.filter((x) => x.sessionId === 'sess-p31-2-2');
           assert.equal(
@@ -7578,11 +6529,7 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
           );
         } finally {
           router2?.dispose();
-          router1.dispose();
-          await auto.close();
-          wxStore.close();
-          routerDb.close();
-          rmSync(rootDir, { recursive: true, force: true });
+          await env.cleanup(router1);
         }
       }
     }
@@ -7598,177 +6545,31 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
     ] as const;
 
     for (const pair of pairs) {
-      const rootDir = mkdtempSync(join(tmpdir(), `p32-1-cold-${pair}-`));
-      const wxDir = join(rootDir, 'wxarc');
-      const routerHome = join(rootDir, 'router');
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const routerDb = openRouterDb({ inMemory: true });
-      const wxStore = new Store(wxDir);
       const ownerA = 'wxid_owner_p32_1';
       const nowMs = Date.parse('2026-12-22T12:00:00+08:00');
-      let actualSendCount = 0;
-      const injectedSessions: Array<{ sessionId: string; text: string }> = [];
-
-      const personas = {
-        get: () => ({ id: 'p1', name: '测试人格', revision: 1 }),
-        ready: () => ({ id: 'p1', name: '测试人格', revision: 1 }),
-        defaultId: () => 'p1',
-      } as any;
-
-      const auto = new Automation({
-        store: wxStore as any,
-        listener: { status: () => ({ healthy: true }), wechatRoot: join(rootDir, 'wxid_bot_root') },
-        cua: {
-          prepare: async () => {
-            const commitFn: any = async (
-              _signal?: AbortSignal,
-              cb?: { onBeforeClick?: () => void },
-            ) => {
-              cb?.onBeforeClick?.();
-              actualSendCount += 1;
-              return { confirmed: true, detail: 'ok' };
-            };
-            commitFn.supportsBeforeClickCallback = true;
-            commitFn.discard = async () => {};
-            return commitFn;
-          },
-        },
-        personas,
-        wxarcHome: wxDir,
+      const httpGate = createResponseGate();
+      const env = createReceiptTestEnv({
+        tempPrefix: `p32-1-cold-${pair}-`,
+        controllerId: ownerA,
         now: () => nowMs,
-        proactiveRetryDelaysMs: [0],
-        resolveTarget: async (ev: Record<string, any>) => ({
-          kind: 'text',
-          sourceId: String(ev.session || ''),
-          title: String(ev.session || ''),
-          search: String(ev.session || ''),
-          wechatId: String(ev.session || ''),
-          route: 'dm',
-          uniqueTitle: true,
-        }),
-        enrich: async (ev: any) => ev,
-        identify: async (ev: any) => ev,
-        logger: createSilentLogger(),
+        wireReceiptRelease: false,
       });
-      auto.save(
-        {
-          ...auto.settings().policy,
-          enabled: true,
-          allChats: true,
-          mode: 'send',
-          provider: 'test',
-          model: 'test',
-          ownId: BOT_ID,
-          instructions: '自然简短回复',
-          personaId: 'p1',
-          controllerId: ownerA,
-        },
-        auto.settings().revision,
-      );
-
-      const wxBridge = createWxarcBridge({
-        automation: auto,
-        listener: { status: () => ({ healthy: true }) },
-      });
-
-      let holdNextHttpResponse = false;
-      const httpGate: { release: (() => void) | null } = { release: null };
-      let httpSentResolve: (() => void) | null = null;
-      let httpSentPromise = new Promise<void>((resolve) => {
-        httpSentResolve = resolve;
-      });
-
-      const httpTransport = createWechatTransport({
-        hub,
-        config: {
-          mode: 'http',
-          remoteBaseUrl: 'http://127.0.0.1:18799',
-          bridgeToken: 'tok-p32-1',
-        },
-        fetchImpl: async (url, init) => {
-          const urlStr = String(url);
-          if (urlStr.endsWith('/wxarc/bridge/status')) {
-            const st = await wxBridge.status();
-            return new Response(JSON.stringify(st), {
-              status: 200,
-              headers: { 'content-type': 'application/json' },
-            });
-          }
-          const payload = JSON.parse(String(init?.body ?? '{}')) as Record<string, any>;
-          const res = await wxBridge.send({
-            chatId: String(payload.chatId || ''),
-            text: payload.text as string | string[],
-            idempotencyKey: String(payload.idempotencyKey || ''),
-            mode: payload.mode === 'draft' ? 'draft' : 'send',
-            reason: typeof payload.reason === 'string' ? payload.reason : undefined,
-            skipOwnerReceipt: payload.skipOwnerReceipt === true,
-          });
-          if (holdNextHttpResponse) {
-            holdNextHttpResponse = false;
-            httpSentResolve?.();
-            await new Promise<void>((resolve) => {
-              httpGate.release = resolve;
-            });
-          }
-          return new Response(JSON.stringify(res), {
-            status: 200,
-            headers: { 'content-type': 'application/json' },
-          });
+      const { hub, auto, wxBridge, click } = env;
+      const httpTransport = env.makeHttpTransport({
+        token: 'tok-p32-1',
+        mockOptions: {
+          preserveMode: true,
+          onAfterSend: () => httpGate.maybeHold(),
         },
       });
-      const cordisTransport = createWechatTransport({
-        hub,
-        ctx: { get: (name: string) => (name === 'wxarcBridge' ? wxBridge : undefined) } as any,
-        config: { mode: 'cordis' },
-      });
+      const cordisTransport = env.makeCordisTransport({ viaCtxGet: true });
       hub.registerWechatTransport(httpTransport);
-      auto.ownerReceiptSink = hub.injectOwnerReceipt?.bind(hub);
-      auto.captureOwnerReceiptContext = hub.captureOwnerReceiptContext?.bind(hub);
 
-      const agentsById = new Map<
-        string,
-        { id: string; session: { id: string }; inject: (raw: unknown) => Promise<void> }
-      >();
-      let sessionSeq = 0;
-      const router = createRouterRuntime({
-        hub,
-        db: routerDb,
-        homeDir: routerHome,
-        llm: null,
-        ownerDebounceMs: 0,
-        ctx: {
-          on: () => () => {},
-          workspaceController: {
-            create: async () => ({ workspace: { workspaceId: 'ws-p32-1' } }),
-          },
-          sessionController: {
-            create: async () => {
-              sessionSeq += 1;
-              const id = `sess-p32-1-${sessionSeq}`;
-              agentsById.set(id, {
-                id,
-                session: { id },
-                inject: async (raw: unknown) => {
-                  const msg = (raw && typeof raw === 'object' ? raw : {}) as Record<string, any>;
-                  const text =
-                    (msg.content as Array<{ text?: string }>)
-                      ?.map((p) => p.text ?? '')
-                      .join('\n') ?? '';
-                  injectedSessions.push({ sessionId: id, text });
-                },
-              });
-              return { sessionId: id };
-            },
-            resolveAgent: async (sessionId: string) =>
-              agentsById.has(sessionId)
-                ? { agent: agentsById.get(sessionId) }
-                : { error: { code: 'session/not-found' } },
-          },
-          agents: {
-            withoutInitiator: <T>(fn: () => T): T => fn(),
-            get: (id: string) => agentsById.get(id),
-          },
-        },
+      const registry = createInjectedSessionRegistry('sess-p32-1');
+      const { injectedSessions } = registry;
+      const router = createSimpleRouterRuntime(env, registry, {
+        workspaceId: 'ws-p32-1',
+        includeAgents: true,
       });
 
       try {
@@ -7784,7 +6585,7 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
           reason: 'manual',
         });
         assert.equal(firstSend.status, 'sent', pair);
-        assert.equal(actualSendCount, 1, pair);
+        assert.equal(click.getCount(), 1, pair);
         assert.equal(injectedSessions.filter((x) => x.sessionId === 'sess-p32-1-1').length, 1, pair);
 
         hub.revokeSessionPrincipal!('sess-p32-1-1');
@@ -7796,10 +6597,7 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
         }
         assert.equal(router.ownerSession.hasReceiptLedgerEntry(key), false, pair);
 
-        holdNextHttpResponse = true;
-        httpSentPromise = new Promise<void>((resolve) => {
-          httpSentResolve = resolve;
-        });
+        const httpSentPromise = httpGate.arm(1);
         const firstReplayPromise = httpTransport.send({
           chatId: ownerA,
           text: 'S1 原始发送消息',
@@ -7851,11 +6649,11 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
           `${pair}: second concurrent cold replay must NOT inject into S2`,
         );
 
-        httpGate.release?.();
+        httpGate.releaseAll();
         const firstReplayRes = await firstReplayPromise;
         assert.equal(firstReplayRes.status, 'sent', pair);
         assert.equal(firstReplayRes.idempotentReplay, true, pair);
-        assert.equal(actualSendCount, 1, pair);
+        assert.equal(click.getCount(), 1, pair);
         assert.equal(
           injectedSessions.filter((x) => x.sessionId === 'sess-p32-1-2').length,
           0,
@@ -7868,10 +6666,7 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
         );
 
         const liveKey = `p32-1-positive-s2:${pair}`;
-        holdNextHttpResponse = true;
-        httpSentPromise = new Promise<void>((resolve) => {
-          httpSentResolve = resolve;
-        });
+        const liveHttpSentPromise = httpGate.arm(1);
         const genuineHttpPromise = httpTransport.send({
           chatId: ownerA,
           text: 'S2 正常并发非重放消息',
@@ -7879,7 +6674,7 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
           mode: 'send',
           reason: 'manual',
         });
-        await httpSentPromise;
+        await liveHttpSentPromise;
 
         const concurrentReplayRes = await cordisTransport.send({
           chatId: ownerA,
@@ -7896,11 +6691,11 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
           `${pair} positive control: replay must NOT tombstone in-flight genuine send`,
         );
 
-        httpGate.release?.();
+        httpGate.releaseAll();
         const genuineHttpRes = await genuineHttpPromise;
         assert.equal(genuineHttpRes.status, 'sent', `${pair} positive control`);
         assert.equal(Boolean(genuineHttpRes.idempotentReplay), false, `${pair} positive control`);
-        assert.equal(actualSendCount, 2, `${pair} positive control`);
+        assert.equal(click.getCount(), 2, `${pair} positive control`);
         assert.equal(
           injectedSessions.filter((x) => x.sessionId === 'sess-p32-1-2').length,
           1,
@@ -7912,12 +6707,8 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
           `${pair} positive control`,
         );
       } finally {
-        httpGate.release?.();
-        router.dispose();
-        await auto.close();
-        wxStore.close();
-        routerDb.close();
-        rmSync(rootDir, { recursive: true, force: true });
+        httpGate.releaseAll();
+        await env.cleanup(router);
       }
     }
     void t;
@@ -7935,181 +6726,34 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
     for (const mode of transportModes) {
       for (const notifPath of notifPaths) {
         const label = `${mode}:${notifPath}`;
-        const rootDir = mkdtempSync(join(tmpdir(), `p32-2-${mode}-${notifPath}-`));
-        const wxDir = join(rootDir, 'wxarc');
-        const routerHome = join(rootDir, 'router');
-        const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-        const routerDb = openRouterDb({ inMemory: true });
-        const wxStore = new Store(wxDir);
         const ownerA = 'wxid_owner_p32_2_a';
         const ownerB = 'wxid_owner_p32_2_b';
         const baseNowMs = Date.parse('2026-12-22T14:00:00+08:00');
         let currentNowMs = baseNowMs;
-        let actualSendCount = 0;
-        const injectedSessions: Array<{ sessionId: string; text: string }> = [];
 
-        const personas = {
-          get: () => ({ id: 'p1', name: '测试人格', revision: 1 }),
-          ready: () => ({ id: 'p1', name: '测试人格', revision: 1 }),
-          defaultId: () => 'p1',
-        } as any;
-
-        const auto = new Automation({
-          store: wxStore as any,
-          listener: { status: () => ({ healthy: true }), wechatRoot: join(rootDir, 'wxid_bot_root') },
-          cua: {
-            prepare: async () => {
-              const commitFn: any = async (
-                _signal?: AbortSignal,
-                cb?: { onBeforeClick?: () => void },
-              ) => {
-                cb?.onBeforeClick?.();
-                actualSendCount += 1;
-                return { confirmed: true, detail: 'ok' };
-              };
-              commitFn.supportsBeforeClickCallback = true;
-              commitFn.discard = async () => {};
-              return commitFn;
-            },
-          },
-          personas,
-          wxarcHome: wxDir,
+        const env = createReceiptTestEnv({
+          tempPrefix: `p32-2-${mode}-${notifPath}-`,
+          controllerId: ownerA,
           now: () => currentNowMs,
-          proactiveRetryDelaysMs: [0],
-          resolveTarget: async (ev: Record<string, any>) => ({
-            kind: 'text',
-            sourceId: String(ev.session || ''),
-            title: String(ev.session || ''),
-            search: String(ev.session || ''),
-            wechatId: String(ev.session || ''),
-            route: 'dm',
-            uniqueTitle: true,
-          }),
-          enrich: async (ev: any) => ev,
-          identify: async (ev: any) => ev,
-          logger: createSilentLogger(),
+          wireReceiptRelease: false,
         });
-        auto.save(
-          {
-            ...auto.settings().policy,
-            enabled: true,
-            allChats: true,
-            mode: 'send',
-            provider: 'test',
-            model: 'test',
-            ownId: BOT_ID,
-            instructions: '自然简短回复',
-            personaId: 'p1',
-            controllerId: ownerA,
-          },
-          auto.settings().revision,
-        );
-
-        const wxBridge = createWxarcBridge({
-          automation: auto,
-          listener: { status: () => ({ healthy: true }) },
-        });
+        const { hub, routerDb, wxStore, auto, click } = env;
         const transport =
           mode === 'cordis'
-            ? createWechatTransport({
-                hub,
-                ctx: { get: (name: string) => (name === 'wxarcBridge' ? wxBridge : undefined) } as any,
-                config: { mode: 'cordis' },
-              })
-            : createWechatTransport({
-                hub,
-                config: {
-                  mode: 'http',
-                  remoteBaseUrl: 'http://127.0.0.1:18799',
-                  bridgeToken: 'tok-p32-2',
-                },
-                fetchImpl: async (url, init) => {
-                  const urlStr = String(url);
-                  if (urlStr.endsWith('/wxarc/bridge/status')) {
-                    const st = await wxBridge.status();
-                    return new Response(JSON.stringify(st), {
-                      status: 200,
-                      headers: { 'content-type': 'application/json' },
-                    });
-                  }
-                  const payload = JSON.parse(String(init?.body ?? '{}')) as Record<string, any>;
-                  const res = await wxBridge.send({
-                    chatId: String(payload.chatId || ''),
-                    text: payload.text as string | string[],
-                    idempotencyKey: String(payload.idempotencyKey || ''),
-                    mode: payload.mode === 'draft' ? 'draft' : 'send',
-                    reason: typeof payload.reason === 'string' ? payload.reason : undefined,
-                    skipOwnerReceipt: payload.skipOwnerReceipt === true,
-                    ...(typeof payload.requireOwnerId === 'string'
-                      ? { requireOwnerId: payload.requireOwnerId }
-                      : {}),
-                    ...(typeof payload.ownerRevision === 'number'
-                      ? { ownerRevision: payload.ownerRevision }
-                      : {}),
-                  });
-                  return new Response(JSON.stringify(res), {
-                    status: 200,
-                    headers: { 'content-type': 'application/json' },
-                  });
-                },
+            ? env.makeCordisTransport({ viaCtxGet: true })
+            : env.makeHttpTransport({
+                token: 'tok-p32-2',
+                mockOptions: { preserveMode: true, forwardOwnerPin: true },
               });
-
         hub.registerWechatTransport(transport);
-        auto.ownerReceiptSink = hub.injectOwnerReceipt?.bind(hub);
-        auto.captureOwnerReceiptContext = hub.captureOwnerReceiptContext?.bind(hub);
 
-        const agentsById = new Map<
-          string,
-          { id: string; session: { id: string }; inject: (raw: unknown) => Promise<void> }
-        >();
-        let sessionSeq = 0;
-        const router = createRouterRuntime({
-          hub,
-          db: routerDb,
-          homeDir: routerHome,
-          llm: null,
-          ownerDebounceMs: 0,
+        const registry = createInjectedSessionRegistry('sess-p32-2');
+        const { injectedSessions } = registry;
+        const router = createSimpleRouterRuntime(env, registry, {
+          workspaceId: 'ws-p32-2',
           now: () => new Date(currentNowMs),
-          initialPolicy: {
-            enabled: true,
-            presenceMode: 'away',
-            workHoursDest: 'wechat',
-            offHoursDest: 'wechat',
-            quietHoursEnabled: false,
-          },
-          ctx: {
-            on: () => () => {},
-            workspaceController: {
-              create: async () => ({ workspace: { workspaceId: 'ws-p32-2' } }),
-            },
-            sessionController: {
-              create: async () => {
-                sessionSeq += 1;
-                const id = `sess-p32-2-${sessionSeq}`;
-                agentsById.set(id, {
-                  id,
-                  session: { id },
-                  inject: async (raw: unknown) => {
-                    const msg = (raw && typeof raw === 'object' ? raw : {}) as Record<string, any>;
-                    const text =
-                      (msg.content as Array<{ text?: string }>)
-                        ?.map((p) => p.text ?? '')
-                        .join('\n') ?? '';
-                    injectedSessions.push({ sessionId: id, text });
-                  },
-                });
-                return { sessionId: id };
-              },
-              resolveAgent: async (sessionId: string) =>
-                agentsById.has(sessionId)
-                  ? { agent: agentsById.get(sessionId) }
-                  : { error: { code: 'session/not-found' } },
-            },
-            agents: {
-              withoutInitiator: <T>(fn: () => T): T => fn(),
-              get: (id: string) => agentsById.get(id),
-            },
-          },
+          awayWechatPolicy: true,
+          includeAgents: true,
         });
 
         try {
@@ -8173,20 +6817,20 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
             const dec = makeDecision('dec-normal-1', 'github:org/repo#101', '普通通知冷重放');
             expectedColdKey = `router-notify:${dec.id}`;
             await routerInternal.routeNotification(dec, { urgent: true });
-            assert.equal(actualSendCount, 1, label);
+            assert.equal(click.getCount(), 1, label);
             assert.equal(injectedSessions.filter((x) => x.sessionId === 'sess-p32-2-1').length, 1, label);
           } else if (notifPath === 'restore_decision') {
             const dec = makeDecision('dec-restore-1', 'github:org/repo#102', '恢复通知冷重放');
             expectedColdKey = `router-notify:${dec.id}:restore`;
             await router.restoreDecision(dec.id);
-            assert.equal(actualSendCount, 1, label);
+            assert.equal(click.getCount(), 1, label);
             assert.equal(injectedSessions.filter((x) => x.sessionId === 'sess-p32-2-1').length, 1, label);
           } else if (notifPath === 'deferred_single') {
             const dec = makeDecision('dec-def-1', 'github:org/repo#103', '延期单条通知冷重放');
             seedDeferredNotif('notif-def-1', dec.id, dec.summary);
             expectedColdKey = `router-notify:${dec.id}:deferred:notif-def-1`;
             await router.tickDeferred();
-            assert.equal(actualSendCount, 1, label);
+            assert.equal(click.getCount(), 1, label);
             assert.equal(injectedSessions.filter((x) => x.sessionId === 'sess-p32-2-1').length, 1, label);
           } else {
             const d1 = makeDecision('dec-batch-1', 'github:org/repo#201', '批量任务一');
@@ -8197,7 +6841,7 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
             seedDeferredNotif('nbf003-batch', d3.id, d3.summary);
             expectedColdKey = `router-batch:nbf001,nbf002,nbf003:${currentNowMs}`;
             await router.tickDeferred();
-            assert.equal(actualSendCount, 1, label);
+            assert.equal(click.getCount(), 1, label);
             const s1Batch = injectedSessions.filter((x) => x.sessionId === 'sess-p32-2-1');
             assert.equal(s1Batch.length, 1, label);
             assert.equal(s1Batch[0]!.text.split('\n').length, 3, label);
@@ -8242,7 +6886,7 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
             await router.tickDeferred();
           }
 
-          assert.equal(actualSendCount, 1, `${label}: wxarc must not send a second time`);
+          assert.equal(click.getCount(), 1, `${label}: wxarc must not send a second time`);
           assert.equal(
             injectedSessions.filter((x) => x.sessionId === 'sess-p32-2-2').length,
             0,
@@ -8286,147 +6930,34 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
             );
           }
         } finally {
-          router.dispose();
-          await auto.close();
-          wxStore.close();
-          routerDb.close();
-          rmSync(rootDir, { recursive: true, force: true });
+          await env.cleanup(router);
         }
       }
     }
 
-    const rootDir = mkdtempSync(join(tmpdir(), 'p32-1-concurrent-restore-'));
-    const wxDir = join(rootDir, 'wxarc');
-    const routerHome = join(rootDir, 'router');
-    const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-    const routerDb = openRouterDb({ inMemory: true });
-    const wxStore = new Store(wxDir);
     const ownerA = 'wxid_owner_p32_restore';
     const nowMs = Date.parse('2026-12-22T15:00:00+08:00');
-    let actualSendCount = 0;
-    const injectedReceipts: Array<{ sessionId: string; text: string }> = [];
-
-    const personas = {
-      get: () => ({ id: 'p1', name: '测试人格', revision: 1 }),
-      ready: () => ({ id: 'p1', name: '测试人格', revision: 1 }),
-      defaultId: () => 'p1',
-    } as any;
-
-    const auto = new Automation({
-      store: wxStore as any,
-      listener: { status: () => ({ healthy: true }), wechatRoot: join(rootDir, 'wxid_bot_root') },
-      cua: {
-        prepare: async () => {
-          const commitFn: any = async (
-            _signal?: AbortSignal,
-            cb?: { onBeforeClick?: () => void },
-          ) => {
-            cb?.onBeforeClick?.();
-            actualSendCount += 1;
-            return { confirmed: true, detail: 'ok' };
-          };
-          commitFn.supportsBeforeClickCallback = true;
-          commitFn.discard = async () => {};
-          return commitFn;
-        },
-      },
-      personas,
-      wxarcHome: wxDir,
+    const env = createReceiptTestEnv({
+      tempPrefix: 'p32-1-concurrent-restore-',
+      controllerId: ownerA,
       now: () => nowMs,
-      proactiveRetryDelaysMs: [0],
-      resolveTarget: async (ev: Record<string, any>) => ({
-        kind: 'text',
-        sourceId: String(ev.session || ''),
-        title: String(ev.session || ''),
-        search: String(ev.session || ''),
-        wechatId: String(ev.session || ''),
-        route: 'dm',
-        uniqueTitle: true,
-      }),
-      enrich: async (ev: any) => ev,
-      identify: async (ev: any) => ev,
-      logger: createSilentLogger(),
+      wireReceiptRelease: false,
     });
-    auto.save(
-      {
-        ...auto.settings().policy,
-        enabled: true,
-        allChats: true,
-        mode: 'send',
-        provider: 'test',
-        model: 'test',
-        ownId: BOT_ID,
-        instructions: '自然简短回复',
-        personaId: 'p1',
-        controllerId: ownerA,
-      },
-      auto.settings().revision,
-    );
-
-    const wxBridge = createWxarcBridge({
-      automation: auto,
-      listener: { status: () => ({ healthy: true }) },
-    });
-    const cordisTransport = createWechatTransport({
-      hub,
-      ctx: { get: (name: string) => (name === 'wxarcBridge' ? wxBridge : undefined) } as any,
-      config: { mode: 'cordis' },
-    });
+    const { hub, routerDb, click } = env;
+    const cordisTransport = env.makeCordisTransport({ viaCtxGet: true });
     hub.registerWechatTransport(cordisTransport);
-    auto.ownerReceiptSink = hub.injectOwnerReceipt?.bind(hub);
-    auto.captureOwnerReceiptContext = hub.captureOwnerReceiptContext?.bind(hub);
-
-    const agentsById = new Map<
-      string,
-      { id: string; session: { id: string }; inject: (raw: unknown) => Promise<void> }
-    >();
-    const router = createRouterRuntime({
-      hub,
-      db: routerDb,
-      homeDir: routerHome,
-      llm: null,
-      ownerDebounceMs: 0,
+    const registry = createInjectedSessionRegistry('sess-p32-restore', {
+      fixedSessionId: 'sess-p32-restore-1',
+      onInject: async () => {
+        await delay(15);
+      },
+    });
+    const injectedReceipts = registry.injectedSessions;
+    const router = createSimpleRouterRuntime(env, registry, {
+      workspaceId: 'ws-p32-restore',
       now: () => new Date(nowMs),
-      initialPolicy: {
-        enabled: true,
-        presenceMode: 'away',
-        workHoursDest: 'wechat',
-        offHoursDest: 'wechat',
-        quietHoursEnabled: false,
-      },
-      ctx: {
-        on: () => () => {},
-        workspaceController: {
-          create: async () => ({ workspace: { workspaceId: 'ws-p32-restore' } }),
-        },
-        sessionController: {
-          create: async () => {
-            const id = 'sess-p32-restore-1';
-            agentsById.set(id, {
-              id,
-              session: { id },
-              inject: async (raw: unknown) => {
-                await delay(15);
-                const msg = (raw && typeof raw === 'object' ? raw : {}) as Record<string, any>;
-                const text =
-                  (msg.content as Array<{ text?: string }>)
-                    ?.map((p) => p.text ?? '')
-                    .join('\n') ?? '';
-                injectedReceipts.push({ sessionId: id, text });
-              },
-            });
-            return { sessionId: id };
-          },
-          resolveAgent: async (sessionId: string) =>
-            agentsById.has(sessionId)
-              ? { agent: agentsById.get(sessionId) }
-              : { error: { code: 'session/not-found' } },
-        },
-        agents: {
-          withoutInitiator: <T>(fn: () => T): T => fn(),
-          get: (id: string) => agentsById.get(id),
-        },
-      },
+      awayWechatPolicy: true,
+      includeAgents: true,
     });
 
     try {
@@ -8464,7 +6995,7 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
         });
 
         await Promise.all([router.restoreDecision(decId), router.restoreDecision(decId)]);
-        assert.equal(actualSendCount, round, `round ${round}: must send once to WeChat`);
+        assert.equal(click.getCount(), round, `round ${round}: must send once to WeChat`);
         assert.equal(
           injectedReceipts.length,
           round,
@@ -8472,11 +7003,7 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
         );
       }
     } finally {
-      router.dispose();
-      await auto.close();
-      wxStore.close();
-      routerDb.close();
-      rmSync(rootDir, { recursive: true, force: true });
+      await env.cleanup(router);
     }
     void t;
   });
@@ -8493,188 +7020,34 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
     for (const mutationMode of mutationModes) {
       for (const notifPath of notifPaths) {
         const label = `${mutationMode}:${notifPath}`;
-        const rootDir = mkdtempSync(join(tmpdir(), `p33-1-${mutationMode}-${notifPath}-`));
-        const wxDir = join(rootDir, 'wxarc');
-        const routerHome = join(rootDir, 'router');
-        const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-        const routerDb = openRouterDb({ inMemory: true });
-        const wxStore = new Store(wxDir);
         const ownerA = 'wxid_owner_p33_1_a';
         const ownerB = 'wxid_owner_p33_1_b';
         const currentNowMs = Date.parse('2026-12-23T10:00:00+08:00');
-        let actualSendCount = 0;
-        const injectedSessions: Array<{ sessionId: string; text: string }> = [];
-        const heldGates: Array<{ release: () => void }> = [];
-        let holdRemainingCount = 0;
-        let onHoldReached: (() => void) | null = null;
+        const heldGate = createResponseGate();
 
-        const personas = {
-          get: () => ({ id: 'p1', name: '测试人格', revision: 1 }),
-          ready: () => ({ id: 'p1', name: '测试人格', revision: 1 }),
-          defaultId: () => 'p1',
-        } as any;
-
-        const auto = new Automation({
-          store: wxStore as any,
-          listener: { status: () => ({ healthy: true }), wechatRoot: join(rootDir, 'wxid_bot_root') },
-          cua: {
-            prepare: async () => {
-              const commitFn: any = async (
-                _signal?: AbortSignal,
-                cb?: { onBeforeClick?: () => void },
-              ) => {
-                cb?.onBeforeClick?.();
-                actualSendCount += 1;
-                return { confirmed: true, detail: 'ok' };
-              };
-              commitFn.supportsBeforeClickCallback = true;
-              commitFn.discard = async () => {};
-              return commitFn;
-            },
-          },
-          personas,
-          wxarcHome: wxDir,
+        const env = createReceiptTestEnv({
+          tempPrefix: `p33-1-${mutationMode}-${notifPath}-`,
+          controllerId: ownerA,
           now: () => currentNowMs,
-          proactiveRetryDelaysMs: [0],
-          resolveTarget: async (ev: Record<string, any>) => ({
-            kind: 'text',
-            sourceId: String(ev.session || ''),
-            title: String(ev.session || ''),
-            search: String(ev.session || ''),
-            wechatId: String(ev.session || ''),
-            route: 'dm',
-            uniqueTitle: true,
-          }),
-          enrich: async (ev: any) => ev,
-          identify: async (ev: any) => ev,
-          logger: createSilentLogger(),
         });
-        auto.save(
-          {
-            ...auto.settings().policy,
-            enabled: true,
-            allChats: true,
-            mode: 'send',
-            provider: 'test',
-            model: 'test',
-            ownId: BOT_ID,
-            instructions: '自然简短回复',
-            personaId: 'p1',
-            controllerId: ownerA,
-          },
-          auto.settings().revision,
-        );
-
-        const wxBridge = createWxarcBridge({
-          automation: auto,
-          listener: { status: () => ({ healthy: true }) },
-        });
-        const httpTransport = createWechatTransport({
-          hub,
-          config: {
-            mode: 'http',
-            remoteBaseUrl: 'http://127.0.0.1:18799',
-            bridgeToken: 'tok-p33-1',
-          },
-          fetchImpl: async (url, init) => {
-            const urlStr = String(url);
-            if (urlStr.endsWith('/wxarc/bridge/status')) {
-              const st = await wxBridge.status();
-              return new Response(JSON.stringify(st), {
-                status: 200,
-                headers: { 'content-type': 'application/json' },
-              });
-            }
-            const payload = JSON.parse(String(init?.body ?? '{}')) as Record<string, any>;
-            const res = await wxBridge.send({
-              chatId: String(payload.chatId || ''),
-              text: payload.text as string | string[],
-              idempotencyKey: String(payload.idempotencyKey || ''),
-              mode: payload.mode === 'draft' ? 'draft' : 'send',
-              reason: typeof payload.reason === 'string' ? payload.reason : undefined,
-              skipOwnerReceipt: payload.skipOwnerReceipt === true,
-              ...(typeof payload.requireOwnerId === 'string'
-                ? { requireOwnerId: payload.requireOwnerId }
-                : {}),
-              ...(typeof payload.ownerRevision === 'number'
-                ? { ownerRevision: payload.ownerRevision }
-                : {}),
-            });
-            if (holdRemainingCount > 0) {
-              holdRemainingCount -= 1;
-              const gate: { release: () => void } = { release: () => {} };
-              const wait = new Promise<void>((resolve) => {
-                gate.release = resolve;
-              });
-              heldGates.push(gate);
-              const notify = onHoldReached;
-              onHoldReached = null;
-              notify?.();
-              await wait;
-            }
-            return new Response(JSON.stringify(res), {
-              status: 200,
-              headers: { 'content-type': 'application/json' },
-            });
+        const { hub, routerDb, wxStore, auto, click } = env;
+        const httpTransport = env.makeHttpTransport({
+          token: 'tok-p33-1',
+          mockOptions: {
+            preserveMode: true,
+            forwardOwnerPin: true,
+            onAfterSend: () => heldGate.maybeHold(),
           },
         });
         hub.registerWechatTransport(httpTransport);
-        auto.ownerReceiptSink = hub.injectOwnerReceipt?.bind(hub);
-        auto.captureOwnerReceiptContext = hub.captureOwnerReceiptContext?.bind(hub);
-        auto.releaseOwnerReceiptCapture = hub.releaseOwnerReceiptCapture?.bind(hub);
 
-        const agentsById = new Map<
-          string,
-          { id: string; session: { id: string }; inject: (raw: unknown) => Promise<void> }
-        >();
-        let sessionSeq = 0;
-        const router = createRouterRuntime({
-          hub,
-          db: routerDb,
-          homeDir: routerHome,
-          llm: null,
-          ownerDebounceMs: 0,
+        const registry = createInjectedSessionRegistry('sess-p33-1');
+        const { injectedSessions } = registry;
+        const router = createSimpleRouterRuntime(env, registry, {
+          workspaceId: 'ws-p33-1',
           now: () => new Date(currentNowMs),
-          initialPolicy: {
-            enabled: true,
-            presenceMode: 'away',
-            workHoursDest: 'wechat',
-            offHoursDest: 'wechat',
-            quietHoursEnabled: false,
-          },
-          ctx: {
-            on: () => () => {},
-            workspaceController: {
-              create: async () => ({ workspace: { workspaceId: 'ws-p33-1' } }),
-            },
-            sessionController: {
-              create: async () => {
-                sessionSeq += 1;
-                const id = `sess-p33-1-${sessionSeq}`;
-                agentsById.set(id, {
-                  id,
-                  session: { id },
-                  inject: async (raw: unknown) => {
-                    const msg = (raw && typeof raw === 'object' ? raw : {}) as Record<string, any>;
-                    const text =
-                      (msg.content as Array<{ text?: string }>)
-                        ?.map((p) => p.text ?? '')
-                        .join('\n') ?? '';
-                    injectedSessions.push({ sessionId: id, text });
-                  },
-                });
-                return { sessionId: id };
-              },
-              resolveAgent: async (sessionId: string) =>
-                agentsById.has(sessionId)
-                  ? { agent: agentsById.get(sessionId) }
-                  : { error: { code: 'session/not-found' } },
-            },
-            agents: {
-              withoutInitiator: <T>(fn: () => T): T => fn(),
-              get: (id: string) => agentsById.get(id),
-            },
-          },
+          awayWechatPolicy: true,
+          includeAgents: true,
         });
 
         try {
@@ -8767,13 +7140,10 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
             };
           };
 
-          holdRemainingCount = 1;
-          const firstHeld = new Promise<void>((resolve) => {
-            onHoldReached = resolve;
-          });
+          const firstHeld = heldGate.arm(1);
           const first = triggerNotif('OWNER-A');
           await firstHeld;
-          assert.equal(actualSendCount, 1, label);
+          assert.equal(click.getCount(), 1, label);
 
           if (mutationMode === 'switch_owner_b') {
             auto.save(
@@ -8791,25 +7161,19 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
             assert.equal(s2, 'sess-p33-1-2', label);
           }
 
-          for (let i = 0; i < 512; i += 1) {
-            const evictCap = router.ownerSession.captureAndPinReceiptBinding(`p33-1-evict:${label}:${i}`);
-            router.ownerSession.releaseReceiptCapture(evictCap.captureToken);
-          }
+          evictReceiptCaptures(router, `p33-1-evict:${label}`, 512);
           assert.equal(router.ownerSession.hasReceiptLedgerEntry(first.key), false, label);
 
-          holdRemainingCount = 1;
-          const secondHeld = new Promise<void>((resolve) => {
-            onHoldReached = resolve;
-          });
+          const secondHeld = heldGate.arm(1);
           const second = triggerNotif('OWNER-B');
           await secondHeld;
 
-          heldGates[0]!.release();
+          heldGate.releaseOne();
           await first.promise;
-          heldGates[1]!.release();
+          heldGate.releaseOne();
           await second.promise;
 
-          assert.equal(actualSendCount, 1, `${label}: wxarc must not send a second time`);
+          assert.equal(click.getCount(), 1, `${label}: wxarc must not send a second time`);
           assert.equal(
             injectedSessions.filter((x) => x.sessionId === 'sess-p33-1-2').length,
             0,
@@ -8821,152 +7185,40 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
             `${label}: all capture tokens must be released cleanly`,
           );
         } finally {
-          for (const g of heldGates) g.release();
-          router.dispose();
-          await auto.close();
-          wxStore.close();
-          routerDb.close();
-          rmSync(rootDir, { recursive: true, force: true });
+          heldGate.releaseAll();
+          await env.cleanup(router);
         }
       }
     }
 
-    const revDir = mkdtempSync(join(tmpdir(), 'p33-1-512-real-sends-'));
-    const revWxDir = join(revDir, 'wxarc');
-    const revRouterHome = join(revDir, 'router');
-    const revHub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-    const revRouterDb = openRouterDb({ inMemory: true });
-    const revStore = new Store(revWxDir);
     const ownerA = 'wxid_owner_p33_rev_a';
     const ownerB = 'wxid_owner_p33_rev_b';
-    const injectedRev: Array<{ sessionId: string; text: string }> = [];
+    const firstGate = createResponseGate();
+    const firstArrived = firstGate.arm(1);
+    const revEnv = createReceiptTestEnv({
+      tempPrefix: 'p33-1-512-real-sends-',
+      controllerId: ownerA,
+      wireReceiptHooks: false,
+    });
+    const { hub: revHub, auto: revAuto } = revEnv;
     let holdFirst = true;
-    const firstGate: { release?: () => void } = {};
-    let firstArrivedResolve: (() => void) | null = null;
-    const firstArrived = new Promise<void>((resolve) => {
-      firstArrivedResolve = resolve;
-    });
-    const revAuto = new Automation({
-      store: revStore as any,
-      listener: { status: () => ({ healthy: true }), wechatRoot: join(revDir, 'wxid_bot_root') },
-      cua: {
-        prepare: async () => {
-          const commitFn: any = async (_signal?: AbortSignal, cb?: { onBeforeClick?: () => void }) => {
-            cb?.onBeforeClick?.();
-            return { confirmed: true, detail: 'ok' };
-          };
-          commitFn.supportsBeforeClickCallback = true;
-          commitFn.discard = async () => {};
-          return commitFn;
+    const revTransport = revEnv.makeHttpTransport({
+      token: 'tok-rev',
+      mockOptions: {
+        onAfterSend: async () => {
+          if (holdFirst) {
+            holdFirst = false;
+            await firstGate.maybeHold();
+          }
         },
-      },
-      personas: {
-        get: () => ({ id: 'p1', name: '测试人格', revision: 1 }),
-        ready: () => ({ id: 'p1', name: '测试人格', revision: 1 }),
-        defaultId: () => 'p1',
-      } as any,
-      wxarcHome: revWxDir,
-      proactiveRetryDelaysMs: [0],
-      resolveTarget: async (ev: Record<string, any>) => ({
-        kind: 'text',
-        sourceId: String(ev.session || ''),
-        title: String(ev.session || ''),
-        search: String(ev.session || ''),
-        wechatId: String(ev.session || ''),
-        route: 'dm',
-        uniqueTitle: true,
-      }),
-      enrich: async (ev: any) => ev,
-      identify: async (ev: any) => ev,
-      logger: createSilentLogger(),
-    });
-    revAuto.save(
-      {
-        ...revAuto.settings().policy,
-        enabled: true,
-        allChats: true,
-        mode: 'send',
-        provider: 'test',
-        model: 'test',
-        ownId: BOT_ID,
-        instructions: '自然简短回复',
-        personaId: 'p1',
-        controllerId: ownerA,
-      },
-      revAuto.settings().revision,
-    );
-    const revBridge = createWxarcBridge({
-      automation: revAuto,
-      listener: { status: () => ({ healthy: true }) },
-    });
-    const revTransport = createWechatTransport({
-      hub: revHub,
-      config: { mode: 'http', remoteBaseUrl: 'http://127.0.0.1:18799', bridgeToken: 'tok-rev' },
-      fetchImpl: async (url, init) => {
-        if (String(url).endsWith('/wxarc/bridge/status')) {
-          return new Response(JSON.stringify(await revBridge.status()), {
-            status: 200,
-            headers: { 'content-type': 'application/json' },
-          });
-        }
-        const payload = JSON.parse(String(init?.body ?? '{}')) as Record<string, any>;
-        const res = await revBridge.send({
-          chatId: String(payload.chatId || ''),
-          text: payload.text as string | string[],
-          idempotencyKey: String(payload.idempotencyKey || ''),
-          mode: 'send',
-          reason: typeof payload.reason === 'string' ? payload.reason : undefined,
-          skipOwnerReceipt: payload.skipOwnerReceipt === true,
-        });
-        if (holdFirst && payload.idempotencyKey === 'p33-rev-orig') {
-          holdFirst = false;
-          firstArrivedResolve?.();
-          await new Promise<void>((resolve) => {
-            firstGate.release = resolve;
-          });
-        }
-        return new Response(JSON.stringify(res), {
-          status: 200,
-          headers: { 'content-type': 'application/json' },
-        });
       },
     });
     revHub.registerWechatTransport(revTransport);
-    const revAgents = new Map<string, any>();
-    let revSeq = 0;
-    const revRouter = createRouterRuntime({
-      hub: revHub,
-      db: revRouterDb,
-      homeDir: revRouterHome,
-      llm: null,
-      ownerDebounceMs: 0,
-      ctx: {
-        on: () => () => {},
-        workspaceController: { create: async () => ({ workspace: { workspaceId: 'ws-rev' } }) },
-        sessionController: {
-          create: async () => {
-            revSeq += 1;
-            const id = `sess-rev-${revSeq}`;
-            revAgents.set(id, {
-              id,
-              session: { id },
-              inject: async (raw: any) => {
-                injectedRev.push({
-                  sessionId: id,
-                  text: (raw?.content ?? []).map((p: any) => p.text ?? '').join('\n'),
-                });
-              },
-            });
-            return { sessionId: id };
-          },
-          resolveAgent: async (sid: string) =>
-            revAgents.has(sid) ? { agent: revAgents.get(sid) } : { error: { code: 'session/not-found' } },
-        },
-        agents: {
-          withoutInitiator: <T>(fn: () => T): T => fn(),
-          get: (id: string) => revAgents.get(id),
-        },
-      },
+    const revRegistry = createInjectedSessionRegistry('sess-rev');
+    const injectedRev = revRegistry.injectedSessions;
+    const revRouter = createSimpleRouterRuntime(revEnv, revRegistry, {
+      workspaceId: 'ws-rev',
+      includeAgents: true,
     });
     try {
       const s1 = await revRouter.ownerSession.ensureSession();
@@ -8984,13 +7236,10 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
       revAuto.save({ ...revAuto.settings().policy, controllerId: ownerA }, revAuto.settings().revision);
       await revRouter.ownerSession.ensureSession({ forceResolve: true });
 
-      for (let i = 0; i < 512; i += 1) {
-        const cap = revRouter.ownerSession.captureAndPinReceiptBinding(`p33-real-evict-${i}`);
-        revRouter.ownerSession.releaseReceiptCapture(cap.captureToken);
-      }
+      evictReceiptCaptures(revRouter, 'p33-real-evict', 512);
       assert.equal(revRouter.ownerSession.hasReceiptLedgerEntry('p33-rev-orig'), false);
 
-      firstGate.release?.();
+      firstGate.releaseAll();
       await origPromise;
       assert.equal(
         injectedRev.length,
@@ -8999,148 +7248,47 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
       );
       assert.equal(revRouter.ownerSession.getActiveReceiptCaptureCount(), 0);
     } finally {
-      firstGate.release?.();
-      revRouter.dispose();
-      await revAuto.close();
-      revStore.close();
-      revRouterDb.close();
-      rmSync(revDir, { recursive: true, force: true });
+      firstGate.releaseAll();
+      await revEnv.cleanup(revRouter);
     }
     void t;
   });
 
   it('z14. Pass-33 P0-33-2: sendBusyExactMemoDirect pins pre-send binding and blocks cold replays into S2 across Cordis and HTTP while preserving S1 follow-up continuity', async (t) => {
     for (const mode of ['cordis', 'http'] as const) {
-      const rootDir = mkdtempSync(join(tmpdir(), `p33-2-${mode}-`));
-      const wxDir = join(rootDir, 'wxarc');
-      const routerHome = join(rootDir, 'router');
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const routerDb = openRouterDb({ inMemory: true });
-      const wxStore = new Store(wxDir);
       const ownerA = 'wxid_owner_p33_2';
-      let actualSendCount = 0;
-      let holdNextSend = false;
-      let sendReachedResolve: (() => void) | null = null;
-      const heldSendGate: { release?: () => void } = {};
-
-      const auto = new Automation({
-        store: wxStore as any,
-        listener: { status: () => ({ healthy: true }), wechatRoot: join(rootDir, 'wxid_bot_root') },
-        cua: {
-          prepare: async () => {
-            const commitFn: any = async (_signal?: AbortSignal, cb?: { onBeforeClick?: () => void }) => {
-              cb?.onBeforeClick?.();
-              actualSendCount += 1;
-              return { confirmed: true, detail: 'ok' };
-            };
-            commitFn.supportsBeforeClickCallback = true;
-            commitFn.discard = async () => {};
-            return commitFn;
-          },
-        },
-        personas: {
-          get: () => ({ id: 'p1', name: '测试人格', revision: 1 }),
-          ready: () => ({ id: 'p1', name: '测试人格', revision: 1 }),
-          defaultId: () => 'p1',
-        } as any,
-        wxarcHome: wxDir,
-        proactiveRetryDelaysMs: [0],
-        memoEligibilityChecker: (memoId, planId, planRevision) =>
-          hub.checkMemoDeliveryEligibility(memoId, planId, planRevision),
-        resolveTarget: async (ev: Record<string, any>) => ({
-          kind: 'text',
-          sourceId: String(ev.session || ''),
-          title: String(ev.session || ''),
-          search: String(ev.session || ''),
-          wechatId: String(ev.session || ''),
-          route: 'dm',
-          uniqueTitle: true,
-        }),
-        enrich: async (ev: any) => ev,
-        identify: async (ev: any) => ev,
-        logger: createSilentLogger(),
+      const sendGate = createResponseGate();
+      const env = createReceiptTestEnv({
+        tempPrefix: `p33-2-${mode}-`,
+        controllerId: ownerA,
+        wireMemoEligibility: true,
       });
-      auto.save(
-        {
-          ...auto.settings().policy,
-          enabled: true,
-          allChats: true,
-          mode: 'send',
-          provider: 'test',
-          model: 'test',
-          ownId: BOT_ID,
-          instructions: '自然简短回复',
-          personaId: 'p1',
-          controllerId: ownerA,
-        },
-        auto.settings().revision,
-      );
-      const wxBridge = createWxarcBridge({
-        automation: auto,
-        listener: { status: () => ({ healthy: true }) },
-      });
-      const baseCordis = createWechatTransport({
-        hub,
-        ctx: { get: (name: string) => (name === 'wxarcBridge' ? wxBridge : undefined) } as any,
-        config: { mode: 'cordis' },
-      });
+      const { hub, auto, click } = env;
+      const baseCordis = env.makeCordisTransport({ viaCtxGet: true });
       const transport =
         mode === 'cordis'
           ? {
               send: async (input: any, signal?: AbortSignal) => {
                 const res = await baseCordis.send(input, signal);
-                if (holdNextSend) {
-                  holdNextSend = false;
-                  sendReachedResolve?.();
-                  await new Promise<void>((resolve) => {
-                    heldSendGate.release = resolve;
-                  });
-                }
+                await sendGate.maybeHold();
                 return res;
               },
               triggerMemoNudge: (input: any, signal?: AbortSignal) =>
-                baseCordis.triggerMemoNudge(input, signal),
+                baseCordis.triggerMemoNudge!(input, signal),
               queryMemoJobStatus: (input: any, signal?: AbortSignal) =>
-                baseCordis.queryMemoJobStatus(input, signal),
+                baseCordis.queryMemoJobStatus!(input, signal),
               recentMessages: (params: any, signal?: AbortSignal) =>
                 baseCordis.recentMessages(params, signal),
               getAtmosphere: (params: any, signal?: AbortSignal) =>
                 baseCordis.getAtmosphere(params, signal),
               status: (signal?: AbortSignal) => baseCordis.status(signal),
             }
-          : createWechatTransport({
-              hub,
-              config: { mode: 'http', remoteBaseUrl: 'http://127.0.0.1:18799', bridgeToken: 'tok-p33-2' },
-              fetchImpl: async (url, init) => {
-                if (String(url).endsWith('/wxarc/bridge/status')) {
-                  return new Response(JSON.stringify(await wxBridge.status()), {
-                    status: 200,
-                    headers: { 'content-type': 'application/json' },
-                  });
-                }
-                const payload = JSON.parse(String(init?.body ?? '{}')) as Record<string, any>;
-                const res = await wxBridge.send({
-                  chatId: String(payload.chatId || ''),
-                  text: payload.text as string | string[],
-                  idempotencyKey: String(payload.idempotencyKey || ''),
-                  mode: 'send',
-                  reason: typeof payload.reason === 'string' ? payload.reason : undefined,
-                  skipOwnerReceipt: payload.skipOwnerReceipt === true,
-                  memoRef: payload.memoRef,
-                  requireOwnerId: payload.requireOwnerId,
-                  ownerRevision: payload.ownerRevision,
-                });
-                if (holdNextSend) {
-                  holdNextSend = false;
-                  sendReachedResolve?.();
-                  await new Promise<void>((resolve) => {
-                    heldSendGate.release = resolve;
-                  });
-                }
-                return new Response(JSON.stringify(res), {
-                  status: 200,
-                  headers: { 'content-type': 'application/json' },
-                });
+          : env.makeHttpTransport({
+              token: 'tok-p33-2',
+              mockOptions: {
+                forwardMemoRef: true,
+                forwardOwnerPin: true,
+                onAfterSend: () => sendGate.maybeHold(),
               },
             });
       hub.registerWechatTransport(transport);
@@ -9148,9 +7296,6 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
         checkDeliveryEligibility: () => ({ eligible: true }),
       } as any);
       auto.memoEligibilityChecker = hub.checkMemoDeliveryEligibility?.bind(hub);
-      auto.ownerReceiptSink = hub.injectOwnerReceipt?.bind(hub);
-      auto.captureOwnerReceiptContext = hub.captureOwnerReceiptContext?.bind(hub);
-      auto.releaseOwnerReceiptCapture = hub.releaseOwnerReceiptCapture?.bind(hub);
 
       const injectedBySession = new Map<string, string[]>();
       const promptInputsBySession = new Map<string, Array<{ text: string; requestId: string }>>();
@@ -9205,15 +7350,14 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
         }
       };
 
-      const router1 = createRouterRuntime({
-        hub,
-        db: routerDb,
-        homeDir: routerHome,
-        llm: null,
-        ownerDebounceMs: 0,
-        ctx: makeCtx(),
-      });
-      let router2: ReturnType<typeof createRouterRuntime> | null = null;
+      const makeRouter = () =>
+        createSimpleRouterRuntime(
+          env,
+          { agentsById: agentsById as any, sessionController: {} as any },
+          { workspaceId: 'ws-p33-2', customCtx: makeCtx() as any },
+        );
+      const router1 = makeRouter();
+      let router2: RouterRuntimeInstance | null = null;
       try {
         const s1 = await router1.ownerSession.ensureSession();
         assert.equal(s1, 'sess-p33-2-1', mode);
@@ -9230,10 +7374,7 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
         }
         assert.equal(promptInputsBySession.get('sess-p33-2-1')!.length, 1, mode);
 
-        holdNextSend = true;
-        const sendReached = new Promise<void>((resolve) => {
-          sendReachedResolve = resolve;
-        });
+        const sendReached = sendGate.arm(1);
         const memoInput = {
           memoId: `memo-p33-2-cold-${mode}`,
           chatId: ownerA,
@@ -9245,21 +7386,14 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
         };
         const firstMemoPromise = router1.ownerSession.enqueueMemo(memoInput, ownerA);
         await sendReached;
-        assert.equal(actualSendCount, 1, mode);
+        assert.equal(click.getCount(), 1, mode);
 
         router1.dispose();
-        heldSendGate.release?.();
+        sendGate.releaseAll();
         await firstMemoPromise.catch(() => null);
 
         hub.revokeSessionPrincipal!('sess-p33-2-1');
-        router2 = createRouterRuntime({
-          hub,
-          db: routerDb,
-          homeDir: routerHome,
-          llm: null,
-          ownerDebounceMs: 0,
-          ctx: makeCtx(),
-        });
+        router2 = makeRouter();
         const s2 = await router2.ownerSession.ensureSession({ forceResolve: true });
         assert.equal(s2, 'sess-p33-2-2', mode);
 
@@ -9277,7 +7411,7 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
 
         const replayMemoRes = await router2.ownerSession.enqueueMemo(memoInput, ownerA);
         assert.equal(replayMemoRes?.status, 'sent', mode);
-        assert.equal(actualSendCount, 1, `${mode}: wxarc must replay without re-sending`);
+        assert.equal(click.getCount(), 1, `${mode}: wxarc must replay without re-sending`);
 
         const s2Req1 = promptInputsBySession.get('sess-p33-2-2')![0]!.requestId;
         emitEvent('sess-p33-2-2', { type: 'turn/start', data: { turn: 1 } });
@@ -9328,7 +7462,7 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
           ownerA,
         );
         assert.equal(positiveMemoRes?.status, 'sent', mode);
-        assert.equal(actualSendCount, 3, mode);
+        assert.equal(click.getCount(), 3, mode);
 
         emitEvent('sess-p33-2-2', {
           type: 'assistant/message',
@@ -9357,13 +7491,9 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
         assert.equal(promptInputsBySession.get('sess-p33-2-2')!.length, 3, mode);
         assert.match(promptInputsBySession.get('sess-p33-2-2')![2]!.text, /哪份？/, mode);
       } finally {
-        heldSendGate.release?.();
-        router1.dispose();
+        sendGate.releaseAll();
         router2?.dispose();
-        await auto.close();
-        wxStore.close();
-        routerDb.close();
-        rmSync(rootDir, { recursive: true, force: true });
+        await env.cleanup(router1);
       }
     }
     void t;
@@ -9373,164 +7503,42 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
     const entrypoints = ['automation', 'bridge', 'cordis', 'http'] as const;
 
     for (const entrypoint of entrypoints) {
-      const rootDir = mkdtempSync(join(tmpdir(), `p33-p1-1-${entrypoint}-`));
-      const wxDir = join(rootDir, 'wxarc');
-      const routerHome = join(rootDir, 'router');
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const routerDb = openRouterDb({ inMemory: true });
-      const wxStore = new Store(wxDir);
       const ownerA = 'wxid_owner_p33_p1_1';
-      let actualSendCount = 0;
-      const injectedBySession: Array<{ sessionId: string; text: string }> = [];
-      let holdNextHttp = false;
-      let httpSentResolve: (() => void) | null = null;
-      const httpGateP1: { release?: () => void } = {};
-
-      const auto = new Automation({
-        store: wxStore as any,
-        listener: { status: () => ({ healthy: true }), wechatRoot: join(rootDir, 'wxid_bot_root') },
-        cua: {
-          prepare: async () => {
-            const commitFn: any = async (_signal?: AbortSignal, cb?: { onBeforeClick?: () => void }) => {
-              cb?.onBeforeClick?.();
-              actualSendCount += 1;
-              return { confirmed: true, detail: 'ok' };
-            };
-            commitFn.supportsBeforeClickCallback = true;
-            commitFn.discard = async () => {};
-            return commitFn;
-          },
-        },
-        personas: {
-          get: () => ({ id: 'p1', name: '测试人格', revision: 1 }),
-          ready: () => ({ id: 'p1', name: '测试人格', revision: 1 }),
-          defaultId: () => 'p1',
-        } as any,
-        wxarcHome: wxDir,
-        proactiveRetryDelaysMs: [0],
-        memoEligibilityChecker: (memoId, planId, planRevision) =>
-          hub.checkMemoDeliveryEligibility(memoId, planId, planRevision),
-        resolveTarget: async (ev: Record<string, any>) => ({
-          kind: 'text',
-          sourceId: String(ev.session || ''),
-          title: String(ev.session || ''),
-          search: String(ev.session || ''),
-          wechatId: String(ev.session || ''),
-          route: 'dm',
-          uniqueTitle: true,
-        }),
-        enrich: async (ev: any) => ev,
-        identify: async (ev: any) => ev,
-        logger: createSilentLogger(),
+      const httpGateP1 = createResponseGate();
+      const env = createReceiptTestEnv({
+        tempPrefix: `p33-p1-1-${entrypoint}-`,
+        controllerId: ownerA,
+        wireMemoEligibility: true,
       });
-      auto.save(
-        {
-          ...auto.settings().policy,
-          enabled: true,
-          allChats: true,
-          mode: 'send',
-          provider: 'test',
-          model: 'test',
-          ownId: BOT_ID,
-          instructions: '自然简短回复',
-          personaId: 'p1',
-          controllerId: ownerA,
-        },
-        auto.settings().revision,
-      );
-      const wxBridge = createWxarcBridge({
-        automation: auto,
-        listener: { status: () => ({ healthy: true }) },
-      });
-      const httpTransport = createWechatTransport({
-        hub,
-        config: { mode: 'http', remoteBaseUrl: 'http://127.0.0.1:18799', bridgeToken: 'tok-p33-p1-1' },
-        fetchImpl: async (url, init) => {
-          if (String(url).endsWith('/wxarc/bridge/status')) {
-            return new Response(JSON.stringify(await wxBridge.status()), {
-              status: 200,
-              headers: { 'content-type': 'application/json' },
-            });
-          }
-          const payload = JSON.parse(String(init?.body ?? '{}')) as Record<string, any>;
-          const res = await wxBridge.send({
-            chatId: String(payload.chatId || ''),
-            text: payload.text as string | string[],
-            idempotencyKey: String(payload.idempotencyKey || ''),
-            mode: 'send',
-            reason: typeof payload.reason === 'string' ? payload.reason : undefined,
-            skipOwnerReceipt: payload.skipOwnerReceipt === true,
-            ...(payload.receiptOrigin ? { receiptOrigin: payload.receiptOrigin } : {}),
-          });
-          if (holdNextHttp) {
-            holdNextHttp = false;
-            httpSentResolve?.();
-            await new Promise<void>((resolve) => {
-              httpGateP1.release = resolve;
-            });
-          }
-          return new Response(JSON.stringify(res), {
-            status: 200,
-            headers: { 'content-type': 'application/json' },
-          });
+      const { hub, auto, wxBridge, click } = env;
+      const httpTransport = env.makeHttpTransport({
+        token: 'tok-p33-p1-1',
+        mockOptions: {
+          forwardReceiptOrigin: true,
+          onAfterSend: () => httpGateP1.maybeHold(),
         },
       });
-      const cordisTransport = createWechatTransport({
-        hub,
-        ctx: { get: (name: string) => (name === 'wxarcBridge' ? wxBridge : undefined) } as any,
-        config: { mode: 'cordis' },
-      });
+      const cordisTransport = env.makeCordisTransport({ viaCtxGet: true });
       hub.registerWechatTransport(httpTransport);
-      auto.ownerReceiptSink = hub.injectOwnerReceipt?.bind(hub);
-      auto.captureOwnerReceiptContext = hub.captureOwnerReceiptContext?.bind(hub);
-      auto.releaseOwnerReceiptCapture = hub.releaseOwnerReceiptCapture?.bind(hub);
 
-      const agentsById = new Map<string, any>();
-      const makeCtx = () => ({
-        on: () => () => {},
-        workspaceController: { create: async () => ({ workspace: { workspaceId: 'ws-p33-p1-1' } }) },
-        sessionController: {
-          create: async () => {
-            const id = 'sess-p33-p1-1-s1';
-            agentsById.set(id, {
-              id,
-              session: { id },
-              inject: async (raw: any) => {
-                injectedBySession.push({
-                  sessionId: id,
-                  text: (raw?.content ?? []).map((p: any) => p.text ?? '').join('\n'),
-                });
-              },
-            });
-            return { sessionId: id };
-          },
-          resolveAgent: async (sid: string) =>
-            agentsById.has(sid) ? { agent: agentsById.get(sid) } : { error: { code: 'session/not-found' } },
-        },
-        agents: {
-          withoutInitiator: <T>(fn: () => T): T => fn(),
-          get: (id: string) => agentsById.get(id),
-        },
+      const registry = createInjectedSessionRegistry('sess-p33-p1-1-s1', {
+        fixedSessionId: 'sess-p33-p1-1-s1',
       });
+      const injectedBySession = registry.injectedSessions;
+      const makeRouter = () =>
+        createSimpleRouterRuntime(env, registry, {
+          workspaceId: 'ws-p33-p1-1',
+          includeAgents: true,
+        });
 
-      const router1 = createRouterRuntime({
-        hub,
-        db: routerDb,
-        homeDir: routerHome,
-        llm: null,
-        ownerDebounceMs: 0,
-        ctx: makeCtx(),
-      });
-      let router2: ReturnType<typeof createRouterRuntime> | null = null;
+      const router1 = makeRouter();
+      let router2: RouterRuntimeInstance | null = null;
       try {
         const s1 = await router1.ownerSession.ensureSession();
         assert.equal(s1, 'sess-p33-p1-1-s1', entrypoint);
 
         const key = `p33-p1-1-recreate:${entrypoint}`;
-        holdNextHttp = true;
-        const sentReady = new Promise<void>((resolve) => {
-          httpSentResolve = resolve;
-        });
+        const sentReady = httpGateP1.arm(1);
         const origPromise = httpTransport.send({
           chatId: ownerA,
           text: 'Router 重建期间在途合法消息',
@@ -9539,17 +7547,10 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
           reason: 'manual',
         });
         await sentReady;
-        assert.equal(actualSendCount, 1, entrypoint);
+        assert.equal(click.getCount(), 1, entrypoint);
 
         router1.dispose();
-        router2 = createRouterRuntime({
-          hub,
-          db: routerDb,
-          homeDir: routerHome,
-          llm: null,
-          ownerDebounceMs: 0,
-          ctx: makeCtx(),
-        });
+        router2 = makeRouter();
         assert.equal(await router2.ownerSession.ensureSession(), 'sess-p33-p1-1-s1', entrypoint);
 
         let replayRes: { status: string; idempotentReplay?: boolean };
@@ -9594,11 +7595,11 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
           `${entrypoint}: concurrent replay after Router recreation on unchanged S1 must NOT tombstone key`,
         );
 
-        httpGateP1.release?.();
+        httpGateP1.releaseAll();
         const origRes = await origPromise;
         assert.equal(origRes.status, 'sent', entrypoint);
         assert.equal(Boolean(origRes.idempotentReplay), false, entrypoint);
-        assert.equal(actualSendCount, 1, entrypoint);
+        assert.equal(click.getCount(), 1, entrypoint);
         assert.equal(
           injectedBySession.filter((x) => x.sessionId === 'sess-p33-p1-1-s1').length,
           1,
@@ -9607,73 +7608,28 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
         assert.equal(router2.ownerSession.isOutboundReceiptKeyInjected(key), true, entrypoint);
         assert.equal(router2.ownerSession.getActiveReceiptCaptureCount(), 0, entrypoint);
       } finally {
-        httpGateP1.release?.();
-        router1.dispose();
+        httpGateP1.releaseAll();
         router2?.dispose();
-        await auto.close();
-        wxStore.close();
-        routerDb.close();
-        rmSync(rootDir, { recursive: true, force: true });
+        await env.cleanup(router1);
       }
     }
 
-    const leakDir = mkdtempSync(join(tmpdir(), 'p33-p1-1-leaks-'));
-    const leakWxDir = join(leakDir, 'wxarc');
-    const leakRouterHome = join(leakDir, 'router');
-    const leakHub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-    const leakRouterDb = openRouterDb({ inMemory: true });
-    const leakStore = new Store(leakWxDir);
     const ownerA = 'wxid_owner_p33_leak';
     let modeBehavior: 'fail' | 'throw' | 'replay' = 'fail';
-    const leakAuto = new Automation({
-      store: leakStore as any,
-      listener: { status: () => ({ healthy: true }), wechatRoot: join(leakDir, 'wxid_bot_root') },
-      cua: {
-        prepare: async () => {
-          if (modeBehavior === 'throw') {
-            throw new Error('simulated_cua_throw');
-          }
-          const commitFn: any = async () => ({ confirmed: false, detail: 'simulated_fail' });
-          commitFn.supportsBeforeClickCallback = true;
-          commitFn.discard = async () => {};
-          return commitFn;
-        },
+    const leakEnv = createReceiptTestEnv({
+      tempPrefix: 'p33-p1-1-leaks-',
+      controllerId: ownerA,
+      prepare: async (_job, { click }) => {
+        if (modeBehavior === 'throw') {
+          throw new Error('simulated_cua_throw');
+        }
+        return click.commitHandle('', '');
       },
-      personas: {
-        get: () => ({ id: 'p1', name: '测试人格', revision: 1 }),
-        ready: () => ({ id: 'p1', name: '测试人格', revision: 1 }),
-        defaultId: () => 'p1',
-      } as any,
-      wxarcHome: leakWxDir,
-      proactiveRetryDelaysMs: [0],
-      resolveTarget: async (ev: Record<string, any>) => ({
-        kind: 'text',
-        sourceId: String(ev.session || ''),
-        title: String(ev.session || ''),
-        search: String(ev.session || ''),
-        wechatId: String(ev.session || ''),
-        route: 'dm',
-        uniqueTitle: true,
-      }),
-      enrich: async (ev: any) => ev,
-      identify: async (ev: any) => ev,
-      logger: createSilentLogger(),
+      clickOptions: {
+        confirmResult: () => ({ confirmed: false, detail: 'simulated_fail' }),
+      },
     });
-    leakAuto.save(
-      {
-        ...leakAuto.settings().policy,
-        enabled: true,
-        allChats: true,
-        mode: 'send',
-        provider: 'test',
-        model: 'test',
-        ownId: BOT_ID,
-        instructions: '自然简短回复',
-        personaId: 'p1',
-        controllerId: ownerA,
-      },
-      leakAuto.settings().revision,
-    );
+    const { hub: leakHub, auto: leakAuto } = leakEnv;
     const leakTransport = createWechatTransport({
       hub: leakHub,
       config: { mode: 'http', remoteBaseUrl: 'http://127.0.0.1:18799', bridgeToken: 'tok-leak' },
@@ -9709,29 +7665,13 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
       },
     });
     leakHub.registerWechatTransport(leakTransport);
-    leakAuto.ownerReceiptSink = leakHub.injectOwnerReceipt?.bind(leakHub);
-    leakAuto.captureOwnerReceiptContext = leakHub.captureOwnerReceiptContext?.bind(leakHub);
-    leakAuto.releaseOwnerReceiptCapture = leakHub.releaseOwnerReceiptCapture?.bind(leakHub);
 
-    const leakAgent = { id: 'sess-leak-1', session: { id: 'sess-leak-1' }, inject: async () => {} };
-    const leakRouter = createRouterRuntime({
-      hub: leakHub,
-      db: leakRouterDb,
-      homeDir: leakRouterHome,
-      llm: null,
-      ownerDebounceMs: 0,
-      ctx: {
-        on: () => () => {},
-        workspaceController: { create: async () => ({ workspace: { workspaceId: 'ws-leak' } }) },
-        sessionController: {
-          create: async () => ({ sessionId: 'sess-leak-1' }),
-          resolveAgent: async () => ({ agent: leakAgent }),
-        },
-        agents: {
-          withoutInitiator: <T>(fn: () => T): T => fn(),
-          get: () => leakAgent,
-        },
-      },
+    const leakRegistry = createInjectedSessionRegistry('sess-leak-1', {
+      fixedSessionId: 'sess-leak-1',
+    });
+    const leakRouter = createSimpleRouterRuntime(leakEnv, leakRegistry, {
+      workspaceId: 'ws-leak',
+      includeAgents: true,
     });
     try {
       await leakRouter.ownerSession.ensureSession();
@@ -9785,11 +7725,7 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
         'historical replay after failed attempts must tombstone key without stuck capture counts',
       );
     } finally {
-      leakRouter.dispose();
-      await leakAuto.close();
-      leakStore.close();
-      leakRouterDb.close();
-      rmSync(leakDir, { recursive: true, force: true });
+      await leakEnv.cleanup(leakRouter);
     }
     void t;
   });
@@ -9992,109 +7928,21 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
     }
 
     for (const mode of ['cordis', 'http'] as const) {
-      const rootDir = mkdtempSync(join(tmpdir(), `p33-p1-2-notif-${mode}-`));
-      const wxDir = join(rootDir, 'wxarc');
-      const routerHome = join(rootDir, 'router');
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const routerDb = openRouterDb({ inMemory: true });
-      const wxStore = new Store(wxDir);
       const ownerA = 'wxid_owner_p33_notif';
-      let actualSendCount = 0;
-
-      const auto = new Automation({
-        store: wxStore as any,
-        listener: { status: () => ({ healthy: true }), wechatRoot: join(rootDir, 'wxid_bot_root') },
-        cua: {
-          prepare: async () => {
-            const commitFn: any = async (_signal?: AbortSignal, cb?: { onBeforeClick?: () => void }) => {
-              cb?.onBeforeClick?.();
-              actualSendCount += 1;
-              return { confirmed: true, detail: 'ok' };
-            };
-            commitFn.supportsBeforeClickCallback = true;
-            commitFn.discard = async () => {};
-            return commitFn;
-          },
-        },
-        personas: {
-          get: () => ({ id: 'p1', name: '测试人格', revision: 1 }),
-          ready: () => ({ id: 'p1', name: '测试人格', revision: 1 }),
-          defaultId: () => 'p1',
-        } as any,
-        wxarcHome: wxDir,
-        proactiveRetryDelaysMs: [0],
-        memoEligibilityChecker: (memoId, planId, planRevision) =>
-          hub.checkMemoDeliveryEligibility(memoId, planId, planRevision),
-        resolveTarget: async (ev: Record<string, any>) => ({
-          kind: 'text',
-          sourceId: String(ev.session || ''),
-          title: String(ev.session || ''),
-          search: String(ev.session || ''),
-          wechatId: String(ev.session || ''),
-          route: 'dm',
-          uniqueTitle: true,
-        }),
-        enrich: async (ev: any) => ev,
-        identify: async (ev: any) => ev,
-        logger: createSilentLogger(),
+      const env = createReceiptTestEnv({
+        tempPrefix: `p33-p1-2-notif-${mode}-`,
+        controllerId: ownerA,
+        wireMemoEligibility: true,
       });
-      auto.save(
-        {
-          ...auto.settings().policy,
-          enabled: true,
-          allChats: true,
-          mode: 'send',
-          provider: 'test',
-          model: 'test',
-          ownId: BOT_ID,
-          instructions: '自然简短回复',
-          personaId: 'p1',
-          controllerId: ownerA,
-        },
-        auto.settings().revision,
-      );
-      const wxBridge = createWxarcBridge({
-        automation: auto,
-        listener: { status: () => ({ healthy: true }) },
-      });
+      const { hub, routerDb, click } = env;
       const transport =
         mode === 'cordis'
-          ? createWechatTransport({
-              hub,
-              ctx: { get: (name: string) => (name === 'wxarcBridge' ? wxBridge : undefined) } as any,
-              config: { mode: 'cordis' },
-            })
-          : createWechatTransport({
-              hub,
-              config: { mode: 'http', remoteBaseUrl: 'http://127.0.0.1:18799', bridgeToken: 'tok-p33-notif' },
-              fetchImpl: async (url, init) => {
-                if (String(url).endsWith('/wxarc/bridge/status')) {
-                  return new Response(JSON.stringify(await wxBridge.status()), {
-                    status: 200,
-                    headers: { 'content-type': 'application/json' },
-                  });
-                }
-                const payload = JSON.parse(String(init?.body ?? '{}')) as Record<string, any>;
-                const res = await wxBridge.send({
-                  chatId: String(payload.chatId || ''),
-                  text: payload.text as string | string[],
-                  idempotencyKey: String(payload.idempotencyKey || ''),
-                  mode: 'send',
-                  reason: typeof payload.reason === 'string' ? payload.reason : undefined,
-                  skipOwnerReceipt: payload.skipOwnerReceipt === true,
-                  requireOwnerId: payload.requireOwnerId,
-                  ownerRevision: payload.ownerRevision,
-                });
-                return new Response(JSON.stringify(res), {
-                  status: 200,
-                  headers: { 'content-type': 'application/json' },
-                });
-              },
+          ? env.makeCordisTransport({ viaCtxGet: true })
+          : env.makeHttpTransport({
+              token: 'tok-p33-notif',
+              mockOptions: { forwardOwnerPin: true },
             });
       hub.registerWechatTransport(transport);
-      auto.ownerReceiptSink = hub.injectOwnerReceipt?.bind(hub);
-      auto.captureOwnerReceiptContext = hub.captureOwnerReceiptContext?.bind(hub);
-      auto.releaseOwnerReceiptCapture = hub.releaseOwnerReceiptCapture?.bind(hub);
 
       const sessionEvents: Array<{ event: { seq: number; type: string; data: Record<string, any> } }> = [];
       let nextSeq = 0;
@@ -10158,22 +8006,14 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
         },
       });
 
-      const router1 = createRouterRuntime({
-        hub,
-        db: routerDb,
-        homeDir: routerHome,
-        llm: null,
-        ownerDebounceMs: 0,
-        initialPolicy: {
-          enabled: true,
-          presenceMode: 'away',
-          workHoursDest: 'wechat',
-          offHoursDest: 'wechat',
-          quietHoursEnabled: false,
-        },
-        ctx: makeCtx(),
-      });
-      let router2: ReturnType<typeof createRouterRuntime> | null = null;
+      const makeRouter = () =>
+        createSimpleRouterRuntime(
+          env,
+          { agentsById: new Map(), sessionController: {} as any },
+          { workspaceId: 'ws-p33-notif', awayWechatPolicy: true, customCtx: makeCtx() as any },
+        );
+      const router1 = makeRouter();
+      let router2: RouterRuntimeInstance | null = null;
       let router3: ReturnType<typeof createRouterRuntime> | null = null;
       try {
         await router1.ownerSession.ensureSession();
@@ -10205,31 +8045,17 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
           updatedAt: nowIso,
         });
         await (router1 as any).routeNotification(dec, { urgent: true });
-        assert.equal(actualSendCount, 1, mode);
+        assert.equal(click.getCount(), 1, mode);
         assert.equal(currentInbox.length, 1, mode);
 
         currentInbox.length = 0;
         router1.dispose();
 
         liveAgent = makeAgent('sess-p33-notif-1');
-        router2 = createRouterRuntime({
-          hub,
-          db: routerDb,
-          homeDir: routerHome,
-          llm: null,
-          ownerDebounceMs: 0,
-          initialPolicy: {
-            enabled: true,
-            presenceMode: 'away',
-            workHoursDest: 'wechat',
-            offHoursDest: 'wechat',
-            quietHoursEnabled: false,
-          },
-          ctx: makeCtx(),
-        });
+        router2 = makeRouter();
         await router2.ownerSession.ensureSession();
         await (router2 as any).routeNotification(dec, { urgent: true });
-        assert.equal(actualSendCount, 1, `${mode}: recovery replay must not re-send to WeChat`);
+        assert.equal(click.getCount(), 1, `${mode}: recovery replay must not re-send to WeChat`);
         assert.equal(
           currentInbox.length,
           1,
@@ -10250,21 +8076,7 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
         router2.dispose();
 
         liveAgent = makeAgent('sess-p33-notif-1');
-        router3 = createRouterRuntime({
-          hub,
-          db: routerDb,
-          homeDir: routerHome,
-          llm: null,
-          ownerDebounceMs: 0,
-          initialPolicy: {
-            enabled: true,
-            presenceMode: 'away',
-            workHoursDest: 'wechat',
-            offHoursDest: 'wechat',
-            quietHoursEnabled: false,
-          },
-          ctx: makeCtx(),
-        });
+        router3 = makeRouter();
         await router3.ownerSession.ensureSession();
         await (router3 as any).routeNotification(dec, { urgent: true });
         assert.equal(
@@ -10273,13 +8085,9 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
           `${mode}: already-consumed notification receipt in events() must stay deduped with 0 duplicates`,
         );
       } finally {
-        router1.dispose();
         router2?.dispose();
         router3?.dispose();
-        await auto.close();
-        wxStore.close();
-        routerDb.close();
-        rmSync(rootDir, { recursive: true, force: true });
+        await env.cleanup(router1);
       }
     }
     void t;
@@ -10348,139 +8156,24 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
     for (const notifyPath of notifyPaths) {
       for (const change of bindingChanges) {
         const label = `${notifyPath}:${change}`;
-        const rootDir = mkdtempSync(join(tmpdir(), `p34-p0-1-${notifyPath}-${change}-`));
-        const wxDir = join(rootDir, 'wxarc');
-        const routerHome = join(rootDir, 'router');
-        const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-        const routerDb = openRouterDb({ inMemory: true });
-        const wxStore = new Store(wxDir);
         const ownerA = 'wxid_owner_p34_a';
         const ownerB = 'wxid_owner_p34_b';
-        let actualClickCount = 0;
-        let pauseNextClick = false;
-        let clickPausedResolve: (() => void) | null = null;
-        const clickGate: { release?: () => void } = {};
-        const injectedBySession: Array<{ sessionId: string; text: string }> = [];
-        let sessionCounter = 0;
-        const agentsById = new Map<string, any>();
-
-        const auto = new Automation({
-          store: wxStore as any,
-          listener: { status: () => ({ healthy: true }), wechatRoot: join(rootDir, 'wxid_bot_root') },
-          cua: {
-            prepare: async () => {
-              const commitFn: any = async (_signal?: AbortSignal, cb?: { onBeforeClick?: () => void }) => {
-                cb?.onBeforeClick?.();
-                actualClickCount += 1;
-                if (pauseNextClick) {
-                  pauseNextClick = false;
-                  clickPausedResolve?.();
-                  await new Promise<void>((resolve) => {
-                    clickGate.release = resolve;
-                  });
-                }
-                return { confirmed: true, detail: 'ok' };
-              };
-              commitFn.supportsBeforeClickCallback = true;
-              commitFn.discard = async () => {};
-              return commitFn;
-            },
-          },
-          personas: {
-            get: () => ({ id: 'p1', name: '测试人格', revision: 1 }),
-            ready: () => ({ id: 'p1', name: '测试人格', revision: 1 }),
-            defaultId: () => 'p1',
-          } as any,
-          wxarcHome: wxDir,
-          proactiveRetryDelaysMs: [0],
-          resolveTarget: async (ev: Record<string, any>) => ({
-            kind: 'text',
-            sourceId: String(ev.session || ''),
-            title: String(ev.session || ''),
-            search: String(ev.session || ''),
-            wechatId: String(ev.session || ''),
-            route: 'dm',
-            uniqueTitle: true,
-          }),
-          enrich: async (ev: any) => ev,
-          identify: async (ev: any) => ev,
-          logger: createSilentLogger(),
+        const env = createReceiptTestEnv({
+          tempPrefix: `p34-p0-1-${notifyPath}-${change}-`,
+          controllerId: ownerA,
         });
-        const setController = (controllerId: string) => {
-          auto.save(
-            {
-              ...auto.settings().policy,
-              enabled: true,
-              allChats: true,
-              mode: 'send',
-              provider: 'test',
-              model: 'test',
-              ownId: BOT_ID,
-              instructions: '自然简短回复',
-              personaId: 'p1',
-              controllerId,
-            },
-            auto.settings().revision,
-          );
-        };
-        setController(ownerA);
-
-        const wxBridge = createWxarcBridge({
-          automation: auto,
-          listener: { status: () => ({ healthy: true }) },
-        });
-        const cordisTransport = createWechatTransport({
-          hub,
-          ctx: { get: (name: string) => (name === 'wxarcBridge' ? wxBridge : undefined) } as any,
-          config: { mode: 'cordis' },
-        });
+        const { hub, routerDb, click, setController } = env;
+        const cordisTransport = env.makeCordisTransport({ viaCtxGet: true });
         hub.registerWechatTransport(cordisTransport);
-        auto.ownerReceiptSink = hub.injectOwnerReceipt?.bind(hub);
-        auto.captureOwnerReceiptContext = hub.captureOwnerReceiptContext?.bind(hub);
-        auto.releaseOwnerReceiptCapture = hub.releaseOwnerReceiptCapture?.bind(hub);
+        const registry = createInjectedSessionRegistry('sess-p34');
+        const injectedBySession = registry.injectedSessions;
 
         const currentNowMs = Date.parse('2026-12-23T10:00:00.000Z');
-        const router = createRouterRuntime({
-          hub,
-          db: routerDb,
-          homeDir: routerHome,
-          llm: null,
-          ownerDebounceMs: 0,
+        const router = createSimpleRouterRuntime(env, registry, {
+          workspaceId: 'ws-p34-p0-1',
           now: () => new Date(currentNowMs),
-          initialPolicy: {
-            enabled: true,
-            presenceMode: 'away',
-            workHoursDest: 'wechat',
-            offHoursDest: 'wechat',
-            quietHoursEnabled: false,
-          },
-          ctx: {
-            on: () => () => {},
-            workspaceController: { create: async () => ({ workspace: { workspaceId: 'ws-p34-p0-1' } }) },
-            sessionController: {
-              create: async () => {
-                sessionCounter += 1;
-                const id = `sess-p34-${sessionCounter}`;
-                agentsById.set(id, {
-                  id,
-                  session: { id },
-                  inject: async (raw: any) => {
-                    injectedBySession.push({
-                      sessionId: id,
-                      text: (raw?.content ?? []).map((p: any) => p.text ?? '').join('\n'),
-                    });
-                  },
-                });
-                return { sessionId: id };
-              },
-              resolveAgent: async (sid: string) =>
-                agentsById.has(sid) ? { agent: agentsById.get(sid) } : { error: { code: 'session/not-found' } },
-            },
-            agents: {
-              withoutInitiator: <T>(fn: () => T): T => fn(),
-              get: (id: string) => agentsById.get(id),
-            },
-          },
+          awayWechatPolicy: true,
+          includeAgents: true,
         });
 
         try {
@@ -10488,42 +8181,21 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
           assert.equal(s1, 'sess-p34-1', label);
           const nowIso = new Date(currentNowMs).toISOString();
           const pastDueIso = new Date(currentNowMs - 60_000).toISOString();
-          const makeDec = (
-            id: string,
-            threadKey: string,
-            summary: string,
-            overrides?: Partial<Parameters<typeof routerDb.upsertDecision>[0]>,
-          ) =>
-            routerDb.upsertDecision({
-              id,
-              inboxId: `inb-${id}`,
-              eventId: `ev-${id}`,
-              source: 'github',
-              threadKey,
-              actor: 'alice',
-              eventType: 'github.issue.updated',
-              eventOccurredAt: nowIso,
-              level: 'prepare',
-              summary,
-              reason: 'test',
-              question: null,
-              options: [],
-              recommendedIndex: null,
-              answeredOption: null,
-              status: 'notified',
-              destination: 'wechat',
-              workerSessionId: null,
-              subscriptionId: null,
-              triageRestored: false,
-              rawUrl: null,
-              trustLevel: 'owner',
-              createdAt: nowIso,
-              updatedAt: nowIso,
-              ...(overrides ?? {}),
-            });
-          const dec1 = makeDec(`dec-p34-${notifyPath}-${change}-1`, 'org/repo#3401', '清单A');
-          const dec2 = makeDec(`dec-p34-${notifyPath}-${change}-2`, 'org/repo#3402', '清单A');
-          const dec3 = makeDec(`dec-p34-${notifyPath}-${change}-3`, 'org/repo#3403', '清单A');
+          const dec1 = createTestRouterDecision(routerDb, nowIso, {
+            id: `dec-p34-${notifyPath}-${change}-1`,
+            threadKey: 'org/repo#3401',
+            summary: '清单A',
+          });
+          const dec2 = createTestRouterDecision(routerDb, nowIso, {
+            id: `dec-p34-${notifyPath}-${change}-2`,
+            threadKey: 'org/repo#3402',
+            summary: '清单A',
+          });
+          const dec3 = createTestRouterDecision(routerDb, nowIso, {
+            id: `dec-p34-${notifyPath}-${change}-3`,
+            threadKey: 'org/repo#3403',
+            summary: '清单A',
+          });
 
           const makeTrigger = (): Promise<unknown> => {
             if (notifyPath === 'normal_notify') {
@@ -10539,47 +8211,28 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
             routerDb.upsertDecision({ ...dec1, level: 'ignore', status: 'filtered', destination: 'none' });
           } else if (notifyPath === 'deferred_single') {
             routerDb.upsertDecision({ ...dec1, status: 'deferred', destination: 'defer' });
-            routerDb.upsertNotification({
+            createTestDeferredNotification(routerDb, nowIso, pastDueIso, {
               id: `notif-def-${change}`,
               decisionId: dec1.id,
-              channel: 'defer',
-              target: 'web',
               title: dec1.summary,
               summary: dec1.summary,
-              reason: 'deferred',
-              rawUrl: null,
-              status: 'deferred',
-              dueAt: pastDueIso,
-              createdAt: nowIso,
-              updatedAt: nowIso,
             });
           } else if (notifyPath === 'batch_summary') {
             for (const [idx, d] of [dec1, dec2, dec3].entries()) {
               routerDb.upsertDecision({ ...d, status: 'deferred', destination: 'defer' });
-              routerDb.upsertNotification({
+              createTestDeferredNotification(routerDb, nowIso, pastDueIso, {
                 id: `notif-batch-${change}-${idx}`,
                 decisionId: d.id,
-                channel: 'defer',
-                target: 'web',
                 title: d.summary,
                 summary: d.summary,
-                reason: 'deferred',
-                rawUrl: null,
-                status: 'deferred',
-                dueAt: pastDueIso,
-                createdAt: nowIso,
-                updatedAt: nowIso,
               });
             }
           }
 
-          pauseNextClick = true;
-          const clickPaused = new Promise<void>((resolve) => {
-            clickPausedResolve = resolve;
-          });
+          const clickPaused = click.armPause();
           const firstRun = makeTrigger();
           await clickPaused;
-          assert.equal(actualClickCount, 1, label);
+          assert.equal(click.getCount(), 1, label);
 
           if (change === 's1_revoke') {
             hub.revokeSessionPrincipal!('sess-p34-1');
@@ -10595,53 +8248,34 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
             await (router.ownerSession as any).refreshOwnerState();
           }
 
-          for (let i = 0; i < 515; i += 1) {
-            const filler = router.ownerSession.captureAndPinReceiptBinding(`filler-${label}-${i}`);
-            router.ownerSession.releaseReceiptCapture(filler.captureToken);
-          }
+          evictReceiptCaptures(router, `filler-${label}`, 515);
 
           if (notifyPath === 'restore_decision') {
             routerDb.upsertDecision({ ...dec1, level: 'ignore', status: 'filtered', destination: 'none' });
           } else if (notifyPath === 'deferred_single') {
-            routerDb.upsertNotification({
+            createTestDeferredNotification(routerDb, nowIso, pastDueIso, {
               id: `notif-def-${change}`,
               decisionId: dec1.id,
-              channel: 'defer',
-              target: 'web',
               title: dec1.summary,
               summary: dec1.summary,
-              reason: 'deferred',
-              rawUrl: null,
-              status: 'deferred',
-              dueAt: pastDueIso,
-              createdAt: nowIso,
-              updatedAt: nowIso,
             });
           } else if (notifyPath === 'batch_summary') {
             for (const [idx, d] of [dec1, dec2, dec3].entries()) {
-              routerDb.upsertNotification({
+              createTestDeferredNotification(routerDb, nowIso, pastDueIso, {
                 id: `notif-batch-${change}-${idx}`,
                 decisionId: d.id,
-                channel: 'defer',
-                target: 'web',
                 title: d.summary,
                 summary: d.summary,
-                reason: 'deferred',
-                rawUrl: null,
-                status: 'deferred',
-                dueAt: pastDueIso,
-                createdAt: nowIso,
-                updatedAt: nowIso,
               });
             }
           }
 
           const secondRun = makeTrigger();
           await delay(20);
-          clickGate.release?.();
+          click.release();
           await Promise.all([firstRun, secondRun]);
 
-          assert.equal(actualClickCount, 1, `${label}: must click WeChat only once`);
+          assert.equal(click.getCount(), 1, `${label}: must click WeChat only once`);
           assert.equal(
             injectedBySession.length,
             0,
@@ -10649,12 +8283,7 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
           );
           assert.equal(router.ownerSession.getActiveReceiptCaptureCount(), 0, label);
         } finally {
-          clickGate.release?.();
-          router.dispose();
-          await auto.close();
-          wxStore.close();
-          routerDb.close();
-          rmSync(rootDir, { recursive: true, force: true });
+          await env.cleanup(router);
         }
       }
     }
@@ -10663,165 +8292,28 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
     for (const entrypoint of entrypoints) {
       for (const change of bindingChanges) {
         const label = `cross:${entrypoint}:${change}`;
-        const rootDir = mkdtempSync(join(tmpdir(), `p34-p0-1-cross-${entrypoint}-${change}-`));
-        const wxDir = join(rootDir, 'wxarc');
-        const routerHome = join(rootDir, 'router');
-        const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-        const routerDb = openRouterDb({ inMemory: true });
-        const wxStore = new Store(wxDir);
         const ownerA = 'wxid_owner_p34_ca';
         const ownerB = 'wxid_owner_p34_cb';
-        let actualClickCount = 0;
-        let pauseNextClick = false;
-        let clickPausedResolve: (() => void) | null = null;
-        const clickGate: { release?: () => void } = {};
-        const injectedBySession: Array<{ sessionId: string; text: string }> = [];
-        let sessionCounter = 0;
-        const agentsById = new Map<string, any>();
-
-        const auto = new Automation({
-          store: wxStore as any,
-          listener: { status: () => ({ healthy: true }), wechatRoot: join(rootDir, 'wxid_bot_root') },
-          cua: {
-            prepare: async () => {
-              const commitFn: any = async (_signal?: AbortSignal, cb?: { onBeforeClick?: () => void }) => {
-                cb?.onBeforeClick?.();
-                actualClickCount += 1;
-                if (pauseNextClick) {
-                  pauseNextClick = false;
-                  clickPausedResolve?.();
-                  await new Promise<void>((resolve) => {
-                    clickGate.release = resolve;
-                  });
-                }
-                return { confirmed: true, detail: 'ok' };
-              };
-              commitFn.supportsBeforeClickCallback = true;
-              commitFn.discard = async () => {};
-              return commitFn;
-            },
-          },
-          personas: {
-            get: () => ({ id: 'p1', name: '测试人格', revision: 1 }),
-            ready: () => ({ id: 'p1', name: '测试人格', revision: 1 }),
-            defaultId: () => 'p1',
-          } as any,
-          wxarcHome: wxDir,
-          proactiveRetryDelaysMs: [0],
-          resolveTarget: async (ev: Record<string, any>) => ({
-            kind: 'text',
-            sourceId: String(ev.session || ''),
-            title: String(ev.session || ''),
-            search: String(ev.session || ''),
-            wechatId: String(ev.session || ''),
-            route: 'dm',
-            uniqueTitle: true,
-          }),
-          enrich: async (ev: any) => ev,
-          identify: async (ev: any) => ev,
-          logger: createSilentLogger(),
+        const env = createReceiptTestEnv({
+          tempPrefix: `p34-p0-1-cross-${entrypoint}-${change}-`,
+          controllerId: ownerA,
         });
-        const setController = (controllerId: string) => {
-          auto.save(
-            {
-              ...auto.settings().policy,
-              enabled: true,
-              allChats: true,
-              mode: 'send',
-              provider: 'test',
-              model: 'test',
-              ownId: BOT_ID,
-              instructions: '自然简短回复',
-              personaId: 'p1',
-              controllerId,
-            },
-            auto.settings().revision,
-          );
-        };
-        setController(ownerA);
-
-        const wxBridge = createWxarcBridge({
-          automation: auto,
-          listener: { status: () => ({ healthy: true }) },
-        });
-        const cordisTransport = createWechatTransport({
-          hub,
-          ctx: { get: (name: string) => (name === 'wxarcBridge' ? wxBridge : undefined) } as any,
-          config: { mode: 'cordis' },
-        });
-        const httpTransport = createWechatTransport({
-          hub,
-          config: { mode: 'http', remoteBaseUrl: 'http://127.0.0.1:18799', bridgeToken: 'tok-p34' },
-          fetchImpl: async (url, init) => {
-            if (String(url).endsWith('/wxarc/bridge/status')) {
-              return new Response(JSON.stringify(await wxBridge.status()), {
-                status: 200,
-                headers: { 'content-type': 'application/json' },
-              });
-            }
-            const payload = JSON.parse(String(init?.body ?? '{}')) as Record<string, any>;
-            const res = await wxBridge.send({
-              chatId: String(payload.chatId || ''),
-              text: payload.text as string | string[],
-              idempotencyKey: String(payload.idempotencyKey || ''),
-              mode: 'send',
-              reason: typeof payload.reason === 'string' ? payload.reason : undefined,
-              skipOwnerReceipt: payload.skipOwnerReceipt === true,
-            });
-            return new Response(JSON.stringify(res), {
-              status: 200,
-              headers: { 'content-type': 'application/json' },
-            });
-          },
-        });
+        const { hub, auto, wxBridge, click, setController } = env;
+        const cordisTransport = env.makeCordisTransport({ viaCtxGet: true });
+        const httpTransport = env.makeHttpTransport({ token: 'tok-p34' });
         hub.registerWechatTransport(httpTransport);
-        auto.ownerReceiptSink = hub.injectOwnerReceipt?.bind(hub);
-        auto.captureOwnerReceiptContext = hub.captureOwnerReceiptContext?.bind(hub);
-        auto.releaseOwnerReceiptCapture = hub.releaseOwnerReceiptCapture?.bind(hub);
-
-        const router = createRouterRuntime({
-          hub,
-          db: routerDb,
-          homeDir: routerHome,
-          llm: null,
-          ownerDebounceMs: 0,
-          ctx: {
-            on: () => () => {},
-            workspaceController: { create: async () => ({ workspace: { workspaceId: 'ws-p34-cross' } }) },
-            sessionController: {
-              create: async () => {
-                sessionCounter += 1;
-                const id = `sess-p34-c-${sessionCounter}`;
-                agentsById.set(id, {
-                  id,
-                  session: { id },
-                  inject: async (raw: any) => {
-                    injectedBySession.push({
-                      sessionId: id,
-                      text: (raw?.content ?? []).map((p: any) => p.text ?? '').join('\n'),
-                    });
-                  },
-                });
-                return { sessionId: id };
-              },
-              resolveAgent: async (sid: string) =>
-                agentsById.has(sid) ? { agent: agentsById.get(sid) } : { error: { code: 'session/not-found' } },
-            },
-            agents: {
-              withoutInitiator: <T>(fn: () => T): T => fn(),
-              get: (id: string) => agentsById.get(id),
-            },
-          },
+        const registry = createInjectedSessionRegistry('sess-p34-c');
+        const injectedBySession = registry.injectedSessions;
+        const router = createSimpleRouterRuntime(env, registry, {
+          workspaceId: 'ws-p34-cross',
+          includeAgents: true,
         });
 
         try {
           const s1 = await router.ownerSession.ensureSession();
           assert.equal(s1, 'sess-p34-c-1', label);
           const key = `p34-cross-inflight:${entrypoint}:${change}`;
-          pauseNextClick = true;
-          const clickPaused = new Promise<void>((resolve) => {
-            clickPausedResolve = resolve;
-          });
+          const clickPaused = click.armPause();
           const origPromise = httpTransport.send({
             chatId: ownerA,
             text: '清单A',
@@ -10830,7 +8322,7 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
             reason: 'manual',
           });
           await clickPaused;
-          assert.equal(actualClickCount, 1, label);
+          assert.equal(click.getCount(), 1, label);
 
           const targetOwner = change === 'owner_b_switch' ? ownerB : ownerA;
           if (change === 's1_revoke') {
@@ -10845,10 +8337,7 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
             await (router.ownerSession as any).refreshOwnerState();
           }
 
-          for (let i = 0; i < 515; i += 1) {
-            const filler = router.ownerSession.captureAndPinReceiptBinding(`cfiller-${label}-${i}`);
-            router.ownerSession.releaseReceiptCapture(filler.captureToken);
-          }
+          evictReceiptCaptures(router, `cfiller-${label}`, 515);
 
           const secondPromise =
             entrypoint === 'automation'
@@ -10859,10 +8348,10 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
                   ? cordisTransport.send({ chatId: targetOwner, text: '清单A', idempotencyKey: key, mode: 'send', reason: 'manual' })
                   : httpTransport.send({ chatId: targetOwner, text: '清单A', idempotencyKey: key, mode: 'send', reason: 'manual' });
           await delay(20);
-          clickGate.release?.();
+          click.release();
           const [origRes, secondRes] = await Promise.all([origPromise, secondPromise]);
 
-          assert.equal(actualClickCount, 1, label);
+          assert.equal(click.getCount(), 1, label);
           assert.equal(origRes.status, 'sent', label);
           assert.equal(Boolean(origRes.idempotentReplay), false, label);
           if (change === 'owner_b_switch') {
@@ -10876,12 +8365,7 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
           assert.equal(injectedBySession.length, 0, `${label}: must leak 0 receipts`);
           assert.equal(router.ownerSession.getActiveReceiptCaptureCount(), 0, label);
         } finally {
-          clickGate.release?.();
-          router.dispose();
-          await auto.close();
-          wxStore.close();
-          routerDb.close();
-          rmSync(rootDir, { recursive: true, force: true });
+          await env.cleanup(router);
         }
       }
     }
@@ -11084,133 +8568,34 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
 
     const modes = ['cordis', 'http'] as const;
     for (const mode of modes) {
-      const rootDir = mkdtempSync(join(tmpdir(), `p34-p1-23-${mode}-`));
-      const wxDir = join(rootDir, 'wxarc');
-      const routerHome = join(rootDir, 'router');
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const routerDb = openRouterDb({ inMemory: true });
-      const wxStore = new Store(wxDir);
       const ownerA = 'wxid_owner_p34_p1_23';
-      let actualSendCount = 0;
-      let pauseNextSend = false;
-      let sendPausedResolve: (() => void) | null = null;
-      const sendGate: { release?: () => void } = {};
       const currentInbox: Array<Record<string, any>> = [];
       const sessionEvents: Array<{ event: { seq: number; type: string; data: Record<string, any> } }> = [];
       let liveAgentRef: any = null;
       let sessionCounter = 0;
       const agentsById = new Map<string, any>();
 
-      const auto = new Automation({
-        store: wxStore as any,
-        listener: { status: () => ({ healthy: true }), wechatRoot: join(rootDir, 'wxid_bot_root') },
-        cua: {
-          prepare: async () => {
-            const commitFn: any = async (_signal?: AbortSignal, cb?: { onBeforeClick?: () => void }) => {
-              cb?.onBeforeClick?.();
-              actualSendCount += 1;
-              if (pauseNextSend) {
-                pauseNextSend = false;
-                sendPausedResolve?.();
-                await new Promise<void>((resolve) => {
-                  sendGate.release = resolve;
-                });
-              }
-              return { confirmed: true, detail: 'ok' };
-            };
-            commitFn.supportsBeforeClickCallback = true;
-            commitFn.discard = async () => {};
-            return commitFn;
-          },
-        },
-        personas: {
-          get: () => ({ id: 'p1', name: '测试人格', revision: 1 }),
-          ready: () => ({ id: 'p1', name: '测试人格', revision: 1 }),
-          defaultId: () => 'p1',
-        } as any,
-        wxarcHome: wxDir,
-        proactiveRetryDelaysMs: [0],
-        memoEligibilityChecker: (memoId, planId, planRevision) =>
-          hub.checkMemoDeliveryEligibility(memoId, planId, planRevision),
-        resolveTarget: async (ev: Record<string, any>) => ({
-          kind: 'text',
-          sourceId: String(ev.session || ''),
-          title: String(ev.session || ''),
-          search: String(ev.session || ''),
-          wechatId: String(ev.session || ''),
-          route: 'dm',
-          uniqueTitle: true,
-        }),
-        enrich: async (ev: any) => ev,
-        identify: async (ev: any) => ev,
-        logger: createSilentLogger(),
+      const env = createReceiptTestEnv({
+        tempPrefix: `p34-p1-23-${mode}-`,
+        controllerId: ownerA,
+        wireMemoEligibility: true,
       });
-      auto.save(
-        {
-          ...auto.settings().policy,
-          enabled: true,
-          allChats: true,
-          mode: 'send',
-          provider: 'test',
-          model: 'test',
-          ownId: BOT_ID,
-          instructions: '自然简短回复',
-          personaId: 'p1',
-          controllerId: ownerA,
-        },
-        auto.settings().revision,
-      );
-      const wxBridge = createWxarcBridge({
-        automation: auto,
-        listener: { status: () => ({ healthy: true }) },
-      });
+      const { hub, routerDb, click } = env;
       const transport =
         mode === 'cordis'
-          ? createWechatTransport({
-              hub,
-              ctx: { get: (name: string) => (name === 'wxarcBridge' ? wxBridge : undefined) } as any,
-              config: { mode: 'cordis' },
-            })
-          : createWechatTransport({
-              hub,
-              config: { mode: 'http', remoteBaseUrl: 'http://127.0.0.1:18799', bridgeToken: 'tok-p34-p1-23' },
-              fetchImpl: async (url, init) => {
-                if (String(url).endsWith('/wxarc/bridge/status')) {
-                  return new Response(JSON.stringify(await wxBridge.status()), {
-                    status: 200,
-                    headers: { 'content-type': 'application/json' },
-                  });
-                }
-                const payload = JSON.parse(String(init?.body ?? '{}')) as Record<string, any>;
-                const res = await wxBridge.send({
-                  chatId: String(payload.chatId || ''),
-                  text: payload.text as string | string[],
-                  idempotencyKey: String(payload.idempotencyKey || ''),
-                  mode: 'send',
-                  reason: typeof payload.reason === 'string' ? payload.reason : undefined,
-                  skipOwnerReceipt: payload.skipOwnerReceipt === true,
-                  ...(payload.memoRef ? { memoRef: payload.memoRef } : {}),
-                  ...(typeof payload.requireOwnerId === 'string'
-                    ? { requireOwnerId: payload.requireOwnerId }
-                    : {}),
-                  ...(typeof payload.ownerRevision === 'number'
-                    ? { ownerRevision: payload.ownerRevision }
-                    : {}),
-                  ...(payload.receiptOrigin ? { receiptOrigin: payload.receiptOrigin } : {}),
-                });
-                return new Response(JSON.stringify(res), {
-                  status: 200,
-                  headers: { 'content-type': 'application/json' },
-                });
+          ? env.makeCordisTransport({ viaCtxGet: true })
+          : env.makeHttpTransport({
+              token: 'tok-p34-p1-23',
+              mockOptions: {
+                forwardMemoRef: true,
+                forwardOwnerPin: true,
+                forwardReceiptOrigin: true,
               },
             });
       hub.registerWechatTransport(transport);
       hub.registerMemoEngine?.({
         checkDeliveryEligibility: () => ({ eligible: true }),
       } as any);
-      auto.ownerReceiptSink = hub.injectOwnerReceipt?.bind(hub);
-      auto.captureOwnerReceiptContext = hub.captureOwnerReceiptContext?.bind(hub);
-      auto.releaseOwnerReceiptCapture = hub.releaseOwnerReceiptCapture?.bind(hub);
 
       const makeAgent = (id: string) => ({
         id,
@@ -11255,24 +8640,16 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
           get: (id: string) => agentsById.get(id),
         },
       });
+      const makeRouter = () =>
+        createSimpleRouterRuntime(
+          env,
+          { agentsById: agentsById as any, sessionController: {} as any },
+          { workspaceId: 'ws-p34-p1-23', awayWechatPolicy: true, customCtx: makeCtx() as any },
+        );
 
-      const router1 = createRouterRuntime({
-        hub,
-        db: routerDb,
-        homeDir: routerHome,
-        llm: null,
-        ownerDebounceMs: 0,
-        initialPolicy: {
-          enabled: true,
-          presenceMode: 'away',
-          workHoursDest: 'wechat',
-          offHoursDest: 'wechat',
-          quietHoursEnabled: false,
-        },
-        ctx: makeCtx(),
-      });
-      let router2: ReturnType<typeof createRouterRuntime> | null = null;
-      let router3: ReturnType<typeof createRouterRuntime> | null = null;
+      const router1 = makeRouter();
+      let router2: RouterRuntimeInstance | null = null;
+      let router3: RouterRuntimeInstance | null = null;
       try {
         const s1 = await router1.ownerSession.ensureSession();
         assert.equal(s1, 'sess-p34-23-1', mode);
@@ -11324,38 +8701,21 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
           },
         });
         (router1.ownerSession as any).activeTurn = makeBusyTurn('busy-1', 'req-busy-1', 1);
-        pauseNextSend = true;
-        const memoPaused = new Promise<void>((resolve) => {
-          sendPausedResolve = resolve;
-        });
+        const memoPaused = click.armPause();
         const memoPromise1 = router1.ownerSession.enqueueMemo(memoInput, ownerA);
         await memoPaused;
-        assert.equal(actualSendCount, 1, mode);
+        assert.equal(click.getCount(), 1, mode);
 
         router1.dispose();
-        sendGate.release?.();
+        click.release();
         await memoPromise1;
 
-        router2 = createRouterRuntime({
-          hub,
-          db: routerDb,
-          homeDir: routerHome,
-          llm: null,
-          ownerDebounceMs: 0,
-          initialPolicy: {
-            enabled: true,
-            presenceMode: 'away',
-            workHoursDest: 'wechat',
-            offHoursDest: 'wechat',
-            quietHoursEnabled: false,
-          },
-          ctx: makeCtx(),
-        });
+        router2 = makeRouter();
         await router2.ownerSession.ensureSession();
         (router2.ownerSession as any).activeTurn = makeBusyTurn('busy-2', 'req-busy-2', 2);
         const memoRes2 = await router2.ownerSession.enqueueMemo(memoInput, ownerA);
         assert.equal(memoRes2?.status, 'sent', `${mode}: rebuilt Router must recover busy exact memo on unchanged S1`);
-        assert.equal(actualSendCount, 1, `${mode}: must not double-send to WeChat`);
+        assert.equal(click.getCount(), 1, `${mode}: must not double-send to WeChat`);
         (router2.ownerSession as any).activeTurn = null;
         await (router2.ownerSession as any).flushDeferredMemoReceipts(s1, { resetBackoff: true });
         assert.ok(
@@ -11409,32 +8769,15 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
           rebuildNotifIso,
         );
         currentInbox.length = 0;
-        pauseNextSend = true;
-        const notifPaused = new Promise<void>((resolve) => {
-          sendPausedResolve = resolve;
-        });
+        const notifPaused = click.armPause();
         const notifPromise1 = (router2 as any).routeNotification(rebuildDec, { urgent: true });
         await notifPaused;
         const router2BeforeDispose = router2;
         router2BeforeDispose.dispose();
-        sendGate.release?.();
+        click.release();
         await notifPromise1;
 
-        router2 = createRouterRuntime({
-          hub,
-          db: routerDb,
-          homeDir: routerHome,
-          llm: null,
-          ownerDebounceMs: 0,
-          initialPolicy: {
-            enabled: true,
-            presenceMode: 'away',
-            workHoursDest: 'wechat',
-            offHoursDest: 'wechat',
-            quietHoursEnabled: false,
-          },
-          ctx: makeCtx(),
-        });
+        router2 = makeRouter();
         await router2.ownerSession.ensureSession();
         await (router2 as any).routeNotification(rebuildDec, { urgent: true });
         assert.equal(
@@ -11470,21 +8813,7 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
         router2.dispose();
         liveAgentRef = makeAgent(s1);
         agentsById.set(s1, liveAgentRef);
-        router3 = createRouterRuntime({
-          hub,
-          db: routerDb,
-          homeDir: routerHome,
-          llm: null,
-          ownerDebounceMs: 0,
-          initialPolicy: {
-            enabled: true,
-            presenceMode: 'away',
-            workHoursDest: 'wechat',
-            offHoursDest: 'wechat',
-            quietHoursEnabled: false,
-          },
-          ctx: makeCtx(),
-        });
+        router3 = makeRouter();
         await router3.ownerSession.ensureSession();
 
         const modifiedDec = { ...origDec, summary: 'MODIFIED-UNSENT-NOTIFY' };
@@ -11513,31 +8842,14 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
           '重建后撤销S1不可泄漏',
           rebuildNotifIso,
         );
-        pauseNextSend = true;
-        const leakPaused = new Promise<void>((resolve) => {
-          sendPausedResolve = resolve;
-        });
+        const leakPaused = click.armPause();
         const leakPromise1 = (router3 as any).routeNotification(leakDec, { urgent: true });
         await leakPaused;
         router3.dispose();
-        sendGate.release?.();
+        click.release();
         await leakPromise1;
 
-        const router4 = createRouterRuntime({
-          hub,
-          db: routerDb,
-          homeDir: routerHome,
-          llm: null,
-          ownerDebounceMs: 0,
-          initialPolicy: {
-            enabled: true,
-            presenceMode: 'away',
-            workHoursDest: 'wechat',
-            offHoursDest: 'wechat',
-            quietHoursEnabled: false,
-          },
-          ctx: makeCtx(),
-        });
+        const router4 = makeRouter();
         try {
           hub.revokeSessionPrincipal!(s1);
           const s2 = await router4.ownerSession.ensureSession({ forceResolve: true });
@@ -11553,224 +8865,63 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
           router4.dispose();
         }
       } finally {
-        sendGate.release?.();
-        router1.dispose();
         router2?.dispose();
         router3?.dispose();
-        await auto.close();
-        wxStore.close();
-        routerDb.close();
-        rmSync(rootDir, { recursive: true, force: true });
+        await env.cleanup(router1);
       }
     }
     void t;
   });
 
   it('z19. Pass-35 P0-35-1: immutable wxarc proactive_deliveries receiptOrigin blocks 0/33 leaks across Repro A, B (512 real drafts), and C while preserving unchanged-S1 Router rebuild recovery', async (t) => {
-    const createHttpBridgeFetch = (
-      wxBridge: ReturnType<typeof createWxarcBridge>,
-      token: string,
-      hooks?: {
-        onBeforeSend?: () => Promise<void>;
-        shouldThrowSend?: () => boolean;
-      },
-    ) => {
-      return async (url: string, init?: RequestInit) => {
-        const parsed = new URL(String(url));
-        const method = init?.method ?? 'GET';
-        if (parsed.pathname === '/wxarc/bridge/send' && hooks?.shouldThrowSend?.()) {
-          throw new Error('simulated_http_send_throw');
-        }
-        if (parsed.pathname === '/wxarc/bridge/send' && hooks?.onBeforeSend) {
-          await hooks.onBeforeSend();
-        }
-        const rawBody = typeof init?.body === 'string' ? init.body : '';
-        const chunks = rawBody ? [Buffer.from(rawBody, 'utf8')] : [];
-        const fakeReq = {
-          url: `${parsed.pathname}${parsed.search}`,
-          method,
-          headers: {
-            host: '127.0.0.1:18799',
-            authorization: `Bearer ${token}`,
-          },
-          async *[Symbol.asyncIterator]() {
-            for (const c of chunks) {
-              yield c;
-            }
-          },
-        } as any;
-        let statusCode = 200;
-        let responseBody = '';
-        const fakeRes = {
-          writableEnded: false,
-          writeHead(code: number) {
-            statusCode = code;
-          },
-          end(body?: string | Buffer) {
-            responseBody = typeof body === 'string' ? body : body ? body.toString('utf8') : '';
-            this.writableEnded = true;
-          },
-        } as any;
-        await wxBridge.handleHttpRequest(fakeReq, fakeRes);
-        return new Response(responseBody, {
-          status: statusCode,
-          headers: { 'content-type': 'application/json' },
-        });
-      };
-    };
-
     const mutations = ['revoke_s1', 'owner_b', 'rev_1_to_3'] as const;
     const notifyPaths = ['normal', 'restore', 'delayed', 'batch'] as const;
     const modes = ['cordis', 'http'] as const;
 
     for (const mode of modes) {
       for (const mutation of mutations) {
-        const rootDir = mkdtempSync(join(tmpdir(), `p35-p0-reproA-${mode}-${mutation}-`));
-        const wxDir = join(rootDir, 'wxarc');
-        const routerHome = join(rootDir, 'router');
-        const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-        const routerDb = openRouterDb({ inMemory: true });
-        const wxStore = new Store(wxDir);
         const ownerA = 'wxid_owner_p35_a';
         const ownerB = 'wxid_owner_p35_b';
-        let actualSendCount = 0;
-        let pauseNextSend = false;
-        let sendGate: { release?: () => void } = {};
-        let sendPausedResolve: (() => void) | null = null;
-        let sessionSeq = 0;
-        const injectedBySession: Array<{ sessionId: string; text: string }> = [];
-        const agentsById = new Map<string, any>();
-
-        const auto = new Automation({
-          store: wxStore,
-          listener: { status: () => ({ healthy: true }) } as any,
-          cua: {
-            prepare: async () => {
-              const commitFn: any = async (_signal?: AbortSignal, cb?: { onBeforeClick?: () => void }) => {
-                cb?.onBeforeClick?.();
-                actualSendCount += 1;
-                if (pauseNextSend) {
-                  pauseNextSend = false;
-                  sendPausedResolve?.();
-                  await new Promise<void>((resolve) => {
-                    sendGate.release = resolve;
-                  });
-                }
-                return { confirmed: true, detail: 'ok' };
-              };
-              commitFn.supportsBeforeClickCallback = true;
-              commitFn.discard = async () => {};
-              return commitFn;
-            },
-          },
-          personas: {
-            get: () => ({ id: 'p1', name: '测试人格', revision: 1 }),
-            ready: () => ({ id: 'p1', name: '测试人格', revision: 1 }),
-            defaultId: () => 'p1',
-          } as any,
-          wxarcHome: wxDir,
-          proactiveRetryDelaysMs: [0],
-          resolveTarget: async (ev: Record<string, any>) => ({
-            kind: 'text',
-            sourceId: String(ev.session || ''),
-            title: String(ev.session || ''),
-            search: String(ev.session || ''),
-            wechatId: String(ev.session || ''),
-            route: 'dm',
-            uniqueTitle: true,
-          }),
-          enrich: async (ev: any) => ev,
-          identify: async (ev: any) => ev,
-          logger: createSilentLogger(),
+        const env = createReceiptTestEnv({
+          tempPrefix: `p35-p0-reproA-${mode}-${mutation}-`,
+          controllerId: ownerA,
+          omitWechatRoot: true,
+          bridgeToken: 'tok-p35-a',
         });
-        auto.save(
-          {
-            ...auto.settings().policy,
-            enabled: true,
-            allChats: true,
-            mode: 'send',
-            provider: 'test',
-            model: 'test',
-            ownId: BOT_ID,
-            instructions: '自然简短回复',
-            personaId: 'p1',
-            controllerId: ownerA,
-          },
-          auto.settings().revision,
-        );
-        const wxBridge = createWxarcBridge({
-          automation: auto,
-          listener: { status: () => ({ healthy: true }) },
-          token: 'tok-p35-a',
-        });
+        const { hub, routerDb, auto, click } = env;
         const transport =
           mode === 'cordis'
-            ? createWechatTransport({
-                hub,
-                ctx: { get: (name: string) => (name === 'wxarcBridge' ? wxBridge : undefined) } as any,
-                config: { mode: 'cordis' },
-              })
-            : createWechatTransport({
-                hub,
-                config: { mode: 'http', remoteBaseUrl: 'http://127.0.0.1:18799', bridgeToken: 'tok-p35-a' },
-                fetchImpl: createHttpBridgeFetch(wxBridge, 'tok-p35-a'),
-              });
+            ? env.makeCordisTransport({ viaCtxGet: true })
+            : env.makeHttpTransport({ token: 'tok-p35-a', raw: true });
         hub.registerWechatTransport(transport);
-        auto.ownerReceiptSink = hub.injectOwnerReceipt?.bind(hub);
-        auto.captureOwnerReceiptContext = hub.captureOwnerReceiptContext?.bind(hub);
-        auto.releaseOwnerReceiptCapture = hub.releaseOwnerReceiptCapture?.bind(hub);
 
-        const makeCtx = () => ({
-          on: () => () => {},
-          workspaceController: { create: async () => ({ workspace: { workspaceId: 'ws-p35-a' } }) },
-          sessionController: {
-            create: async () => {
-              sessionSeq += 1;
-              const id = `sess-p35-a-${sessionSeq}`;
-              agentsById.set(id, {
-                id,
-                session: { id },
-                status: 'idle',
-                inbox: { nextStep: [], nextTurn: [] },
-                inject: async (raw: any) => {
-                  injectedBySession.push({
-                    sessionId: id,
-                    text: (raw?.content ?? []).map((p: any) => p.text ?? '').join('\n'),
-                  });
-                },
-              });
-              return { sessionId: id };
-            },
-            resolveAgent: async (sid: string) =>
-              agentsById.has(sid) ? { agent: agentsById.get(sid) } : { error: { code: 'session/not-found' } },
-            state: async () => ({ cursor: 0, active: true, running: false, queue: null, pendingInput: [] }),
-            events: async () => ({ records: [], hasMore: false }),
-          },
-          agents: {
-            withoutInitiator: <T>(fn: () => T): T => fn(),
-            get: (id: string) => agentsById.get(id),
-          },
+        const registry = createInjectedSessionRegistry('sess-p35-a', {
+          includeIdleInbox: true,
         });
+        const injectedBySession = registry.injectedSessions;
         const makeRouter = (nowMs = Date.parse('2026-12-23T10:00:00.000Z')) =>
-          createRouterRuntime({
-            hub,
-            db: routerDb,
-            homeDir: routerHome,
-            llm: null,
+          createSimpleRouterRuntime(env, registry, {
+            workspaceId: 'ws-p35-a',
             now: () => new Date(nowMs),
-            ownerDebounceMs: 0,
-            initialPolicy: {
-              enabled: true,
-              presenceMode: 'away',
-              workHoursDest: 'wechat',
-              offHoursDest: 'wechat',
-              quietHoursEnabled: false,
-            },
-            ctx: makeCtx(),
+            awayWechatPolicy: true,
+            includeAgents: true,
+            customCtx: {
+              on: () => () => {},
+              workspaceController: { create: async () => ({ workspace: { workspaceId: 'ws-p35-a' } }) },
+              sessionController: {
+                ...registry.sessionController,
+                state: async () => ({ cursor: 0, active: true, running: false, queue: null, pendingInput: [] }),
+                events: async () => ({ records: [], hasMore: false }),
+              },
+              agents: {
+                withoutInitiator: <T>(fn: () => T): T => fn(),
+                get: (id: string) => registry.agentsById.get(id),
+              },
+            } as any,
           });
 
         let r1 = makeRouter();
-        let r2: ReturnType<typeof createRouterRuntime> | null = null;
+        let r2: RouterRuntimeInstance | null = null;
         try {
           for (const notifyPath of notifyPaths) {
             const label = `reproA/${mode}/${mutation}/${notifyPath}`;
@@ -11779,7 +8930,7 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
             r1 = makeRouter();
             const s1 = await r1.ownerSession.ensureSession({ forceResolve: true });
             assert.ok(s1, label);
-            const beforeClicks = actualSendCount;
+            const beforeClicks = click.getCount();
 
             const makeDec = (id: string, threadKey: string, summary: string) =>
               routerDb.upsertDecision({
@@ -11864,14 +9015,10 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
             };
 
             const tag = `${mode}-${mutation}-${notifyPath}`;
-            pauseNextSend = true;
-            sendGate = {};
-            const paused = new Promise<void>((resolve) => {
-              sendPausedResolve = resolve;
-            });
+            const paused = click.armPause();
             const origPromise = triggerSend(r1, tag);
             await paused;
-            assert.equal(actualSendCount, beforeClicks + 1, label);
+            assert.equal(click.getCount(), beforeClicks + 1, label);
 
             if (mutation === 'revoke_s1') {
               hub.revokeSessionPrincipal!(s1);
@@ -11888,10 +9035,7 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
               await (r1.ownerSession as any).refreshOwnerState();
             }
 
-            for (let i = 0; i < 515; i += 1) {
-              const evictCap = r1.ownerSession.captureAndPinReceiptBinding(`evict-${tag}-${i}`);
-              r1.ownerSession.releaseReceiptCapture(evictCap.captureToken);
-            }
+            evictReceiptCaptures(r1, `evict-${tag}`, 515);
 
             const joinPromise = triggerSend(r1, tag);
             await delay(15);
@@ -11901,7 +9045,7 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
             r2 = makeRouter();
             await r2.ownerSession.ensureSession();
 
-            sendGate.release?.();
+            click.release();
             await Promise.all([origPromise, joinPromise]);
 
             await triggerSend(r2, tag);
@@ -11910,162 +9054,59 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
               beforeLeakCount,
               `${label}: must leak 0 receipts after 512 eviction + retry join + Router rebuild`,
             );
-            assert.equal(actualSendCount, beforeClicks + 1, `${label}: must click WeChat only once`);
+            assert.equal(click.getCount(), beforeClicks + 1, `${label}: must click WeChat only once`);
             r2.dispose();
             r2 = null;
           }
         } finally {
-          sendGate.release?.();
-          r1.dispose();
           r2?.dispose();
-          await auto.close();
-          wxStore.close();
-          routerDb.close();
-          rmSync(rootDir, { recursive: true, force: true });
+          await env.cleanup(r1);
         }
       }
     }
 
     for (const mutation of mutations) {
-      const rootDir = mkdtempSync(join(tmpdir(), `p35-p0-reproB-${mutation}-`));
-      const wxDir = join(rootDir, 'wxarc');
-      const routerHome = join(rootDir, 'router');
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const routerDb = openRouterDb({ inMemory: true });
-      const wxStore = new Store(wxDir);
       const ownerA = 'wxid_owner_p35_b_a';
       const ownerB = 'wxid_owner_p35_b_b';
-      let sessionSeq = 0;
-      let holdHttpReplay = false;
-      let httpReplayPausedResolve: (() => void) | null = null;
-      let httpReplayGate: { release?: () => void } = {};
-      const injectedBySession: Array<{ sessionId: string; text: string }> = [];
-      const agentsById = new Map<string, any>();
-
-      const auto = new Automation({
-        store: wxStore,
-        listener: { status: () => ({ healthy: true }) } as any,
-        cua: {
-          prepare: async () => {
-            const commitFn: any = async (_signal?: AbortSignal, cb?: { onBeforeClick?: () => void }) => {
-              cb?.onBeforeClick?.();
-              return { confirmed: true, detail: 'ok' };
-            };
-            commitFn.supportsBeforeClickCallback = true;
-            commitFn.discard = async () => {};
-            return commitFn;
-          },
-        },
-        personas: {
-          get: () => ({ id: 'p1', name: '测试人格', revision: 1 }),
-          ready: () => ({ id: 'p1', name: '测试人格', revision: 1 }),
-          defaultId: () => 'p1',
-        } as any,
-        wxarcHome: wxDir,
-        proactiveRetryDelaysMs: [0],
-        resolveTarget: async (ev: Record<string, any>) => ({
-          kind: 'text',
-          sourceId: String(ev.session || ''),
-          title: String(ev.session || ''),
-          search: String(ev.session || ''),
-          wechatId: String(ev.session || ''),
-          route: 'dm',
-          uniqueTitle: true,
-        }),
-        enrich: async (ev: any) => ev,
-        identify: async (ev: any) => ev,
-        logger: createSilentLogger(),
+      const replayGate = createResponseGate();
+      const env = createReceiptTestEnv({
+        tempPrefix: `p35-p0-reproB-${mutation}-`,
+        controllerId: ownerA,
+        omitWechatRoot: true,
+        bridgeToken: 'tok-p35-b',
       });
-      auto.save(
-        {
-          ...auto.settings().policy,
-          enabled: true,
-          allChats: true,
-          mode: 'send',
-          provider: 'test',
-          model: 'test',
-          ownId: BOT_ID,
-          instructions: '自然简短回复',
-          personaId: 'p1',
-          controllerId: ownerA,
-        },
-        auto.settings().revision,
-      );
-      const wxBridge = createWxarcBridge({
-        automation: auto,
-        listener: { status: () => ({ healthy: true }) },
+      const { hub, auto } = env;
+      const httpTransport = env.makeHttpTransport({
         token: 'tok-p35-b',
-      });
-      const httpTransport = createWechatTransport({
-        hub,
-        config: { mode: 'http', remoteBaseUrl: 'http://127.0.0.1:18799', bridgeToken: 'tok-p35-b' },
-        fetchImpl: createHttpBridgeFetch(wxBridge, 'tok-p35-b', {
-          onBeforeSend: async () => {
-            if (holdHttpReplay) {
-              holdHttpReplay = false;
-              httpReplayPausedResolve?.();
-              await new Promise<void>((resolve) => {
-                httpReplayGate.release = resolve;
-              });
-            }
-          },
-        }),
+        raw: true,
+        rawOptions: { onBeforeSend: () => replayGate.maybeHold() },
       });
       hub.registerWechatTransport(httpTransport);
-      auto.ownerReceiptSink = hub.injectOwnerReceipt?.bind(hub);
-      auto.captureOwnerReceiptContext = hub.captureOwnerReceiptContext?.bind(hub);
-      auto.releaseOwnerReceiptCapture = hub.releaseOwnerReceiptCapture?.bind(hub);
 
-      const makeCtx = () => ({
-        on: () => () => {},
-        workspaceController: { create: async () => ({ workspace: { workspaceId: 'ws-p35-b' } }) },
-        sessionController: {
-          create: async () => {
-            sessionSeq += 1;
-            const id = `sess-p35-b-${sessionSeq}`;
-            agentsById.set(id, {
-              id,
-              session: { id },
-              status: 'idle',
-              inbox: { nextStep: [], nextTurn: [] },
-              inject: async (raw: any) => {
-                injectedBySession.push({
-                  sessionId: id,
-                  text: (raw?.content ?? []).map((p: any) => p.text ?? '').join('\n'),
-                });
-              },
-            });
-            return { sessionId: id };
-          },
-          resolveAgent: async (sid: string) =>
-            agentsById.has(sid) ? { agent: agentsById.get(sid) } : { error: { code: 'session/not-found' } },
-          state: async () => ({ cursor: 0, active: true, running: false, queue: null, pendingInput: [] }),
-          events: async () => ({ records: [], hasMore: false }),
-        },
-        agents: {
-          withoutInitiator: <T>(fn: () => T): T => fn(),
-          get: (id: string) => agentsById.get(id),
-        },
-      });
+      const registry = createInjectedSessionRegistry('sess-p35-b', { includeIdleInbox: true });
+      const injectedBySession = registry.injectedSessions;
       const makeRouter = () =>
-        createRouterRuntime({
-          hub,
-          db: routerDb,
-          homeDir: routerHome,
-          llm: null,
-          ownerDebounceMs: 0,
-          initialPolicy: {
-            enabled: true,
-            presenceMode: 'away',
-            workHoursDest: 'wechat',
-            offHoursDest: 'wechat',
-            quietHoursEnabled: false,
-          },
-          ctx: makeCtx(),
+        createSimpleRouterRuntime(env, registry, {
+          workspaceId: 'ws-p35-b',
+          awayWechatPolicy: true,
+          includeAgents: true,
+          customCtx: {
+            on: () => () => {},
+            workspaceController: { create: async () => ({ workspace: { workspaceId: 'ws-p35-b' } }) },
+            sessionController: {
+              ...registry.sessionController,
+              state: async () => ({ cursor: 0, active: true, running: false, queue: null, pendingInput: [] }),
+              events: async () => ({ records: [], hasMore: false }),
+            },
+            agents: {
+              withoutInitiator: <T>(fn: () => T): T => fn(),
+              get: (id: string) => registry.agentsById.get(id),
+            },
+          } as any,
         });
 
       const r1 = makeRouter();
-      let r2: ReturnType<typeof createRouterRuntime> | null = null;
+      let r2: RouterRuntimeInstance | null = null;
       try {
         const s1 = await r1.ownerSession.ensureSession();
         assert.ok(s1);
@@ -12112,11 +9153,7 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
         }
 
         const beforeLeaks = injectedBySession.length;
-        holdHttpReplay = true;
-        httpReplayGate = {};
-        const pausedReplay = new Promise<void>((resolve) => {
-          httpReplayPausedResolve = resolve;
-        });
+        const pausedReplay = replayGate.arm(1);
         const replay1 = httpTransport.send({
           chatId: activeOwner,
           text: 'Repro B 重放消息',
@@ -12130,7 +9167,7 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
         r2 = makeRouter();
         await r2.ownerSession.ensureSession();
 
-        httpReplayGate.release?.();
+        replayGate.releaseAll();
         await replay1;
 
         const replay2 = await httpTransport.send({
@@ -12155,85 +9192,24 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
           `Repro B/${mutation}: 512 real draft eviction + HTTP replay + Router rebuild must leak 0`,
         );
       } finally {
-        httpReplayGate.release?.();
-        r1.dispose();
+        replayGate.releaseAll();
         r2?.dispose();
-        await auto.close();
-        wxStore.close();
-        routerDb.close();
-        rmSync(rootDir, { recursive: true, force: true });
+        await env.cleanup(r1);
       }
     }
 
     for (const mode of modes) {
       for (const mutation of mutations) {
-        const rootDir = mkdtempSync(join(tmpdir(), `p35-p0-reproC-${mode}-${mutation}-`));
-        const wxDir = join(rootDir, 'wxarc');
-        const routerHome = join(rootDir, 'router');
-        const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-        const routerDb = openRouterDb({ inMemory: true });
-        const wxStore = new Store(wxDir);
         const ownerA = 'wxid_owner_p35_c_a';
         const ownerB = 'wxid_owner_p35_c_b';
         let throwNextSend = false;
-        let sessionSeq = 0;
-        const injectedBySession: Array<{ sessionId: string; text: string }> = [];
-        const agentsById = new Map<string, any>();
-
-        const auto = new Automation({
-          store: wxStore,
-          listener: { status: () => ({ healthy: true }) } as any,
-          cua: {
-            prepare: async () => {
-              const commitFn: any = async (_signal?: AbortSignal, cb?: { onBeforeClick?: () => void }) => {
-                cb?.onBeforeClick?.();
-                return { confirmed: true, detail: 'ok' };
-              };
-              commitFn.supportsBeforeClickCallback = true;
-              commitFn.discard = async () => {};
-              return commitFn;
-            },
-          },
-          personas: {
-            get: () => ({ id: 'p1', name: '测试人格', revision: 1 }),
-            ready: () => ({ id: 'p1', name: '测试人格', revision: 1 }),
-            defaultId: () => 'p1',
-          } as any,
-          wxarcHome: wxDir,
-          proactiveRetryDelaysMs: [0],
-          resolveTarget: async (ev: Record<string, any>) => ({
-            kind: 'text',
-            sourceId: String(ev.session || ''),
-            title: String(ev.session || ''),
-            search: String(ev.session || ''),
-            wechatId: String(ev.session || ''),
-            route: 'dm',
-            uniqueTitle: true,
-          }),
-          enrich: async (ev: any) => ev,
-          identify: async (ev: any) => ev,
-          logger: createSilentLogger(),
+        const env = createReceiptTestEnv({
+          tempPrefix: `p35-p0-reproC-${mode}-${mutation}-`,
+          controllerId: ownerA,
+          omitWechatRoot: true,
+          bridgeToken: 'tok-p35-c',
         });
-        auto.save(
-          {
-            ...auto.settings().policy,
-            enabled: true,
-            allChats: true,
-            mode: 'send',
-            provider: 'test',
-            model: 'test',
-            ownId: BOT_ID,
-            instructions: '自然简短回复',
-            personaId: 'p1',
-            controllerId: ownerA,
-          },
-          auto.settings().revision,
-        );
-        const wxBridge = createWxarcBridge({
-          automation: auto,
-          listener: { status: () => ({ healthy: true }) },
-          token: 'tok-p35-c',
-        });
+        const { hub, auto, wxBridge } = env;
         const cordisProxyBridge = {
           status: () => wxBridge.status(),
           recentMessages: (p: any, s?: AbortSignal) => wxBridge.recentMessages(p, s),
@@ -12252,10 +9228,10 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
                 ctx: { get: (name: string) => (name === 'wxarcBridge' ? cordisProxyBridge : undefined) } as any,
                 config: { mode: 'cordis' },
               })
-            : createWechatTransport({
-                hub,
-                config: { mode: 'http', remoteBaseUrl: 'http://127.0.0.1:18799', bridgeToken: 'tok-p35-c' },
-                fetchImpl: createHttpBridgeFetch(wxBridge, 'tok-p35-c', {
+            : env.makeHttpTransport({
+                token: 'tok-p35-c',
+                raw: true,
+                rawOptions: {
                   shouldThrowSend: () => {
                     if (throwNextSend) {
                       throwNextSend = false;
@@ -12263,63 +9239,34 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
                     }
                     return false;
                   },
-                }),
-              });
-        hub.registerWechatTransport(transport);
-        auto.ownerReceiptSink = hub.injectOwnerReceipt?.bind(hub);
-        auto.captureOwnerReceiptContext = hub.captureOwnerReceiptContext?.bind(hub);
-        auto.releaseOwnerReceiptCapture = hub.releaseOwnerReceiptCapture?.bind(hub);
-
-        const makeCtx = () => ({
-          on: () => () => {},
-          workspaceController: { create: async () => ({ workspace: { workspaceId: 'ws-p35-c' } }) },
-          sessionController: {
-            create: async () => {
-              sessionSeq += 1;
-              const id = `sess-p35-c-${sessionSeq}`;
-              agentsById.set(id, {
-                id,
-                session: { id },
-                status: 'idle',
-                inbox: { nextStep: [], nextTurn: [] },
-                inject: async (raw: any) => {
-                  injectedBySession.push({
-                    sessionId: id,
-                    text: (raw?.content ?? []).map((p: any) => p.text ?? '').join('\n'),
-                  });
                 },
               });
-              return { sessionId: id };
-            },
-            resolveAgent: async (sid: string) =>
-              agentsById.has(sid) ? { agent: agentsById.get(sid) } : { error: { code: 'session/not-found' } },
-            state: async () => ({ cursor: 0, active: true, running: false, queue: null, pendingInput: [] }),
-            events: async () => ({ records: [], hasMore: false }),
-          },
-          agents: {
-            withoutInitiator: <T>(fn: () => T): T => fn(),
-            get: (id: string) => agentsById.get(id),
-          },
-        });
+        hub.registerWechatTransport(transport);
+
+        const registry = createInjectedSessionRegistry('sess-p35-c', { includeIdleInbox: true });
+        const injectedBySession = registry.injectedSessions;
         const makeRouter = () =>
-          createRouterRuntime({
-            hub,
-            db: routerDb,
-            homeDir: routerHome,
-            llm: null,
-            ownerDebounceMs: 0,
-            initialPolicy: {
-              enabled: true,
-              presenceMode: 'away',
-              workHoursDest: 'wechat',
-              offHoursDest: 'wechat',
-              quietHoursEnabled: false,
-            },
-            ctx: makeCtx(),
+          createSimpleRouterRuntime(env, registry, {
+            workspaceId: 'ws-p35-c',
+            awayWechatPolicy: true,
+            includeAgents: true,
+            customCtx: {
+              on: () => () => {},
+              workspaceController: { create: async () => ({ workspace: { workspaceId: 'ws-p35-c' } }) },
+              sessionController: {
+                ...registry.sessionController,
+                state: async () => ({ cursor: 0, active: true, running: false, queue: null, pendingInput: [] }),
+                events: async () => ({ records: [], hasMore: false }),
+              },
+              agents: {
+                withoutInitiator: <T>(fn: () => T): T => fn(),
+                get: (id: string) => registry.agentsById.get(id),
+              },
+            } as any,
           });
 
         const r1 = makeRouter();
-        let r2: ReturnType<typeof createRouterRuntime> | null = null;
+        let r2: RouterRuntimeInstance | null = null;
         try {
           const s1 = await r1.ownerSession.ensureSession();
           assert.ok(s1);
@@ -12333,10 +9280,7 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
           });
           assert.equal(sent1.status, 'sent');
 
-          for (let i = 0; i < 515; i += 1) {
-            const c = r1.ownerSession.captureAndPinReceiptBinding(`evict-c-${i}`);
-            r1.ownerSession.releaseReceiptCapture(c.captureToken);
-          }
+          evictReceiptCaptures(r1, 'evict-c', 515);
 
           const activeOwner = mutation === 'owner_b' ? ownerB : ownerA;
           if (mutation === 'revoke_s1') {
@@ -12388,12 +9332,8 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
             `Repro C/${mode}/${mutation}: throw -> rebuild -> retry must leak 0`,
           );
         } finally {
-          r1.dispose();
           r2?.dispose();
-          await auto.close();
-          wxStore.close();
-          routerDb.close();
-          rmSync(rootDir, { recursive: true, force: true });
+          await env.cleanup(r1);
         }
       }
     }
@@ -12451,17 +9391,7 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
 
     const modes = ['cordis', 'http'] as const;
     for (const mode of modes) {
-      const rootDir = mkdtempSync(join(tmpdir(), `p35-p1-12-${mode}-`));
-      const wxDir = join(rootDir, 'wxarc');
-      const routerHome = join(rootDir, 'router');
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const routerDb = openRouterDb({ inMemory: true });
-      const wxStore = new Store(wxDir);
       const ownerA = 'wxid_owner_p35_p1';
-      let actualSendCount = 0;
-      let pauseNextSend = false;
-      let sendGate: { release?: () => void } = {};
-      let sendPausedResolve: (() => void) | null = null;
       let throwNextInject = false;
       let agentRunning = false;
       const currentInbox: Array<Record<string, any>> = [];
@@ -12469,120 +9399,22 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
       const eventListeners = new Set<(session: { id: string }, event: Record<string, any>) => void>();
       const promptCalls: Array<{ sessionId: string; text: string; inboxSnapshot: string[] }> = [];
 
-      const auto = new Automation({
-        store: wxStore,
-        listener: { status: () => ({ healthy: true }) } as any,
-        cua: {
-          prepare: async () => {
-            const commitFn: any = async (_signal?: AbortSignal, cb?: { onBeforeClick?: () => void }) => {
-              cb?.onBeforeClick?.();
-              actualSendCount += 1;
-              if (pauseNextSend) {
-                pauseNextSend = false;
-                sendPausedResolve?.();
-                await new Promise<void>((resolve) => {
-                  sendGate.release = resolve;
-                });
-              }
-              return { confirmed: true, detail: 'ok' };
-            };
-            commitFn.supportsBeforeClickCallback = true;
-            commitFn.discard = async () => {};
-            return commitFn;
-          },
-        },
-        personas: {
-          get: () => ({ id: 'p1', name: '测试人格', revision: 1 }),
-          ready: () => ({ id: 'p1', name: '测试人格', revision: 1 }),
-          defaultId: () => 'p1',
-        } as any,
-        wxarcHome: wxDir,
-        proactiveRetryDelaysMs: [0],
-        memoEligibilityChecker: (memoId, planId, planRevision) =>
-          hub.checkMemoDeliveryEligibility(memoId, planId, planRevision),
-        resolveTarget: async (ev: Record<string, any>) => ({
-          kind: 'text',
-          sourceId: String(ev.session || ''),
-          title: String(ev.session || ''),
-          search: String(ev.session || ''),
-          wechatId: String(ev.session || ''),
-          route: 'dm',
-          uniqueTitle: true,
-        }),
-        enrich: async (ev: any) => ev,
-        identify: async (ev: any) => ev,
-        logger: createSilentLogger(),
+      const env = createReceiptTestEnv({
+        tempPrefix: `p35-p1-12-${mode}-`,
+        controllerId: ownerA,
+        omitWechatRoot: true,
+        wireMemoEligibility: true,
+        bridgeToken: 'tok-p35-p1',
       });
-      auto.save(
-        {
-          ...auto.settings().policy,
-          enabled: true,
-          allChats: true,
-          mode: 'send',
-          provider: 'test',
-          model: 'test',
-          ownId: BOT_ID,
-          instructions: '自然简短回复',
-          personaId: 'p1',
-          controllerId: ownerA,
-        },
-        auto.settings().revision,
-      );
-      const wxBridge = createWxarcBridge({
-        automation: auto,
-        listener: { status: () => ({ healthy: true }) },
-        token: 'tok-p35-p1',
-      });
+      const { hub, routerDb, wxStore, click } = env;
       const transport =
         mode === 'cordis'
-          ? createWechatTransport({
-              hub,
-              ctx: { get: (name: string) => (name === 'wxarcBridge' ? wxBridge : undefined) } as any,
-              config: { mode: 'cordis' },
-            })
-          : createWechatTransport({
-              hub,
-              config: { mode: 'http', remoteBaseUrl: 'http://127.0.0.1:18799', bridgeToken: 'tok-p35-p1' },
-              fetchImpl: async (url, init) => {
-                const parsed = new URL(String(url));
-                const rawBody = typeof init?.body === 'string' ? init.body : '';
-                const fakeReq = {
-                  url: `${parsed.pathname}${parsed.search}`,
-                  method: init?.method ?? 'GET',
-                  headers: {
-                    host: '127.0.0.1:18799',
-                    authorization: 'Bearer tok-p35-p1',
-                  },
-                  async *[Symbol.asyncIterator]() {
-                    if (rawBody) yield Buffer.from(rawBody, 'utf8');
-                  },
-                } as any;
-                let statusCode = 200;
-                let responseBody = '';
-                const fakeRes = {
-                  writableEnded: false,
-                  writeHead(code: number) {
-                    statusCode = code;
-                  },
-                  end(body?: string | Buffer) {
-                    responseBody = typeof body === 'string' ? body : body ? body.toString('utf8') : '';
-                    this.writableEnded = true;
-                  },
-                } as any;
-                await wxBridge.handleHttpRequest(fakeReq, fakeRes);
-                return new Response(responseBody, {
-                  status: statusCode,
-                  headers: { 'content-type': 'application/json' },
-                });
-              },
-            });
+          ? env.makeCordisTransport({ viaCtxGet: true })
+          : env.makeHttpTransport({ token: 'tok-p35-p1', raw: true });
       hub.registerWechatTransport(transport);
       hub.registerMemoEngine?.({
         checkDeliveryEligibility: () => ({ eligible: true }),
       } as any);
-      auto.ownerReceiptSink = hub.injectOwnerReceipt?.bind(hub);
-      auto.captureOwnerReceiptContext = hub.captureOwnerReceiptContext?.bind(hub);
-      auto.releaseOwnerReceiptCapture = hub.releaseOwnerReceiptCapture?.bind(hub);
 
       const s1Id = `sess-p35-p1-${mode}`;
       const makeAgent = () => ({
@@ -12609,58 +9441,51 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
       });
       let liveAgent = makeAgent();
 
-      const makeCtx = () => ({
-        on: (name: string, fn: any) => {
-          if (name === 'session/event') {
-            eventListeners.add(fn);
-            return () => eventListeners.delete(fn);
-          }
-          return () => {};
-        },
-        workspaceController: { create: async () => ({ workspace: { workspaceId: 'ws-p35-p1' } }) },
-        sessionController: {
-          create: async () => ({ sessionId: s1Id }),
-          resolveAgent: async (sid: string) =>
-            sid === s1Id ? { agent: liveAgent } : { error: { code: 'session/not-found' } },
-          state: async () => ({
-            cursor: sessionEvents.length,
-            active: true,
-            running: agentRunning,
-            queue: null,
-            pendingInput: [],
-          }),
-          events: async () => ({ records: [...sessionEvents], hasMore: false }),
-          prompt: async (req: any) => {
-            const text = (req?.content ?? []).map((p: any) => p.text ?? '').join('\n');
-            promptCalls.push({
-              sessionId: req.sessionId,
-              text,
-              inboxSnapshot: currentInbox.map((m) => JSON.stringify(m)),
-            });
-            return { text: '好的，已看到原消息。' };
-          },
-        },
-        agents: {
-          withoutInitiator: <T>(fn: () => T): T => fn(),
-          get: (id: string) => (id === s1Id ? liveAgent : undefined),
-        },
-      });
       const makeRouter = () =>
-        createRouterRuntime({
-          hub,
-          db: routerDb,
-          homeDir: routerHome,
-          llm: null,
-          ownerDebounceMs: 0,
-          initialPolicy: {
-            enabled: true,
-            presenceMode: 'away',
-            workHoursDest: 'wechat',
-            offHoursDest: 'wechat',
-            quietHoursEnabled: false,
+        createSimpleRouterRuntime(
+          env,
+          { agentsById: new Map(), sessionController: {} as any },
+          {
+            workspaceId: 'ws-p35-p1',
+            awayWechatPolicy: true,
+            customCtx: {
+              on: (name: string, fn: any) => {
+                if (name === 'session/event') {
+                  eventListeners.add(fn);
+                  return () => eventListeners.delete(fn);
+                }
+                return () => {};
+              },
+              workspaceController: { create: async () => ({ workspace: { workspaceId: 'ws-p35-p1' } }) },
+              sessionController: {
+                create: async () => ({ sessionId: s1Id }),
+                resolveAgent: async (sid: string) =>
+                  sid === s1Id ? { agent: liveAgent } : { error: { code: 'session/not-found' } },
+                state: async () => ({
+                  cursor: sessionEvents.length,
+                  active: true,
+                  running: agentRunning,
+                  queue: null,
+                  pendingInput: [],
+                }),
+                events: async () => ({ records: [...sessionEvents], hasMore: false }),
+                prompt: async (req: any) => {
+                  const text = extractInjectText(req);
+                  promptCalls.push({
+                    sessionId: req.sessionId,
+                    text,
+                    inboxSnapshot: currentInbox.map((m) => JSON.stringify(m)),
+                  });
+                  return { text: '好的，已看到原消息。' };
+                },
+              },
+              agents: {
+                withoutInitiator: <T>(fn: () => T): T => fn(),
+                get: (id: string) => (id === s1Id ? liveAgent : undefined),
+              },
+            } as any,
           },
-          ctx: makeCtx(),
-        });
+        );
 
       const makeDecision = (id: string, threadKey: string, summary: string) =>
         routerDb.upsertDecision({
@@ -12701,16 +9526,16 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
 
         {
           currentInbox.length = 0;
-          const clicksBefore = actualSendCount;
+          const clicksBefore = click.getCount();
           const decA = makeDecision(`dec-p35-a-${mode}`, 'org/repo#101', '对账清单原通知');
           throwNextInject = true;
           await (router as any).routeNotification(decA, { urgent: true });
-          assert.equal(actualSendCount, clicksBefore + 1);
+          assert.equal(click.getCount(), clicksBefore + 1);
           assert.equal(currentInbox.length, 0);
 
           const modDecA = makeDecision(`dec-p35-a-${mode}`, 'org/repo#101', '错误新文A-通知');
           await (router as any).routeNotification(modDecA, { urgent: true });
-          assert.equal(actualSendCount, clicksBefore + 1);
+          assert.equal(click.getCount(), clicksBefore + 1);
           assert.equal(currentInbox.length, 1);
           const textA = JSON.stringify(currentInbox[0]);
           assert.ok(textA.includes('对账清单原通知'), `${mode}: Scenario A notify must inject original text`);
@@ -12745,11 +9570,7 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
         {
           currentInbox.length = 0;
           const decB = makeDecision(`dec-p35-b-${mode}`, 'org/repo#102', '对账清单原通知B');
-          pauseNextSend = true;
-          sendGate = {};
-          const paused = new Promise<void>((resolve) => {
-            sendPausedResolve = resolve;
-          });
+          const paused = click.armPause();
           const pOrig = (router as any).routeNotification(decB, { urgent: true });
           await paused;
 
@@ -12766,7 +9587,7 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
             (router as any).routeNotification(mod3, { urgent: true }),
           ]);
           await delay(10);
-          sendGate.release?.();
+          click.release();
           await Promise.all([pOrig, concurrent]);
 
           assert.equal(currentInbox.length, 1, `${mode}: Scenario B must inject once`);
@@ -12822,15 +9643,11 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
             },
           });
           (router.ownerSession as any).activeTurn = makeBusyTurn('busy-b-1');
-          pauseNextSend = true;
-          sendGate = {};
-          const memoPaused = new Promise<void>((resolve) => {
-            sendPausedResolve = resolve;
-          });
+          const memoPaused = click.armPause();
           const memoP1 = router.ownerSession.enqueueMemo(memoOrig, ownerA);
           await memoPaused;
           router.dispose();
-          sendGate.release?.();
+          click.release();
           await memoP1;
 
           router = makeRouter();
@@ -13108,12 +9925,7 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
           );
         }
       } finally {
-        sendGate.release?.();
-        router.dispose();
-        await auto.close();
-        wxStore.close();
-        routerDb.close();
-        rmSync(rootDir, { recursive: true, force: true });
+        await env.cleanup(router);
       }
     }
 
@@ -13121,53 +9933,8 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
   });
 
   it('z21. Pass-36 P0-36-1 (tool output allowlist + cross-target reject), P1-36-1 (draft/fail retry text), P1-36-2 (no unverified line upgrade), P1-36-3 (post-eviction DSH dedupe), and N1/N2', async (t) => {
-    const createHttpBridgeFetch = (wxBridge: ReturnType<typeof createWxarcBridge>, token: string) => {
-      return async (url: string, init?: RequestInit) => {
-        const parsed = new URL(String(url));
-        const method = init?.method ?? 'GET';
-        const rawBody = typeof init?.body === 'string' ? init.body : '';
-        const chunks = rawBody ? [Buffer.from(rawBody, 'utf8')] : [];
-        const fakeReq = {
-          url: `${parsed.pathname}${parsed.search}`,
-          method,
-          headers: {
-            host: '127.0.0.1:18799',
-            authorization: `Bearer ${token}`,
-          },
-          async *[Symbol.asyncIterator]() {
-            for (const c of chunks) {
-              yield c;
-            }
-          },
-        } as any;
-        let statusCode = 200;
-        let responseBody = '';
-        const fakeRes = {
-          writableEnded: false,
-          writeHead(code: number) {
-            statusCode = code;
-          },
-          end(body?: string | Buffer) {
-            responseBody = typeof body === 'string' ? body : body ? body.toString('utf8') : '';
-            this.writableEnded = true;
-          },
-        } as any;
-        await wxBridge.handleHttpRequest(fakeReq, fakeRes);
-        return new Response(responseBody, {
-          status: statusCode,
-          headers: { 'content-type': 'application/json' },
-        });
-      };
-    };
-
     const modes = ['cordis', 'http'] as const;
     for (const mode of modes) {
-      const rootDir = mkdtempSync(join(tmpdir(), `p36-all-${mode}-`));
-      const wxDir = join(rootDir, 'wxarc');
-      const routerHome = join(rootDir, 'router');
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const routerDb = openRouterDb({ inMemory: true });
-      const wxStore = new Store(wxDir);
       const ownerA = 'wxid_owner_p36_a';
       const ownerB = 'wxid_owner_p36_b';
       let clickCount = 0;
@@ -13181,79 +9948,29 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
       const promptCalls: Array<{ sessionId: string; inboxSnapshot: string[] }> = [];
       const eventListeners: Array<(agent: any, ev: any) => void> = [];
 
-      const auto = new Automation({
-        store: wxStore,
-        listener: { status: () => ({ healthy: true }) } as any,
-        cua: {
-          prepare: async (req: any) => {
-            if (failPrepareOnce) {
-              failPrepareOnce = false;
-              throw new Error('simulated_p36_pre_click_fail');
-            }
-            const partText = String(req?.decision?.text ?? '');
-            const commitFn: any = async (_sig?: AbortSignal, cb?: { onBeforeClick?: () => void }) => {
-              cb?.onBeforeClick?.();
-              clickCount += 1;
-              deliveredTexts.push(partText);
-              return { confirmed: true, detail: 'ok' };
-            };
-            commitFn.supportsBeforeClickCallback = true;
-            commitFn.discard = async () => {};
-            return commitFn;
-          },
-        },
-        personas: {
-          get: () => ({ id: 'p1', name: '测试人格', revision: 1 }),
-          ready: () => ({ id: 'p1', name: '测试人格', revision: 1 }),
-          defaultId: () => 'p1',
-        } as any,
-        wxarcHome: wxDir,
+      const env = createReceiptTestEnv({
+        tempPrefix: `p36-all-${mode}-`,
+        controllerId: ownerA,
+        omitWechatRoot: true,
         proactiveRetryDelaysMs: [],
-        resolveTarget: async (ev: Record<string, any>) => ({
-          kind: 'text',
-          sourceId: String(ev.session || ''),
-          title: String(ev.session || ''),
-          search: String(ev.session || ''),
-          wechatId: String(ev.session || ''),
-          route: 'dm',
-          uniqueTitle: true,
-        }),
-        enrich: async (ev: any) => ev,
-        identify: async (ev: any) => ev,
-        logger: createSilentLogger(),
-      });
-      auto.save(
-        {
-          ...auto.settings().policy,
-          enabled: true,
-          allChats: true,
-          mode: 'send',
-          provider: 'test',
-          model: 'test',
-          ownId: BOT_ID,
-          instructions: '自然简短回复',
-          personaId: 'p1',
-          controllerId: ownerA,
+        bridgeToken: 'tok-p36',
+        prepare: async (req, { click }) => {
+          if (failPrepareOnce) {
+            failPrepareOnce = false;
+            throw new Error('simulated_p36_pre_click_fail');
+          }
+          const partText = String((req?.decision as { text?: unknown } | undefined)?.text ?? '');
+          return click.commitHandle('', partText, () => {
+            clickCount += 1;
+            deliveredTexts.push(partText);
+          });
         },
-        auto.settings().revision,
-      );
-      const wxBridge = createWxarcBridge({
-        automation: auto,
-        listener: { status: () => ({ healthy: true }) },
-        token: 'tok-p36',
       });
+      const { hub, routerDb, auto } = env;
       const transport =
         mode === 'cordis'
-          ? createWechatTransport({
-              hub,
-              ctx: { get: (name: string) => (name === 'wxarcBridge' ? wxBridge : undefined) } as any,
-              config: { mode: 'cordis' },
-            })
-          : createWechatTransport({
-              hub,
-              config: { mode: 'http', remoteBaseUrl: 'http://127.0.0.1:18799', bridgeToken: 'tok-p36' },
-              fetchImpl: createHttpBridgeFetch(wxBridge, 'tok-p36'),
-            });
+          ? env.makeCordisTransport({ viaCtxGet: true })
+          : env.makeHttpTransport({ token: 'tok-p36', raw: true });
       hub.registerWechatTransport(transport);
       hub.registerSink(
         createWechatSendSink({
@@ -13261,9 +9978,6 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
           config: { requireApprovalByDefault: false, ownId: BOT_ID },
         }),
       );
-      auto.ownerReceiptSink = hub.injectOwnerReceipt?.bind(hub);
-      auto.captureOwnerReceiptContext = hub.captureOwnerReceiptContext?.bind(hub);
-      auto.releaseOwnerReceiptCapture = hub.releaseOwnerReceiptCapture?.bind(hub);
 
       const registeredTools: Array<{
         name: string;
@@ -13313,66 +10027,56 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
         };
       };
 
-      const makeCtx = () => ({
-        on: (ev: string, fn: any) => {
-          if (ev === 'session/event') eventListeners.push(fn);
-          return () => {};
-        },
-        workspaceController: { create: async () => ({ workspace: { workspaceId: 'ws-p36' } }) },
-        sessionController: {
-          create: async () => {
-            sessionSeq += 1;
-            const id = `sess-p36-${mode}-${sessionSeq}`;
-            agentsById.set(id, makeAgent(id));
-            return { sessionId: id };
-          },
-          resolveAgent: async (sid: string) =>
-            agentsById.has(sid) ? { agent: agentsById.get(sid) } : { error: { code: 'session/not-found' } },
-          state: async (req: any) => {
-            const sid = req?.address?.sessionId ?? '';
-            return {
-              cursor: (eventsById.get(sid) ?? []).length,
-              active: true,
-              running: Boolean(runningById.get(sid)),
-              queue: null,
-              pendingInput: [],
-            };
-          },
-          events: async (req: any) => {
-            const sid = req?.address?.sessionId ?? '';
-            return { records: [...(eventsById.get(sid) ?? [])], hasMore: false };
-          },
-          prompt: async (req: any) => {
-            const sid = req?.address?.sessionId ?? '';
-            const snapshot = (inboxesById.get(sid) ?? []).map((m) =>
-              (m?.content ?? []).map((p: any) => p.text ?? '').join('\n'),
-            );
-            promptCalls.push({ sessionId: sid, inboxSnapshot: snapshot });
-            return { turnNumber: promptCalls.length, text: '收到' };
-          },
-        },
-        agents: {
-          withoutInitiator: <T>(fn: () => T): T => fn(),
-          get: (id: string) => agentsById.get(id),
-        },
-      });
-
       const makeRouter = () =>
-        createRouterRuntime({
-          hub,
-          db: routerDb,
-          homeDir: routerHome,
-          llm: null,
-          ownerDebounceMs: 0,
-          initialPolicy: {
-            enabled: true,
-            presenceMode: 'away',
-            workHoursDest: 'wechat',
-            offHoursDest: 'wechat',
-            quietHoursEnabled: false,
+        createSimpleRouterRuntime(
+          env,
+          { agentsById: agentsById as any, sessionController: {} as any },
+          {
+            workspaceId: 'ws-p36',
+            awayWechatPolicy: true,
+            customCtx: {
+              on: (ev: string, fn: any) => {
+                if (ev === 'session/event') eventListeners.push(fn);
+                return () => {};
+              },
+              workspaceController: { create: async () => ({ workspace: { workspaceId: 'ws-p36' } }) },
+              sessionController: {
+                create: async () => {
+                  sessionSeq += 1;
+                  const id = `sess-p36-${mode}-${sessionSeq}`;
+                  agentsById.set(id, makeAgent(id));
+                  return { sessionId: id };
+                },
+                resolveAgent: async (sid: string) =>
+                  agentsById.has(sid) ? { agent: agentsById.get(sid) } : { error: { code: 'session/not-found' } },
+                state: async (req: any) => {
+                  const sid = req?.address?.sessionId ?? '';
+                  return {
+                    cursor: (eventsById.get(sid) ?? []).length,
+                    active: true,
+                    running: Boolean(runningById.get(sid)),
+                    queue: null,
+                    pendingInput: [],
+                  };
+                },
+                events: async (req: any) => {
+                  const sid = req?.address?.sessionId ?? '';
+                  return { records: [...(eventsById.get(sid) ?? [])], hasMore: false };
+                },
+                prompt: async (req: any) => {
+                  const sid = req?.address?.sessionId ?? '';
+                  const snapshot = (inboxesById.get(sid) ?? []).map((m) => extractInjectText(m));
+                  promptCalls.push({ sessionId: sid, inboxSnapshot: snapshot });
+                  return { turnNumber: promptCalls.length, text: '收到' };
+                },
+              },
+              agents: {
+                withoutInitiator: <T>(fn: () => T): T => fn(),
+                get: (id: string) => agentsById.get(id),
+              },
+            } as any,
           },
-          ctx: makeCtx(),
-        });
+        );
 
       const makeDecision = (id: string, threadKey: string, summary: string) => ({
         id,
@@ -13680,14 +10384,75 @@ describe('Cross-package recurring memo closed-loop E2E (Hub + MemoEngine + Route
           );
         }
       } finally {
-        router.dispose();
-        await auto.close();
-        wxStore.close();
-        routerDb.close();
-        rmSync(rootDir, { recursive: true, force: true });
+        await env.cleanup(router);
       }
     }
 
     void t;
+  });
+
+  it('z22. Hub proactive delivery aborts without click or receipt when ownId switches while queued', async (t) => {
+    const deliveredTexts: string[] = [];
+    const env = createReceiptTestEnv({
+      tempPrefix: 'p37-ownid-queue-',
+      controllerId: OWNER_ID,
+      omitWechatRoot: true,
+      proactiveRetryDelaysMs: [],
+      clickOptions: { onBeforeClick: (_session, text) => deliveredTexts.push(text) },
+    });
+    const registry = createInjectedSessionRegistry('sess-ownid');
+    const router = createSimpleRouterRuntime(env, registry, { workspaceId: 'ws-ownid', awayWechatPolicy: true });
+    t.after(async () => env.cleanup(router));
+    const transport = env.makeCordisTransport();
+    env.hub.registerWechatTransport(transport);
+    env.hub.registerSink(createWechatSendSink({ transport, config: { requireApprovalByDefault: false, ownId: BOT_ID } }));
+    assert.ok(await router.ownerSession.ensureSession());
+    const waitQueued = async (key: string): Promise<void> => {
+      for (let i = 0; i < 200; i += 1) {
+        const row = env.wxStore.db
+          .prepare('SELECT status FROM proactive_deliveries WHERE idempotency_key = ?')
+          .get(key) as { status?: string } | undefined;
+        if (row?.status === 'queued') return;
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      }
+      throw new Error(`Expected ${key} to enter queued state`);
+    };
+    const runQueuedCase = async (tag: string, text: string, nextOwnId?: string) => {
+      const paused = env.click.armPause();
+      const holder = env.auto.sendProactive({
+        session: OWNER_ID,
+        text: `锁占位-${tag}`,
+        idempotencyKey: `ownid-hold-${tag}`,
+        mode: 'send',
+        reason: 'manual',
+      });
+      await paused;
+      const queuedKey = `ownid-queued-${tag}`;
+      const queued = env.hub.invokeSink('wxarc.send', {
+        action: 'send',
+        target: { chatId: OWNER_ID, expectedOwnId: BOT_ID },
+        payload: { text, reason: 'manual' },
+        idempotencyKey: queuedKey,
+      });
+      await waitQueued(queuedKey);
+      if (nextOwnId) {
+        env.auto.save({ ...env.auto.settings().policy, ownId: nextOwnId }, env.auto.settings().revision);
+      }
+      env.click.release();
+      const [holderRes, queuedRes] = await Promise.all([holder, queued]);
+      return { holderRes, queuedRes };
+    };
+    const pos = await runQueuedCase('pos', '未切换账号对照消息');
+    assert.equal(pos.holderRes.status, 'sent');
+    assert.equal(pos.queuedRes.status, 'executed');
+    assert.equal(env.click.getCount(), 2);
+    assert.ok(registry.injectedSessions.some((entry) => entry.text.includes('未切换账号对照消息')));
+    const neg = await runQueuedCase('neg', '切号后不应发送消息', 'wxid_bot_switched');
+    assert.equal(neg.holderRes.status, 'sent');
+    assert.equal(neg.queuedRes.status, 'failed');
+    assert.match(String(neg.queuedRes.detail ?? ''), /ownId/i);
+    assert.equal(env.click.getCount(), 3);
+    assert.equal(deliveredTexts.includes('切号后不应发送消息'), false);
+    assert.equal(registry.injectedSessions.some((entry) => entry.text.includes('切号后不应发送消息')), false);
   });
 });

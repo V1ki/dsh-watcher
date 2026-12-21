@@ -202,7 +202,7 @@ describe('dsh-watcher-bundle cross-package E2E flows', () => {
   });
 
   it('Flow 3 & 4: time_nudge atmosphere/budget and long_watch rumor-filter -> #223 wakeup + WeChat ping via WxarcHostBridge', async (t) => {
-    t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-11-25T06:00:00Z') });
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.parse('2026-11-25T06:00:00Z') });
     const { ctx, watcher, delivered } = createHarness();
     const wxDb = new DatabaseSync(':memory:');
     wxDb.exec('CREATE TABLE events (seq INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, payload TEXT NOT NULL); CREATE TABLE wxarc_chat_state (scope TEXT PRIMARY KEY, paused INTEGER NOT NULL DEFAULT 0);');

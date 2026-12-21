@@ -27,6 +27,8 @@ export const OWNER_SCOPE_PREFIX = 'owner:';
 export const FOUNDATION_FALLBACK_CATEGORY = '基础事实';
 export const FOUNDATION_MATCH_LIMIT = 6;
 export const FOUNDATION_FALLBACK_LIMIT = 4;
+export const PERSONA_MEMORY_COLUMNS =
+  'id, persona_id, scope, event_seq, note, quote, at, source_key, category, subject_wxid, speaker_wxid, visibility, audience_tag, edited_at, revoked_at, metadata';
 
 export interface PersonaMemoryFullRow {
   id: number;
@@ -71,28 +73,23 @@ export function parseMetadataJson(raw: string | null | undefined): PersonaMemory
   return parseJsonObject(raw) as PersonaMemoryMetadata;
 }
 
+function coerceFromSet<T extends string>(raw: unknown, valid: ReadonlySet<T>, fallback: T): T {
+  return typeof raw === 'string' && valid.has(raw as T) ? (raw as T) : fallback;
+}
+
 export function coerceVisibility(
   raw: unknown,
   fallback: MemoryVisibility = 'room',
 ): MemoryVisibility {
-  if (typeof raw === 'string' && VALID_MEMORY_VISIBILITIES.has(raw as MemoryVisibility)) {
-    return raw as MemoryVisibility;
-  }
-  return fallback;
+  return coerceFromSet(raw, VALID_MEMORY_VISIBILITIES, fallback);
 }
 
 export function coerceAudienceTag(raw: unknown, fallback: AudienceTag = ''): AudienceTag {
-  if (typeof raw === 'string' && VALID_AUDIENCE_TAGS.has(raw as AudienceTag)) {
-    return raw as AudienceTag;
-  }
-  return fallback;
+  return coerceFromSet(raw, VALID_AUDIENCE_TAGS, fallback);
 }
 
 export function coerceChatCircle(raw: unknown, fallback: ChatCircle = 'external'): ChatCircle {
-  if (typeof raw === 'string' && VALID_CHAT_CIRCLES.has(raw as ChatCircle)) {
-    return raw as ChatCircle;
-  }
-  return fallback;
+  return coerceFromSet(raw, VALID_CHAT_CIRCLES, fallback);
 }
 
 export function rowToFullMemoryRecord(row: PersonaMemoryFullRow): PersonaMemoryRecord {
@@ -143,6 +140,30 @@ export function bumpMemoryVersion(store: PersonaDb): number {
   return next;
 }
 
+interface ChatCircleRow {
+  chat_id: string;
+  circle: string;
+  label: string;
+  updated_at: number;
+}
+
+function rowToChatCircleRecord(row: ChatCircleRow): ChatCircleRecord {
+  return {
+    chatId: row.chat_id,
+    circle: coerceChatCircle(row.circle, 'external'),
+    label: row.label ?? '',
+    updatedAt: Number(row.updated_at),
+    labeled: true,
+  };
+}
+
+function circleToVaultVisibility(circle: ChatCircle): VaultVisibility {
+  if (circle === 'work') return 'work';
+  if (circle === 'family') return 'family';
+  if (circle === 'external') return 'external';
+  return 'owner_private';
+}
+
 export function getChatCircleRecord(store: PersonaDb, chatId: string): ChatCircleRecord {
   const keys = buildChatCircleLookupKeys(chatId);
   if (keys.length === 0) {
@@ -152,17 +173,9 @@ export function getChatCircleRecord(store: PersonaDb, chatId: string): ChatCircl
     'SELECT chat_id, circle, label, updated_at FROM chat_circle WHERE chat_id = ?',
   );
   for (const key of keys) {
-    const row = stmt.get(key) as
-      | { chat_id: string; circle: string; label: string; updated_at: number }
-      | undefined;
+    const row = stmt.get(key) as ChatCircleRow | undefined;
     if (row) {
-      return {
-        chatId: row.chat_id,
-        circle: coerceChatCircle(row.circle, 'external'),
-        label: row.label ?? '',
-        updatedAt: Number(row.updated_at),
-        labeled: true,
-      };
+      return rowToChatCircleRecord(row);
     }
   }
   return { chatId: keys[0]!, circle: 'external', label: '', updatedAt: 0, labeled: false };
@@ -176,10 +189,7 @@ export function resolveVaultVisibilityRecord(
   if (!record.labeled) {
     return 'owner_private';
   }
-  if (record.circle === 'work') return 'work';
-  if (record.circle === 'family') return 'family';
-  if (record.circle === 'external') return 'external';
-  return 'owner_private';
+  return circleToVaultVisibility(record.circle);
 }
 
 export function resolveRecordVaultVisibility(
@@ -206,10 +216,7 @@ export function resolveRecordVaultVisibility(
     ) {
       return input.circle;
     }
-    if (roomRec.circle === 'work') return 'work';
-    if (roomRec.circle === 'family') return 'family';
-    if (roomRec.circle === 'external') return 'external';
-    return 'owner_private';
+    return circleToVaultVisibility(roomRec.circle);
   }
   if (input.circle === 'family') return 'family';
   if (input.circle === 'work') return 'work';
@@ -273,14 +280,8 @@ export function deleteChatCircleRecord(store: PersonaDb, chatId: string): boolea
 export function listChatCircleRecords(store: PersonaDb): ChatCircleRecord[] {
   const rows = store.db
     .prepare('SELECT chat_id, circle, label, updated_at FROM chat_circle ORDER BY chat_id ASC')
-    .all() as Array<{ chat_id: string; circle: string; label: string; updated_at: number }>;
-  return rows.map((row) => ({
-    chatId: row.chat_id,
-    circle: coerceChatCircle(row.circle, 'external'),
-    label: row.label ?? '',
-    updatedAt: Number(row.updated_at),
-    labeled: true,
-  }));
+    .all() as unknown as ChatCircleRow[];
+  return rows.map(rowToChatCircleRecord);
 }
 
 export function computeContextStamp(store: PersonaDb, input: ContextStampInput): ContextStamp {
@@ -353,14 +354,11 @@ export function selectDrawerMemories(
   foundationCandidates: PersonaMemoryRecord[];
   recentMemories: PersonaMemoryRecord[];
 } {
-  const cols =
-    'id, persona_id, scope, event_seq, note, quote, at, source_key, category, subject_wxid, speaker_wxid, visibility, audience_tag, edited_at, revoked_at, metadata';
-
   let recentMemories: PersonaMemoryRecord[] = [];
   if (limit > 0) {
     const rawRows = store.db
       .prepare(
-        `SELECT ${cols}
+        `SELECT ${PERSONA_MEMORY_COLUMNS}
          FROM persona_memory
          WHERE persona_id = ?
            AND revoked_at IS NULL
@@ -413,34 +411,26 @@ export function selectDrawerMemories(
   let foundationMemories: PersonaMemoryRecord[] = [];
   if (access.allowOwnerPrivate && !access.isGroup) {
     const ownerId = input.ownerId?.trim();
+    const exactOwnerTarget = ownerId || (input.ownerPreview === true ? '' : access.activeChatId);
     let fRows: PersonaMemoryFullRow[] = [];
-    if (ownerId) {
+    if (exactOwnerTarget) {
       fRows = store.db
         .prepare(
-          `SELECT ${cols}
+          `SELECT ${PERSONA_MEMORY_COLUMNS}
            FROM persona_memory
            WHERE persona_id = ? AND scope = ? AND source_key LIKE 'foundation:%' AND visibility = 'owner_private' AND revoked_at IS NULL
            ORDER BY id ASC`,
         )
-        .all(personaId, `${OWNER_SCOPE_PREFIX}${ownerId}`) as unknown as PersonaMemoryFullRow[];
+        .all(personaId, `${OWNER_SCOPE_PREFIX}${exactOwnerTarget}`) as unknown as PersonaMemoryFullRow[];
     } else if (input.ownerPreview === true) {
       fRows = store.db
         .prepare(
-          `SELECT ${cols}
+          `SELECT ${PERSONA_MEMORY_COLUMNS}
            FROM persona_memory
            WHERE persona_id = ? AND scope LIKE 'owner:%' AND source_key LIKE 'foundation:%' AND visibility = 'owner_private' AND revoked_at IS NULL
            ORDER BY id ASC`,
         )
         .all(personaId) as unknown as PersonaMemoryFullRow[];
-    } else if (access.activeChatId) {
-      fRows = store.db
-        .prepare(
-          `SELECT ${cols}
-           FROM persona_memory
-           WHERE persona_id = ? AND scope = ? AND source_key LIKE 'foundation:%' AND visibility = 'owner_private' AND revoked_at IS NULL
-           ORDER BY id ASC`,
-        )
-        .all(personaId, `${OWNER_SCOPE_PREFIX}${access.activeChatId}`) as unknown as PersonaMemoryFullRow[];
     }
     foundationCandidates = fRows.map(rowToFullMemoryRecord);
     foundationMemories = rankFoundationFn(foundationCandidates, input.queryText);

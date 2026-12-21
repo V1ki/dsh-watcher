@@ -330,6 +330,34 @@ function markDraftStatus(
   }
 }
 
+function validateOutgoingMediaArgs(
+  rawImagePath: unknown,
+  rawStickerId: unknown,
+  config: Pick<WechatSendSinkConfig, 'validateImagePath' | 'resolveSticker'>,
+): { ok: true; imagePath?: string; stickerId?: string } | { ok: false; detail: string } {
+  const imageCheck = normalizeImagePath(rawImagePath);
+  if (!imageCheck.ok) {
+    return { ok: false, detail: imageCheck.error };
+  }
+  const imagePath = imageCheck.imagePath;
+  if (imagePath && config.validateImagePath) {
+    try {
+      config.validateImagePath(imagePath);
+    } catch (err) {
+      return { ok: false, detail: err instanceof Error ? err.message : String(err) };
+    }
+  }
+  const stickerCheck = normalizeStickerId(rawStickerId);
+  if (!stickerCheck.ok) {
+    return { ok: false, detail: stickerCheck.error };
+  }
+  const stickerId = stickerCheck.stickerId;
+  if (stickerId && config.resolveSticker && !config.resolveSticker(stickerId)) {
+    return { ok: false, detail: `Sticker "${stickerId}" not found in sticker library` };
+  }
+  return { ok: true, imagePath, stickerId };
+}
+
 function sanitizeProactiveSendToolOutput(value: unknown): SinkInvokeResult {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
     return { status: 'failed', detail: 'invalid_sink_result' };
@@ -451,36 +479,15 @@ export function createWechatSendSink(options: CreateWechatSendSinkOptions): Acti
         };
       }
 
-      const imageCheck = normalizeImagePath(input.payload?.imagePath);
-      if (!imageCheck.ok) {
-        return { status: 'failed', detail: imageCheck.error };
+      const mediaCheck = validateOutgoingMediaArgs(
+        input.payload?.imagePath,
+        input.payload?.stickerId,
+        config,
+      );
+      if (!mediaCheck.ok) {
+        return { status: 'failed', detail: mediaCheck.detail };
       }
-      const imagePath = imageCheck.imagePath;
-      if (imagePath && config.validateImagePath) {
-        try {
-          config.validateImagePath(imagePath);
-        } catch (err) {
-          return {
-            status: 'failed',
-            detail: err instanceof Error ? err.message : String(err),
-          };
-        }
-      }
-
-      const stickerCheck = normalizeStickerId(input.payload?.stickerId);
-      if (!stickerCheck.ok) {
-        return { status: 'failed', detail: stickerCheck.error };
-      }
-      const stickerId = stickerCheck.stickerId;
-      if (stickerId && config.resolveSticker) {
-        const resolvedSticker = config.resolveSticker(stickerId);
-        if (!resolvedSticker) {
-          return {
-            status: 'failed',
-            detail: `Sticker "${stickerId}" not found in sticker library`,
-          };
-        }
-      }
+      const { imagePath, stickerId } = mediaCheck;
 
       const normalized = normalizeSegments(input.payload ?? {}, Boolean(stickerId || imagePath));
       if (!normalized.ok) {
@@ -824,32 +831,11 @@ export function registerWechatSendTool(
       const effectiveSessionId = principal?.rootSessionId || sessionId;
       const explicitChatId = typeof args.chatId === 'string' ? args.chatId.trim() : '';
       const chatId = explicitChatId || resolveDefaultTarget(config);
-      const imageCheck = normalizeImagePath(args.imagePath);
-      if (!imageCheck.ok) {
-        return { status: 'failed', detail: imageCheck.error };
+      const mediaCheck = validateOutgoingMediaArgs(args.imagePath, args.stickerId, config);
+      if (!mediaCheck.ok) {
+        return { status: 'failed', detail: mediaCheck.detail };
       }
-      const imagePath = imageCheck.imagePath;
-      if (imagePath && config.validateImagePath) {
-        try {
-          config.validateImagePath(imagePath);
-        } catch (err) {
-          return {
-            status: 'failed',
-            detail: err instanceof Error ? err.message : String(err),
-          };
-        }
-      }
-      const stickerCheck = normalizeStickerId(args.stickerId);
-      if (!stickerCheck.ok) {
-        return { status: 'failed', detail: stickerCheck.error };
-      }
-      const stickerId = stickerCheck.stickerId;
-      if (stickerId && config.resolveSticker && !config.resolveSticker(stickerId)) {
-        return {
-          status: 'failed',
-          detail: `Sticker "${stickerId}" not found in sticker library`,
-        };
-      }
+      const { imagePath, stickerId } = mediaCheck;
       const rawText = args.text as string | string[] | undefined;
       const textCheck = normalizeProactiveParts(rawText, Boolean(stickerId || imagePath));
       if (!textCheck.ok) {

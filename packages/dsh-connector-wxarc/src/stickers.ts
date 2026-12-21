@@ -278,8 +278,15 @@ export interface StickerSearchResult {
   };
 }
 
+export interface StickerReleaseScope {
+  runId?: string;
+  jobId?: number;
+  ticket?: string;
+}
+
 export interface StickerJob {
   id: number;
+  status?: string;
   event: CuaEvent & {
     session?: string;
     dshRunId?: string;
@@ -470,6 +477,7 @@ export class Stickers {
   private readonly options: StickersOptions;
   private readonly tickets: Map<string, StickerLease>;
   private panelOpen: boolean;
+  private panelOwner: (StickerReleaseScope & { query?: string }) | null;
 
   constructor(auto: StickersAutomation, bridge: StickersBridge, options?: StickersOptions) {
     this.auto = auto;
@@ -479,10 +487,82 @@ export class Stickers {
     this.options = options ?? {};
     this.tickets = new Map();
     this.panelOpen = false;
+    this.panelOwner = null;
   }
 
   hasActiveLease(): boolean {
     return this.panelOpen;
+  }
+
+  panelOwnerRunId(): string | undefined {
+    if (!this.panelOpen) return undefined;
+    return this.panelOwner?.runId ?? this.lease?.runId;
+  }
+
+  private normalizeScope(scope?: StickerReleaseScope): StickerReleaseScope | null {
+    if (!scope) return null;
+    const ticket = typeof scope.ticket === 'string' && scope.ticket.length > 0 ? scope.ticket : undefined;
+    const runId = typeof scope.runId === 'string' && scope.runId.length > 0 ? scope.runId : undefined;
+    const jobId = typeof scope.jobId === 'number' ? scope.jobId : undefined;
+    return ticket || runId || jobId !== undefined ? { ticket, runId, jobId } : null;
+  }
+
+  private matchesScope(entry: StickerReleaseScope, normalized: StickerReleaseScope): boolean {
+    if (normalized.ticket !== undefined && entry.ticket !== normalized.ticket) return false;
+    if (normalized.runId !== undefined && entry.runId !== normalized.runId) return false;
+    if (normalized.jobId !== undefined && entry.jobId !== normalized.jobId) return false;
+    return true;
+  }
+
+  private dropNormalizedTickets(normalized: StickerReleaseScope): number {
+    let removed = 0;
+    if (normalized.ticket !== undefined) {
+      const entry = this.tickets.get(normalized.ticket);
+      if (entry && this.matchesScope(entry, normalized)) {
+        this.tickets.delete(normalized.ticket);
+        removed = 1;
+      }
+    } else {
+      for (const [key, entry] of this.tickets) {
+        if (this.matchesScope(entry, normalized)) {
+          this.tickets.delete(key);
+          removed++;
+        }
+      }
+    }
+    if (this.lease && this.matchesScope(this.lease, normalized)) {
+      if (removed === 0) removed = 1;
+      this.restoreLeaseFromTickets();
+    }
+    return removed;
+  }
+
+  private restoreLeaseFromTickets(now = Date.now()): void {
+    this.pruneTickets(now);
+    let latest: StickerLease | null = null;
+    for (const entry of this.tickets.values()) {
+      latest = entry;
+    }
+    this.lease = latest;
+  }
+
+  needsGuiRelease(scope?: StickerReleaseScope): boolean {
+    if (!this.panelOpen) return false;
+    if (!scope) return true;
+    const normalized = this.normalizeScope(scope);
+    const owner = this.panelOwner ?? this.lease;
+    return Boolean(normalized && owner && this.matchesScope(owner, normalized));
+  }
+
+  dropTickets(scope?: StickerReleaseScope): number {
+    if (!scope) {
+      const removed = this.tickets.size || (this.lease ? 1 : 0);
+      this.tickets.clear();
+      this.lease = null;
+      return removed;
+    }
+    const normalized = this.normalizeScope(scope);
+    return normalized ? this.dropNormalizedTickets(normalized) : 0;
   }
 
   queryForTicket(ticket?: string): string | undefined {
@@ -505,23 +585,19 @@ export class Stickers {
     return filePath;
   }
 
-  async closePanel(query: string | undefined, signal: AbortSignal): Promise<void> {
+  async closePanel(_query: string | undefined, signal: AbortSignal): Promise<void> {
     try {
       const state = await this.cua.state(signal);
       if (!this.hasPanelNode(state)) {
-        this.panelOpen = false;
         return;
-      }
-      if (query !== undefined) {
-        try {
-          stickerLayout(state, query);
-        } catch {}
       }
       if (state.info?.frontmostApp === APP) {
         await this.cua.call('pressKey', { key: 'Escape' }, signal, true);
       }
-    } catch {}
-    this.panelOpen = false;
+    } catch {} finally {
+      this.panelOpen = false;
+      this.panelOwner = null;
+    }
   }
 
   private async openSearchPanel(
@@ -529,6 +605,8 @@ export class Stickers {
     query: string,
     signal: AbortSignal,
     triggerEvent?: CuaEvent,
+    owner?: StickerReleaseScope & { query?: string },
+    onPanelOpened?: () => void,
   ): Promise<{ state: CuaAppState; layout: StickerLayout }> {
     if (!this.cua.openChat) {
       throw Error('表情面板未打开且无法重新定位聊天窗口');
@@ -547,11 +625,16 @@ export class Stickers {
       (n) => n.role === 'AXButton' && Boolean(n.title?.startsWith('发送表情')),
       '找不到表情入口',
     );
-    if (!chatNodes.some((n) => n.identifier === 'emoticon_panel_tool_bar')) {
+    const needClick = !chatNodes.some((n) => n.identifier === 'emoticon_panel_tool_bar');
+    if (needClick) {
       await this.cua.clickFrame(button.frame, signal);
-      await this.cua.pause(300, signal);
     }
     this.panelOpen = true;
+    this.panelOwner = owner ?? { query };
+    onPanelOpened?.();
+    if (needClick) {
+      await this.cua.pause(300, signal);
+    }
     state = await this.cua.state(signal);
     const tab = one(
       flatten(state.accessibility?.nodes),
@@ -608,8 +691,8 @@ export class Stickers {
     if (!run || run.preview || run.manual || !run.job_id) {
       throw Error('表情搜索仅用于当前正在处理的微信聊天');
     }
-    const job = this.auto.job!(run.job_id);
-    if (job.event.kind !== 'text') throw Error('朋友圈评论不发送表情包');
+    const initialJob = this.auto.job!(run.job_id);
+    if (initialJob.event.kind !== 'text') throw Error('朋友圈评论不发送表情包');
     const model = await this.bridge.ctx!.llm.resolveModelInfo(
       this.auto.settings().policy.provider,
       this.auto.settings().policy.model,
@@ -618,17 +701,69 @@ export class Stickers {
     if (!model.inputModalities?.includes('image')) {
       throw Error('当前模型不能看表情候选图');
     }
+    exec.signal.throwIfAborted();
     const query = args.query.trim();
+    const isRunActiveForSearch = (
+      liveRun: StickersBridgeRun | null | undefined,
+      expectedRunId?: string,
+    ): boolean =>
+      Boolean(
+        liveRun &&
+          (expectedRunId === undefined || liveRun.id === expectedRunId) &&
+          !liveRun.preview &&
+          !liveRun.manual &&
+          (liveRun.status === undefined ||
+            ['running', 'waiting', 'admitting'].includes(liveRun.status)),
+      );
+    const assertSearchStillValid = (signal: AbortSignal): StickerJob => {
+      signal.throwIfAborted();
+      if (
+        row &&
+        this.bridge.active &&
+        !isRunActiveForSearch(this.bridge.active(row.session_id), run.id)
+      ) {
+        throw Error('当前微信回复任务已取消或变更，未搜索表情');
+      }
+      if (this.bridge.run && !isRunActiveForSearch(this.bridge.run(run.id))) {
+        throw Error('当前微信回复任务已取消或变更，未搜索表情');
+      }
+      const freshJob = this.auto.job!(run.job_id!);
+      if (freshJob.event.kind !== 'text') {
+        throw Error('朋友圈评论不发送表情包');
+      }
+      if (
+        freshJob.status !== undefined &&
+        !['agent_running', 'agent_waiting', 'processing', 'queued'].includes(freshJob.status)
+      ) {
+        throw Error('当前微信回复任务已结束，未搜索表情');
+      }
+      if (freshJob.event.dshRunId !== undefined && freshJob.event.dshRunId !== run.id) {
+        throw Error('当前微信回复任务已更新，未搜索表情');
+      }
+      this.auto.assertCurrent?.(freshJob, signal);
+      return freshJob;
+    };
     const runSearch = async (abort: AbortController): Promise<StickerSearchResult> => {
       const signals = [abort.signal, exec.signal, AbortSignal.timeout(60000)];
       if (this.auto.controller) signals.splice(2, 0, this.auto.controller.signal);
       const signal = AbortSignal.any(signals);
+      let openedPanel = false;
+      let createdTicket: string | null = null;
       try {
-        this.auto.assertCurrent?.(job, signal);
+        const currentJob = assertSearchStillValid(signal);
         if (this.panelOpen) {
           throw Error('另一个聊天正在选择表情，请使用文字回复');
         }
-        const { state, layout } = await this.openSearchPanel(job.rule, query, signal, job.event);
+        const { state, layout } = await this.openSearchPanel(
+          currentJob.rule,
+          query,
+          signal,
+          currentJob.event,
+          { runId: run.id, jobId: currentJob.id, query },
+          () => {
+            openedPanel = true;
+          },
+        );
         const selectable: number[] = [];
         for (let i = 0; i < layout.cells.length; i++) {
           const cellShot = await this.shot(state, layout.cells[i], signal);
@@ -638,15 +773,15 @@ export class Stickers {
         if (!selectable.length) {
           throw Error('未能检测到有效表情候选，请使用文字回复');
         }
-        this.auto.assertCurrent?.(job, signal);
+        const verifiedJob = assertSearchStillValid(signal);
         const now = Date.now();
         const ticket = randomUUID();
         const cached: StickerLease = {
           ticket,
           runId: run.id,
-          jobId: job.id,
+          jobId: verifiedJob.id,
           query,
-          target: job.rule,
+          target: verifiedJob.rule,
           layout,
           windowId: state.info?.window?.id,
           stable: selectable,
@@ -654,10 +789,12 @@ export class Stickers {
           createdAt: now,
           expires: now + 90000,
         };
+        this.pruneTickets(now);
         this.lease = cached;
         this.tickets.set(ticket, cached);
-        this.pruneTickets(now);
+        createdTicket = ticket;
         await this.closePanel(query, AbortSignal.timeout(3000));
+        openedPanel = false;
         return {
           ticket,
           query,
@@ -671,16 +808,19 @@ export class Stickers {
           },
         };
       } catch (e) {
-        await this.closePanel(query, AbortSignal.timeout(3000));
+        if (createdTicket) {
+          this.dropTickets({ ticket: createdTicket });
+        }
+        if (openedPanel) {
+          await this.closePanel(query, AbortSignal.timeout(3000));
+        }
         throw e;
-      } finally {
-        this.panelOpen = false;
       }
     };
     if (typeof this.auto.withGuiLock === 'function') {
       try {
         return await this.auto.withGuiLock(
-          { event: job.event as Record<string, unknown>, signal: exec.signal, waitTimeoutMs: 10000 },
+          { event: initialJob.event as Record<string, unknown>, signal: exec.signal, waitTimeoutMs: 10000 },
           runSearch,
         );
       } catch (err) {
@@ -710,32 +850,64 @@ export class Stickers {
     }
   }
 
-  async release(signal: AbortSignal): Promise<void> {
-    const lease = this.lease;
-    this.lease = null;
-    if (lease?.ticket) this.tickets.delete(lease.ticket);
-    if (!lease && !this.panelOpen) return;
-    await this.closePanel(lease?.query, signal);
+  async release(signal: AbortSignal, scope?: StickerReleaseScope): Promise<void> {
+    const normalized = scope ? this.normalizeScope(scope) : undefined;
+    if (scope && !normalized) return;
+    const owner = this.panelOwner ?? this.lease;
+    const shouldClose = normalized
+      ? Boolean(this.panelOpen && owner && this.matchesScope(owner, normalized))
+      : Boolean(this.lease || this.panelOpen);
+    const closeQuery = shouldClose ? owner?.query : undefined;
+    if (normalized) this.dropNormalizedTickets(normalized);
+    else this.dropTickets();
+    if (!shouldClose) {
+      if (!normalized) this.panelOwner = null;
+      return;
+    }
+    await this.closePanel(closeQuery, signal);
   }
 
   async reconcile(signal: AbortSignal): Promise<void> {
     const now = Date.now();
-    this.pruneTickets(now);
-    if (this.lease) {
-      const r = this.bridge.run?.(this.lease.runId);
-      if (
-        now > this.lease.expires ||
+    const isRunInactive = (runId?: string): boolean => {
+      if (!runId || !this.bridge.run) return false;
+      const r = this.bridge.run(runId);
+      return (
         !r ||
-        r.manual ||
+        Boolean(r.manual) ||
         !['running', 'waiting', 'admitting', 'ready'].includes(r.status ?? '')
-      ) {
-        if (this.panelOpen) {
-          await this.release(signal);
-        } else {
-          if (this.lease.ticket) this.tickets.delete(this.lease.ticket);
-          this.lease = null;
+      );
+    };
+    const isInvalidLease = (entry: StickerLease): boolean =>
+      now > entry.expires || isRunInactive(entry.runId);
+    let leaseInvalidated = false;
+    for (const [key, entry] of this.tickets) {
+      if (isInvalidLease(entry)) {
+        this.tickets.delete(key);
+        if (this.lease?.ticket === key) {
+          leaseInvalidated = true;
         }
       }
+    }
+    if (this.lease && isInvalidLease(this.lease)) {
+      if (this.lease.ticket) this.tickets.delete(this.lease.ticket);
+      leaseInvalidated = true;
+    }
+    if (leaseInvalidated) {
+      this.restoreLeaseFromTickets(now);
+    }
+    if (!this.panelOpen) return;
+    const owner = this.panelOwner ?? this.lease;
+    const ownerExpired = Boolean(
+      owner && 'expires' in owner && typeof owner.expires === 'number' && now > owner.expires,
+    );
+    const ownerTicketMissing = Boolean(
+      owner?.ticket &&
+        !this.tickets.has(owner.ticket) &&
+        this.lease?.ticket !== owner.ticket,
+    );
+    if (!owner || ownerExpired || isRunInactive(owner.runId) || ownerTicketMissing) {
+      await this.closePanel(owner?.query, signal);
     }
   }
 
@@ -770,6 +942,13 @@ export class Stickers {
     let activeWindowId = cached.windowId;
     let latestShot: StickerShot | null = null;
     let handoff = false;
+    let openedPanel = false;
+    const panelOwner = {
+      runId: cached.runId,
+      jobId: cached.jobId,
+      ticket: cached.ticket,
+      query: expectedQuery,
+    };
     try {
       const initialState = await this.cua.state(signal);
       if (this.hasPanelNode(initialState)) {
@@ -780,8 +959,19 @@ export class Stickers {
         activeLayout = layout;
         activeWindowId = activeWindowId ?? initialState.info?.window?.id;
         this.panelOpen = true;
+        this.panelOwner = panelOwner;
+        openedPanel = true;
       } else {
-        const reopened = await this.openSearchPanel(targetRule, expectedQuery, signal);
+        const reopened = await this.openSearchPanel(
+          targetRule,
+          expectedQuery,
+          signal,
+          undefined,
+          panelOwner,
+          () => {
+            openedPanel = true;
+          },
+        );
         activeLayout = reopened.layout;
         activeWindowId = reopened.state.info?.window?.id;
       }
@@ -807,10 +997,6 @@ export class Stickers {
       activeLayout = verified.layout;
       latestShot = verified.shot;
       let used = false;
-      const clearCached = (): void => {
-        this.tickets.delete(v.ticket);
-        if (this.lease?.ticket === v.ticket) this.lease = null;
-      };
       const commit: PreparedCommit = async (
         s: AbortSignal,
         commitOptions?: PreparedCommitOptions,
@@ -823,13 +1009,13 @@ export class Stickers {
           if (beforeClickSend) {
             const gate = await beforeClickSend({ job, query: expectedQuery, index: v.index });
             if (!gate.allow) {
-              clearCached();
+              this.dropTickets({ ticket: v.ticket });
               await this.closePanel(expectedQuery, AbortSignal.timeout(3000));
               return { confirmed: false, detail: gate.reason || '表情发送已被安全策略拦截' };
             }
           }
           const before = this.auto.tail();
-          clearCached();
+          this.dropTickets({ ticket: v.ticket });
           await commitOptions?.onBeforeClick?.();
           await this.cua.clickFrame(current.layout.cells[v.index - 1], s);
           const afterClick = await this.cua.state(s);
@@ -876,17 +1062,20 @@ export class Stickers {
           throw err;
         } finally {
           this.panelOpen = false;
+          if (this.panelOwner?.ticket === v.ticket) {
+            this.panelOwner = null;
+          }
         }
       };
       commit.discard = async (s: AbortSignal): Promise<void> => {
-        clearCached();
+        this.dropTickets({ ticket: v.ticket });
         await this.closePanel(expectedQuery, s);
       };
       commit.supportsBeforeClickCallback = true;
       handoff = true;
       return commit;
     } finally {
-      if (!handoff) {
+      if (!handoff && openedPanel) {
         await this.closePanel(expectedQuery, AbortSignal.timeout(3000));
       }
     }

@@ -140,10 +140,7 @@ export class HubDb implements WatcherDbContract {
     if (this.inMemory) {
       this.db = new DatabaseSync(':memory:');
       this.db.exec('PRAGMA foreign_keys = ON;');
-      this.ensureMemoColumns();
-      const demoted = this.deduplicateActivePlanMemos();
-      this.db.exec(schemaSql);
-      this.runStartupMigrations(demoted);
+      this.initializeSchema(schemaSql);
       this.upsertLeaseRow();
       return;
     }
@@ -163,10 +160,7 @@ export class HubDb implements WatcherDbContract {
       this.db.exec('PRAGMA journal_mode = WAL;');
       this.db.exec('PRAGMA busy_timeout = 5000;');
       this.db.exec('PRAGMA foreign_keys = ON;');
-      this.ensureMemoColumns();
-      const demoted = this.deduplicateActivePlanMemos();
-      this.db.exec(schemaSql);
-      this.runStartupMigrations(demoted);
+      this.initializeSchema(schemaSql);
       chmodSafe(statePath, 0o600);
       chmodSafe(leasePath, 0o600);
       if (this.leaseAcquired) {
@@ -178,11 +172,23 @@ export class HubDb implements WatcherDbContract {
     }
   }
 
+  private initializeSchema(schemaSql: string): void {
+    this.ensureMemoColumns();
+    const demoted = this.deduplicateActivePlanMemos();
+    this.db.exec(schemaSql);
+    this.runStartupMigrations(demoted);
+  }
+
+  private hasTable(name: string): boolean {
+    return Boolean(
+      this.db
+        .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?")
+        .get(name),
+    );
+  }
+
   private ensureMemoColumns(): void {
-    const tableExists = this.db
-      .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'memos'")
-      .get();
-    if (!tableExists) return;
+    if (!this.hasTable('memos')) return;
     const existing = new Set(
       (this.db.prepare('PRAGMA table_info(memos)').all() as Array<{ name: string }>).map((col) => col.name),
     );
@@ -194,10 +200,7 @@ export class HubDb implements WatcherDbContract {
   }
 
   private deduplicateActivePlanMemos(): number {
-    const tableExists = this.db
-      .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'memos'")
-      .get();
-    if (!tableExists) return 0;
+    if (!this.hasTable('memos')) return 0;
     const dupPlans = this.db
       .prepare(
         `SELECT plan_id
@@ -270,15 +273,7 @@ export class HubDb implements WatcherDbContract {
             OR (next_check_at IS NOT NULL AND next_check_at NOT GLOB ?)
             OR (last_checked_at IS NOT NULL AND last_checked_at NOT GLOB ?)`,
       )
-      .all(
-        CANONICAL_UTC_GLOB,
-        CANONICAL_UTC_GLOB,
-        CANONICAL_UTC_GLOB,
-        CANONICAL_UTC_GLOB,
-        CANONICAL_UTC_GLOB,
-        CANONICAL_UTC_GLOB,
-        CANONICAL_UTC_GLOB,
-      ) as unknown as MemoTimestampRow[];
+      .all(...MEMO_TIMESTAMP_COLUMNS.map(() => CANONICAL_UTC_GLOB)) as unknown as MemoTimestampRow[];
     if (rows.length === 0) return;
 
     const updateStmt = this.db.prepare(
@@ -318,10 +313,7 @@ export class HubDb implements WatcherDbContract {
   }
 
   private normalizeBudgetTimestampsToUtc(): void {
-    const tableExists = this.db
-      .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'proactive_budget'")
-      .get();
-    if (!tableExists) return;
+    if (!this.hasTable('proactive_budget')) return;
     const rows = this.db
       .prepare(
         `SELECT id, sent_at

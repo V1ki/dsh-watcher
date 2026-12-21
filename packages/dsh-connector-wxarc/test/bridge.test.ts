@@ -1810,3 +1810,305 @@ test('save() changing Chat A policy during concurrent processNative(Chat A) and 
   assert.equal(ownerRes.status, 'sent');
   assert.deepEqual(f.committed, ['私聊不受群A配置更新影响']);
 });
+
+test('sendProactive rejects account switch while waiting for GUI lock (explicit and implicit binding)', async (t) => {
+  const f = createAutomationFixture(t);
+  f.auto.save({ ...f.auto.settings().policy, ownId: 'wxid_A', controllerId: 'wxid_owner' }, f.auto.settings().revision);
+  let prepareCalls = 0;
+  f.cua.prepare = async () => {
+    prepareCalls += 1;
+    return async () => ({ confirmed: true });
+  };
+
+  const origWithGuiLock = f.auto.withGuiLock.bind(f.auto);
+  let waitResolver: (() => void) | null = null;
+  f.auto.withGuiLock = (options, task) => {
+    const promise = origWithGuiLock(options, task);
+    if (waitResolver) {
+      const resolve = waitResolver;
+      waitResolver = null;
+      resolve();
+    }
+    return promise;
+  };
+
+  let holderStarted!: () => void;
+  const holderReady = new Promise<void>((resolve) => {
+    holderStarted = resolve;
+  });
+  let releaseHolder!: () => void;
+  const holderDone = origWithGuiLock({}, async () => {
+    holderStarted();
+    await new Promise<void>((resolve) => {
+      releaseHolder = resolve;
+    });
+  });
+  await holderReady;
+
+  const explicitQueued = new Promise<void>((resolve) => {
+    waitResolver = resolve;
+  });
+  const explicitPending = f.auto.sendProactive({
+    idempotencyKey: 'pro-wait-switch-explicit',
+    session: 'room1@chatroom',
+    text: '不应提交到 B',
+    expectedOwnId: 'wxid_A',
+  });
+  const implicitPending = f.auto.sendProactive({
+    idempotencyKey: 'pro-wait-switch-implicit',
+    session: 'room1@chatroom',
+    text: '未显式传 expectedOwnId 也不应换号发送',
+  });
+
+  await explicitQueued;
+  const cur = f.auto.settings();
+  f.auto.save({ ...cur.policy, ownId: 'wxid_B' }, cur.revision);
+  releaseHolder();
+  await holderDone;
+
+  const explicitRes = await explicitPending;
+  const implicitRes = await implicitPending;
+
+  assert.equal(explicitRes.status, 'failed');
+  assert.match(explicitRes.detail || '', /ownId mismatch.*wxid_A.*wxid_B/);
+  assert.equal(implicitRes.status, 'failed');
+  assert.match(implicitRes.detail || '', /ownId mismatch.*wxid_A.*wxid_B/);
+  assert.equal(prepareCalls, 0);
+
+  for (const key of ['pro-wait-switch-explicit', 'pro-wait-switch-implicit']) {
+    const row = f.store.db
+      .prepare('SELECT status, clicked_at, own_id, detail FROM proactive_deliveries WHERE idempotency_key = ?')
+      .get(key) as { status: string; clicked_at: number | null; own_id: string | null; detail: string };
+    assert.equal(row.status, 'failed');
+    assert.equal(row.clicked_at, null);
+    assert.equal(row.own_id, null);
+    assert.match(row.detail, /Account ownId mismatch/);
+  }
+
+  const retryMismatch = await f.auto.sendProactive({
+    idempotencyKey: 'pro-wait-switch-explicit',
+    session: 'room1@chatroom',
+    text: '不应提交到 B',
+    expectedOwnId: 'wxid_A',
+  });
+  assert.equal(retryMismatch.status, 'failed');
+  assert.equal(prepareCalls, 0);
+
+  const recovered = await f.auto.recoverOwnerProactiveDeliveries();
+  assert.equal(recovered, 0);
+  assert.equal(prepareCalls, 0);
+
+  let holder2Started!: () => void;
+  const holder2Ready = new Promise<void>((resolve) => {
+    holder2Started = resolve;
+  });
+  let releaseHolder2!: () => void;
+  const holder2 = origWithGuiLock({}, async () => {
+    holder2Started();
+    await new Promise<void>((resolve) => {
+      releaseHolder2 = resolve;
+    });
+  });
+  await holder2Ready;
+
+  const clearedQueued = new Promise<void>((resolve) => {
+    waitResolver = resolve;
+  });
+  const clearedPending = f.auto.sendProactive({
+    idempotencyKey: 'pro-wait-switch-cleared',
+    session: 'room1@chatroom',
+    text: 'ownId 被清空不应发',
+    expectedOwnId: 'wxid_B',
+  });
+  await clearedQueued;
+  const cur2 = f.auto.settings();
+  f.auto.save({ ...cur2.policy, enabled: false, ownId: '' }, cur2.revision);
+  releaseHolder2();
+  await holder2;
+
+  const clearedRes = await clearedPending;
+  assert.equal(clearedRes.status, 'failed');
+  assert.match(clearedRes.detail || '', /no configured ownId/);
+  assert.equal(prepareCalls, 0);
+});
+
+test('sendProactive checks ownId before every click, discards drafts, and marks partial sends uncertain', async (t) => {
+  const f = createAutomationFixture(t);
+  f.auto.save({ ...f.auto.settings().policy, ownId: 'wxid_A', controllerId: 'wxid_owner' }, f.auto.settings().revision);
+
+  let discardCalls = 0;
+  let clickCount = 0;
+  f.cua.prepare = async (job: Record<string, any>) => {
+    const commit = Object.assign(
+      async (
+        _signal?: AbortSignal,
+        opts?: { onBeforeClick?: () => void },
+      ) => {
+        const cur = f.auto.settings();
+        f.auto.save({ ...cur.policy, ownId: 'wxid_B' }, cur.revision);
+        opts?.onBeforeClick?.();
+        clickCount += 1;
+        f.committed.push(job.decision.text);
+        return { confirmed: true };
+      },
+      {
+        supportsBeforeClickCallback: true,
+        discard: async () => {
+          discardCalls += 1;
+        },
+      },
+    );
+    return commit;
+  };
+
+  const preClickAbort = await f.auto.sendProactive({
+    idempotencyKey: 'pro-preclick-abort',
+    session: 'room1@chatroom',
+    text: '点击前换号',
+    expectedOwnId: 'wxid_A',
+  });
+  assert.equal(preClickAbort.status, 'failed');
+  assert.match(preClickAbort.detail || '', /ownId mismatch.*wxid_A.*wxid_B/);
+  assert.equal(clickCount, 0);
+  assert.equal(discardCalls, 1);
+  const abortRow = f.store.db
+    .prepare('SELECT status, clicked_at, own_id FROM proactive_deliveries WHERE idempotency_key = ?')
+    .get('pro-preclick-abort') as { status: string; clicked_at: number | null; own_id: string | null };
+  assert.equal(abortRow.status, 'failed');
+  assert.equal(abortRow.clicked_at, null);
+  assert.equal(abortRow.own_id, null);
+
+  f.auto.save({ ...f.auto.settings().policy, ownId: 'wxid_A' }, f.auto.settings().revision);
+  f.cua.prepare = async () =>
+    Object.assign(
+      async (_signal?: AbortSignal, opts?: { onBeforeClick?: () => void }) => {
+        const cur = f.auto.settings();
+        f.auto.save({ ...cur.policy, ownId: 'wxid_B' }, cur.revision);
+        try {
+          opts?.onBeforeClick?.();
+        } catch {}
+        return { confirmed: true };
+      },
+      {
+        supportsBeforeClickCallback: true,
+        discard: async () => {
+          discardCalls += 1;
+        },
+      },
+    );
+
+  const swallowedRes = await f.auto.sendProactive({
+    idempotencyKey: 'pro-preclick-swallowed',
+    session: 'room1@chatroom',
+    text: '吞掉异常也不能记为已发送',
+    expectedOwnId: 'wxid_A',
+  });
+  assert.equal(swallowedRes.status, 'failed');
+  assert.match(swallowedRes.detail || '', /ownId mismatch/);
+  assert.equal(discardCalls, 2);
+
+  f.auto.save({ ...f.auto.settings().policy, ownId: 'wxid_A' }, f.auto.settings().revision);
+  let legacyInvoked = false;
+  f.cua.prepare = async () => {
+    const cur = f.auto.settings();
+    f.auto.save({ ...cur.policy, ownId: 'wxid_B' }, cur.revision);
+    return Object.assign(
+      async () => {
+        legacyInvoked = true;
+        return { confirmed: true };
+      },
+      {
+        discard: async () => {
+          discardCalls += 1;
+        },
+      },
+    );
+  };
+
+  const legacyRes = await f.auto.sendProactive({
+    idempotencyKey: 'pro-preclick-legacy',
+    session: 'room1@chatroom',
+    text: '无回调提交器也要在点击前拦截',
+    expectedOwnId: 'wxid_A',
+  });
+  assert.equal(legacyRes.status, 'failed');
+  assert.equal(legacyInvoked, false);
+  assert.equal(discardCalls, 3);
+
+  f.auto.save({ ...f.auto.settings().policy, ownId: 'wxid_A' }, f.auto.settings().revision);
+  let partPrepareCount = 0;
+  f.cua.prepare = async (job: Record<string, any>) => {
+    partPrepareCount += 1;
+    const isSecondPart = partPrepareCount === 2;
+    return Object.assign(
+      async (_signal?: AbortSignal, opts?: { onBeforeClick?: () => void }) => {
+        if (isSecondPart) {
+          const cur = f.auto.settings();
+          f.auto.save({ ...cur.policy, ownId: 'wxid_B' }, cur.revision);
+        }
+        opts?.onBeforeClick?.();
+        clickCount += 1;
+        f.committed.push(job.decision.text);
+        return { confirmed: true };
+      },
+      {
+        supportsBeforeClickCallback: true,
+        discard: async () => {
+          discardCalls += 1;
+        },
+      },
+    );
+  };
+
+  const partialRes = await f.auto.sendProactive({
+    idempotencyKey: 'pro-partial-switch',
+    session: 'room1@chatroom',
+    text: ['第一段已发', '第二段前换号'],
+    expectedOwnId: 'wxid_A',
+  });
+  assert.equal(partialRes.status, 'uncertain');
+  assert.match(partialRes.detail || '', /after 1 segment.*ownId mismatch/);
+  assert.deepEqual(f.committed, ['第一段已发']);
+  assert.equal(discardCalls, 4);
+  const partialRow = f.store.db
+    .prepare('SELECT status, clicked_at, own_id FROM proactive_deliveries WHERE idempotency_key = ?')
+    .get('pro-partial-switch') as { status: string; clicked_at: number | null; own_id: string | null };
+  assert.equal(partialRow.status, 'uncertain');
+  assert.ok(typeof partialRow.clicked_at === 'number' && partialRow.clicked_at > 0);
+  assert.equal(partialRow.own_id, null);
+
+  const partialReplay = await f.auto.sendProactive({
+    idempotencyKey: 'pro-partial-switch',
+    session: 'room1@chatroom',
+    text: ['第一段已发', '第二段前换号'],
+    expectedOwnId: 'wxid_B',
+  });
+  assert.equal(partialReplay.status, 'uncertain');
+  assert.equal(partPrepareCount, 2);
+
+  f.auto.save({ ...f.auto.settings().policy, ownId: 'wxid_A' }, f.auto.settings().revision);
+  f.cua.prepare = async (job: Record<string, any>) =>
+    Object.assign(
+      async (_signal?: AbortSignal, opts?: { onBeforeClick?: () => void }) => {
+        opts?.onBeforeClick?.();
+        const cur = f.auto.settings();
+        f.auto.save({ ...cur.policy, ownId: 'wxid_B' }, cur.revision);
+        f.committed.push(job.decision.text);
+        return { confirmed: true };
+      },
+      { supportsBeforeClickCallback: true },
+    );
+
+  const postClickRes = await f.auto.sendProactive({
+    idempotencyKey: 'pro-postclick-switch',
+    session: 'room1@chatroom',
+    text: '点击完成后换号仍记在原账号',
+    expectedOwnId: 'wxid_A',
+  });
+  assert.equal(postClickRes.status, 'sent');
+  const postClickRow = f.store.db
+    .prepare('SELECT status, own_id FROM proactive_deliveries WHERE idempotency_key = ?')
+    .get('pro-postclick-switch') as { status: string; own_id: string | null };
+  assert.equal(postClickRow.status, 'sent');
+  assert.equal(postClickRow.own_id, 'wxid_A');
+});

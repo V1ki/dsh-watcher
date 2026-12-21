@@ -17,10 +17,12 @@ import {
   mountPersonaHttpRoutes,
   name,
   openPersonaDb,
+  type DynamicPersonaCardInput,
   type FoundationBundle,
   type FoundationSource,
   type WebServerRouteRegistration,
 } from '../src/index.js';
+import { coerceAudienceTag, coerceChatCircle, coerceVisibility } from '../src/wardrobe-policy.js';
 
 function makeMockRequest(opts: {
   method?: string;
@@ -303,6 +305,70 @@ test('importFoundation and owner-private CJK 2-gram ranking in getDynamicCard', 
     assert.ok(fallbackCard.memory.every((m) => m.category === '基础事实'));
     assert.equal(fallbackCard.baselineMemories.length, 4);
     assert.deepEqual(fallbackCard.queryMatchedMemories, []);
+
+    wardrobe.importFoundation({
+      default_persona_id: persona.id,
+      subject_id: 'owner-b',
+      source_snapshot: 'snap-2026-b',
+      records: [
+        {
+          id: 'b-1',
+          owner_persona_id: persona.id,
+          subject_id: 'owner-b',
+          visibility: 'owner_private',
+          category: '饮食习惯',
+          statement: '另一个主人喜欢绿茶和手冲咖啡',
+          source_ids: ['src-b'],
+        },
+      ],
+    });
+    const readCardNotes = (
+      scope: string,
+      opts: Partial<Omit<DynamicPersonaCardInput, 'personaId' | 'scope'>> = {},
+    ) =>
+      wardrobe
+        .getDynamicCard({
+          personaId: persona.id,
+          scope,
+          includeOwnerMemory: true,
+          queryText: '手冲咖啡',
+          ...opts,
+        })
+        ?.memory.map((m) => m.note);
+
+    const byExplicitOwner = readCardNotes('text:owner-b', { chatId: 'owner-b', ownerId: 'owner' });
+    assert.ok(byExplicitOwner && byExplicitOwner.length > 0);
+    assert.ok(byExplicitOwner.every((note) => !note.includes('另一个主人')));
+
+    const byImplicitOwnerA = readCardNotes('text:owner');
+    assert.ok(byImplicitOwnerA && byImplicitOwnerA.length > 0);
+    assert.ok(byImplicitOwnerA.every((note) => !note.includes('另一个主人')));
+
+    const byImplicitOwnerB = readCardNotes('text:owner-b', { chatId: 'owner-b', queryText: '绿茶' });
+    assert.deepEqual(byImplicitOwnerB, ['另一个主人喜欢绿茶和手冲咖啡']);
+
+    assert.deepEqual(readCardNotes(''), []);
+    assert.deepEqual(readCardNotes('text:stranger', { chatId: 'stranger' }), []);
+    assert.deepEqual(
+      readCardNotes('text:owner-b', {
+        chatId: 'owner-b',
+        includeOwnerMemory: undefined,
+        queryText: '绿茶',
+      }),
+      [],
+    );
+
+    const defaultMem = wardrobe.addMemory({
+      personaId: persona.id,
+      scope: 'text:norm',
+      note: '枚举回退',
+      quote: '枚举回退',
+    });
+    assert.equal(defaultMem.visibility, 'room');
+    assert.equal(defaultMem.audienceTag, '');
+    assert.equal(coerceVisibility('bogus'), 'room');
+    assert.equal(coerceAudienceTag('bad'), '');
+    assert.equal(coerceChatCircle('legacy_circle'), 'external');
   } finally {
     db.close();
   }

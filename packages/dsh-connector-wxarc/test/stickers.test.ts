@@ -9,6 +9,7 @@ import { isNonBlankShot, Stickers, stickerLayout } from '../src/stickers.js';
 import type { StickerJob, StickerSentInfo, StickersAutomation, StickersBridge, StickersOptions } from '../src/stickers.js';
 import type { CuaAppState, CuaNode } from '../src/cua.js';
 import { nativeReply } from '../src/agent.js';
+import { hasLiveStickerTicket } from './sticker-ticket-helper.js';
 
 const ticket = '12345678-1234-1234-1234-123456789012';
 const signal = (): AbortSignal => new AbortController().signal;
@@ -480,4 +481,292 @@ test('Tier-2 Stickers panel fails fast cleanly in nativeUi mode without touching
   assert.equal(clicked, false);
   assert.equal(escapePressed, false);
   assert.equal(service.hasActiveLease(), false);
+});
+
+function multiChatStickerFixture() {
+  let panelOpen = false;
+  let searchValue = '';
+  let shotCount = 0;
+  let escapeCount = 0;
+  let openChatCount = 0;
+  const clickedChats: string[] = [];
+  let activeChatTitle = '';
+  const searchNode = (): CuaNode => ({
+    role: 'AXTextArea',
+    title: '搜索',
+    value: searchValue,
+    frame: { x: 1004, y: 319, width: 360, height: 20 },
+  });
+  const makeState = (): CuaAppState => ({
+    info: {
+      frontmostApp: 'com.tencent.xinWeChat',
+      window: { id: 73, bounds: { x: 0, y: 0, width: 1600, height: 1000 } },
+    },
+    text: activeChatTitle === '群A' ? '群A触发消息' : '群B触发消息',
+    accessibility: {
+      nodes: [
+        { role: 'AXButton', title: '发送表情', frame: { x: 960, y: 800, width: 24, height: 24 } },
+        ...(panelOpen
+          ? [
+              { role: 'AXRadioButton', title: '搜索表情', frame: { x: 980, y: 720, width: 24, height: 24 } },
+              makePanelNode(searchNode()),
+            ]
+          : []),
+      ],
+    },
+  });
+  const jobs = new Map<number, StickerJob>([
+    [
+      1,
+      {
+        id: 1,
+        status: 'agent_running',
+        event: { kind: 'text', session: 'chat_a@chatroom', dshRunId: 'run-a', text: '群A触发消息' },
+        rule: { title: '群A' },
+      },
+    ],
+    [
+      2,
+      {
+        id: 2,
+        status: 'agent_running',
+        event: { kind: 'text', session: 'chat_b@chatroom', dshRunId: 'run-b', text: '群B触发消息' },
+        rule: { title: '群B' },
+      },
+    ],
+  ]);
+  const runs = new Map<string, { id: string; job_id: number; status: string; manual?: boolean; preview?: boolean }>([
+    ['run-a', { id: 'run-a', job_id: 1, status: 'running' }],
+    ['run-b', { id: 'run-b', job_id: 2, status: 'running' }],
+  ]);
+  const activeBySession = new Map<string, string>([
+    ['sess-a', 'run-a'],
+    ['sess-b', 'run-b'],
+  ]);
+  let guiLockChain = Promise.resolve();
+  let nextOutboundRows: Array<{ payload: string }> = [];
+  const auto: StickersAutomation = {
+    cua: {
+      openChat: async (rule) => {
+        openChatCount++;
+        activeChatTitle = rule.title;
+        return makeState();
+      },
+      state: async () => makeState(),
+      chat: (st) => ({ nodes: st.accessibility?.nodes ?? [], input: { value: '' } }),
+      clickFrame: async (frame) => {
+        if (frame?.y === 800) {
+          panelOpen = true;
+        } else if (frame?.y === 406) {
+          clickedChats.push(activeChatTitle);
+          panelOpen = false;
+          nextOutboundRows = [
+            {
+              payload: JSON.stringify({
+                session: activeChatTitle === '群A' ? 'chat_a@chatroom' : 'chat_b@chatroom',
+                senderId: 'wxid_me',
+                local_type: 47,
+                account: '/data/wxid_me_abcd/db_storage',
+              }),
+            },
+          ];
+        }
+      },
+      call: async (method, params) => {
+        if (method === 'typeText') searchValue = String(params.text ?? '');
+        if (method === 'pressKey' && params.key === 'Escape') {
+          escapeCount++;
+          panelOpen = false;
+        }
+        if (method === 'captureScreenshot') {
+          shotCount++;
+          return { screenshots: [{ url: `data:image/jpeg;base64,FRAME_${shotCount}_NONBLANK_XYZ` }] };
+        }
+        return { ok: true };
+      },
+      visibleText: async () => [{ text: '全部表情', rect: { x: 950, y: 360, width: 60, height: 20 } }],
+      pause: async () => {},
+    },
+    withGuiLock: async <T>(
+      _options: { event?: Record<string, unknown>; signal?: AbortSignal; waitTimeoutMs?: number },
+      task: (abort: AbortController) => Promise<T>,
+    ): Promise<T> => {
+      const prev = guiLockChain;
+      let release!: () => void;
+      guiLockChain = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      await prev;
+      try {
+        return await task(new AbortController());
+      } finally {
+        release();
+      }
+    },
+    tail: () => 5,
+    job: (id: number) => jobs.get(id)!,
+    settings: () => ({ policy: { ownId: 'wxid_me' } }),
+    listener: { wechatRoot: '/data/wxid_me_abcd' },
+    store: { db: { prepare: () => ({ all: () => nextOutboundRows }) } },
+    resolveSource: (_h, e) => e as { session?: string; senderId?: string; local_type?: number; account?: string },
+  };
+  const bridge: StickersBridge = {
+    owner: (agent) => ({ session_id: String((agent as { sessionId: string }).sessionId) }),
+    active: (sessionId) => {
+      const runId = activeBySession.get(sessionId);
+      return runId ? runs.get(runId) : undefined;
+    },
+    run: (id) => runs.get(id),
+    ctx: { llm: { resolveModelInfo: async () => ({ inputModalities: ['image'] }) } },
+  };
+  const service = new Stickers(auto, bridge);
+  return {
+    service,
+    auto,
+    jobs,
+    runs,
+    activeBySession,
+    clickedChats,
+    getEscapeCount: () => escapeCount,
+    getOpenChatCount: () => openChatCount,
+    isPanelOpen: () => panelOpen,
+    setPanelOpen: (v: boolean) => {
+      panelOpen = v;
+    },
+    setActiveChatTitle: (v: string) => {
+      activeChatTitle = v;
+    },
+    setSearchValue: (v: string) => {
+      searchValue = v;
+    },
+  };
+}
+
+test('scoped release deletes only owning run/job/ticket and preserves other chat valid tickets', async () => {
+  const f = multiChatStickerFixture();
+  const resB = await f.service.search({ query: '开心' }, { agent: { sessionId: 'sess-b' }, signal: signal() });
+  const resA = await f.service.search({ query: '大笑' }, { agent: { sessionId: 'sess-a' }, signal: signal() });
+  assert.equal(hasLiveStickerTicket(f.service, { runId: 'run-b', jobId: 2 }), true);
+  assert.equal(hasLiveStickerTicket(f.service, { runId: 'run-a', jobId: 1 }), true);
+
+  await f.service.release(signal(), {});
+  assert.equal(hasLiveStickerTicket(f.service, { runId: 'run-a', jobId: 1 }), true);
+  assert.equal(hasLiveStickerTicket(f.service, { runId: 'run-b', jobId: 2 }), true);
+
+  await f.service.release(signal(), { runId: 'run-a-old', jobId: 1 });
+  assert.equal(hasLiveStickerTicket(f.service, { runId: 'run-a', jobId: 1 }), true);
+  assert.equal(hasLiveStickerTicket(f.service, { runId: 'run-b', jobId: 2 }), true);
+  assert.equal(f.service.lease?.ticket, resA.ticket);
+
+  const escapesBefore = f.getEscapeCount();
+  await f.service.release(signal(), { runId: 'run-a', jobId: 1 });
+  assert.equal(hasLiveStickerTicket(f.service, { runId: 'run-a', jobId: 1 }), false);
+  assert.equal(hasLiveStickerTicket(f.service, { runId: 'run-b', jobId: 2 }), true);
+  assert.equal(f.service.lease?.ticket, resB.ticket);
+  assert.equal(f.getEscapeCount(), escapesBefore);
+
+  const resA2 = await f.service.search({ query: '赞' }, { agent: { sessionId: 'sess-a' }, signal: signal() });
+  await f.service.release(signal(), { ticket: resA2.ticket });
+  assert.equal(hasLiveStickerTicket(f.service, { ticket: resA2.ticket }), false);
+  assert.equal(hasLiveStickerTicket(f.service, { ticket: resB.ticket }), true);
+  assert.equal(f.service.lease?.ticket, resB.ticket);
+
+  const jobB = f.jobs.get(2)!;
+  jobB.decision = { action: 'sticker', text: '兜底文字', sticker: { ticket: resB.ticket, index: 1 } };
+  const receipt = await f.service.send(jobB, signal());
+  assert.deepEqual(receipt, { confirmed: true });
+  assert.deepEqual(f.clickedChats, ['群B']);
+  assert.equal(f.service.lease, null);
+
+  await f.service.search({ query: '晚安' }, { agent: { sessionId: 'sess-a' }, signal: signal() });
+  assert.equal(hasLiveStickerTicket(f.service, { runId: 'run-a', jobId: 1 }), true);
+  await f.service.release(signal());
+  assert.equal(hasLiveStickerTicket(f.service, { runId: 'run-a', jobId: 1 }), false);
+  assert.equal(f.service.lease, null);
+  assert.ok(resA.ticket.length > 0);
+});
+
+test('search re-validates live run/job state after waiting for GUI lock and exception branches preserve other chats', async () => {
+  const f = multiChatStickerFixture();
+  const resB = await f.service.search({ query: '开心' }, { agent: { sessionId: 'sess-b' }, signal: signal() });
+  const openCountBefore = f.getOpenChatCount();
+
+  let releaseHolder!: () => void;
+  let holderEntered!: () => void;
+  const holderReady = new Promise<void>((resolve) => {
+    holderEntered = resolve;
+  });
+  const holder = f.auto.withGuiLock!({}, async () => {
+    holderEntered();
+    await new Promise<void>((resolve) => {
+      releaseHolder = resolve;
+    });
+  });
+  await holderReady;
+
+  const searchPromise = f.service.search({ query: '猫猫' }, { agent: { sessionId: 'sess-a' }, signal: signal() });
+  await new Promise((r) => setTimeout(r, 15));
+  f.runs.set('run-a', { id: 'run-a', job_id: 1, status: 'cancelled' });
+  f.jobs.get(1)!.status = 'cancelled';
+  releaseHolder();
+  await holder;
+
+  await assert.rejects(searchPromise, /已取消或变更/);
+  assert.equal(f.getOpenChatCount(), openCountBefore);
+  assert.equal(hasLiveStickerTicket(f.service, { runId: 'run-b', jobId: 2 }), true);
+  assert.equal(f.service.lease?.ticket, resB.ticket);
+
+  f.runs.set('run-a', { id: 'run-a', job_id: 1, status: 'running' });
+  f.jobs.get(1)!.status = 'agent_running';
+  f.setActiveChatTitle('群B');
+  f.setSearchValue('开心');
+  f.setPanelOpen(true);
+  (f.service as any).panelOpen = true;
+  (f.service as any).panelOwner = { runId: 'run-b', jobId: 2, ticket: resB.ticket, query: '开心' };
+  const escapesBefore = f.getEscapeCount();
+  await assert.rejects(
+    f.service.search({ query: '狗狗' }, { agent: { sessionId: 'sess-a' }, signal: signal() }),
+    /另一个聊天正在选择表情/,
+  );
+  assert.equal(f.getEscapeCount(), escapesBefore);
+  assert.equal(f.service.hasActiveLease(), true);
+  assert.equal(hasLiveStickerTicket(f.service, { ticket: resB.ticket }), true);
+  assert.equal(f.service.needsGuiRelease({ runId: 'run-a', jobId: 1 }), false);
+  assert.equal(f.service.needsGuiRelease({ runId: 'run-b', jobId: 2 }), true);
+
+  await f.service.release(signal(), { runId: 'run-a', jobId: 1 });
+  assert.equal(f.service.hasActiveLease(), true);
+  assert.equal(f.getEscapeCount(), escapesBefore);
+  assert.equal(hasLiveStickerTicket(f.service, { ticket: resB.ticket }), true);
+
+  await f.service.release(signal(), { runId: 'run-b', jobId: 2 });
+  assert.equal(f.service.hasActiveLease(), false);
+  assert.equal(f.getEscapeCount(), escapesBefore + 1);
+});
+
+test('reconcile removes only dead run tickets and dead panels while keeping active run tickets intact', async () => {
+  const f = multiChatStickerFixture();
+  const resB = await f.service.search({ query: '开心' }, { agent: { sessionId: 'sess-b' }, signal: signal() });
+  const resA = await f.service.search({ query: '再见' }, { agent: { sessionId: 'sess-a' }, signal: signal() });
+  f.runs.set('run-a', { id: 'run-a', job_id: 1, status: 'completed' });
+  f.runs.set('run-b', { id: 'run-b', job_id: 2, status: 'ready' });
+  f.setActiveChatTitle('群A');
+  f.setSearchValue('再见');
+  f.setPanelOpen(true);
+  (f.service as any).panelOpen = true;
+  (f.service as any).panelOwner = { runId: 'run-a', jobId: 1, ticket: resA.ticket, query: '再见' };
+  const escapesBefore = f.getEscapeCount();
+
+  await f.service.reconcile(signal());
+  assert.equal(hasLiveStickerTicket(f.service, { ticket: resA.ticket }), false);
+  assert.equal(hasLiveStickerTicket(f.service, { ticket: resB.ticket }), true);
+  assert.equal(f.service.lease?.ticket, resB.ticket);
+  assert.equal(f.service.hasActiveLease(), false);
+  assert.equal(f.getEscapeCount(), escapesBefore + 1);
+
+  const jobB = f.jobs.get(2)!;
+  jobB.decision = { action: 'sticker', text: '兜底文字', sticker: { ticket: resB.ticket, index: 1 } };
+  const receipt = await f.service.send(jobB, signal());
+  assert.deepEqual(receipt, { confirmed: true });
+  assert.deepEqual(f.clickedChats, ['群B']);
 });

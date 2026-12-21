@@ -10,6 +10,7 @@ import type {
   NormalizedEvent,
   WechatSendInput,
   WechatSendResult,
+  WechatTransportStatus,
 } from '@local/dsh-hub/contracts';
 import {
   DEFAULT_OWNER_PROMPT_TIMEOUT_MS,
@@ -131,13 +132,190 @@ function makeEvent(overrides: Partial<NormalizedEvent> = {}): NormalizedEvent {
   };
 }
 
+type SessionEventListener = (session: { id?: string }, event: Record<string, unknown>) => void;
+
+type HubInstance = ReturnType<typeof applyHub>;
+
+function defaultAtmosphere({ chatId }: { chatId: string }) {
+  return {
+    chatId,
+    healthy: true,
+    paused: false,
+    messageCount: 0,
+    lastMessageAt: null,
+    secondsSinceLastMessage: null,
+    ownSpokeSince: false,
+    quiet: true,
+    recentMessages: [],
+  };
+}
+
+function makeOkStatus(
+  controllerId?: string,
+  ownerRevision?: number,
+): WechatTransportStatus {
+  return {
+    ok: true,
+    mode: 'cordis',
+    healthy: true,
+    ...(controllerId !== undefined ? { controllerId } : {}),
+    ...(ownerRevision !== undefined ? { ownerRevision } : {}),
+  };
+}
+
+function recordWechatSend(target: WechatSendInput[]) {
+  return async (input: WechatSendInput): Promise<WechatSendResult> => {
+    target.push(input);
+    return { status: 'sent', deliveryId: `del-${target.length}` };
+  };
+}
+
+function registerMockWechatTransport(
+  hub: HubInstance,
+  options: {
+    send?: (input: WechatSendInput, signal?: AbortSignal) => Promise<WechatSendResult>;
+    sentTo?: WechatSendInput[];
+    status?: (signal?: AbortSignal) => Promise<WechatTransportStatus>;
+    ownerId?: string;
+    ownerRevision?: number;
+  },
+): void {
+  const send =
+    options.send ??
+    (options.sentTo
+      ? recordWechatSend(options.sentTo)
+      : async (): Promise<WechatSendResult> => ({ status: 'sent', deliveryId: 'del-1' }));
+  const status =
+    options.status ??
+    (async (): Promise<WechatTransportStatus> =>
+      makeOkStatus(options.ownerId, options.ownerRevision));
+  hub.registerWechatTransport({
+    send,
+    recentMessages: async () => [],
+    getAtmosphere: async (params) => defaultAtmosphere(params),
+    status,
+  });
+}
+
+function createSessionEventList() {
+  const listeners: SessionEventListener[] = [];
+  return {
+    listeners,
+    on: (name: string, fn: (...args: unknown[]) => unknown) => {
+      if (name === 'session/event') {
+        listeners.push(fn as SessionEventListener);
+      }
+      return () => {};
+    },
+    emit: (event: Record<string, unknown>, sessionId?: string): void => {
+      for (const listener of listeners) {
+        listener({ id: sessionId }, event);
+      }
+    },
+    emitSnapshot: (event: Record<string, unknown>, sessionId?: string): void => {
+      for (const listener of [...listeners]) {
+        listener({ id: sessionId }, event);
+      }
+    },
+  };
+}
+
+function createSessionEventBus(
+  defaultSessionId?: string | (() => string | undefined),
+) {
+  const listeners = new Set<SessionEventListener>();
+  const resolveSessionId = (): string | undefined =>
+    typeof defaultSessionId === 'function' ? defaultSessionId() : defaultSessionId;
+  return {
+    listeners,
+    on: (name: string, fn: (...args: unknown[]) => unknown) => {
+      const listener = fn as SessionEventListener;
+      if (name === 'session/event') {
+        listeners.add(listener);
+      }
+      return () => {
+        if (name === 'session/event') {
+          listeners.delete(listener);
+        }
+      };
+    },
+    emit: (event: Record<string, unknown>, sessionId?: string): void => {
+      const id = sessionId ?? resolveSessionId();
+      for (const listener of listeners) {
+        listener({ id }, event);
+      }
+    },
+    emitSnapshot: (event: Record<string, unknown>, sessionId?: string): void => {
+      const id = sessionId ?? resolveSessionId();
+      for (const listener of [...listeners]) {
+        listener({ id }, event);
+      }
+    },
+  };
+}
+
+async function delayWhile(
+  predicate: () => boolean,
+  maxAttempts: number,
+  intervalMs: number,
+): Promise<void> {
+  for (let i = 0; i < maxAttempts && predicate(); i += 1) {
+    await delay(intervalMs);
+  }
+}
+
+function enableAlwaysEligibleMemos(hub: HubInstance): void {
+  hub.registerMemoEngine?.({
+    checkDeliveryEligibility: () => ({ eligible: true }),
+  });
+}
+
+function makeIdAgent(sid: string) {
+  return { id: sid, session: { id: sid } };
+}
+
+function makeBasicAgent(sid: string) {
+  return { id: sid, session: { id: sid }, inject: () => {} };
+}
+
+function makeEventRecord(seq: number, type: string, data: Record<string, unknown> = {}) {
+  return {
+    type: 'event' as const,
+    event: { seq, type, data },
+  };
+}
+
+function createTestEnv(prefix: string) {
+  const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
+  const db = openRouterDb({ inMemory: true });
+  return {
+    homeDir,
+    hub,
+    db,
+    cleanup(router?: { dispose: () => void }): void {
+      router?.dispose();
+      db.close();
+      fs.rmSync(homeDir, { recursive: true, force: true });
+    },
+  };
+}
+
+function cleanupRouterEnv(
+  router: { dispose: () => void },
+  db: { close: () => void },
+  homeDir: string,
+): void {
+  router.dispose();
+  db.close();
+  fs.rmSync(homeDir, { recursive: true, force: true });
+}
+
 describe('Router P0/P1 owner session reliability, memo eligibility, and alerts', () => {
   it('wraps owner session and worker session operations inside agents.withoutInitiator', async (t) => {
     const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-iso-'));
     const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-    hub.registerMemoEngine?.({
-      checkDeliveryEligibility: () => ({ eligible: true }),
-    });
+    enableAlwaysEligibleMemos(hub);
     const db = openRouterDb({ inMemory: true });
     let isolatedDepth = 0;
     let withoutInitiatorCalls = 0;
@@ -147,27 +325,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       isolatedOps.push(op);
     };
 
-    hub.registerWechatTransport({
-      send: async () => ({ status: 'sent', deliveryId: 'del-1' }),
-      recentMessages: async () => [],
-      getAtmosphere: async ({ chatId }) => ({
-        chatId,
-        healthy: true,
-        paused: false,
-        messageCount: 0,
-        lastMessageAt: null,
-        secondsSinceLastMessage: null,
-        ownSpokeSince: false,
-        quiet: true,
-        recentMessages: [],
-      }),
-      status: async () => ({
-        ok: true,
-        mode: 'cordis',
-        healthy: true,
-        controllerId: 'wxid_iso_owner',
-      }),
-    });
+    registerMockWechatTransport(hub, { ownerId: 'wxid_iso_owner' });
 
     const ctx: CordisRouterContext = {
       hub,
@@ -228,9 +386,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       ownerDebounceMs: 10,
     });
     t.after(() => {
-      router.dispose();
-      db.close();
-      fs.rmSync(homeDir, { recursive: true, force: true });
+      cleanupRouterEnv(router, db, homeDir);
     });
 
     const ownerSid = await router.ownerSession.ensureSession();
@@ -274,9 +430,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
   });
 
   it('recovers once from agent initiator scope is disposed with the same requestId and never duplicates an already-started turn', async (t) => {
-    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-disposed-'));
-    const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-    const db = openRouterDb({ inMemory: true });
+    const { homeDir, hub, db } = createTestEnv('dsh-router-disposed-');
     const listeners = new Map<string, Array<(...args: any[]) => any>>();
     const sentWechat: WechatSendInput[] = [];
     const promptCalls: Array<{ requestId: string; text: string }> = [];
@@ -290,30 +444,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       }
     };
 
-    hub.registerWechatTransport({
-      send: async (input) => {
-        sentWechat.push(input);
-        return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-      },
-      recentMessages: async () => [],
-      getAtmosphere: async ({ chatId }) => ({
-        chatId,
-        healthy: true,
-        paused: false,
-        messageCount: 0,
-        lastMessageAt: null,
-        secondsSinceLastMessage: null,
-        ownSpokeSince: false,
-        quiet: true,
-        recentMessages: [],
-      }),
-      status: async () => ({
-        ok: true,
-        mode: 'cordis',
-        healthy: true,
-        controllerId: 'wxid_owner',
-      }),
-    });
+    registerMockWechatTransport(hub, { sentTo: sentWechat, ownerId: 'wxid_owner' });
 
     const ctx: CordisRouterContext = {
       hub,
@@ -370,9 +501,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       ownerTurnWatchdogMs: 500,
     });
     t.after(() => {
-      router.dispose();
-      db.close();
-      fs.rmSync(homeDir, { recursive: true, force: true });
+      cleanupRouterEnv(router, db, homeDir);
     });
 
     router.ownerSession.enqueueMessage({
@@ -414,39 +543,14 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
   });
 
   it('never silently drops ordinary owner messages after shift, retries with stable requestId, and alerts when permanently exhausted', async (t) => {
-    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-retry-'));
-    const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-    const db = openRouterDb({ inMemory: true });
+    const { homeDir, hub, db } = createTestEnv('dsh-router-retry-');
     const sentWechat: WechatSendInput[] = [];
     const warnings: string[] = [];
     const promptRequestIds: string[] = [];
     let failUntil = 2;
     let promptCount = 0;
 
-    hub.registerWechatTransport({
-      send: async (input) => {
-        sentWechat.push(input);
-        return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-      },
-      recentMessages: async () => [],
-      getAtmosphere: async ({ chatId }) => ({
-        chatId,
-        healthy: true,
-        paused: false,
-        messageCount: 0,
-        lastMessageAt: null,
-        secondsSinceLastMessage: null,
-        ownSpokeSince: false,
-        quiet: true,
-        recentMessages: [],
-      }),
-      status: async () => ({
-        ok: true,
-        mode: 'cordis',
-        healthy: true,
-        controllerId: 'wxid_owner',
-      }),
-    });
+    registerMockWechatTransport(hub, { sentTo: sentWechat, ownerId: 'wxid_owner' });
 
     const ctx: CordisRouterContext = {
       hub,
@@ -456,9 +560,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       on: () => () => {},
       sessionController: {
         create: async ({ sessionId }) => ({ sessionId: sessionId ?? 'owner-retry-1' }),
-        resolveAgent: async (sessionId) => ({
-          agent: { id: sessionId, session: { id: sessionId }, inject: () => {} },
-        }),
+        resolveAgent: async (sessionId) => ({ agent: makeBasicAgent(sessionId) }),
         prompt: async (input) => {
           promptCount += 1;
           promptRequestIds.push(String(input.requestId ?? ''));
@@ -481,9 +583,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       ownerMessageRetryDelayMs: 25,
     });
     t.after(() => {
-      router.dispose();
-      db.close();
-      fs.rmSync(homeDir, { recursive: true, force: true });
+      cleanupRouterEnv(router, db, homeDir);
     });
 
     router.ownerSession.enqueueMessage({
@@ -523,37 +623,12 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
   it('unblocks wedged memo turns via activeTurn watchdog and pumps subsequent queued owner messages', async (t) => {
     const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-watchdog-'));
     const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-    hub.registerMemoEngine?.({
-      checkDeliveryEligibility: () => ({ eligible: true }),
-    });
+    enableAlwaysEligibleMemos(hub);
     const db = openRouterDb({ inMemory: true });
     const sentWechat: WechatSendInput[] = [];
     let promptCalls = 0;
 
-    hub.registerWechatTransport({
-      send: async (input) => {
-        sentWechat.push(input);
-        return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-      },
-      recentMessages: async () => [],
-      getAtmosphere: async ({ chatId }) => ({
-        chatId,
-        healthy: true,
-        paused: false,
-        messageCount: 0,
-        lastMessageAt: null,
-        secondsSinceLastMessage: null,
-        ownSpokeSince: false,
-        quiet: true,
-        recentMessages: [],
-      }),
-      status: async () => ({
-        ok: true,
-        mode: 'cordis',
-        healthy: true,
-        controllerId: 'wxid_owner',
-      }),
-    });
+    registerMockWechatTransport(hub, { sentTo: sentWechat, ownerId: 'wxid_owner' });
 
     const ctx: CordisRouterContext = {
       hub,
@@ -561,9 +636,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       on: () => () => {},
       sessionController: {
         create: async ({ sessionId }) => ({ sessionId: sessionId ?? 'owner-watchdog-1' }),
-        resolveAgent: async (sessionId) => ({
-          agent: { id: sessionId, session: { id: sessionId } },
-        }),
+        resolveAgent: async (sessionId) => ({ agent: makeIdAgent(sessionId) }),
         prompt: async () => {
           promptCalls += 1;
           if (promptCalls === 1) {
@@ -584,9 +657,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       ownerTurnWatchdogMs: 50,
     });
     t.after(() => {
-      router.dispose();
-      db.close();
-      fs.rmSync(homeDir, { recursive: true, force: true });
+      cleanupRouterEnv(router, db, homeDir);
     });
 
     const memoPromise = router.ownerSession.enqueueMemo(
@@ -621,9 +692,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
   it('prevents concurrent web UI turns from hijacking a running memo turn via strict turnNumber matching', async (t) => {
     const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-turn-match-'));
     const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-    hub.registerMemoEngine?.({
-      checkDeliveryEligibility: () => ({ eligible: true }),
-    });
+    enableAlwaysEligibleMemos(hub);
     const db = openRouterDb({ inMemory: true });
     const listeners = new Map<string, Array<(...args: any[]) => any>>();
     const sentWechat: WechatSendInput[] = [];
@@ -634,30 +703,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       }
     };
 
-    hub.registerWechatTransport({
-      send: async (input) => {
-        sentWechat.push(input);
-        return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-      },
-      recentMessages: async () => [],
-      getAtmosphere: async ({ chatId }) => ({
-        chatId,
-        healthy: true,
-        paused: false,
-        messageCount: 0,
-        lastMessageAt: null,
-        secondsSinceLastMessage: null,
-        ownSpokeSince: false,
-        quiet: true,
-        recentMessages: [],
-      }),
-      status: async () => ({
-        ok: true,
-        mode: 'cordis',
-        healthy: true,
-        controllerId: 'wxid_owner',
-      }),
-    });
+    registerMockWechatTransport(hub, { sentTo: sentWechat, ownerId: 'wxid_owner' });
 
     let memoRequestId = '';
     const ctx: CordisRouterContext = {
@@ -670,9 +716,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       },
       sessionController: {
         create: async ({ sessionId }) => ({ sessionId: sessionId ?? 'owner-turn-1' }),
-        resolveAgent: async (sessionId) => ({
-          agent: { id: sessionId, session: { id: sessionId } },
-        }),
+        resolveAgent: async (sessionId) => ({ agent: makeIdAgent(sessionId) }),
         prompt: async (input) => {
           memoRequestId = String(input.requestId ?? '');
           return {};
@@ -689,9 +733,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       ownerDebounceMs: 10,
     });
     t.after(() => {
-      router.dispose();
-      db.close();
-      fs.rmSync(homeDir, { recursive: true, force: true });
+      cleanupRouterEnv(router, db, homeDir);
     });
 
     const sid = (await router.ownerSession.ensureSession())!;
@@ -748,9 +790,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
   });
 
   it('scopes recurring memo idempotencyKey and reply cache, enforces pre-send eligibility skip, and handles uncertain send without retrying', async (t) => {
-    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-memo-elig-'));
-    const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-    const db = openRouterDb({ inMemory: true });
+    const { homeDir, hub, db } = createTestEnv('dsh-router-memo-elig-');
     const sentWechat: WechatSendInput[] = [];
     let promptCalls = 0;
     let sendBehavior: (input: WechatSendInput) => WechatSendResult = () => ({ status: 'sent' });
@@ -761,29 +801,12 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       checkDeliveryEligibility: () => eligibilityResult,
     });
 
-    hub.registerWechatTransport({
+    registerMockWechatTransport(hub, {
       send: async (input) => {
         sentWechat.push(input);
         return sendBehavior(input);
       },
-      recentMessages: async () => [],
-      getAtmosphere: async ({ chatId }) => ({
-        chatId,
-        healthy: true,
-        paused: false,
-        messageCount: 0,
-        lastMessageAt: null,
-        secondsSinceLastMessage: null,
-        ownSpokeSince: false,
-        quiet: true,
-        recentMessages: [],
-      }),
-      status: async () => ({
-        ok: true,
-        mode: 'cordis',
-        healthy: true,
-        controllerId: 'wxid_owner',
-      }),
+      ownerId: 'wxid_owner',
     });
 
     const ctx: CordisRouterContext = {
@@ -791,9 +814,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       on: () => () => {},
       sessionController: {
         create: async ({ sessionId }) => ({ sessionId: sessionId ?? 'owner-memo-elig-1' }),
-        resolveAgent: async (sessionId) => ({
-          agent: { id: sessionId, session: { id: sessionId } },
-        }),
+        resolveAgent: async (sessionId) => ({ agent: makeIdAgent(sessionId) }),
         prompt: async () => {
           promptCalls += 1;
           if (flipEligibilityDuringPrompt) {
@@ -817,9 +838,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       ownerDebounceMs: 10,
     });
     t.after(() => {
-      router.dispose();
-      db.close();
-      fs.rmSync(homeDir, { recursive: true, force: true });
+      cleanupRouterEnv(router, db, homeDir);
     });
 
     sendBehavior = () => ({ status: 'failed', detail: 'gui_busy' });
@@ -948,9 +967,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
   it('settles memo ignore turns via agent.settleSilence and admits new memo tools on ordinary turns while denying tools during memo turns', async (t) => {
     const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-memo-tools-'));
     const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-    hub.registerMemoEngine?.({
-      checkDeliveryEligibility: () => ({ eligible: true }),
-    });
+    enableAlwaysEligibleMemos(hub);
     const db = openRouterDb({ inMemory: true });
     const sentWechat: WechatSendInput[] = [];
     let settleSilenceCalls = 0;
@@ -961,29 +978,12 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     let toolGuard: ToolGuard | null = null;
     let memoTurnToolKind = '';
 
-    hub.registerWechatTransport({
+    registerMockWechatTransport(hub, {
       send: async (input) => {
         sentWechat.push(input);
         return { status: 'sent' };
       },
-      recentMessages: async () => [],
-      getAtmosphere: async ({ chatId }) => ({
-        chatId,
-        healthy: true,
-        paused: false,
-        messageCount: 0,
-        lastMessageAt: null,
-        secondsSinceLastMessage: null,
-        ownSpokeSince: false,
-        quiet: true,
-        recentMessages: [],
-      }),
-      status: async () => ({
-        ok: true,
-        mode: 'cordis',
-        healthy: true,
-        controllerId: 'wxid_owner',
-      }),
+      ownerId: 'wxid_owner',
     });
 
     const ctx: CordisRouterContext = {
@@ -1026,9 +1026,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       ownerDebounceMs: 10,
     });
     t.after(() => {
-      router.dispose();
-      db.close();
-      fs.rmSync(homeDir, { recursive: true, force: true });
+      cleanupRouterEnv(router, db, homeDir);
     });
 
     const memoRes = await router.ownerSession.enqueueMemo(
@@ -1070,25 +1068,11 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
   });
 
   it('binds and refreshes boundRoomKey on owner_session principal once ownerChatId becomes known', async (t) => {
-    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-bound-room-'));
-    const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-    const db = openRouterDb({ inMemory: true });
+    const { homeDir, hub, db } = createTestEnv('dsh-router-bound-room-');
     let controllerId = '';
 
-    hub.registerWechatTransport({
+    registerMockWechatTransport(hub, {
       send: async () => ({ status: 'sent' }),
-      recentMessages: async () => [],
-      getAtmosphere: async ({ chatId }) => ({
-        chatId,
-        healthy: true,
-        paused: false,
-        messageCount: 0,
-        lastMessageAt: null,
-        secondsSinceLastMessage: null,
-        ownSpokeSince: false,
-        quiet: true,
-        recentMessages: [],
-      }),
       status: async () => ({
         ok: true,
         mode: 'cordis',
@@ -1102,9 +1086,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       on: () => () => {},
       sessionController: {
         create: async ({ sessionId }) => ({ sessionId: sessionId ?? 'owner-bound-1' }),
-        resolveAgent: async (sessionId) => ({
-          agent: { id: sessionId, session: { id: sessionId } },
-        }),
+        resolveAgent: async (sessionId) => ({ agent: makeIdAgent(sessionId) }),
         prompt: async () => ({ text: '好' }),
       },
     };
@@ -1118,9 +1100,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       ownerDebounceMs: 10,
     });
     t.after(() => {
-      router.dispose();
-      db.close();
-      fs.rmSync(homeDir, { recursive: true, force: true });
+      cleanupRouterEnv(router, db, homeDir);
     });
 
     const sid = (await router.ownerSession.ensureSession())!;
@@ -1139,37 +1119,12 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
   });
 
   it('delivers owner alerts via registerOwnerAlertHandler with silent receipt injection, deduplication, and burst throttling', async (t) => {
-    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-alerts-'));
-    const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-    const db = openRouterDb({ inMemory: true });
+    const { homeDir, hub, db } = createTestEnv('dsh-router-alerts-');
     const sentWechat: WechatSendInput[] = [];
     const injectedReceipts: string[] = [];
     let nowMs = Date.parse('2026-12-16T08:00:00Z');
 
-    hub.registerWechatTransport({
-      send: async (input) => {
-        sentWechat.push(input);
-        return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-      },
-      recentMessages: async () => [],
-      getAtmosphere: async ({ chatId }) => ({
-        chatId,
-        healthy: true,
-        paused: false,
-        messageCount: 0,
-        lastMessageAt: null,
-        secondsSinceLastMessage: null,
-        ownSpokeSince: false,
-        quiet: true,
-        recentMessages: [],
-      }),
-      status: async () => ({
-        ok: true,
-        mode: 'cordis',
-        healthy: true,
-        controllerId: 'wxid_owner',
-      }),
-    });
+    registerMockWechatTransport(hub, { sentTo: sentWechat, ownerId: 'wxid_owner' });
 
     const ctx: CordisRouterContext = {
       hub,
@@ -1202,9 +1157,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       ownerAlertBurstLimit: 2,
     });
     t.after(() => {
-      router.dispose();
-      db.close();
-      fs.rmSync(homeDir, { recursive: true, force: true });
+      cleanupRouterEnv(router, db, homeDir);
     });
 
     const alert1: HubOwnerAlertInput = {
@@ -1262,9 +1215,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
   });
 
   it('enforces verified controllerId-only owner alerts without leaking to project groups, never injects receipt on staged, reserves burst slots synchronously, and clears stale boundRoomKey', async (t) => {
-    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-p0-04-'));
-    const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-    const db = openRouterDb({ inMemory: true });
+    const { homeDir, hub, db } = createTestEnv('dsh-router-p0-04-');
     const sentWechat: WechatSendInput[] = [];
     const injectedReceipts: string[] = [];
     const warnings: string[] = [];
@@ -1273,23 +1224,11 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     let sendStatus: WechatSendResult['status'] = 'sent';
     let statusDelayMs = 0;
 
-    hub.registerWechatTransport({
+    registerMockWechatTransport(hub, {
       send: async (input) => {
         sentWechat.push(input);
         return { status: sendStatus, deliveryId: `del-${sentWechat.length}` };
       },
-      recentMessages: async () => [],
-      getAtmosphere: async ({ chatId }) => ({
-        chatId,
-        healthy: true,
-        paused: false,
-        messageCount: 0,
-        lastMessageAt: null,
-        secondsSinceLastMessage: null,
-        ownSpokeSince: false,
-        quiet: true,
-        recentMessages: [],
-      }),
       status: async () => {
         if (statusDelayMs > 0) {
           await delay(statusDelayMs);
@@ -1337,9 +1276,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       ownerAlertDedupeWindowMs: 10 * 60_000,
     });
     t.after(() => {
-      router.dispose();
-      db.close();
-      fs.rmSync(homeDir, { recursive: true, force: true });
+      cleanupRouterEnv(router, db, homeDir);
     });
 
     const sid = (await router.ownerSession.ensureSession())!;
@@ -1434,36 +1371,11 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
   });
 
   it('fails closed on missing, throwing, undefined, or ineligible Hub memo eligibility checks (P0-03)', async (t) => {
-    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-p0-03-'));
-    const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-    const db = openRouterDb({ inMemory: true });
+    const { homeDir, hub, db } = createTestEnv('dsh-router-p0-03-');
     const sentWechat: WechatSendInput[] = [];
     let promptCalls = 0;
 
-    hub.registerWechatTransport({
-      send: async (input) => {
-        sentWechat.push(input);
-        return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-      },
-      recentMessages: async () => [],
-      getAtmosphere: async ({ chatId }) => ({
-        chatId,
-        healthy: true,
-        paused: false,
-        messageCount: 0,
-        lastMessageAt: null,
-        secondsSinceLastMessage: null,
-        ownSpokeSince: false,
-        quiet: true,
-        recentMessages: [],
-      }),
-      status: async () => ({
-        ok: true,
-        mode: 'cordis',
-        healthy: true,
-        controllerId: 'wxid_owner',
-      }),
-    });
+    registerMockWechatTransport(hub, { sentTo: sentWechat, ownerId: 'wxid_owner' });
 
     const ctx: CordisRouterContext = {
       hub,
@@ -1471,9 +1383,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       on: () => () => {},
       sessionController: {
         create: async ({ sessionId }) => ({ sessionId: sessionId ?? 'owner-p0-03' }),
-        resolveAgent: async (sessionId) => ({
-          agent: { id: sessionId, session: { id: sessionId } },
-        }),
+        resolveAgent: async (sessionId) => ({ agent: makeIdAgent(sessionId) }),
         prompt: async () => {
           promptCalls += 1;
           return { text: '不应该被发送的提醒' };
@@ -1490,9 +1400,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       ownerDebounceMs: 10,
     });
     t.after(() => {
-      router.dispose();
-      db.close();
-      fs.rmSync(homeDir, { recursive: true, force: true });
+      cleanupRouterEnv(router, db, homeDir);
     });
 
     const notFoundRes = await router.ownerSession.enqueueMemo(
@@ -1599,46 +1507,19 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
   it('forwards structured memoRef to transport.send and keeps reused custom creation keys isolated per memoId (P0-06 & P0-02)', async (t) => {
     const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-p0-06-'));
     const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-    hub.registerMemoEngine?.({
-      checkDeliveryEligibility: () => ({ eligible: true }),
-    });
+    enableAlwaysEligibleMemos(hub);
     const db = openRouterDb({ inMemory: true });
     const sentWechat: WechatSendInput[] = [];
     let promptCount = 0;
 
-    hub.registerWechatTransport({
-      send: async (input) => {
-        sentWechat.push(input);
-        return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-      },
-      recentMessages: async () => [],
-      getAtmosphere: async ({ chatId }) => ({
-        chatId,
-        healthy: true,
-        paused: false,
-        messageCount: 0,
-        lastMessageAt: null,
-        secondsSinceLastMessage: null,
-        ownSpokeSince: false,
-        quiet: true,
-        recentMessages: [],
-      }),
-      status: async () => ({
-        ok: true,
-        mode: 'cordis',
-        healthy: true,
-        controllerId: 'wxid_owner',
-      }),
-    });
+    registerMockWechatTransport(hub, { sentTo: sentWechat, ownerId: 'wxid_owner' });
 
     const ctx: CordisRouterContext = {
       hub,
       on: () => () => {},
       sessionController: {
         create: async ({ sessionId }) => ({ sessionId: sessionId ?? 'owner-p0-06' }),
-        resolveAgent: async (sessionId) => ({
-          agent: { id: sessionId, session: { id: sessionId } },
-        }),
+        resolveAgent: async (sessionId) => ({ agent: makeIdAgent(sessionId) }),
         prompt: async () => {
           promptCount += 1;
           return { text: `结构化提醒 #${promptCount}` };
@@ -1655,9 +1536,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       ownerDebounceMs: 10,
     });
     t.after(() => {
-      router.dispose();
-      db.close();
-      fs.rmSync(homeDir, { recursive: true, force: true });
+      cleanupRouterEnv(router, db, homeDir);
     });
 
     const resA = await router.ownerSession.enqueueMemo(
@@ -1724,9 +1603,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
   });
 
   it('splits write memo tools out of OWNER_SAFE_READ_TOOLS, respects upper-layer deny, and requires confirmation for cancel_series, cross-room, and subagents (P1-14)', async (t) => {
-    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-p1-14-'));
-    const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-    const db = openRouterDb({ inMemory: true });
+    const { homeDir, hub, db } = createTestEnv('dsh-router-p1-14-');
     type ToolGuard = (
       exec: {
         agent: { id: string; session?: Record<string, unknown> };
@@ -1738,26 +1615,9 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     ) => Promise<{ kind: string; reason?: string }>;
     let toolGuard: ToolGuard | null = null;
 
-    hub.registerWechatTransport({
+    registerMockWechatTransport(hub, {
       send: async () => ({ status: 'sent' }),
-      recentMessages: async () => [],
-      getAtmosphere: async ({ chatId }) => ({
-        chatId,
-        healthy: true,
-        paused: false,
-        messageCount: 0,
-        lastMessageAt: null,
-        secondsSinceLastMessage: null,
-        ownSpokeSince: false,
-        quiet: true,
-        recentMessages: [],
-      }),
-      status: async () => ({
-        ok: true,
-        mode: 'cordis',
-        healthy: true,
-        controllerId: 'wxid_owner',
-      }),
+      ownerId: 'wxid_owner',
     });
 
     const ctx: CordisRouterContext = {
@@ -1770,9 +1630,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       },
       sessionController: {
         create: async ({ sessionId }) => ({ sessionId: sessionId ?? 'owner-p1-14' }),
-        resolveAgent: async (sessionId) => ({
-          agent: { id: sessionId, session: { id: sessionId } },
-        }),
+        resolveAgent: async (sessionId) => ({ agent: makeIdAgent(sessionId) }),
       },
     };
 
@@ -1784,9 +1642,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       llm: null,
     });
     t.after(() => {
-      router.dispose();
-      db.close();
-      fs.rmSync(homeDir, { recursive: true, force: true });
+      cleanupRouterEnv(router, db, homeDir);
     });
 
     const sid = (await router.ownerSession.ensureSession())!;
@@ -1888,9 +1744,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
   it('recovers from hung prompt() ignoring AbortSignal, keeps denying orphaned timed-out memo tool calls until turn/end, tightens unattributed turn/start binding, and alerts on ordinary message timeouts/send failures (P1-15)', async (t) => {
     const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-p1-15-'));
     const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-    hub.registerMemoEngine?.({
-      checkDeliveryEligibility: () => ({ eligible: true }),
-    });
+    enableAlwaysEligibleMemos(hub);
     const db = openRouterDb({ inMemory: true });
     const listeners = new Map<string, Array<(...args: any[]) => any>>();
     const sentWechat: WechatSendInput[] = [];
@@ -1910,7 +1764,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       }
     };
 
-    hub.registerWechatTransport({
+    registerMockWechatTransport(hub, {
       send: async (input) => {
         sentWechat.push(input);
         if (sendOverride) {
@@ -1918,24 +1772,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         }
         return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
       },
-      recentMessages: async () => [],
-      getAtmosphere: async ({ chatId }) => ({
-        chatId,
-        healthy: true,
-        paused: false,
-        messageCount: 0,
-        lastMessageAt: null,
-        secondsSinceLastMessage: null,
-        ownSpokeSince: false,
-        quiet: true,
-        recentMessages: [],
-      }),
-      status: async () => ({
-        ok: true,
-        mode: 'cordis',
-        healthy: true,
-        controllerId: 'wxid_owner',
-      }),
+      ownerId: 'wxid_owner',
     });
 
     const ctx: CordisRouterContext = {
@@ -1952,9 +1789,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       },
       sessionController: {
         create: async ({ sessionId }) => ({ sessionId: sessionId ?? 'owner-p1-15' }),
-        resolveAgent: async (sessionId) => ({
-          agent: { id: sessionId, session: { id: sessionId }, inject: () => {} },
-        }),
+        resolveAgent: async (sessionId) => ({ agent: makeBasicAgent(sessionId) }),
         prompt: async (input) => {
           promptRequestIds.push(String(input.requestId ?? ''));
           if (promptMode === 'hang') {
@@ -1979,9 +1814,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       ownerTurnWatchdogMs: 120,
     });
     t.after(() => {
-      router.dispose();
-      db.close();
-      fs.rmSync(homeDir, { recursive: true, force: true });
+      cleanupRouterEnv(router, db, homeDir);
     });
 
     const sid = (await router.ownerSession.ensureSession())!;
@@ -2114,9 +1947,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
   });
 
   it('closes R-03 cross-room omitted roomKey bypasses and unifies watcher_memo_cancel series/cross-room approval checks', async (t) => {
-    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-r03-'));
-    const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-    const db = openRouterDb({ inMemory: true });
+    const { homeDir, hub, db } = createTestEnv('dsh-router-r03-');
     type ToolGuard = (
       exec: {
         agent: { id: string; session?: Record<string, unknown> };
@@ -2144,27 +1975,10 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       checkDeliveryEligibility: () => ({ eligible: true }),
     });
 
-    hub.registerWechatTransport({
+    registerMockWechatTransport(hub, {
       send: async () => ({ status: 'sent' }),
-      recentMessages: async () => [],
-      getAtmosphere: async ({ chatId }) => ({
-        chatId,
-        healthy: true,
-        paused: false,
-        messageCount: 0,
-        lastMessageAt: null,
-        secondsSinceLastMessage: null,
-        ownSpokeSince: false,
-        quiet: true,
-        recentMessages: [],
-      }),
-      status: async () => ({
-        ok: true,
-        mode: 'cordis',
-        healthy: true,
-        controllerId: 'wxid_owner',
-        ownerRevision: 4,
-      }),
+      ownerId: 'wxid_owner',
+      ownerRevision: 4,
     });
 
     const ctx: CordisRouterContext = {
@@ -2177,9 +1991,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       },
       sessionController: {
         create: async ({ sessionId }) => ({ sessionId: sessionId ?? 'owner-r03' }),
-        resolveAgent: async (sessionId) => ({
-          agent: { id: sessionId, session: { id: sessionId } },
-        }),
+        resolveAgent: async (sessionId) => ({ agent: makeIdAgent(sessionId) }),
       },
     };
 
@@ -2191,9 +2003,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       llm: null,
     });
     t.after(() => {
-      router.dispose();
-      db.close();
-      fs.rmSync(homeDir, { recursive: true, force: true });
+      cleanupRouterEnv(router, db, homeDir);
     });
 
     const sid = (await router.ownerSession.ensureSession())!;
@@ -2302,38 +2112,15 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
   it('forwards requireOwnerId and ownerRevision on alerts/memos/DMs, rejects stale queued controllerId on owner switch, and enforces canonical keys (P0-04A & P0-06B & P0-02B)', async (t) => {
     const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-p0-04a-'));
     const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-    hub.registerMemoEngine?.({
-      checkDeliveryEligibility: () => ({ eligible: true }),
-    });
+    enableAlwaysEligibleMemos(hub);
     const db = openRouterDb({ inMemory: true });
     const sentWechat: WechatSendInput[] = [];
     let currentOwner = 'wxid_owner_v1';
     let currentRevision = 7;
 
-    hub.registerWechatTransport({
-      send: async (input) => {
-        sentWechat.push(input);
-        return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-      },
-      recentMessages: async () => [],
-      getAtmosphere: async ({ chatId }) => ({
-        chatId,
-        healthy: true,
-        paused: false,
-        messageCount: 0,
-        lastMessageAt: null,
-        secondsSinceLastMessage: null,
-        ownSpokeSince: false,
-        quiet: true,
-        recentMessages: [],
-      }),
-      status: async () => ({
-        ok: true,
-        mode: 'cordis',
-        healthy: true,
-        controllerId: currentOwner,
-        ownerRevision: currentRevision,
-      }),
+    registerMockWechatTransport(hub, {
+      sentTo: sentWechat,
+      status: async () => makeOkStatus(currentOwner, currentRevision),
     });
 
     let blockFirstPrompt: (() => void) | null = null;
@@ -2344,9 +2131,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       on: () => () => {},
       sessionController: {
         create: async ({ sessionId }) => ({ sessionId: sessionId ?? 'owner-p0-04a' }),
-        resolveAgent: async (sessionId) => ({
-          agent: { id: sessionId, session: { id: sessionId }, inject: () => {} },
-        }),
+        resolveAgent: async (sessionId) => ({ agent: makeBasicAgent(sessionId) }),
         prompt: async () => {
           promptCount += 1;
           if (promptCount === 1) {
@@ -2369,9 +2154,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       ownerDebounceMs: 10,
     });
     t.after(() => {
-      router.dispose();
-      db.close();
-      fs.rmSync(homeDir, { recursive: true, force: true });
+      cleanupRouterEnv(router, db, homeDir);
     });
 
     const sid = (await router.ownerSession.ensureSession())!;
@@ -2475,9 +2258,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
   it('closes R-04 gaps: bounds ensureSession() and transport.send() hangs, denies unknown/missing runId when memo or orphan run exists, and blocks unattributed turn/start while orphan exists', async (t) => {
     const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-r04-'));
     const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-    hub.registerMemoEngine?.({
-      checkDeliveryEligibility: () => ({ eligible: true }),
-    });
+    enableAlwaysEligibleMemos(hub);
     const db = openRouterDb({ inMemory: true });
     const sentWechat: WechatSendInput[] = [];
     const listeners = new Map<string, Array<(...args: any[]) => any>>();
@@ -2499,7 +2280,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       }
     };
 
-    hub.registerWechatTransport({
+    registerMockWechatTransport(hub, {
       send: async (input, signal) => {
         if (hangSend && input.reason === 'owner_session_reply') {
           signal?.addEventListener('abort', () => {
@@ -2510,25 +2291,8 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         sentWechat.push(input);
         return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
       },
-      recentMessages: async () => [],
-      getAtmosphere: async ({ chatId }) => ({
-        chatId,
-        healthy: true,
-        paused: false,
-        messageCount: 0,
-        lastMessageAt: null,
-        secondsSinceLastMessage: null,
-        ownSpokeSince: false,
-        quiet: true,
-        recentMessages: [],
-      }),
-      status: async () => ({
-        ok: true,
-        mode: 'cordis',
-        healthy: true,
-        controllerId: 'wxid_owner',
-        ownerRevision: 2,
-      }),
+      ownerId: 'wxid_owner',
+      ownerRevision: 2,
     });
 
     const ctx: CordisRouterContext = {
@@ -2580,9 +2344,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       ownerTurnWatchdogMs: 160,
     });
     t.after(() => {
-      router.dispose();
-      db.close();
-      fs.rmSync(homeDir, { recursive: true, force: true });
+      cleanupRouterEnv(router, db, homeDir);
     });
 
     const hungInitMemo = await router.ownerSession.enqueueMemo(
@@ -2714,9 +2476,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
   it('pins enqueue-time ownerId and ownerRevision to abort A->B->A flips and prevent cross-revision/cross-sender batching (P0-C)', async (t) => {
     const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-p0-c-'));
     const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-    hub.registerMemoEngine?.({
-      checkDeliveryEligibility: () => ({ eligible: true }),
-    });
+    enableAlwaysEligibleMemos(hub);
     const db = openRouterDb({ inMemory: true });
     const sentWechat: WechatSendInput[] = [];
     const promptTexts: string[] = [];
@@ -2726,30 +2486,12 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     let releaseBlockedPrompt: (() => void) | null = null;
     let shouldBlockNextPrompt = false;
 
-    hub.registerWechatTransport({
+    registerMockWechatTransport(hub, {
       send: async (input) => {
         sentWechat.push(input);
         return { status: 'sent', deliveryId: `p0c-${sentWechat.length}` };
       },
-      recentMessages: async () => [],
-      getAtmosphere: async ({ chatId }) => ({
-        chatId,
-        healthy: true,
-        paused: false,
-        messageCount: 0,
-        lastMessageAt: null,
-        secondsSinceLastMessage: null,
-        ownSpokeSince: false,
-        quiet: true,
-        recentMessages: [],
-      }),
-      status: async () => ({
-        ok: true,
-        mode: 'cordis',
-        healthy: true,
-        controllerId: currentOwner,
-        ownerRevision: currentRevision,
-      }),
+      status: async () => makeOkStatus(currentOwner, currentRevision),
     });
 
     const ctx: CordisRouterContext = {
@@ -2758,9 +2500,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       on: () => () => {},
       sessionController: {
         create: async ({ sessionId }) => ({ sessionId: sessionId ?? 'owner-p0c' }),
-        resolveAgent: async (sessionId) => ({
-          agent: { id: sessionId, session: { id: sessionId } },
-        }),
+        resolveAgent: async (sessionId) => ({ agent: makeIdAgent(sessionId) }),
         prompt: async (input) => {
           const text = ((input.content ?? []) as Array<{ text?: string }>)
             .map((p) => p.text ?? '')
@@ -2791,9 +2531,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       ownerDebounceMs: 25,
     });
     t.after(() => {
-      router.dispose();
-      db.close();
-      fs.rmSync(homeDir, { recursive: true, force: true });
+      cleanupRouterEnv(router, db, homeDir);
     });
 
     await router.ownerSession.ensureSession();
@@ -2923,9 +2661,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
   it('never adopts first unattributed external turn/start on active memo turn and accepts trusted returned turnNumber (P0-D)', async (t) => {
     const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-p0-d-'));
     const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-    hub.registerMemoEngine?.({
-      checkDeliveryEligibility: () => ({ eligible: true }),
-    });
+    enableAlwaysEligibleMemos(hub);
     const db = openRouterDb({ inMemory: true });
     const sentWechat: WechatSendInput[] = [];
     const listeners = new Map<string, Array<(...args: any[]) => any>>();
@@ -2940,30 +2676,13 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       }
     };
 
-    hub.registerWechatTransport({
+    registerMockWechatTransport(hub, {
       send: async (input) => {
         sentWechat.push(input);
         return { status: 'sent', deliveryId: `p0d-${sentWechat.length}` };
       },
-      recentMessages: async () => [],
-      getAtmosphere: async ({ chatId }) => ({
-        chatId,
-        healthy: true,
-        paused: false,
-        messageCount: 0,
-        lastMessageAt: null,
-        secondsSinceLastMessage: null,
-        ownSpokeSince: false,
-        quiet: true,
-        recentMessages: [],
-      }),
-      status: async () => ({
-        ok: true,
-        mode: 'cordis',
-        healthy: true,
-        controllerId: 'wxid_owner',
-        ownerRevision: 1,
-      }),
+      ownerId: 'wxid_owner',
+      ownerRevision: 1,
     });
 
     const ctx: CordisRouterContext = {
@@ -2981,9 +2700,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       },
       sessionController: {
         create: async ({ sessionId }) => ({ sessionId: sessionId ?? 'owner-p0d' }),
-        resolveAgent: async (sessionId) => ({
-          agent: { id: sessionId, session: { id: sessionId } },
-        }),
+        resolveAgent: async (sessionId) => ({ agent: makeIdAgent(sessionId) }),
         prompt: async (input) => {
           const reqId = String(input.requestId ?? '');
           promptRequestIds.push(reqId);
@@ -3008,9 +2725,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       ownerTurnWatchdogMs: 5000,
     });
     t.after(() => {
-      router.dispose();
-      db.close();
-      fs.rmSync(homeDir, { recursive: true, force: true });
+      cleanupRouterEnv(router, db, homeDir);
     });
 
     const sid = (await router.ownerSession.ensureSession())!;
@@ -3127,30 +2842,13 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     const sentWechat: WechatSendInput[] = [];
     let promptCalls = 0;
 
-    hub.registerWechatTransport({
+    registerMockWechatTransport(hub, {
       send: async (input) => {
         sentWechat.push(input);
         return { status: 'sent', deliveryId: `p11-${sentWechat.length}` };
       },
-      recentMessages: async () => [],
-      getAtmosphere: async ({ chatId }) => ({
-        chatId,
-        healthy: true,
-        paused: false,
-        messageCount: 0,
-        lastMessageAt: null,
-        secondsSinceLastMessage: null,
-        ownSpokeSince: false,
-        quiet: true,
-        recentMessages: [],
-      }),
-      status: async () => ({
-        ok: true,
-        mode: 'cordis',
-        healthy: true,
-        controllerId: 'wxid_owner',
-        ownerRevision: 1,
-      }),
+      ownerId: 'wxid_owner',
+      ownerRevision: 1,
     });
 
     const ctx: CordisRouterContext = {
@@ -3159,9 +2857,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       on: () => () => {},
       sessionController: {
         create: async ({ sessionId }) => ({ sessionId: sessionId ?? 'owner-p1-1' }),
-        resolveAgent: async (sessionId) => ({
-          agent: { id: sessionId, session: { id: sessionId } },
-        }),
+        resolveAgent: async (sessionId) => ({ agent: makeIdAgent(sessionId) }),
         prompt: async () => {
           promptCalls += 1;
           return { text: `提醒正文#${promptCalls}` };
@@ -3178,9 +2874,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       ownerDebounceMs: 10,
     });
     t.after(() => {
-      router.dispose();
-      db.close();
-      fs.rmSync(homeDir, { recursive: true, force: true });
+      cleanupRouterEnv(router, db, homeDir);
     });
 
     const transientReasons = [
@@ -3261,9 +2955,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
   it('binds owner memo reply cache to ownerId + ownerRevision and discards stale rev-1 or legacy bare-string caches after A -> B -> A flip (P0-C)', async (t) => {
     const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-p0-c-cache-'));
     const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-    hub.registerMemoEngine?.({
-      checkDeliveryEligibility: () => ({ eligible: true }),
-    });
+    enableAlwaysEligibleMemos(hub);
     const db = openRouterDb({ inMemory: true });
     let currentOwner = 'wxid_owner_a';
     let currentRevision = 1;
@@ -3271,30 +2963,12 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     const sentWechat: WechatSendInput[] = [];
     let promptCalls = 0;
 
-    hub.registerWechatTransport({
+    registerMockWechatTransport(hub, {
       send: async (input) => {
         sentWechat.push(input);
         return sendBehavior();
       },
-      recentMessages: async () => [],
-      getAtmosphere: async ({ chatId }) => ({
-        chatId,
-        healthy: true,
-        paused: false,
-        messageCount: 0,
-        lastMessageAt: null,
-        secondsSinceLastMessage: null,
-        ownSpokeSince: false,
-        quiet: true,
-        recentMessages: [],
-      }),
-      status: async () => ({
-        ok: true,
-        mode: 'cordis',
-        healthy: true,
-        controllerId: currentOwner,
-        ownerRevision: currentRevision,
-      }),
+      status: async () => makeOkStatus(currentOwner, currentRevision),
     });
 
     const fakeCtx: CordisRouterContext = {
@@ -3303,9 +2977,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       on: () => () => {},
       sessionController: {
         create: async ({ sessionId }) => ({ sessionId: sessionId ?? 'owner-session-p0-c-cache' }),
-        resolveAgent: async (sessionId) => ({
-          agent: { id: sessionId, session: { id: sessionId } },
-        }),
+        resolveAgent: async (sessionId) => ({ agent: makeIdAgent(sessionId) }),
         prompt: async () => {
           promptCalls += 1;
           return { text: `rev${currentRevision} 生成的第 ${promptCalls} 版提醒` };
@@ -3321,9 +2993,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       ownerDebounceMs: 10,
     });
     t.after(() => {
-      router.dispose();
-      db.close();
-      fs.rmSync(homeDir, { recursive: true, force: true });
+      cleanupRouterEnv(router, db, homeDir);
     });
 
     const memoInput = {
@@ -3388,38 +3058,18 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
   });
 
   it('binds dynamic-owner Router single and batch task notifications to requireOwnerId + ownerRevision while keeping explicit wechatTarget standalone (P0-C)', async (t) => {
-    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-p0-c-notify-'));
-    const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-    const db = openRouterDb({ inMemory: true });
+    const { homeDir, hub, db } = createTestEnv('dsh-router-p0-c-notify-');
     let currentNow = new Date('2026-06-10T06:00:00.000Z');
     let currentOwner = 'wxid_owner_dyn';
     let currentRevision = 7;
     const sentWechat: WechatSendInput[] = [];
 
-    hub.registerWechatTransport({
+    registerMockWechatTransport(hub, {
       send: async (input) => {
         sentWechat.push(input);
         return { status: 'sent' };
       },
-      recentMessages: async () => [],
-      getAtmosphere: async ({ chatId }) => ({
-        chatId,
-        healthy: true,
-        paused: false,
-        messageCount: 0,
-        lastMessageAt: null,
-        secondsSinceLastMessage: null,
-        ownSpokeSince: false,
-        quiet: true,
-        recentMessages: [],
-      }),
-      status: async () => ({
-        ok: true,
-        mode: 'cordis',
-        healthy: true,
-        controllerId: currentOwner,
-        ownerRevision: currentRevision,
-      }),
+      status: async () => makeOkStatus(currentOwner, currentRevision),
     });
 
     const router = createRouterRuntime({
@@ -3438,9 +3088,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       ownerDebounceMs: 10,
     });
     t.after(() => {
-      router.dispose();
-      db.close();
-      fs.rmSync(homeDir, { recursive: true, force: true });
+      cleanupRouterEnv(router, db, homeDir);
     });
 
     await hub.ingest(
@@ -3592,41 +3240,17 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
   it('attributes real dsh v4 turns via user/message source.rpcId without requestId on turn/start while blocking external turns', async (t) => {
     const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-rpcid-'));
     const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-    hub.registerMemoEngine?.({
-      checkDeliveryEligibility: () => ({ eligible: true }),
-    });
+    enableAlwaysEligibleMemos(hub);
     const db = openRouterDb({ inMemory: true });
     const sentWechat: WechatSendInput[] = [];
     const alerts: HubOwnerAlertInput[] = [];
-    const sessionListeners: Array<
-      (session: { id?: string }, event: Record<string, unknown>) => void
-    > = [];
+    const sessionBus = createSessionEventList();
     const promptRequestIds: string[] = [];
 
-    hub.registerWechatTransport({
-      send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-        sentWechat.push(input);
-        return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-      },
-      recentMessages: async () => [],
-      getAtmosphere: async ({ chatId }) => ({
-        chatId,
-        healthy: true,
-        paused: false,
-        messageCount: 0,
-        lastMessageAt: null,
-        secondsSinceLastMessage: null,
-        ownSpokeSince: false,
-        quiet: true,
-        recentMessages: [],
-      }),
-      status: async () => ({
-        ok: true,
-        mode: 'cordis',
-        healthy: true,
-        controllerId: 'wxid_owner_rpcid',
-        ownerRevision: 5,
-      }),
+    registerMockWechatTransport(hub, {
+      sentTo: sentWechat,
+      ownerId: 'wxid_owner_rpcid',
+      ownerRevision: 5,
     });
     const origEmitOwnerAlert = hub.emitOwnerAlert.bind(hub);
     hub.emitOwnerAlert = async (alert: HubOwnerAlertInput) => {
@@ -3636,24 +3260,13 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
 
     const ctx: CordisRouterContext = {
       hub,
-      on: (event: string, listener: (...args: any[]) => unknown) => {
-        if (event === 'session/event') {
-          sessionListeners.push(listener as (session: { id?: string }, event: Record<string, unknown>) => void);
-        }
-        return () => {};
-      },
+      on: sessionBus.on,
       workspaceController: {
         create: async () => ({ workspace: { workspaceId: 'ws-rpcid' } }),
       },
       sessionController: {
         create: async () => ({ sessionId: 'sess-owner-rpcid' }),
-        resolveAgent: async (sessionId) => ({
-          agent: {
-            id: sessionId,
-            session: { id: sessionId },
-            inject: () => {},
-          },
-        }),
+        resolveAgent: async (sessionId) => ({ agent: makeBasicAgent(sessionId) }),
         prompt: async (req) => {
           if (typeof req.requestId === 'string' && req.requestId) {
             promptRequestIds.push(req.requestId);
@@ -3678,16 +3291,10 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       ownerTurnWatchdogMs: 120,
     });
     t.after(() => {
-      router.dispose();
-      db.close();
-      fs.rmSync(homeDir, { recursive: true, force: true });
+      cleanupRouterEnv(router, db, homeDir);
     });
 
-    const emit = (event: Record<string, unknown>): void => {
-      for (const listener of sessionListeners) {
-        listener({ id: 'sess-owner-rpcid' }, event);
-      }
-    };
+    const emit = (event: Record<string, unknown>): void => sessionBus.emit(event, 'sess-owner-rpcid');
 
     router.handleAdminWechatMessage({
       session: 'wxid_owner_rpcid',
@@ -3696,9 +3303,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       seq: 1,
     });
 
-    for (let i = 0; i < 40 && promptRequestIds.length < 1; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => promptRequestIds.length < 1, 40, 5);
     assert.equal(promptRequestIds.length, 1);
     const firstReqId = promptRequestIds[0]!;
 
@@ -3753,9 +3358,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     });
     emit({ type: 'turn/end', data: { turn: 393, reason: { kind: 'completed' } } });
 
-    for (let i = 0; i < 40 && sentWechat.length < 1; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => sentWechat.length < 1, 40, 5);
     assert.equal(sentWechat.length, 1);
     assert.equal(sentWechat[0]!.text, '蛋白质够了，黄瓜补点清爽和水分，很均衡。');
     assert.equal(alerts.length, 0);
@@ -3769,9 +3372,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       },
       'wxid_owner_rpcid',
     );
-    for (let i = 0; i < 40 && promptRequestIds.length < 2; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => promptRequestIds.length < 2, 40, 5);
     assert.equal(promptRequestIds.length, 2);
     const memoReqId = promptRequestIds[1]!;
 
@@ -3797,41 +3398,17 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
   it('refreshes ordinary owner turn inactivity watchdog on multi-step tool progress while still timing out stalled turns', async (t) => {
     const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-progress-wd-'));
     const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-    hub.registerMemoEngine?.({
-      checkDeliveryEligibility: () => ({ eligible: true }),
-    });
+    enableAlwaysEligibleMemos(hub);
     const db = openRouterDb({ inMemory: true });
     const sentWechat: WechatSendInput[] = [];
     const alerts: HubOwnerAlertInput[] = [];
-    const sessionListeners: Array<
-      (session: { id?: string }, event: Record<string, unknown>) => void
-    > = [];
+    const sessionBus = createSessionEventList();
     const promptRequestIds: string[] = [];
 
-    hub.registerWechatTransport({
-      send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-        sentWechat.push(input);
-        return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-      },
-      recentMessages: async () => [],
-      getAtmosphere: async ({ chatId }) => ({
-        chatId,
-        healthy: true,
-        paused: false,
-        messageCount: 0,
-        lastMessageAt: null,
-        secondsSinceLastMessage: null,
-        ownSpokeSince: false,
-        quiet: true,
-        recentMessages: [],
-      }),
-      status: async () => ({
-        ok: true,
-        mode: 'cordis',
-        healthy: true,
-        controllerId: 'wxid_owner_prog',
-        ownerRevision: 2,
-      }),
+    registerMockWechatTransport(hub, {
+      sentTo: sentWechat,
+      ownerId: 'wxid_owner_prog',
+      ownerRevision: 2,
     });
     const origEmitOwnerAlert = hub.emitOwnerAlert.bind(hub);
     hub.emitOwnerAlert = async (alert: HubOwnerAlertInput) => {
@@ -3841,24 +3418,13 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
 
     const ctx: CordisRouterContext = {
       hub,
-      on: (event: string, listener: (...args: any[]) => unknown) => {
-        if (event === 'session/event') {
-          sessionListeners.push(listener as (session: { id?: string }, event: Record<string, unknown>) => void);
-        }
-        return () => {};
-      },
+      on: sessionBus.on,
       workspaceController: {
         create: async () => ({ workspace: { workspaceId: 'ws-prog' } }),
       },
       sessionController: {
         create: async () => ({ sessionId: 'sess-owner-prog' }),
-        resolveAgent: async (sessionId) => ({
-          agent: {
-            id: sessionId,
-            session: { id: sessionId },
-            inject: () => {},
-          },
-        }),
+        resolveAgent: async (sessionId) => ({ agent: makeBasicAgent(sessionId) }),
         prompt: async (req) => {
           if (typeof req.requestId === 'string' && req.requestId) {
             promptRequestIds.push(req.requestId);
@@ -3883,16 +3449,10 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       ownerTurnWatchdogMs: 70,
     });
     t.after(() => {
-      router.dispose();
-      db.close();
-      fs.rmSync(homeDir, { recursive: true, force: true });
+      cleanupRouterEnv(router, db, homeDir);
     });
 
-    const emit = (event: Record<string, unknown>): void => {
-      for (const listener of sessionListeners) {
-        listener({ id: 'sess-owner-prog' }, event);
-      }
-    };
+    const emit = (event: Record<string, unknown>): void => sessionBus.emit(event, 'sess-owner-prog');
 
     router.handleAdminWechatMessage({
       session: 'wxid_owner_prog',
@@ -3901,9 +3461,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       seq: 1,
     });
 
-    for (let i = 0; i < 40 && promptRequestIds.length < 1; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => promptRequestIds.length < 1, 40, 5);
     assert.equal(promptRequestIds.length, 1);
     const req1 = promptRequestIds[0]!;
 
@@ -3936,9 +3494,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     });
     emit({ type: 'turn/end', data: { turn: 400, reason: { kind: 'completed' } } });
 
-    for (let i = 0; i < 40 && sentWechat.length < 1; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => sentWechat.length < 1, 40, 5);
     assert.equal(sentWechat.length, 1);
     assert.equal(sentWechat[0]!.text, '逐个群查完了，这是排查结果。');
     assert.equal(alerts.length, 0);
@@ -3949,9 +3505,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       text: '第二条会卡死的消息',
       seq: 2,
     });
-    for (let i = 0; i < 40 && promptRequestIds.length < 2; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => promptRequestIds.length < 2, 40, 5);
     assert.equal(promptRequestIds.length, 2);
     const req2 = promptRequestIds[1]!;
 
@@ -3966,9 +3520,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       },
     });
 
-    for (let i = 0; i < 50 && alerts.length < 1; i += 1) {
-      await delay(10);
-    }
+    await delayWhile(() => alerts.length < 1, 50, 10);
     assert.equal(alerts.length, 1);
     assert.equal(alerts[0]!.code, 'owner_turn_watchdog_timeout');
   });
@@ -3976,23 +3528,19 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
   it('never abandons long single-tool ordinary turn while DSH state reports running, paces progress notices capped at 3 and paused during approval, and orders final reply after in-flight progress', async (t) => {
     const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-liveness-long-'));
     const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-    hub.registerMemoEngine?.({
-      checkDeliveryEligibility: () => ({ eligible: true }),
-    });
+    enableAlwaysEligibleMemos(hub);
     const db = openRouterDb({ inMemory: true });
     const sentWechat: WechatSendInput[] = [];
     const alerts: HubOwnerAlertInput[] = [];
     const warnings: string[] = [];
-    const sessionListeners: Array<
-      (session: { id?: string }, event: Record<string, unknown>) => void
-    > = [];
+    const sessionBus = createSessionEventList();
     const promptRequestIds: string[] = [];
     let stateCalls = 0;
     let dshRunning = true;
     let dshPendingInput: Array<'approval' | 'question' | 'other'> = [];
     let dshCursor = 10;
 
-    hub.registerWechatTransport({
+    registerMockWechatTransport(hub, {
       send: async (input: WechatSendInput): Promise<WechatSendResult> => {
         if (input.reason === 'owner_session_progress') {
           await delay(10);
@@ -4000,25 +3548,8 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         sentWechat.push(input);
         return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
       },
-      recentMessages: async () => [],
-      getAtmosphere: async ({ chatId }) => ({
-        chatId,
-        healthy: true,
-        paused: false,
-        messageCount: 0,
-        lastMessageAt: null,
-        secondsSinceLastMessage: null,
-        ownSpokeSince: false,
-        quiet: true,
-        recentMessages: [],
-      }),
-      status: async () => ({
-        ok: true,
-        mode: 'cordis',
-        healthy: true,
-        controllerId: 'wxid_owner_long',
-        ownerRevision: 4,
-      }),
+      ownerId: 'wxid_owner_long',
+      ownerRevision: 4,
     });
     const origEmitOwnerAlert = hub.emitOwnerAlert.bind(hub);
     hub.emitOwnerAlert = async (alert: HubOwnerAlertInput) => {
@@ -4033,20 +3564,13 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           warnings.push(msg);
         },
       },
-      on: (event: string, listener: (...args: any[]) => unknown) => {
-        if (event === 'session/event') {
-          sessionListeners.push(listener as (session: { id?: string }, event: Record<string, unknown>) => void);
-        }
-        return () => {};
-      },
+      on: sessionBus.on,
       workspaceController: {
         create: async () => ({ workspace: { workspaceId: 'ws-long' } }),
       },
       sessionController: {
         create: async () => ({ sessionId: 'sess-owner-long' }),
-        resolveAgent: async (sessionId) => ({
-          agent: { id: sessionId, session: { id: sessionId }, inject: () => {} },
-        }),
+        resolveAgent: async (sessionId) => ({ agent: makeBasicAgent(sessionId) }),
         prompt: async (req) => {
           if (typeof req.requestId === 'string' && req.requestId) {
             promptRequestIds.push(req.requestId);
@@ -4101,16 +3625,10 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       ownerMaxProgressNotices: 3,
     });
     t.after(() => {
-      router.dispose();
-      db.close();
-      fs.rmSync(homeDir, { recursive: true, force: true });
+      cleanupRouterEnv(router, db, homeDir);
     });
 
-    const emit = (event: Record<string, unknown>): void => {
-      for (const listener of sessionListeners) {
-        listener({ id: 'sess-owner-long' }, event);
-      }
-    };
+    const emit = (event: Record<string, unknown>): void => sessionBus.emit(event, 'sess-owner-long');
 
     await router.handleAdminWechatMessage({
       session: 'wxid_owner_long',
@@ -4118,9 +3636,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       text: '帮我查一下那张图',
       seq: 1,
     });
-    for (let i = 0; i < 40 && promptRequestIds.length < 1; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => promptRequestIds.length < 1, 40, 5);
     assert.equal(promptRequestIds.length, 1);
 
     emit({ type: 'turn/start', data: { turn: 400 } });
@@ -4137,9 +3653,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       data: { turn: 400, step: 9, callId: 'call-bash-1', name: 'bash', arguments: { command: 'cp /secret/path /tmp/out' } },
     });
 
-    for (let i = 0; i < 60 && sentWechat.length < 2; i += 1) {
-      await delay(10);
-    }
+    await delayWhile(() => sentWechat.length < 2, 60, 10);
     assert.equal(sentWechat.length, 2);
     assert.equal(sentWechat[0]!.reason, 'owner_session_progress');
     assert.equal(sentWechat[1]!.reason, 'owner_session_progress');
@@ -4163,9 +3677,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       data: { turn: 400, step: 10, callId: 'call-media-2', name: 'wxarc_read_media' },
     });
 
-    for (let i = 0; i < 60 && sentWechat.length < 3; i += 1) {
-      await delay(10);
-    }
+    await delayWhile(() => sentWechat.length < 3, 60, 10);
     assert.equal(sentWechat.length, 3);
     assert.equal(sentWechat[2]!.reason, 'owner_session_progress');
     assert.match(String(sentWechat[2]!.text), /刚才那一步处理完了/);
@@ -4189,9 +3701,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     });
     emit({ type: 'turn/end', data: { turn: 400, reason: { kind: 'completed' } } });
 
-    for (let i = 0; i < 40 && sentWechat.length < 4; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => sentWechat.length < 4, 40, 5);
     assert.equal(sentWechat.length, 4);
     assert.equal(sentWechat[3]!.reason, 'owner_session_reply');
     assert.equal(sentWechat[3]!.text, '找到图并分析完了。');
@@ -4199,43 +3709,19 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
   });
 
   it('keeps tracking when prompt() times out but requestId is already in DSH state.queue or session events()', async (t) => {
-    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-prompt-probe-'));
-    const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-    const db = openRouterDb({ inMemory: true });
+    const { homeDir, hub, db } = createTestEnv('dsh-router-prompt-probe-');
     const sentWechat: WechatSendInput[] = [];
     const alerts: HubOwnerAlertInput[] = [];
-    const sessionListeners: Array<
-      (session: { id?: string }, event: Record<string, unknown>) => void
-    > = [];
+    const sessionBus = createSessionEventList();
     const promptRequestIds: string[] = [];
     let stateQueue: Array<{ id: string; placement: 'queued' | 'steering' | 'context'; rpcId?: string }> | null = null;
     let eventRecords: Array<{ seq: number; event: Record<string, unknown> }> = [];
     let dshRunning = true;
 
-    hub.registerWechatTransport({
-      send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-        sentWechat.push(input);
-        return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-      },
-      recentMessages: async () => [],
-      getAtmosphere: async ({ chatId }) => ({
-        chatId,
-        healthy: true,
-        paused: false,
-        messageCount: 0,
-        lastMessageAt: null,
-        secondsSinceLastMessage: null,
-        ownSpokeSince: false,
-        quiet: true,
-        recentMessages: [],
-      }),
-      status: async () => ({
-        ok: true,
-        mode: 'cordis',
-        healthy: true,
-        controllerId: 'wxid_owner_probe',
-        ownerRevision: 1,
-      }),
+    registerMockWechatTransport(hub, {
+      sentTo: sentWechat,
+      ownerId: 'wxid_owner_probe',
+      ownerRevision: 1,
     });
     const origEmitOwnerAlert = hub.emitOwnerAlert.bind(hub);
     hub.emitOwnerAlert = async (alert: HubOwnerAlertInput) => {
@@ -4246,17 +3732,10 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     const ctx: CordisRouterContext = {
       hub,
       logger: { warn: () => {} },
-      on: (event: string, listener: (...args: any[]) => unknown) => {
-        if (event === 'session/event') {
-          sessionListeners.push(listener as (session: { id?: string }, event: Record<string, unknown>) => void);
-        }
-        return () => {};
-      },
+      on: sessionBus.on,
       sessionController: {
         create: async () => ({ sessionId: 'sess-owner-probe' }),
-        resolveAgent: async (sessionId) => ({
-          agent: { id: sessionId, session: { id: sessionId }, inject: () => {} },
-        }),
+        resolveAgent: async (sessionId) => ({ agent: makeBasicAgent(sessionId) }),
         prompt: async (req) => {
           const rid = String(req.requestId ?? '');
           promptRequestIds.push(rid);
@@ -4304,16 +3783,10 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       ownerProgressFirstDelayMs: 5_000,
     });
     t.after(() => {
-      router.dispose();
-      db.close();
-      fs.rmSync(homeDir, { recursive: true, force: true });
+      cleanupRouterEnv(router, db, homeDir);
     });
 
-    const emit = (event: Record<string, unknown>): void => {
-      for (const listener of sessionListeners) {
-        listener({ id: 'sess-owner-probe' }, event);
-      }
-    };
+    const emit = (event: Record<string, unknown>): void => sessionBus.emit(event, 'sess-owner-probe');
 
     await router.handleAdminWechatMessage({
       session: 'wxid_owner_probe',
@@ -4352,9 +3825,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     });
     emit({ type: 'turn/end', data: { turn: 501, reason: { kind: 'completed' } } });
 
-    for (let i = 0; i < 40 && sentWechat.length < 1; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => sentWechat.length < 1, 40, 5);
     assert.equal(sentWechat[0]?.text, '队列消息正常回复');
 
     await router.handleAdminWechatMessage({
@@ -4378,17 +3849,13 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     });
     emit({ type: 'turn/end', data: { turn: 502, reason: { kind: 'completed' } } });
 
-    for (let i = 0; i < 40 && sentWechat.length < 2; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => sentWechat.length < 2, 40, 5);
     assert.equal(sentWechat[1]?.text, '日志绑定后正常回复');
     assert.equal(alerts.length, 0);
   });
 
   it('recovers lost turn/end safely via paginated events() and never sends half-baked text on error or interrupted turns', async (t) => {
-    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-reconcile-'));
-    const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-    const db = openRouterDb({ inMemory: true });
+    const { homeDir, hub, db } = createTestEnv('dsh-router-reconcile-');
     const sentWechat: WechatSendInput[] = [];
     const promptRequestIds: string[] = [];
     let dshRunning = true;
@@ -4398,30 +3865,10 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       hasMore?: boolean;
     }> = [];
 
-    hub.registerWechatTransport({
-      send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-        sentWechat.push(input);
-        return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-      },
-      recentMessages: async () => [],
-      getAtmosphere: async ({ chatId }) => ({
-        chatId,
-        healthy: true,
-        paused: false,
-        messageCount: 0,
-        lastMessageAt: null,
-        secondsSinceLastMessage: null,
-        ownSpokeSince: false,
-        quiet: true,
-        recentMessages: [],
-      }),
-      status: async () => ({
-        ok: true,
-        mode: 'cordis',
-        healthy: true,
-        controllerId: 'wxid_owner_rec',
-        ownerRevision: 2,
-      }),
+    registerMockWechatTransport(hub, {
+      sentTo: sentWechat,
+      ownerId: 'wxid_owner_rec',
+      ownerRevision: 2,
     });
 
     const ctx: CordisRouterContext = {
@@ -4430,9 +3877,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       on: () => () => {},
       sessionController: {
         create: async () => ({ sessionId: 'sess-owner-rec' }),
-        resolveAgent: async (sessionId) => ({
-          agent: { id: sessionId, session: { id: sessionId }, inject: () => {} },
-        }),
+        resolveAgent: async (sessionId) => ({ agent: makeBasicAgent(sessionId) }),
         prompt: async (req) => {
           promptRequestIds.push(String(req.requestId ?? ''));
           return { accepted: true };
@@ -4469,9 +3914,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       ownerProgressFirstDelayMs: 5_000,
     });
     t.after(() => {
-      router.dispose();
-      db.close();
-      fs.rmSync(homeDir, { recursive: true, force: true });
+      cleanupRouterEnv(router, db, homeDir);
     });
 
     await router.handleAdminWechatMessage({
@@ -4480,9 +3923,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       text: '会漏收 turn/end 的任务',
       seq: 1,
     });
-    for (let i = 0; i < 40 && promptRequestIds.length < 1; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => promptRequestIds.length < 1, 40, 5);
     const req1 = promptRequestIds[0]!;
     eventPages = [
       {
@@ -4518,9 +3959,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     ];
     dshRunning = false;
 
-    for (let i = 0; i < 60 && sentWechat.length < 1; i += 1) {
-      await delay(10);
-    }
+    await delayWhile(() => sentWechat.length < 1, 60, 10);
     assert.equal(sentWechat.length, 1);
     assert.equal(sentWechat[0]!.text, '从历史事件里恢复的最终答案');
     assert.equal(router.ownerSession.getActiveRunId(), null);
@@ -4532,9 +3971,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       text: '会异常中断的任务',
       seq: 2,
     });
-    for (let i = 0; i < 40 && promptRequestIds.length < 2; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => promptRequestIds.length < 2, 40, 5);
     const req2 = promptRequestIds[1]!;
     hub.markTurnPrivateRead?.('sess-owner-rec');
     eventPages = [
@@ -4568,9 +4005,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     dshCursor = 53;
     dshRunning = false;
 
-    for (let i = 0; i < 60 && sentWechat.length < 2; i += 1) {
-      await delay(10);
-    }
+    await delayWhile(() => sentWechat.length < 2, 60, 10);
     assert.equal(sentWechat.length, 2);
     assert.doesNotMatch(String(sentWechat[1]!.text), /半成品/);
     assert.match(String(sentWechat[1]!.text), /意外中断/);
@@ -4581,61 +4016,30 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
   it('steers ordinary messages into active ordinary turns, promotes boundary-race steered turns, and never steers active memo turns', async (t) => {
     const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-steer-'));
     const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-    hub.registerMemoEngine?.({
-      checkDeliveryEligibility: () => ({ eligible: true }),
-    });
+    enableAlwaysEligibleMemos(hub);
     const db = openRouterDb({ inMemory: true });
     const sentWechat: WechatSendInput[] = [];
     const promptCalls: Array<{ requestId: string; mode: string; text: string }> = [];
-    const sessionListeners: Array<
-      (session: { id?: string }, event: Record<string, unknown>) => void
-    > = [];
+    const sessionBus = createSessionEventList();
     const eventRecords: Array<{
       type: 'event';
       event: { seq: number; type: string; time: number; data: Record<string, unknown> };
     }> = [];
     let nextEventSeq = 1;
 
-    hub.registerWechatTransport({
-      send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-        sentWechat.push(input);
-        return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-      },
-      recentMessages: async () => [],
-      getAtmosphere: async ({ chatId }) => ({
-        chatId,
-        healthy: true,
-        paused: false,
-        messageCount: 0,
-        lastMessageAt: null,
-        secondsSinceLastMessage: null,
-        ownSpokeSince: false,
-        quiet: true,
-        recentMessages: [],
-      }),
-      status: async () => ({
-        ok: true,
-        mode: 'cordis',
-        healthy: true,
-        controllerId: 'wxid_owner_steer',
-        ownerRevision: 3,
-      }),
+    registerMockWechatTransport(hub, {
+      sentTo: sentWechat,
+      ownerId: 'wxid_owner_steer',
+      ownerRevision: 3,
     });
 
     const ctx: CordisRouterContext = {
       hub,
       logger: { warn: () => {} },
-      on: (event: string, listener: (...args: any[]) => unknown) => {
-        if (event === 'session/event') {
-          sessionListeners.push(listener as (session: { id?: string }, event: Record<string, unknown>) => void);
-        }
-        return () => {};
-      },
+      on: sessionBus.on,
       sessionController: {
         create: async () => ({ sessionId: 'sess-owner-steer' }),
-        resolveAgent: async (sessionId) => ({
-          agent: { id: sessionId, session: { id: sessionId }, inject: () => {} },
-        }),
+        resolveAgent: async (sessionId) => ({ agent: makeBasicAgent(sessionId) }),
         prompt: async (req) => {
           const text = ((req.content as Array<{ text?: string }>) ?? []).map((p) => p.text ?? '').join('\n');
           promptCalls.push({
@@ -4672,9 +4076,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       ownerSteerAckToolMinMs: 20,
     });
     t.after(() => {
-      router.dispose();
-      db.close();
-      fs.rmSync(homeDir, { recursive: true, force: true });
+      cleanupRouterEnv(router, db, homeDir);
     });
 
     const emit = (event: Record<string, unknown>): void => {
@@ -4690,7 +4092,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
             : {}) as Record<string, unknown>,
         },
       });
-      for (const listener of sessionListeners) {
+      for (const listener of sessionBus.listeners) {
         listener({ id: 'sess-owner-steer' }, { ...event, seq });
       }
     };
@@ -4701,9 +4103,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       text: '帮我查这周所有群的图',
       seq: 1,
     });
-    for (let i = 0; i < 40 && promptCalls.length < 1; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => promptCalls.length < 1, 40, 5);
     assert.equal(promptCalls[0]!.mode, 'queue');
     emit({ type: 'turn/start', data: { turn: 700 } });
     emit({
@@ -4720,14 +4120,10 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       text: '只查昨天的就行',
       seq: 2,
     });
-    for (let i = 0; i < 40 && promptCalls.length < 2; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => promptCalls.length < 2, 40, 5);
     assert.equal(promptCalls[1]!.mode, 'steer');
     assert.match(promptCalls[1]!.text, /只查昨天的就行/);
-    for (let i = 0; i < 40 && sentWechat.length < 1; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => sentWechat.length < 1, 40, 5);
     assert.equal(sentWechat[0]!.reason, 'owner_session_progress');
     assert.match(String(sentWechat[0]!.text), /结合你的新消息处理/);
 
@@ -4742,9 +4138,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       text: '顺便把发送人也写上',
       seq: 3,
     });
-    for (let i = 0; i < 40 && promptCalls.length < 3; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => promptCalls.length < 3, 40, 5);
     assert.equal(promptCalls[2]!.mode, 'steer');
     const boundarySteerReqId = promptCalls[2]!.requestId;
 
@@ -4773,9 +4167,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     });
     emit({ type: 'turn/end', data: { turn: 701, reason: { kind: 'completed' } } });
 
-    for (let i = 0; i < 60 && sentWechat.length < 3; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => sentWechat.length < 3, 60, 5);
     assert.deepEqual(
       sentWechat.filter((m) => m.reason === 'owner_session_reply').map((m) => m.text),
       ['昨天的图查好了。', '发送人是老王。'],
@@ -4793,9 +4185,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       },
       'wxid_owner_steer',
     );
-    for (let i = 0; i < 40 && promptCalls.length < 4; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => promptCalls.length < 4, 40, 5);
     assert.equal(promptCalls[3]!.mode, 'queue');
     emit({ type: 'turn/start', data: { turn: 702 } });
     emit({
@@ -4824,9 +4214,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     const memoRes = await memoPromise;
     assert.equal(memoRes?.status, 'queued');
 
-    for (let i = 0; i < 40 && promptCalls.length < 5; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => promptCalls.length < 5, 40, 5);
     assert.equal(promptCalls[4]!.mode, 'queue');
     assert.match(promptCalls[4]!.text, /普通问题不能 steer 进 memo/);
   });
@@ -4834,43 +4222,22 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
   it('direct-sends busy exact memos with deferred receipt injection and returns transient owner_session_busy for busy window memos', async (t) => {
     const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-busy-memo-'));
     const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-    hub.registerMemoEngine?.({
-      checkDeliveryEligibility: () => ({ eligible: true }),
-    });
+    enableAlwaysEligibleMemos(hub);
     const db = openRouterDb({ inMemory: true });
     const sentWechat: WechatSendInput[] = [];
     const injectedTexts: string[] = [];
     const timeline: string[] = [];
     const promptRequestIds: string[] = [];
-    const sessionListeners: Array<
-      (session: { id?: string }, event: Record<string, unknown>) => void
-    > = [];
+    const sessionBus = createSessionEventList();
 
-    hub.registerWechatTransport({
+    registerMockWechatTransport(hub, {
       send: async (input: WechatSendInput): Promise<WechatSendResult> => {
         sentWechat.push(input);
         timeline.push(`send:${input.idempotencyKey}`);
         return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
       },
-      recentMessages: async () => [],
-      getAtmosphere: async ({ chatId }) => ({
-        chatId,
-        healthy: true,
-        paused: false,
-        messageCount: 0,
-        lastMessageAt: null,
-        secondsSinceLastMessage: null,
-        ownSpokeSince: false,
-        quiet: true,
-        recentMessages: [],
-      }),
-      status: async () => ({
-        ok: true,
-        mode: 'cordis',
-        healthy: true,
-        controllerId: 'wxid_owner_busy',
-        ownerRevision: 6,
-      }),
+      ownerId: 'wxid_owner_busy',
+      ownerRevision: 6,
     });
 
     const mockAgent = {
@@ -4887,12 +4254,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     const ctx: CordisRouterContext = {
       hub,
       logger: { warn: () => {} },
-      on: (event: string, listener: (...args: any[]) => unknown) => {
-        if (event === 'session/event') {
-          sessionListeners.push(listener as (session: { id?: string }, event: Record<string, unknown>) => void);
-        }
-        return () => {};
-      },
+      on: sessionBus.on,
       sessionController: {
         create: async () => ({ sessionId: 'sess-owner-busy' }),
         resolveAgent: async () => ({ agent: mockAgent }),
@@ -4928,16 +4290,10 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       ownerProgressFirstDelayMs: 5_000,
     });
     t.after(() => {
-      router.dispose();
-      db.close();
-      fs.rmSync(homeDir, { recursive: true, force: true });
+      cleanupRouterEnv(router, db, homeDir);
     });
 
-    const emit = (event: Record<string, unknown>): void => {
-      for (const listener of sessionListeners) {
-        listener({ id: 'sess-owner-busy' }, event);
-      }
-    };
+    const emit = (event: Record<string, unknown>): void => sessionBus.emit(event, 'sess-owner-busy');
 
     await router.handleAdminWechatMessage({
       session: 'wxid_owner_busy',
@@ -4945,9 +4301,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       text: '长任务开始',
       seq: 1,
     });
-    for (let i = 0; i < 40 && promptRequestIds.length < 1; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => promptRequestIds.length < 1, 40, 5);
     emit({ type: 'turn/start', data: { turn: 800 } });
     emit({
       type: 'user/message',
@@ -5024,9 +4378,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     });
     emit({ type: 'turn/end', data: { turn: 800, reason: { kind: 'completed' } } });
 
-    for (let i = 0; i < 40 && injectedTexts.length < 1; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => injectedTexts.length < 1, 40, 5);
     assert.equal(injectedTexts.length, 1);
     assert.match(injectedTexts[0]!, /到点啦，记得喝水。/);
 
@@ -5036,9 +4388,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       text: '喝过了',
       seq: 2,
     });
-    for (let i = 0; i < 40 && promptRequestIds.length < 2; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => promptRequestIds.length < 2, 40, 5);
     const injectIdx = timeline.findIndex((item) => item.startsWith('inject:'));
     const nextPromptIdx = timeline.findIndex((item) => item === 'prompt:喝过了');
     assert.ok(injectIdx >= 0 && nextPromptIdx > injectIdx);
@@ -5063,51 +4413,23 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
   });
 
   it('answers instant status queries for 在忙啥, 进度, and 怎么样了 during active owner DM turns with zero LLM calls', async (t) => {
-    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-status-cmd-'));
-    const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-    const db = openRouterDb({ inMemory: true });
+    const { homeDir, hub, db } = createTestEnv('dsh-router-status-cmd-');
     const promptCalls: Array<{ requestId: string; mode: string; text: string }> = [];
-    const sessionListeners: Array<
-      (session: { id?: string }, event: Record<string, unknown>) => void
-    > = [];
+    const sessionBus = createSessionEventList();
 
-    hub.registerWechatTransport({
+    registerMockWechatTransport(hub, {
       send: async () => ({ status: 'sent', deliveryId: 'del-status' }),
-      recentMessages: async () => [],
-      getAtmosphere: async ({ chatId }) => ({
-        chatId,
-        healthy: true,
-        paused: false,
-        messageCount: 0,
-        lastMessageAt: null,
-        secondsSinceLastMessage: null,
-        ownSpokeSince: false,
-        quiet: true,
-        recentMessages: [],
-      }),
-      status: async () => ({
-        ok: true,
-        mode: 'cordis',
-        healthy: true,
-        controllerId: 'wxid_owner_status',
-        ownerRevision: 1,
-      }),
+      ownerId: 'wxid_owner_status',
+      ownerRevision: 1,
     });
 
     const ctx: CordisRouterContext = {
       hub,
       logger: { warn: () => {} },
-      on: (event: string, listener: (...args: any[]) => unknown) => {
-        if (event === 'session/event') {
-          sessionListeners.push(listener as (session: { id?: string }, event: Record<string, unknown>) => void);
-        }
-        return () => {};
-      },
+      on: sessionBus.on,
       sessionController: {
         create: async () => ({ sessionId: 'sess-owner-status' }),
-        resolveAgent: async (sessionId) => ({
-          agent: { id: sessionId, session: { id: sessionId }, inject: () => {} },
-        }),
+        resolveAgent: async (sessionId) => ({ agent: makeBasicAgent(sessionId) }),
         prompt: async (req) => {
           const text = ((req.content as Array<{ text?: string }>) ?? []).map((p) => p.text ?? '').join('\n');
           promptCalls.push({
@@ -5142,16 +4464,10 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       ownerProgressFirstDelayMs: 5_000,
     });
     t.after(() => {
-      router.dispose();
-      db.close();
-      fs.rmSync(homeDir, { recursive: true, force: true });
+      cleanupRouterEnv(router, db, homeDir);
     });
 
-    const emit = (event: Record<string, unknown>): void => {
-      for (const listener of sessionListeners) {
-        listener({ id: 'sess-owner-status' }, event);
-      }
-    };
+    const emit = (event: Record<string, unknown>): void => sessionBus.emit(event, 'sess-owner-status');
 
     const idleListRes = await router.handleAdminWechatMessage({
       session: 'wxid_owner_status',
@@ -5168,9 +4484,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       text: '帮我翻一下昨天群里的记录',
       seq: 2,
     });
-    for (let i = 0; i < 40 && promptCalls.length < 1; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => promptCalls.length < 1, 40, 5);
     emit({ type: 'turn/start', data: { turn: 900 } });
     emit({
       type: 'user/message',
@@ -5222,9 +4536,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     });
     assert.equal(quotedHowGoingRes.handled, true);
     assert.equal(quotedHowGoingRes.replyText, undefined);
-    for (let i = 0; i < 40 && promptCalls.length < 2; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => promptCalls.length < 2, 40, 5);
     assert.equal(promptCalls[1]!.mode, 'steer');
   });
 
@@ -5283,39 +4595,17 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     assert.equal(directReconciled.endReasonKind, 'completed');
     assert.equal(directReconciled.finalText, '真实格式解析成功');
 
-    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-rc2-pages-'));
-    const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-    const db = openRouterDb({ inMemory: true });
+    const { homeDir, hub, db } = createTestEnv('dsh-router-rc2-pages-');
     const sentWechat: WechatSendInput[] = [];
     const promptRequestIds: string[] = [];
     const eventRequests: Array<{ throughSeq?: number; beforeSeq?: number }> = [];
     let dshRunning = true;
     const dshCursor = 120;
 
-    hub.registerWechatTransport({
-      send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-        sentWechat.push(input);
-        return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-      },
-      recentMessages: async () => [],
-      getAtmosphere: async ({ chatId }) => ({
-        chatId,
-        healthy: true,
-        paused: false,
-        messageCount: 0,
-        lastMessageAt: null,
-        secondsSinceLastMessage: null,
-        ownSpokeSince: false,
-        quiet: true,
-        recentMessages: [],
-      }),
-      status: async () => ({
-        ok: true,
-        mode: 'cordis',
-        healthy: true,
-        controllerId: 'wxid_owner_rc2',
-        ownerRevision: 1,
-      }),
+    registerMockWechatTransport(hub, {
+      sentTo: sentWechat,
+      ownerId: 'wxid_owner_rc2',
+      ownerRevision: 1,
     });
 
     const ctx: CordisRouterContext = {
@@ -5324,9 +4614,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       on: () => () => {},
       sessionController: {
         create: async () => ({ sessionId: 'sess-owner-rc2' }),
-        resolveAgent: async (sessionId) => ({
-          agent: { id: sessionId, session: { id: sessionId }, inject: () => {} },
-        }),
+        resolveAgent: async (sessionId) => ({ agent: makeBasicAgent(sessionId) }),
         prompt: async (req) => {
           promptRequestIds.push(String(req.requestId ?? ''));
           return { accepted: true };
@@ -5438,9 +4726,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       ownerProgressFirstDelayMs: 5_000,
     });
     t.after(() => {
-      router.dispose();
-      db.close();
-      fs.rmSync(homeDir, { recursive: true, force: true });
+      cleanupRouterEnv(router, db, homeDir);
     });
 
     await router.handleAdminWechatMessage({
@@ -5449,14 +4735,10 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       text: '测试三页真实结构恢复',
       seq: 1,
     });
-    for (let i = 0; i < 40 && promptRequestIds.length < 1; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => promptRequestIds.length < 1, 40, 5);
     dshRunning = false;
 
-    for (let i = 0; i < 60 && sentWechat.length < 1; i += 1) {
-      await delay(10);
-    }
+    await delayWhile(() => sentWechat.length < 1, 60, 10);
     assert.equal(sentWechat.length, 1);
     assert.equal(sentWechat[0]!.text, '三页倒序翻页恢复成功');
     assert.deepEqual(eventRequests, [
@@ -5469,57 +4751,26 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
   it('prevents WeChat steer from hijacking an external Web UI turn or an orphaned timed-out memo turn (P0-2)', async (t) => {
     const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-p02-'));
     const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-    hub.registerMemoEngine?.({
-      checkDeliveryEligibility: () => ({ eligible: true }),
-    });
+    enableAlwaysEligibleMemos(hub);
     const db = openRouterDb({ inMemory: true });
     const sentWechat: WechatSendInput[] = [];
     const promptCalls: Array<{ requestId: string; mode: string; text: string }> = [];
-    const sessionListeners: Array<
-      (session: { id?: string }, event: Record<string, unknown>) => void
-    > = [];
+    const sessionBus = createSessionEventList();
 
-    hub.registerWechatTransport({
-      send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-        sentWechat.push(input);
-        return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-      },
-      recentMessages: async () => [],
-      getAtmosphere: async ({ chatId }) => ({
-        chatId,
-        healthy: true,
-        paused: false,
-        messageCount: 0,
-        lastMessageAt: null,
-        secondsSinceLastMessage: null,
-        ownSpokeSince: false,
-        quiet: true,
-        recentMessages: [],
-      }),
-      status: async () => ({
-        ok: true,
-        mode: 'cordis',
-        healthy: true,
-        controllerId: 'wxid_owner_p02',
-        ownerRevision: 1,
-      }),
+    registerMockWechatTransport(hub, {
+      sentTo: sentWechat,
+      ownerId: 'wxid_owner_p02',
+      ownerRevision: 1,
     });
 
     const p02EventLog = createRecordedEventLog();
     const ctx: CordisRouterContext = {
       hub,
       logger: { warn: () => {} },
-      on: (event: string, listener: (...args: any[]) => unknown) => {
-        if (event === 'session/event') {
-          sessionListeners.push(listener as (session: { id?: string }, event: Record<string, unknown>) => void);
-        }
-        return () => {};
-      },
+      on: sessionBus.on,
       sessionController: {
         create: async () => ({ sessionId: 'sess-owner-p02' }),
-        resolveAgent: async (sessionId) => ({
-          agent: { id: sessionId, session: { id: sessionId }, inject: () => {} },
-        }),
+        resolveAgent: async (sessionId) => ({ agent: makeBasicAgent(sessionId) }),
         prompt: async (req) => {
           const text = ((req.content as Array<{ text?: string }>) ?? []).map((p) => p.text ?? '').join('\n');
           promptCalls.push({
@@ -5556,14 +4807,12 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       ownerProgressFirstDelayMs: 5_000,
     });
     t.after(() => {
-      router.dispose();
-      db.close();
-      fs.rmSync(homeDir, { recursive: true, force: true });
+      cleanupRouterEnv(router, db, homeDir);
     });
 
     const emit = (event: Record<string, unknown>): void => {
       p02EventLog.record(event);
-      for (const listener of sessionListeners) {
+      for (const listener of sessionBus.listeners) {
         listener({ id: 'sess-owner-p02' }, event);
       }
     };
@@ -5583,9 +4832,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       text: '微信第一条',
       seq: 1,
     });
-    for (let i = 0; i < 40 && promptCalls.length < 1; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => promptCalls.length < 1, 40, 5);
     assert.equal(promptCalls.length, 1);
     assert.equal(promptCalls[0]!.mode, 'queue');
 
@@ -5625,9 +4872,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     });
     emit({ type: 'turn/end', data: { turn: 6, reason: { kind: 'completed' } } });
 
-    for (let i = 0; i < 50 && promptCalls.length < 2; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => promptCalls.length < 2, 50, 5);
     assert.equal(promptCalls.length, 2);
     assert.equal(promptCalls[1]!.mode, 'queue');
     assert.match(promptCalls[1]!.text, /微信第二条/);
@@ -5650,9 +4895,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       },
     });
     emit({ type: 'turn/end', data: { turn: 7, reason: { kind: 'completed' } } });
-    for (let i = 0; i < 40 && sentWechat.length < 2; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => sentWechat.length < 2, 40, 5);
     assert.deepEqual(
       sentWechat.map((m) => m.text),
       ['回复微信第一条', '回复微信第二条'],
@@ -5667,9 +4910,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       },
       'wxid_owner_p02',
     );
-    for (let i = 0; i < 40 && promptCalls.length < 3; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => promptCalls.length < 3, 40, 5);
     const memoReqId = promptCalls[2]!.requestId;
     emit({ type: 'turn/start', data: { turn: 10 } });
     emit({
@@ -5686,9 +4927,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       text: '孤立便签期间第一条',
       seq: 3,
     });
-    for (let i = 0; i < 40 && promptCalls.length < 4; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => promptCalls.length < 4, 40, 5);
     assert.equal(promptCalls[3]!.mode, 'queue');
 
     await router.handleAdminWechatMessage({
@@ -5727,9 +4966,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     });
     emit({ type: 'turn/end', data: { turn: 11, reason: { kind: 'completed' } } });
 
-    for (let i = 0; i < 50 && promptCalls.length < 5; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => promptCalls.length < 5, 50, 5);
     assert.equal(promptCalls[4]!.mode, 'queue');
     assert.match(promptCalls[4]!.text, /孤立便签期间第二条/);
     assert.equal(sentWechat.some((m) => String(m.text).includes('Web UI private answer')), false);
@@ -5738,14 +4975,10 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
   });
 
   it('handles steer boundary races: in-flight submit across turn/end, stable requestId on retry, and zero double-send on missed user/message (P0-3)', async (t) => {
-    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-p03-'));
-    const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-    const db = openRouterDb({ inMemory: true });
+    const { homeDir, hub, db } = createTestEnv('dsh-router-p03-');
     const sentWechat: WechatSendInput[] = [];
     const promptCalls: Array<{ requestId: string; mode: string; text: string }> = [];
-    const sessionListeners: Array<
-      (session: { id?: string }, event: Record<string, unknown>) => void
-    > = [];
+    const sessionBus = createSessionEventList();
     let dshRunning = true;
     let dshCursor = 10;
     let eventRecords: Array<{
@@ -5756,46 +4989,19 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     let holdNextSteer = false;
     let failNextSteerOnce = false;
 
-    hub.registerWechatTransport({
-      send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-        sentWechat.push(input);
-        return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-      },
-      recentMessages: async () => [],
-      getAtmosphere: async ({ chatId }) => ({
-        chatId,
-        healthy: true,
-        paused: false,
-        messageCount: 0,
-        lastMessageAt: null,
-        secondsSinceLastMessage: null,
-        ownSpokeSince: false,
-        quiet: true,
-        recentMessages: [],
-      }),
-      status: async () => ({
-        ok: true,
-        mode: 'cordis',
-        healthy: true,
-        controllerId: 'wxid_owner_p03',
-        ownerRevision: 1,
-      }),
+    registerMockWechatTransport(hub, {
+      sentTo: sentWechat,
+      ownerId: 'wxid_owner_p03',
+      ownerRevision: 1,
     });
 
     const ctx: CordisRouterContext = {
       hub,
       logger: { warn: () => {} },
-      on: (event: string, listener: (...args: any[]) => unknown) => {
-        if (event === 'session/event') {
-          sessionListeners.push(listener as (session: { id?: string }, event: Record<string, unknown>) => void);
-        }
-        return () => {};
-      },
+      on: sessionBus.on,
       sessionController: {
         create: async () => ({ sessionId: 'sess-owner-p03' }),
-        resolveAgent: async (sessionId) => ({
-          agent: { id: sessionId, session: { id: sessionId }, inject: () => {} },
-        }),
+        resolveAgent: async (sessionId) => ({ agent: makeBasicAgent(sessionId) }),
         prompt: async (req) => {
           const text = ((req.content as Array<{ text?: string }>) ?? []).map((p) => p.text ?? '').join('\n');
           promptCalls.push({
@@ -5848,16 +5054,10 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       ownerMaxMessageRetries: 2,
     });
     t.after(() => {
-      router.dispose();
-      db.close();
-      fs.rmSync(homeDir, { recursive: true, force: true });
+      cleanupRouterEnv(router, db, homeDir);
     });
 
-    const emit = (event: Record<string, unknown>): void => {
-      for (const listener of sessionListeners) {
-        listener({ id: 'sess-owner-p03' }, event);
-      }
-    };
+    const emit = (event: Record<string, unknown>): void => sessionBus.emit(event, 'sess-owner-p03');
 
     await router.handleAdminWechatMessage({
       session: 'wxid_owner_p03',
@@ -5865,9 +5065,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       text: '第一轮任务',
       seq: 1,
     });
-    for (let i = 0; i < 40 && promptCalls.length < 1; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => promptCalls.length < 1, 40, 5);
     eventRecords.push(
       { type: 'event', event: { seq: 1, type: 'turn/start', time: 1, data: { turn: 300 } } },
       {
@@ -5893,9 +5091,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       text: '提交期间旧轮结束的追问',
       seq: 2,
     });
-    for (let i = 0; i < 40 && promptCalls.length < 2; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => promptCalls.length < 2, 40, 5);
     assert.equal(promptCalls[1]!.mode, 'steer');
     const inFlightSteerReqId = promptCalls[1]!.requestId;
 
@@ -5909,9 +5105,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       },
     });
     emit({ type: 'turn/end', data: { turn: 300, reason: { kind: 'completed' } } });
-    for (let i = 0; i < 40 && sentWechat.length < 1; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => sentWechat.length < 1, 40, 5);
     await delay(20);
     assert.equal(sentWechat[0]!.text, '第一轮答复');
 
@@ -5971,9 +5165,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       },
     });
     emit({ type: 'turn/end', data: { turn: 301, reason: { kind: 'completed' } } });
-    for (let i = 0; i < 50 && sentWechat.length < 2; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => sentWechat.length < 2, 50, 5);
     assert.equal(sentWechat[1]!.text, '在途追问顺延后的答复');
 
     await router.handleAdminWechatMessage({
@@ -5982,9 +5174,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       text: '第二轮任务',
       seq: 3,
     });
-    for (let i = 0; i < 40 && promptCalls.length < 3; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => promptCalls.length < 3, 40, 5);
     const turn302ReqId = promptCalls[2]!.requestId;
     eventRecords.push(
       { type: 'event', event: { seq: 36, type: 'turn/start', time: 1797840009000, data: { turn: 302 } } },
@@ -6011,9 +5201,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       text: '失败重试复用相同请求ID',
       seq: 4,
     });
-    for (let i = 0; i < 60 && promptCalls.length < 5; i += 1) {
-      await delay(10);
-    }
+    await delayWhile(() => promptCalls.length < 5, 60, 10);
     assert.equal(promptCalls[3]!.mode, 'steer');
     assert.equal(promptCalls[4]!.mode, 'steer');
     assert.equal(promptCalls[3]!.requestId, promptCalls[4]!.requestId);
@@ -6076,23 +5264,17 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       },
     });
     emit({ type: 'turn/end', data: { turn: 302, reason: { kind: 'completed' } } });
-    for (let i = 0; i < 40 && sentWechat.length < 3; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => sentWechat.length < 3, 40, 5);
     await delay(50);
     assert.equal(sentWechat.filter((m) => m.text === '合并后的唯一答复').length, 1);
     assert.equal(sentWechat.length, 3);
   });
 
   it('never kills slow submitting prompt() via liveness poll and recovers from missed approval/decided + turn/end (P1-4)', async (t) => {
-    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-p14-'));
-    const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-    const db = openRouterDb({ inMemory: true });
+    const { homeDir, hub, db } = createTestEnv('dsh-router-p14-');
     const sentWechat: WechatSendInput[] = [];
     const promptRequestIds: string[] = [];
-    const sessionListeners: Array<
-      (session: { id?: string }, event: Record<string, unknown>) => void
-    > = [];
+    const sessionBus = createSessionEventList();
     let dshRunning = false;
     let dshPendingInput: Array<'approval' | 'question' | 'other'> = [];
     let dshCursor = 10;
@@ -6102,46 +5284,19 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       event: { seq: number; type: string; time: number; data: Record<string, unknown> };
     }> = [];
 
-    hub.registerWechatTransport({
-      send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-        sentWechat.push(input);
-        return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-      },
-      recentMessages: async () => [],
-      getAtmosphere: async ({ chatId }) => ({
-        chatId,
-        healthy: true,
-        paused: false,
-        messageCount: 0,
-        lastMessageAt: null,
-        secondsSinceLastMessage: null,
-        ownSpokeSince: false,
-        quiet: true,
-        recentMessages: [],
-      }),
-      status: async () => ({
-        ok: true,
-        mode: 'cordis',
-        healthy: true,
-        controllerId: 'wxid_owner_p14',
-        ownerRevision: 1,
-      }),
+    registerMockWechatTransport(hub, {
+      sentTo: sentWechat,
+      ownerId: 'wxid_owner_p14',
+      ownerRevision: 1,
     });
 
     const ctx: CordisRouterContext = {
       hub,
       logger: { warn: () => {} },
-      on: (event: string, listener: (...args: any[]) => unknown) => {
-        if (event === 'session/event') {
-          sessionListeners.push(listener as (session: { id?: string }, event: Record<string, unknown>) => void);
-        }
-        return () => {};
-      },
+      on: sessionBus.on,
       sessionController: {
         create: async () => ({ sessionId: 'sess-owner-p14' }),
-        resolveAgent: async (sessionId) => ({
-          agent: { id: sessionId, session: { id: sessionId }, inject: () => {} },
-        }),
+        resolveAgent: async (sessionId) => ({ agent: makeBasicAgent(sessionId) }),
         prompt: async (req) => {
           promptRequestIds.push(String(req.requestId ?? ''));
           if (promptRequestIds.length === 1) {
@@ -6183,16 +5338,10 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       ownerProgressFirstDelayMs: 5_000,
     });
     t.after(() => {
-      router.dispose();
-      db.close();
-      fs.rmSync(homeDir, { recursive: true, force: true });
+      cleanupRouterEnv(router, db, homeDir);
     });
 
-    const emit = (event: Record<string, unknown>): void => {
-      for (const listener of sessionListeners) {
-        listener({ id: 'sess-owner-p14' }, event);
-      }
-    };
+    const emit = (event: Record<string, unknown>): void => sessionBus.emit(event, 'sess-owner-p14');
 
     await router.handleAdminWechatMessage({
       session: 'wxid_owner_p14',
@@ -6200,9 +5349,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       text: '慢提交任务',
       seq: 1,
     });
-    for (let i = 0; i < 40 && promptRequestIds.length < 1; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => promptRequestIds.length < 1, 40, 5);
     await delay(70);
     assert.equal(sentWechat.length, 0);
     assert.ok(router.ownerSession.getActiveRunId());
@@ -6236,9 +5383,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       },
     });
     emit({ type: 'turn/end', data: { turn: 410, reason: { kind: 'completed' } } });
-    for (let i = 0; i < 40 && sentWechat.length < 1; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => sentWechat.length < 1, 40, 5);
     assert.equal(sentWechat[0]!.text, '慢提交正常完成');
 
     await router.handleAdminWechatMessage({
@@ -6247,9 +5392,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       text: '漏掉审批结束事件的任务',
       seq: 2,
     });
-    for (let i = 0; i < 40 && promptRequestIds.length < 2; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => promptRequestIds.length < 2, 40, 5);
     const req2 = promptRequestIds[1]!;
     emit({ type: 'turn/start', data: { turn: 411 } });
     emit({
@@ -6302,9 +5445,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     ];
     dshRunning = false;
 
-    for (let i = 0; i < 60 && sentWechat.length < 2; i += 1) {
-      await delay(10);
-    }
+    await delayWhile(() => sentWechat.length < 2, 60, 10);
     assert.equal(sentWechat.length, 2);
     assert.equal(sentWechat[1]!.text, '审批已过并恢复完成');
     assert.equal(router.ownerSession.getActiveRunId(), null);
@@ -6313,9 +5454,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
   it('persists deferred memo receipts with owner/revision/session, surfaces them on immediate steer, drops stale receipts, and never drops newer-revision messages (P1-5 & P1-6)', async (t) => {
     const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-p15-'));
     const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-    hub.registerMemoEngine?.({
-      checkDeliveryEligibility: () => ({ eligible: true }),
-    });
+    enableAlwaysEligibleMemos(hub);
     const db = openRouterDb({ inMemory: true });
     const sentWechat: WechatSendInput[] = [];
     const injectedTexts: string[] = [];
@@ -6325,30 +5464,9 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     > = [];
     let liveOwnerRevision = 1;
 
-    hub.registerWechatTransport({
-      send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-        sentWechat.push(input);
-        return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-      },
-      recentMessages: async () => [],
-      getAtmosphere: async ({ chatId }) => ({
-        chatId,
-        healthy: true,
-        paused: false,
-        messageCount: 0,
-        lastMessageAt: null,
-        secondsSinceLastMessage: null,
-        ownSpokeSince: false,
-        quiet: true,
-        recentMessages: [],
-      }),
-      status: async () => ({
-        ok: true,
-        mode: 'cordis',
-        healthy: true,
-        controllerId: 'wxid_owner_p15',
-        ownerRevision: liveOwnerRevision,
-      }),
+    registerMockWechatTransport(hub, {
+      sentTo: sentWechat,
+      status: async () => makeOkStatus('wxid_owner_p15', liveOwnerRevision),
     });
 
     const mockAgent = {
@@ -6409,9 +5527,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       ownerProgressFirstDelayMs: 5_000,
     });
     t.after(() => {
-      router.dispose();
-      db.close();
-      fs.rmSync(homeDir, { recursive: true, force: true });
+      cleanupRouterEnv(router, db, homeDir);
     });
 
     const emit = (event: Record<string, unknown>): void => {
@@ -6427,9 +5543,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       text: '长任务开始',
       seq: 1,
     });
-    for (let i = 0; i < 40 && promptCalls.length < 1; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => promptCalls.length < 1, 40, 5);
     emit({ type: 'turn/start', data: { turn: 500 } });
     emit({
       type: 'user/message',
@@ -6458,9 +5572,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       text: '喝过了',
       seq: 2,
     });
-    for (let i = 0; i < 40 && promptCalls.length < 2; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => promptCalls.length < 2, 40, 5);
     assert.equal(promptCalls[1]!.mode, 'steer');
     assert.match(promptCalls[1]!.text, /\[系统刚发出的到点提醒（主人可能正在回复此条）\]/);
     assert.match(promptCalls[1]!.text, /到点啦，记得喝水。/);
@@ -6486,9 +5598,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     });
     emit({ type: 'turn/end', data: { turn: 500, reason: { kind: 'completed' } } });
 
-    for (let i = 0; i < 50 && promptCalls.length < 3; i += 1) {
-      await delay(10);
-    }
+    await delayWhile(() => promptCalls.length < 3, 50, 10);
     assert.equal(promptCalls.length, 3);
     assert.equal(promptCalls[2]!.mode, 'queue');
     assert.equal(promptCalls[2]!.text, '新版主人发来的消息不能丢');
@@ -6535,9 +5645,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       text: '重启后追问活动提醒',
       seq: 4,
     });
-    for (let i = 0; i < 50 && promptCalls.length < 4; i += 1) {
-      await delay(10);
-    }
+    await delayWhile(() => promptCalls.length < 4, 50, 10);
     assert.equal(injectedTexts.length, 1);
     assert.match(injectedTexts[0]!, /到点啦，记得起身活动。/);
     assert.equal(promptCalls[3]!.text, '重启后追问活动提醒');
@@ -6545,14 +5653,10 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
   });
 
   it('never lets an in-flight WeChat steer hijack a newly started Web UI turn in live events or history recovery (P0-2 Pass-2)', async (t) => {
-    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-p02-pass2-'));
-    const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-    const db = openRouterDb({ inMemory: true });
+    const { homeDir, hub, db } = createTestEnv('dsh-router-p02-pass2-');
     const sentWechat: WechatSendInput[] = [];
     const promptCalls: Array<{ requestId: string; mode: string; text: string }> = [];
-    const sessionListeners: Array<
-      (session: { id?: string }, event: Record<string, unknown>) => void
-    > = [];
+    const sessionBus = createSessionEventList();
     let dshRunning = true;
     let dshCursor = 20;
     let eventRecords: Array<{
@@ -6562,46 +5666,19 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     const steerGate: { release?: () => void } = {};
     let holdNextSteer = false;
 
-    hub.registerWechatTransport({
-      send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-        sentWechat.push(input);
-        return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-      },
-      recentMessages: async () => [],
-      getAtmosphere: async ({ chatId }) => ({
-        chatId,
-        healthy: true,
-        paused: false,
-        messageCount: 0,
-        lastMessageAt: null,
-        secondsSinceLastMessage: null,
-        ownSpokeSince: false,
-        quiet: true,
-        recentMessages: [],
-      }),
-      status: async () => ({
-        ok: true,
-        mode: 'cordis',
-        healthy: true,
-        controllerId: 'wxid_owner_p02_p2',
-        ownerRevision: 1,
-      }),
+    registerMockWechatTransport(hub, {
+      sentTo: sentWechat,
+      ownerId: 'wxid_owner_p02_p2',
+      ownerRevision: 1,
     });
 
     const ctx: CordisRouterContext = {
       hub,
       logger: { warn: () => {} },
-      on: (event: string, listener: (...args: any[]) => unknown) => {
-        if (event === 'session/event') {
-          sessionListeners.push(listener as (session: { id?: string }, event: Record<string, unknown>) => void);
-        }
-        return () => {};
-      },
+      on: sessionBus.on,
       sessionController: {
         create: async () => ({ sessionId: 'sess-owner-p02-p2' }),
-        resolveAgent: async (sessionId) => ({
-          agent: { id: sessionId, session: { id: sessionId }, inject: () => {} },
-        }),
+        resolveAgent: async (sessionId) => ({ agent: makeBasicAgent(sessionId) }),
         prompt: async (req) => {
           const text = ((req.content as Array<{ text?: string }>) ?? []).map((p) => p.text ?? '').join('\n');
           promptCalls.push({
@@ -6647,16 +5724,10 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       ownerProgressFirstDelayMs: 5_000,
     });
     t.after(() => {
-      router.dispose();
-      db.close();
-      fs.rmSync(homeDir, { recursive: true, force: true });
+      cleanupRouterEnv(router, db, homeDir);
     });
 
-    const emit = (event: Record<string, unknown>): void => {
-      for (const listener of sessionListeners) {
-        listener({ id: 'sess-owner-p02-p2' }, event);
-      }
-    };
+    const emit = (event: Record<string, unknown>): void => sessionBus.emit(event, 'sess-owner-p02-p2');
 
     await router.handleAdminWechatMessage({
       session: 'wxid_owner_p02_p2',
@@ -6664,9 +5735,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       text: 'wx first prompt',
       seq: 1,
     });
-    for (let i = 0; i < 40 && promptCalls.length < 1; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => promptCalls.length < 1, 40, 5);
     eventRecords.push(
       { type: 'event', event: { seq: 1, type: 'turn/start', time: 1, data: { turn: 300 } } },
       {
@@ -6692,9 +5761,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       text: 'in-flight steer',
       seq: 2,
     });
-    for (let i = 0; i < 40 && promptCalls.length < 2; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => promptCalls.length < 2, 40, 5);
     assert.equal(promptCalls[1]!.mode, 'steer');
     const inFlightSteerReqId = promptCalls[1]!.requestId;
 
@@ -6707,9 +5774,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       },
     });
     emit({ type: 'turn/end', data: { turn: 300, reason: { kind: 'completed' } } });
-    for (let i = 0; i < 40 && sentWechat.length < 1; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => sentWechat.length < 1, 40, 5);
     assert.equal(sentWechat[0]!.text, 'wx first');
 
     emit({ type: 'turn/start', data: { turn: 301 } });
@@ -6750,9 +5815,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       text: 'wx second prompt',
       seq: 3,
     });
-    for (let i = 0; i < 40 && promptCalls.length < 3; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => promptCalls.length < 3, 40, 5);
     eventRecords.push(
       { type: 'event', event: { seq: 30, type: 'turn/start', time: 1797840020000, data: { turn: 302 } } },
       {
@@ -6777,9 +5840,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       text: 'history steer into web turn',
       seq: 4,
     });
-    for (let i = 0; i < 40 && promptCalls.length < 4; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => promptCalls.length < 4, 40, 5);
     assert.equal(promptCalls[3]!.mode, 'steer');
     const historySteerReqId = promptCalls[3]!.requestId;
 
@@ -6841,9 +5902,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       },
     });
     emit({ type: 'turn/end', data: { turn: 302, reason: { kind: 'completed' } } });
-    for (let i = 0; i < 40 && sentWechat.length < 2; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => sentWechat.length < 2, 40, 5);
     await delay(40);
 
     assert.deepEqual(
@@ -6854,14 +5913,10 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
   });
 
   it('delivers both rolled-over steer B and queued message C without dropping B when turn A send is slow (P0-3A Pass-2)', async (t) => {
-    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-p03a-pass2-'));
-    const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-    const db = openRouterDb({ inMemory: true });
+    const { homeDir, hub, db } = createTestEnv('dsh-router-p03a-pass2-');
     const sentWechat: WechatSendInput[] = [];
     const promptCalls: Array<{ requestId: string; mode: string; text: string }> = [];
-    const sessionListeners: Array<
-      (session: { id?: string }, event: Record<string, unknown>) => void
-    > = [];
+    const sessionBus = createSessionEventList();
     let dshRunning = true;
     let dshCursor = 30;
     let eventRecords: Array<{
@@ -6871,7 +5926,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     const sendAGate: { release?: () => void } = {};
     let holdFirstSend = true;
 
-    hub.registerWechatTransport({
+    registerMockWechatTransport(hub, {
       send: async (input: WechatSendInput): Promise<WechatSendResult> => {
         if (holdFirstSend && input.text === 'A answer') {
           holdFirstSend = false;
@@ -6882,41 +5937,17 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         sentWechat.push(input);
         return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
       },
-      recentMessages: async () => [],
-      getAtmosphere: async ({ chatId }) => ({
-        chatId,
-        healthy: true,
-        paused: false,
-        messageCount: 0,
-        lastMessageAt: null,
-        secondsSinceLastMessage: null,
-        ownSpokeSince: false,
-        quiet: true,
-        recentMessages: [],
-      }),
-      status: async () => ({
-        ok: true,
-        mode: 'cordis',
-        healthy: true,
-        controllerId: 'wxid_owner_p03a',
-        ownerRevision: 1,
-      }),
+      ownerId: 'wxid_owner_p03a',
+      ownerRevision: 1,
     });
 
     const ctx: CordisRouterContext = {
       hub,
       logger: { warn: () => {} },
-      on: (event: string, listener: (...args: any[]) => unknown) => {
-        if (event === 'session/event') {
-          sessionListeners.push(listener as (session: { id?: string }, event: Record<string, unknown>) => void);
-        }
-        return () => {};
-      },
+      on: sessionBus.on,
       sessionController: {
         create: async () => ({ sessionId: 'sess-owner-p03a' }),
-        resolveAgent: async (sessionId) => ({
-          agent: { id: sessionId, session: { id: sessionId }, inject: () => {} },
-        }),
+        resolveAgent: async (sessionId) => ({ agent: makeBasicAgent(sessionId) }),
         prompt: async (req) => {
           const text = ((req.content as Array<{ text?: string }>) ?? []).map((p) => p.text ?? '').join('\n');
           promptCalls.push({
@@ -6959,16 +5990,10 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       ownerProgressFirstDelayMs: 5_000,
     });
     t.after(() => {
-      router.dispose();
-      db.close();
-      fs.rmSync(homeDir, { recursive: true, force: true });
+      cleanupRouterEnv(router, db, homeDir);
     });
 
-    const emit = (event: Record<string, unknown>): void => {
-      for (const listener of sessionListeners) {
-        listener({ id: 'sess-owner-p03a' }, event);
-      }
-    };
+    const emit = (event: Record<string, unknown>): void => sessionBus.emit(event, 'sess-owner-p03a');
 
     await router.handleAdminWechatMessage({
       session: 'wxid_owner_p03a',
@@ -6976,9 +6001,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       text: 'message A',
       seq: 1,
     });
-    for (let i = 0; i < 40 && promptCalls.length < 1; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => promptCalls.length < 1, 40, 5);
     eventRecords.push(
       { type: 'event', event: { seq: 1, type: 'turn/start', time: 1, data: { turn: 301 } } },
       {
@@ -7003,9 +6026,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       text: 'steer B',
       seq: 2,
     });
-    for (let i = 0; i < 40 && promptCalls.length < 2; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => promptCalls.length < 2, 40, 5);
     assert.equal(promptCalls[1]!.mode, 'steer');
     const steerBReqId = promptCalls[1]!.requestId;
 
@@ -7018,9 +6039,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       },
     });
     emit({ type: 'turn/end', data: { turn: 301, reason: { kind: 'completed' } } });
-    for (let i = 0; i < 40 && !sendAGate.release; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => !sendAGate.release, 40, 5);
     assert.ok(sendAGate.release);
 
     dshRunning = false;
@@ -7073,9 +6092,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
 
     sendAGate.release();
 
-    for (let i = 0; i < 60 && promptCalls.length < 3; i += 1) {
-      await delay(10);
-    }
+    await delayWhile(() => promptCalls.length < 3, 60, 10);
     assert.equal(promptCalls.length, 3);
     assert.equal(promptCalls[2]!.mode, 'queue');
     assert.equal(promptCalls[2]!.text, 'message C');
@@ -7112,9 +6129,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     });
     emit({ type: 'turn/end', data: { turn: 303, reason: { kind: 'completed' } } });
 
-    for (let i = 0; i < 40 && sentWechat.length < 3; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => sentWechat.length < 3, 40, 5);
     assert.deepEqual(
       sentWechat.map((m) => m.text),
       ['A answer', 'B answer', 'C answer'],
@@ -7122,15 +6137,11 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
   });
 
   it('prevents duplicate WeChat send when timed-out steer retry reuses requestId and DSH dedupes it into already-sent origin turn (P0-3B Pass-2)', async (t) => {
-    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-p03b-pass2-'));
-    const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-    const db = openRouterDb({ inMemory: true });
+    const { homeDir, hub, db } = createTestEnv('dsh-router-p03b-pass2-');
     const sentWechat: WechatSendInput[] = [];
     const promptCalls: Array<{ requestId: string; mode: string; text: string }> = [];
     const seenRequestIds = new Set<string>();
-    const sessionListeners: Array<
-      (session: { id?: string }, event: Record<string, unknown>) => void
-    > = [];
+    const sessionBus = createSessionEventList();
     let dshRunning = true;
     let dshCursor = 10;
     let eventRecords: Array<{
@@ -7139,46 +6150,19 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     }> = [];
     let hangFirstSteer = true;
 
-    hub.registerWechatTransport({
-      send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-        sentWechat.push(input);
-        return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-      },
-      recentMessages: async () => [],
-      getAtmosphere: async ({ chatId }) => ({
-        chatId,
-        healthy: true,
-        paused: false,
-        messageCount: 0,
-        lastMessageAt: null,
-        secondsSinceLastMessage: null,
-        ownSpokeSince: false,
-        quiet: true,
-        recentMessages: [],
-      }),
-      status: async () => ({
-        ok: true,
-        mode: 'cordis',
-        healthy: true,
-        controllerId: 'wxid_owner_p03b',
-        ownerRevision: 1,
-      }),
+    registerMockWechatTransport(hub, {
+      sentTo: sentWechat,
+      ownerId: 'wxid_owner_p03b',
+      ownerRevision: 1,
     });
 
     const ctx: CordisRouterContext = {
       hub,
       logger: { warn: () => {} },
-      on: (event: string, listener: (...args: any[]) => unknown) => {
-        if (event === 'session/event') {
-          sessionListeners.push(listener as (session: { id?: string }, event: Record<string, unknown>) => void);
-        }
-        return () => {};
-      },
+      on: sessionBus.on,
       sessionController: {
         create: async () => ({ sessionId: 'sess-owner-p03b' }),
-        resolveAgent: async (sessionId) => ({
-          agent: { id: sessionId, session: { id: sessionId }, inject: () => {} },
-        }),
+        resolveAgent: async (sessionId) => ({ agent: makeBasicAgent(sessionId) }),
         prompt: async (req) => {
           const rid = String(req.requestId ?? '');
           const text = ((req.content as Array<{ text?: string }>) ?? []).map((p) => p.text ?? '').join('\n');
@@ -7231,16 +6215,10 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       ownerProgressFirstDelayMs: 5_000,
     });
     t.after(() => {
-      router.dispose();
-      db.close();
-      fs.rmSync(homeDir, { recursive: true, force: true });
+      cleanupRouterEnv(router, db, homeDir);
     });
 
-    const emit = (event: Record<string, unknown>): void => {
-      for (const listener of sessionListeners) {
-        listener({ id: 'sess-owner-p03b' }, event);
-      }
-    };
+    const emit = (event: Record<string, unknown>): void => sessionBus.emit(event, 'sess-owner-p03b');
 
     await router.handleAdminWechatMessage({
       session: 'wxid_owner_p03b',
@@ -7248,9 +6226,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       text: 'message A',
       seq: 1,
     });
-    for (let i = 0; i < 40 && promptCalls.length < 1; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => promptCalls.length < 1, 40, 5);
     const reqA = promptCalls[0]!.requestId;
     eventRecords.push(
       { type: 'event', event: { seq: 1, type: 'turn/start', time: 1, data: { turn: 350 } } },
@@ -7277,9 +6253,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       text: 'timed-out steer B',
       seq: 2,
     });
-    for (let i = 0; i < 40 && promptCalls.length < 2; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => promptCalls.length < 2, 40, 5);
     assert.equal(promptCalls[1]!.mode, 'steer');
     const reqB = promptCalls[1]!.requestId;
 
@@ -7345,16 +6319,12 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     });
     emit({ type: 'turn/end', data: { turn: 350, reason: { kind: 'completed' } } });
 
-    for (let i = 0; i < 60 && promptCalls.length < 3; i += 1) {
-      await delay(10);
-    }
+    await delayWhile(() => promptCalls.length < 3, 60, 10);
     assert.equal(promptCalls.length, 3);
     assert.equal(promptCalls[2]!.mode, 'queue');
     assert.equal(promptCalls[2]!.requestId, reqB);
 
-    for (let i = 0; i < 50 && router.ownerSession.getActiveRunId() !== null; i += 1) {
-      await delay(10);
-    }
+    await delayWhile(() => router.ownerSession.getActiveRunId() !== null, 50, 10);
     await delay(40);
 
     assert.equal(router.ownerSession.getActiveRunId(), null);
@@ -7367,45 +6337,20 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
   it('uses bounded exponential backoff without event-loop spin-loop on failed deferred receipt injection and closes TOCTOU ownerRevision race before agent.inject (P0-NEW-1 & P1-6 Pass-2)', async (t) => {
     const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-p0new1-'));
     const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-    hub.registerMemoEngine?.({
-      checkDeliveryEligibility: () => ({ eligible: true }),
-    });
+    enableAlwaysEligibleMemos(hub);
     const db = openRouterDb({ inMemory: true });
     const sentWechat: WechatSendInput[] = [];
     const injectedTexts: string[] = [];
     const promptCalls: Array<{ requestId: string; mode: string; text: string }> = [];
-    const sessionListeners: Array<
-      (session: { id?: string }, event: Record<string, unknown>) => void
-    > = [];
+    const sessionBus = createSessionEventList();
     let liveOwnerRevision = 1;
     let remainingInjectFailures = 5;
     let injectAttempts = 0;
     let flipRevisionDuringResolve = false;
 
-    hub.registerWechatTransport({
-      send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-        sentWechat.push(input);
-        return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-      },
-      recentMessages: async () => [],
-      getAtmosphere: async ({ chatId }) => ({
-        chatId,
-        healthy: true,
-        paused: false,
-        messageCount: 0,
-        lastMessageAt: null,
-        secondsSinceLastMessage: null,
-        ownSpokeSince: false,
-        quiet: true,
-        recentMessages: [],
-      }),
-      status: async () => ({
-        ok: true,
-        mode: 'cordis',
-        healthy: true,
-        controllerId: 'wxid_owner_p0new1',
-        ownerRevision: liveOwnerRevision,
-      }),
+    registerMockWechatTransport(hub, {
+      sentTo: sentWechat,
+      status: async () => makeOkStatus('wxid_owner_p0new1', liveOwnerRevision),
     });
 
     const mockAgent = {
@@ -7427,12 +6372,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     const ctx: CordisRouterContext = {
       hub,
       logger: { warn: () => {} },
-      on: (event: string, listener: (...args: any[]) => unknown) => {
-        if (event === 'session/event') {
-          sessionListeners.push(listener as (session: { id?: string }, event: Record<string, unknown>) => void);
-        }
-        return () => {};
-      },
+      on: sessionBus.on,
       sessionController: {
         create: async () => ({ sessionId: 'sess-owner-p0new1' }),
         resolveAgent: async () => {
@@ -7478,14 +6418,12 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       ownerDeferredReceiptRetryBaseMs: 15,
     });
     t.after(() => {
-      router.dispose();
-      db.close();
-      fs.rmSync(homeDir, { recursive: true, force: true });
+      cleanupRouterEnv(router, db, homeDir);
     });
 
     const emit = (event: Record<string, unknown>): void => {
       p0New1EventLog.record(event);
-      for (const listener of sessionListeners) {
+      for (const listener of sessionBus.listeners) {
         listener({ id: 'sess-owner-p0new1' }, event);
       }
     };
@@ -7496,9 +6434,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       text: 'start turn 1',
       seq: 1,
     });
-    for (let i = 0; i < 40 && promptCalls.length < 1; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => promptCalls.length < 1, 40, 5);
     emit({ type: 'turn/start', data: { turn: 600 } });
     emit({
       type: 'user/message',
@@ -7529,17 +6465,13 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     });
     emit({ type: 'turn/end', data: { turn: 600, reason: { kind: 'completed' } } });
 
-    for (let i = 0; i < 40 && injectAttempts < 1; i += 1) {
-      await delay(2);
-    }
+    await delayWhile(() => injectAttempts < 1, 40, 2);
     const attemptsAtTimer0 = await new Promise<number>((resolve) => {
       setTimeout(() => resolve(injectAttempts), 0);
     });
     assert.equal(attemptsAtTimer0, 1);
 
-    for (let i = 0; i < 120 && injectedTexts.length < 1; i += 1) {
-      await delay(10);
-    }
+    await delayWhile(() => injectedTexts.length < 1, 120, 10);
     assert.equal(injectAttempts, 6);
     assert.equal(injectedTexts.length, 1);
     assert.match(injectedTexts[0]!, /到点啦，记得喝水。/);
@@ -7551,9 +6483,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       text: 'start turn 2',
       seq: 2,
     });
-    for (let i = 0; i < 40 && promptCalls.length < 2; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => promptCalls.length < 2, 40, 5);
     emit({ type: 'turn/start', data: { turn: 601 } });
     emit({
       type: 'user/message',
@@ -7587,9 +6517,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     });
     emit({ type: 'turn/end', data: { turn: 601, reason: { kind: 'completed' } } });
 
-    for (let i = 0; i < 60 && db.getMeta(OWNER_DEFERRED_MEMO_RECEIPTS_META_KEY) !== ''; i += 1) {
-      await delay(10);
-    }
+    await delayWhile(() => db.getMeta(OWNER_DEFERRED_MEMO_RECEIPTS_META_KEY) !== '', 60, 10);
     await delay(30);
 
     assert.equal(liveOwnerRevision, 2);
@@ -7599,15 +6527,11 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
   });
 
   it('revokes wrongly promoted steer binding when Web UI first user/message was dropped on both live turn/end and history recovery (P0-2 Pass-3)', async (t) => {
-    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-p02-pass3-'));
-    const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-    const db = openRouterDb({ inMemory: true });
+    const { homeDir, hub, db } = createTestEnv('dsh-router-p02-pass3-');
     const sentWechat: WechatSendInput[] = [];
     const ownerAlerts: Array<{ title?: string }> = [];
     const promptCalls: Array<{ requestId: string; mode: string; text: string }> = [];
-    const sessionListeners: Array<
-      (session: { id?: string }, event: Record<string, unknown>) => void
-    > = [];
+    const sessionBus = createSessionEventList();
     let dshRunning = true;
     let dshCursor = 100;
     let eventRecords: Array<{
@@ -7615,46 +6539,19 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       event: { seq: number; type: string; time: number; data: Record<string, unknown> };
     }> = [];
 
-    hub.registerWechatTransport({
-      send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-        sentWechat.push(input);
-        return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-      },
-      recentMessages: async () => [],
-      getAtmosphere: async ({ chatId }) => ({
-        chatId,
-        healthy: true,
-        paused: false,
-        messageCount: 0,
-        lastMessageAt: null,
-        secondsSinceLastMessage: null,
-        ownSpokeSince: false,
-        quiet: true,
-        recentMessages: [],
-      }),
-      status: async () => ({
-        ok: true,
-        mode: 'cordis',
-        healthy: true,
-        controllerId: 'wxid_owner_p02_p3',
-        ownerRevision: 1,
-      }),
+    registerMockWechatTransport(hub, {
+      sentTo: sentWechat,
+      ownerId: 'wxid_owner_p02_p3',
+      ownerRevision: 1,
     });
 
     const ctx: CordisRouterContext = {
       hub,
       logger: { warn: () => {} },
-      on: (event: string, listener: (...args: any[]) => unknown) => {
-        if (event === 'session/event') {
-          sessionListeners.push(listener as (session: { id?: string }, event: Record<string, unknown>) => void);
-        }
-        return () => {};
-      },
+      on: sessionBus.on,
       sessionController: {
         create: async () => ({ sessionId: 'sess-owner-p02-p3' }),
-        resolveAgent: async (sessionId) => ({
-          agent: { id: sessionId, session: { id: sessionId }, inject: () => {} },
-        }),
+        resolveAgent: async (sessionId) => ({ agent: makeBasicAgent(sessionId) }),
         prompt: async (req) => {
           const text = ((req.content as Array<{ text?: string }>) ?? []).map((p) => p.text ?? '').join('\n');
           promptCalls.push({
@@ -7699,16 +6596,10 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       return true;
     });
     t.after(() => {
-      router.dispose();
-      db.close();
-      fs.rmSync(homeDir, { recursive: true, force: true });
+      cleanupRouterEnv(router, db, homeDir);
     });
 
-    const emit = (event: Record<string, unknown>): void => {
-      for (const listener of sessionListeners) {
-        listener({ id: 'sess-owner-p02-p3' }, event);
-      }
-    };
+    const emit = (event: Record<string, unknown>): void => sessionBus.emit(event, 'sess-owner-p02-p3');
 
     await router.handleAdminWechatMessage({
       session: 'wxid_owner_p02_p3',
@@ -7716,9 +6607,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       text: 'wx start 1',
       seq: 1,
     });
-    for (let i = 0; i < 40 && promptCalls.length < 1; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => promptCalls.length < 1, 40, 5);
     eventRecords.push(
       { type: 'event', event: { seq: 1, type: 'turn/start', time: 1, data: { turn: 300 } } },
       {
@@ -7743,9 +6632,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       text: 'wx steer 1',
       seq: 2,
     });
-    for (let i = 0; i < 40 && promptCalls.length < 2; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => promptCalls.length < 2, 40, 5);
     assert.equal(promptCalls[1]!.mode, 'steer');
     const steerReq1 = promptCalls[1]!.requestId;
 
@@ -7758,9 +6645,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       },
     });
     emit({ type: 'turn/end', data: { turn: 300, reason: { kind: 'completed' } } });
-    for (let i = 0; i < 40 && sentWechat.length < 1; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => sentWechat.length < 1, 40, 5);
     assert.deepEqual(sentWechat.map((s) => s.text), ['wx first']);
 
     eventRecords = [
@@ -7828,9 +6713,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       text: 'wx start 2',
       seq: 3,
     });
-    for (let i = 0; i < 40 && promptCalls.length < 3; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => promptCalls.length < 3, 40, 5);
     assert.equal(promptCalls[2]!.mode, 'queue');
     eventRecords.push(
       { type: 'event', event: { seq: 20, type: 'turn/start', time: 10, data: { turn: 302 } } },
@@ -7856,9 +6739,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       text: 'wx steer 2',
       seq: 4,
     });
-    for (let i = 0; i < 40 && promptCalls.length < 4; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => promptCalls.length < 4, 40, 5);
     assert.equal(promptCalls[3]!.mode, 'steer');
     const steerReq2 = promptCalls[3]!.requestId;
 
@@ -7871,9 +6752,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       },
     });
     emit({ type: 'turn/end', data: { turn: 302, reason: { kind: 'completed' } } });
-    for (let i = 0; i < 40 && sentWechat.length < 2; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => sentWechat.length < 2, 40, 5);
     assert.deepEqual(sentWechat.map((s) => s.text), ['wx first', 'wx second']);
 
     eventRecords = [
@@ -7923,9 +6802,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     });
     dshRunning = false;
 
-    for (let i = 0; i < 60 && router.ownerSession.getActiveRunId() !== null; i += 1) {
-      await delay(10);
-    }
+    await delayWhile(() => router.ownerSession.getActiveRunId() !== null, 60, 10);
     await delay(40);
 
     assert.equal(router.ownerSession.getActiveRunId(), null);
@@ -7939,9 +6816,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       text: 'after gap',
       seq: 5,
     });
-    for (let i = 0; i < 40 && promptCalls.length < 5; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => promptCalls.length < 5, 40, 5);
     assert.equal(promptCalls[4]!.text, 'after gap');
     eventRecords.push(
       { type: 'event', event: { seq: 30, type: 'turn/start', time: 20, data: { turn: 304 } } },
@@ -7969,22 +6844,16 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       },
     });
     emit({ type: 'turn/end', data: { turn: 304, reason: { kind: 'completed' } } });
-    for (let i = 0; i < 40 && sentWechat.length < 3; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => sentWechat.length < 3, 40, 5);
     assert.deepEqual(sentWechat.map((s) => s.text), ['wx first', 'wx second', 'wx third']);
   });
 
   it('re-queues C cleanly without overwriting promoted steered turn B when B promotes during C async refreshOwnerState (P0-3A Pass-3)', async (t) => {
-    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-p03a-pass3-'));
-    const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-    const db = openRouterDb({ inMemory: true });
+    const { homeDir, hub, db } = createTestEnv('dsh-router-p03a-pass3-');
     const sentWechat: WechatSendInput[] = [];
     const ownerAlerts: Array<{ title?: string }> = [];
     const promptCalls: Array<{ requestId: string; mode: string; text: string }> = [];
-    const sessionListeners: Array<
-      (session: { id?: string }, event: Record<string, unknown>) => void
-    > = [];
+    const sessionBus = createSessionEventList();
     let dshRunning = true;
     let dshCursor = 31;
     const eventRecords: Array<{
@@ -7997,23 +6866,8 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     let cRefreshStarted = false;
     const cRefreshGate: { release?: () => void } = {};
 
-    hub.registerWechatTransport({
-      send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-        sentWechat.push(input);
-        return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-      },
-      recentMessages: async () => [],
-      getAtmosphere: async ({ chatId }) => ({
-        chatId,
-        healthy: true,
-        paused: false,
-        messageCount: 0,
-        lastMessageAt: null,
-        secondsSinceLastMessage: null,
-        ownSpokeSince: false,
-        quiet: true,
-        recentMessages: [],
-      }),
+    registerMockWechatTransport(hub, {
+      sentTo: sentWechat,
       status: async () => {
         if (pauseNextRefreshForC) {
           pauseNextRefreshForC = false;
@@ -8035,17 +6889,10 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     const ctx: CordisRouterContext = {
       hub,
       logger: { warn: () => {} },
-      on: (event: string, listener: (...args: any[]) => unknown) => {
-        if (event === 'session/event') {
-          sessionListeners.push(listener as (session: { id?: string }, event: Record<string, unknown>) => void);
-        }
-        return () => {};
-      },
+      on: sessionBus.on,
       sessionController: {
         create: async () => ({ sessionId: 'sess-owner-p03a-p3' }),
-        resolveAgent: async (sessionId) => ({
-          agent: { id: sessionId, session: { id: sessionId }, inject: () => {} },
-        }),
+        resolveAgent: async (sessionId) => ({ agent: makeBasicAgent(sessionId) }),
         prompt: async (req) => {
           const text = ((req.content as Array<{ text?: string }>) ?? []).map((p) => p.text ?? '').join('\n');
           promptCalls.push({
@@ -8089,16 +6936,10 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       return true;
     });
     t.after(() => {
-      router.dispose();
-      db.close();
-      fs.rmSync(homeDir, { recursive: true, force: true });
+      cleanupRouterEnv(router, db, homeDir);
     });
 
-    const emit = (event: Record<string, unknown>): void => {
-      for (const listener of sessionListeners) {
-        listener({ id: 'sess-owner-p03a-p3' }, event);
-      }
-    };
+    const emit = (event: Record<string, unknown>): void => sessionBus.emit(event, 'sess-owner-p03a-p3');
 
     await router.handleAdminWechatMessage({
       session: 'wxid_owner_p03a_p3',
@@ -8106,9 +6947,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       text: 'message A',
       seq: 1,
     });
-    for (let i = 0; i < 40 && promptCalls.length < 1; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => promptCalls.length < 1, 40, 5);
     eventRecords.push(
       { type: 'event', event: { seq: 1, type: 'turn/start', time: 1, data: { turn: 301 } } },
       {
@@ -8133,9 +6972,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       text: 'steer B',
       seq: 2,
     });
-    for (let i = 0; i < 40 && promptCalls.length < 2; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => promptCalls.length < 2, 40, 5);
     assert.equal(promptCalls[1]!.mode, 'steer');
     const steerBReqId = promptCalls[1]!.requestId;
 
@@ -8148,9 +6985,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       },
     });
     emit({ type: 'turn/end', data: { turn: 301, reason: { kind: 'completed' } } });
-    for (let i = 0; i < 40 && sentWechat.length < 1; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => sentWechat.length < 1, 40, 5);
     assert.deepEqual(sentWechat.map((s) => s.text), ['A answer']);
 
     emit({ type: 'turn/start', data: { turn: 302 } });
@@ -8166,9 +7001,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     );
     pauseNextRefreshForC = true;
 
-    for (let i = 0; i < 60 && !cRefreshStarted; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => !cRefreshStarted, 60, 5);
     assert.equal(cRefreshStarted, true);
     assert.equal(router.ownerSession.getActiveRunId(), null);
 
@@ -8225,14 +7058,10 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     });
     emit({ type: 'turn/end', data: { turn: 302, reason: { kind: 'completed' } } });
 
-    for (let i = 0; i < 60 && sentWechat.length < 2; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => sentWechat.length < 2, 60, 5);
     assert.deepEqual(sentWechat.map((s) => s.text), ['A answer', 'B answer']);
 
-    for (let i = 0; i < 60 && promptCalls.length < 3; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => promptCalls.length < 3, 60, 5);
     assert.equal(promptCalls.length, 3);
     assert.equal(promptCalls[2]!.mode, 'queue');
     assert.equal(promptCalls[2]!.text, 'message C');
@@ -8264,48 +7093,22 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     });
     emit({ type: 'turn/end', data: { turn: 303, reason: { kind: 'completed' } } });
 
-    for (let i = 0; i < 60 && sentWechat.length < 3; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => sentWechat.length < 3, 60, 5);
     assert.deepEqual(sentWechat.map((s) => s.text), ['A answer', 'B answer', 'C answer']);
     assert.equal(ownerAlerts.length, 0);
   });
 
   it('prepends un-injected deferred memo context to queued ordinary follow-up when agent.inject fails consecutively (P1-5 Pass-3)', async (t) => {
-    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-p15-pass3-'));
-    const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-    const db = openRouterDb({ inMemory: true });
+    const { homeDir, hub, db } = createTestEnv('dsh-router-p15-pass3-');
     const sentWechat: WechatSendInput[] = [];
     const promptCalls: Array<{ requestId: string; mode: string; text: string }> = [];
-    const sessionListeners: Array<
-      (session: { id?: string }, event: Record<string, unknown>) => void
-    > = [];
+    const sessionBus = createSessionEventList();
     let injectAttempts = 0;
 
-    hub.registerWechatTransport({
-      send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-        sentWechat.push(input);
-        return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-      },
-      recentMessages: async () => [],
-      getAtmosphere: async ({ chatId }) => ({
-        chatId,
-        healthy: true,
-        paused: false,
-        messageCount: 0,
-        lastMessageAt: null,
-        secondsSinceLastMessage: null,
-        ownSpokeSince: false,
-        quiet: true,
-        recentMessages: [],
-      }),
-      status: async () => ({
-        ok: true,
-        mode: 'cordis',
-        healthy: true,
-        controllerId: 'wxid_owner_p15_p3',
-        ownerRevision: 1,
-      }),
+    registerMockWechatTransport(hub, {
+      sentTo: sentWechat,
+      ownerId: 'wxid_owner_p15_p3',
+      ownerRevision: 1,
     });
 
     hub.registerMemoEngine({
@@ -8324,12 +7127,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     const ctx: CordisRouterContext = {
       hub,
       logger: { warn: () => {} },
-      on: (event: string, listener: (...args: any[]) => unknown) => {
-        if (event === 'session/event') {
-          sessionListeners.push(listener as (session: { id?: string }, event: Record<string, unknown>) => void);
-        }
-        return () => {};
-      },
+      on: sessionBus.on,
       sessionController: {
         create: async () => ({ sessionId: 'sess-owner-p15-p3' }),
         resolveAgent: async () => ({ agent: failingAgent }),
@@ -8369,16 +7167,10 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       ownerDeferredReceiptRetryBaseMs: 5_000,
     });
     t.after(() => {
-      router.dispose();
-      db.close();
-      fs.rmSync(homeDir, { recursive: true, force: true });
+      cleanupRouterEnv(router, db, homeDir);
     });
 
-    const emit = (event: Record<string, unknown>): void => {
-      for (const listener of sessionListeners) {
-        listener({ id: 'sess-owner-p15-p3' }, event);
-      }
-    };
+    const emit = (event: Record<string, unknown>): void => sessionBus.emit(event, 'sess-owner-p15-p3');
 
     await router.handleAdminWechatMessage({
       session: 'wxid_owner_p15_p3',
@@ -8386,9 +7178,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       text: 'start work',
       seq: 1,
     });
-    for (let i = 0; i < 40 && promptCalls.length < 1; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => promptCalls.length < 1, 40, 5);
     emit({ type: 'turn/start', data: { turn: 400 } });
     emit({
       type: 'user/message',
@@ -8419,9 +7209,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     });
     emit({ type: 'turn/end', data: { turn: 400, reason: { kind: 'completed' } } });
 
-    for (let i = 0; i < 40 && injectAttempts < 1; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => injectAttempts < 1, 40, 5);
     assert.equal(injectAttempts, 1);
 
     await router.handleAdminWechatMessage({
@@ -8431,9 +7219,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       seq: 2,
     });
 
-    for (let i = 0; i < 60 && promptCalls.length < 2; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => promptCalls.length < 2, 60, 5);
     assert.equal(injectAttempts, 2);
     assert.equal(promptCalls.length, 2);
     assert.equal(promptCalls[1]!.mode, 'queue');
@@ -8443,15 +7229,11 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
   });
 
   it('rejects out-of-order slow rev-1 status() after rev-2 update and drops gen-1 deferred receipt without injecting (P1-6 Pass-3)', async (t) => {
-    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-p16-pass3-ooo-'));
-    const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-    const db = openRouterDb({ inMemory: true });
+    const { homeDir, hub, db } = createTestEnv('dsh-router-p16-pass3-ooo-');
     const sentWechat: WechatSendInput[] = [];
     const promptCalls: Array<{ requestId: string; mode: string; text: string }> = [];
     const injectedTexts: string[] = [];
-    const sessionListeners: Array<
-      (session: { id?: string }, event: Record<string, unknown>) => void
-    > = [];
+    const sessionBus = createSessionEventList();
     let liveOwnerRevision = 1;
     let statusCallCount = 0;
     let armTrapOnNextResolve = false;
@@ -8459,23 +7241,8 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     let trappedRefreshStarted = false;
     const trappedRefreshGate: { release?: () => void } = {};
 
-    hub.registerWechatTransport({
-      send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-        sentWechat.push(input);
-        return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-      },
-      recentMessages: async () => [],
-      getAtmosphere: async ({ chatId }) => ({
-        chatId,
-        healthy: true,
-        paused: false,
-        messageCount: 0,
-        lastMessageAt: null,
-        secondsSinceLastMessage: null,
-        ownSpokeSince: false,
-        quiet: true,
-        recentMessages: [],
-      }),
+    registerMockWechatTransport(hub, {
+      sentTo: sentWechat,
       status: async () => {
         statusCallCount += 1;
         if (trapNextInjectRefresh && liveOwnerRevision === 1) {
@@ -8518,12 +7285,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     const ctx: CordisRouterContext = {
       hub,
       logger: { warn: () => {} },
-      on: (event: string, listener: (...args: any[]) => unknown) => {
-        if (event === 'session/event') {
-          sessionListeners.push(listener as (session: { id?: string }, event: Record<string, unknown>) => void);
-        }
-        return () => {};
-      },
+      on: sessionBus.on,
       sessionController: {
         create: async () => ({ sessionId: 'sess-owner-p16-ooo' }),
         resolveAgent: async () => {
@@ -8566,13 +7328,11 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       ownerProgressFirstDelayMs: 5_000,
     });
     t.after(() => {
-      router.dispose();
-      db.close();
-      fs.rmSync(homeDir, { recursive: true, force: true });
+      cleanupRouterEnv(router, db, homeDir);
     });
     const emit = (event: Record<string, unknown>): void => {
       p16OooEventLog.record(event);
-      for (const listener of sessionListeners) {
+      for (const listener of sessionBus.listeners) {
         listener({ id: 'sess-owner-p16-ooo' }, event);
       }
     };
@@ -8583,9 +7343,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       text: 'start rev 1',
       seq: 1,
     });
-    for (let i = 0; i < 40 && promptCalls.length < 1; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => promptCalls.length < 1, 40, 5);
     emit({ type: 'turn/start', data: { turn: 510 } });
     emit({
       type: 'user/message',
@@ -8618,18 +7376,14 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     });
     emit({ type: 'turn/end', data: { turn: 510, reason: { kind: 'completed' } } });
 
-    for (let i = 0; i < 60 && !trappedRefreshStarted; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => !trappedRefreshStarted, 60, 5);
     assert.equal(trappedRefreshStarted, true);
 
     liveOwnerRevision = 2;
     await router.ownerSession.refreshOwnerChatId();
 
     trappedRefreshGate.release?.();
-    for (let i = 0; i < 60 && db.getMeta(OWNER_DEFERRED_MEMO_RECEIPTS_META_KEY) !== ''; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => db.getMeta(OWNER_DEFERRED_MEMO_RECEIPTS_META_KEY) !== '', 60, 5);
     await delay(30);
 
     assert.equal(injectedTexts.length, 0);
@@ -8642,9 +7396,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       text: 'msg under rev 2',
       seq: 2,
     });
-    for (let i = 0; i < 40 && promptCalls.length < 2; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => promptCalls.length < 2, 40, 5);
     emit({ type: 'turn/start', data: { turn: 511 } });
     emit({
       type: 'user/message',
@@ -8659,24 +7411,18 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       },
     });
     emit({ type: 'turn/end', data: { turn: 511, reason: { kind: 'completed' } } });
-    for (let i = 0; i < 40 && !sentWechat.some((s) => s.text === 'rev 2 answer'); i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => !sentWechat.some((s) => s.text === 'rev 2 answer'), 40, 5);
     const rev2Reply = sentWechat.find((s) => s.text === 'rev 2 answer');
     assert.ok(rev2Reply);
     assert.equal(rev2Reply.ownerRevision, 2);
   });
 
   it('fails closed on promoted steer turn when history throws/empty/truncated, blocks unverified steer and progress until revoked, and confirms 160-event turn across 6 pages (P0-2 Pass-4)', async (t) => {
-    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-p02-pass4-'));
-    const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-    const db = openRouterDb({ inMemory: true });
+    const { homeDir, hub, db } = createTestEnv('dsh-router-p02-pass4-');
     const sentWechat: WechatSendInput[] = [];
     const ownerAlerts: Array<{ title?: string }> = [];
     const promptCalls: Array<{ requestId: string; mode: string; text: string }> = [];
-    const sessionListeners: Array<
-      (session: { id?: string }, event: Record<string, unknown>) => void
-    > = [];
+    const sessionBus = createSessionEventList();
     let dshRunning = true;
     let dshCursor = 100;
     let eventsImpl: (req: {
@@ -8692,48 +7438,19 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       cursor: number;
     }> = async () => ({ records: [], hasMore: false, cursor: dshCursor });
 
-    hub.registerWechatTransport({
-      send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-        sentWechat.push(input);
-        return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-      },
-      recentMessages: async () => [],
-      getAtmosphere: async ({ chatId }) => ({
-        chatId,
-        healthy: true,
-        paused: false,
-        messageCount: 0,
-        lastMessageAt: null,
-        secondsSinceLastMessage: null,
-        ownSpokeSince: false,
-        quiet: true,
-        recentMessages: [],
-      }),
-      status: async () => ({
-        ok: true,
-        mode: 'cordis',
-        healthy: true,
-        controllerId: 'wxid_owner_p02_p4',
-        ownerRevision: 1,
-      }),
+    registerMockWechatTransport(hub, {
+      sentTo: sentWechat,
+      ownerId: 'wxid_owner_p02_p4',
+      ownerRevision: 1,
     });
 
     const ctx: CordisRouterContext = {
       hub,
       logger: { warn: () => {} },
-      on: (event: string, listener: (...args: any[]) => unknown) => {
-        if (event === 'session/event') {
-          sessionListeners.push(
-            listener as (session: { id?: string }, event: Record<string, unknown>) => void,
-          );
-        }
-        return () => {};
-      },
+      on: sessionBus.on,
       sessionController: {
         create: async () => ({ sessionId: 'sess-owner-p02-p4' }),
-        resolveAgent: async (sessionId) => ({
-          agent: { id: sessionId, session: { id: sessionId }, inject: () => {} },
-        }),
+        resolveAgent: async (sessionId) => ({ agent: makeBasicAgent(sessionId) }),
         prompt: async (req) => {
           const text = ((req.content as Array<{ text?: string }>) ?? [])
             .map((p) => p.text ?? '')
@@ -8776,16 +7493,10 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       return true;
     });
     t.after(() => {
-      router.dispose();
-      db.close();
-      fs.rmSync(homeDir, { recursive: true, force: true });
+      cleanupRouterEnv(router, db, homeDir);
     });
 
-    const emit = (event: Record<string, unknown>): void => {
-      for (const listener of sessionListeners) {
-        listener({ id: 'sess-owner-p02-p4' }, event);
-      }
-    };
+    const emit = (event: Record<string, unknown>): void => sessionBus.emit(event, 'sess-owner-p02-p4');
 
     const paginateRecords = (
       all: Array<{
@@ -8825,9 +7536,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         text: `origin-${originTurn}`,
         seq: msgSeq++,
       });
-      for (let i = 0; i < 60 && promptCalls.length < beforePrompts + 1; i += 1) {
-        await delay(5);
-      }
+      await delayWhile(() => promptCalls.length < beforePrompts + 1, 60, 5);
       const originReq = promptCalls[beforePrompts]!.requestId;
       eventsImpl = async () => ({
         records: [
@@ -8856,9 +7565,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         text: `steer-from-${originTurn}`,
         seq: msgSeq++,
       });
-      for (let i = 0; i < 60 && promptCalls.length < beforePrompts + 2; i += 1) {
-        await delay(5);
-      }
+      await delayWhile(() => promptCalls.length < beforePrompts + 2, 60, 5);
       assert.equal(promptCalls[beforePrompts + 1]!.mode, 'steer');
       const steerReq = promptCalls[beforePrompts + 1]!.requestId;
       emit({
@@ -8870,9 +7577,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         },
       });
       emit({ type: 'turn/end', data: { turn: originTurn, reason: { kind: 'completed' } } });
-      for (let i = 0; i < 60 && sentWechat.length < beforeSent + 1; i += 1) {
-        await delay(5);
-      }
+      await delayWhile(() => sentWechat.length < beforeSent + 1, 60, 5);
       assert.equal(sentWechat[beforeSent]!.text, originReply);
       return steerReq;
     };
@@ -8895,9 +7600,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       },
     });
     emit({ type: 'turn/end', data: { turn: 401, reason: { kind: 'completed' } } });
-    for (let i = 0; i < 80 && router.ownerSession.getActiveRunId() !== null; i += 1) {
-      await delay(10);
-    }
+    await delayWhile(() => router.ownerSession.getActiveRunId() !== null, 80, 10);
     await delay(30);
     assert.equal(router.ownerSession.getActiveRunId(), null);
     assert.equal(sentWechat.some((s) => String(s.text).includes('Web answer')), false);
@@ -8918,9 +7621,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       },
     });
     emit({ type: 'turn/end', data: { turn: 403, reason: { kind: 'completed' } } });
-    for (let i = 0; i < 80 && router.ownerSession.getActiveRunId() !== null; i += 1) {
-      await delay(10);
-    }
+    await delayWhile(() => router.ownerSession.getActiveRunId() !== null, 80, 10);
     await delay(30);
     assert.equal(router.ownerSession.getActiveRunId(), null);
     assert.equal(sentWechat.some((s) => String(s.text).includes('Web answer')), false);
@@ -8982,9 +7683,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       data: { id: 'u-405-steer', source: { kind: 'user', rpcId: steerTruncated } },
     });
     dshRunning = false;
-    for (let i = 0; i < 80 && router.ownerSession.getActiveRunId() !== null; i += 1) {
-      await delay(10);
-    }
+    await delayWhile(() => router.ownerSession.getActiveRunId() !== null, 80, 10);
     await delay(30);
     assert.equal(router.ownerSession.getActiveRunId(), null);
     assert.equal(sentWechat.some((s) => String(s.text).includes('Web answer')), false);
@@ -9028,9 +7727,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       type: 'user/message',
       data: { id: 'u-steer-407', source: { kind: 'user', rpcId: steerUnverified } },
     });
-    for (let i = 0; i < 40 && !verifyStarted; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => !verifyStarted, 40, 5);
     assert.equal(verifyStarted, true);
     const promptsBeforeC = promptCalls.length;
     const progressBeforeC = sentWechat.filter((s) => s.reason === 'owner_session_progress').length;
@@ -9048,9 +7745,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     );
 
     verifyGate.release?.();
-    for (let i = 0; i < 60 && promptCalls.length < promptsBeforeC + 1; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => promptCalls.length < promptsBeforeC + 1, 60, 5);
     assert.equal(promptCalls.length, promptsBeforeC + 1);
     assert.equal(promptCalls[promptsBeforeC]!.mode, 'queue');
     assert.equal(promptCalls[promptsBeforeC]!.text, 'message C while unverified');
@@ -9085,9 +7780,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       },
     });
     emit({ type: 'turn/end', data: { turn: 408, reason: { kind: 'completed' } } });
-    for (let i = 0; i < 60 && !sentWechat.some((s) => s.text === 'C own turn answer'); i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => !sentWechat.some((s) => s.text === 'C own turn answer'), 60, 5);
     assert.equal(sentWechat.some((s) => s.text === 'C own turn answer'), true);
 
     const steer160Ok = await startOriginTurnAndSteer(410, 'origin-410-ok');
@@ -9156,9 +7849,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       },
     });
     emit({ type: 'turn/end', data: { turn: 411, reason: { kind: 'completed' } } });
-    for (let i = 0; i < 80 && !sentWechat.some((s) => s.text === '160-event verified reply'); i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => !sentWechat.some((s) => s.text === '160-event verified reply'), 80, 5);
     assert.equal(sentWechat.some((s) => s.text === '160-event verified reply'), true);
     assert.ok(pageCallsFor411 >= 6);
     assert.equal(sentWechat.some((s) => String(s.text).includes('Web answer')), false);
@@ -9166,15 +7857,11 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
   });
 
   it('aborts submit retry across owner/revision switch so stale Owner A deferred memo context is never submitted to Owner B (P0-NEW-2 Pass-4)', async (t) => {
-    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-p0new2-pass4-'));
-    const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-    const db = openRouterDb({ inMemory: true });
+    const { homeDir, hub, db } = createTestEnv('dsh-router-p0new2-pass4-');
     const sentWechat: WechatSendInput[] = [];
     const ownerAlerts: Array<{ title?: string }> = [];
     const promptCalls: Array<{ requestId: string; mode: string; text: string }> = [];
-    const sessionListeners: Array<
-      (session: { id?: string }, event: Record<string, unknown>) => void
-    > = [];
+    const sessionBus = createSessionEventList();
     let liveOwnerId = 'wxid_owner_a_p4';
     let liveOwnerRevision = 1;
     let injectAttempts = 0;
@@ -9183,30 +7870,9 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     let forceResolvePaused = false;
     const forceResolveGate: { release?: () => void } = {};
 
-    hub.registerWechatTransport({
-      send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-        sentWechat.push(input);
-        return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-      },
-      recentMessages: async () => [],
-      getAtmosphere: async ({ chatId }) => ({
-        chatId,
-        healthy: true,
-        paused: false,
-        messageCount: 0,
-        lastMessageAt: null,
-        secondsSinceLastMessage: null,
-        ownSpokeSince: false,
-        quiet: true,
-        recentMessages: [],
-      }),
-      status: async () => ({
-        ok: true,
-        mode: 'cordis',
-        healthy: true,
-        controllerId: liveOwnerId,
-        ownerRevision: liveOwnerRevision,
-      }),
+    registerMockWechatTransport(hub, {
+      sentTo: sentWechat,
+      status: async () => makeOkStatus(liveOwnerId, liveOwnerRevision),
     });
 
     hub.registerMemoEngine({
@@ -9227,14 +7893,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     const ctx: CordisRouterContext = {
       hub,
       logger: { warn: () => {} },
-      on: (event: string, listener: (...args: any[]) => unknown) => {
-        if (event === 'session/event') {
-          sessionListeners.push(
-            listener as (session: { id?: string }, event: Record<string, unknown>) => void,
-          );
-        }
-        return () => {};
-      },
+      on: sessionBus.on,
       sessionController: {
         create: async (input) => {
           activeSessionId = input?.sessionId || `sess-owner-p0new2-p4-${Date.now()}`;
@@ -9297,14 +7956,12 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       return true;
     });
     t.after(() => {
-      router.dispose();
-      db.close();
-      fs.rmSync(homeDir, { recursive: true, force: true });
+      cleanupRouterEnv(router, db, homeDir);
     });
 
     const emit = (event: Record<string, unknown>): void => {
       p0New2P4EventLog.record(event);
-      for (const listener of sessionListeners) {
+      for (const listener of sessionBus.listeners) {
         listener({ id: activeSessionId }, event);
       }
     };
@@ -9315,9 +7972,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       text: 'Owner A start work',
       seq: 1,
     });
-    for (let i = 0; i < 40 && promptCalls.length < 1; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => promptCalls.length < 1, 40, 5);
     emit({ type: 'turn/start', data: { turn: 600 } });
     emit({
       type: 'user/message',
@@ -9347,9 +8002,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       },
     });
     emit({ type: 'turn/end', data: { turn: 600, reason: { kind: 'completed' } } });
-    for (let i = 0; i < 40 && injectAttempts < 1; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => injectAttempts < 1, 40, 5);
     assert.equal(injectAttempts, 1);
 
     throwDisposedOnNextPrompt = true;
@@ -9359,9 +8012,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       text: '哪件事？',
       seq: 2,
     });
-    for (let i = 0; i < 60 && !forceResolvePaused; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => !forceResolvePaused, 60, 5);
     assert.equal(forceResolvePaused, true);
     assert.equal(injectAttempts, 2);
     assert.equal(promptCalls.length, 2);
@@ -9372,9 +8023,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     await router.ownerSession.refreshOwnerChatId();
 
     forceResolveGate.release?.();
-    for (let i = 0; i < 60 && router.ownerSession.getActiveRunId() !== null; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => router.ownerSession.getActiveRunId() !== null, 60, 5);
     await delay(40);
 
     assert.equal(router.ownerSession.getActiveRunId(), null);
@@ -9387,9 +8036,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       text: 'Owner B fresh question',
       seq: 3,
     });
-    for (let i = 0; i < 60 && promptCalls.length < 3; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => promptCalls.length < 3, 60, 5);
     assert.equal(promptCalls.length, 3);
     assert.equal(promptCalls[2]!.mode, 'queue');
     assert.equal(promptCalls[2]!.text, 'Owner B fresh question');
@@ -9409,9 +8056,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       },
     });
     emit({ type: 'turn/end', data: { turn: 601, reason: { kind: 'completed' } } });
-    for (let i = 0; i < 60 && !sentWechat.some((s) => s.text === 'Owner B reply'); i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => !sentWechat.some((s) => s.text === 'Owner B reply'), 60, 5);
     const ownerBReply = sentWechat.find((s) => s.text === 'Owner B reply');
     assert.ok(ownerBReply);
     assert.equal(ownerBReply.chatId, 'wxid_owner_b_p4');
@@ -9420,15 +8065,11 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
   });
 
   it('keeps re-enqueued timed-out steer unverified on Web UI turn 351, hides status summary, and never leaks Web answer (P0-2 & P1-A Pass-5)', async (t) => {
-    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-p02-pass5-'));
-    const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-    const db = openRouterDb({ inMemory: true });
+    const { homeDir, hub, db } = createTestEnv('dsh-router-p02-pass5-');
     const sentWechat: WechatSendInput[] = [];
     const ownerAlerts: Array<{ title?: string }> = [];
     const promptCalls: Array<{ requestId: string; mode: string; text: string }> = [];
-    const sessionListeners: Array<
-      (session: { id?: string }, event: Record<string, unknown>) => void
-    > = [];
+    const sessionBus = createSessionEventList();
     let dshRunning = true;
     let dshCursor = 10;
     let hangFirstSteer = true;
@@ -9440,48 +8081,19 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       event: { seq: number; type: string; time: number; data: Record<string, unknown> };
     }> = [];
 
-    hub.registerWechatTransport({
-      send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-        sentWechat.push(input);
-        return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-      },
-      recentMessages: async () => [],
-      getAtmosphere: async ({ chatId }) => ({
-        chatId,
-        healthy: true,
-        paused: false,
-        messageCount: 0,
-        lastMessageAt: null,
-        secondsSinceLastMessage: null,
-        ownSpokeSince: false,
-        quiet: true,
-        recentMessages: [],
-      }),
-      status: async () => ({
-        ok: true,
-        mode: 'cordis',
-        healthy: true,
-        controllerId: 'wxid_owner_p5_p02',
-        ownerRevision: 1,
-      }),
+    registerMockWechatTransport(hub, {
+      sentTo: sentWechat,
+      ownerId: 'wxid_owner_p5_p02',
+      ownerRevision: 1,
     });
 
     const ctx: CordisRouterContext = {
       hub,
       logger: { warn: () => {} },
-      on: (event: string, listener: (...args: any[]) => unknown) => {
-        if (event === 'session/event') {
-          sessionListeners.push(
-            listener as (session: { id?: string }, event: Record<string, unknown>) => void,
-          );
-        }
-        return () => {};
-      },
+      on: sessionBus.on,
       sessionController: {
         create: async () => ({ sessionId: 'sess-owner-p5-p02' }),
-        resolveAgent: async (sessionId) => ({
-          agent: { id: sessionId, session: { id: sessionId }, inject: () => {} },
-        }),
+        resolveAgent: async (sessionId) => ({ agent: makeBasicAgent(sessionId) }),
         prompt: async (req) => {
           const rid = String(req.requestId ?? '');
           const text = ((req.content as Array<{ text?: string }>) ?? [])
@@ -9544,16 +8156,10 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       ownerProgressFirstDelayMs: 5_000,
     });
     t.after(() => {
-      router.dispose();
-      db.close();
-      fs.rmSync(homeDir, { recursive: true, force: true });
+      cleanupRouterEnv(router, db, homeDir);
     });
 
-    const emit = (event: Record<string, unknown>): void => {
-      for (const listener of sessionListeners) {
-        listener({ id: 'sess-owner-p5-p02' }, event);
-      }
-    };
+    const emit = (event: Record<string, unknown>): void => sessionBus.emit(event, 'sess-owner-p5-p02');
 
     await router.handleAdminWechatMessage({
       session: 'wxid_owner_p5_p02',
@@ -9561,9 +8167,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       text: 'message A',
       seq: 1,
     });
-    for (let i = 0; i < 40 && promptCalls.length < 1; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => promptCalls.length < 1, 40, 5);
     const reqA = promptCalls[0]!.requestId;
     eventRecords.push(
       { type: 'event', event: { seq: 1, type: 'turn/start', time: 1, data: { turn: 350 } } },
@@ -9589,9 +8193,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       text: 'timed-out steer B',
       seq: 2,
     });
-    for (let i = 0; i < 40 && promptCalls.length < 2; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => promptCalls.length < 2, 40, 5);
     assert.equal(promptCalls[1]!.mode, 'steer');
     const reqB = promptCalls[1]!.requestId;
 
@@ -9606,14 +8208,10 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       },
     });
     emit({ type: 'turn/end', data: { turn: 350, reason: { kind: 'completed' } } });
-    for (let i = 0; i < 60 && sentWechat.length < 1; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => sentWechat.length < 1, 60, 5);
     assert.equal(sentWechat[0]!.text, 'A');
 
-    for (let i = 0; i < 60 && promptCalls.length < 3; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => promptCalls.length < 3, 60, 5);
     assert.equal(promptCalls.length, 3);
     assert.equal(promptCalls[2]!.mode, 'queue');
     assert.equal(promptCalls[2]!.requestId, reqB);
@@ -9678,9 +8276,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       data: { turn: 351, callId: 'call-web-1', name: 'bash' },
     });
 
-    for (let i = 0; i < 40 && !verifyEventsStarted; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => !verifyEventsStarted, 40, 5);
     assert.equal(verifyEventsStarted, true);
     assert.equal(router.ownerSession.getActiveTaskSummary(), null);
 
@@ -9714,9 +8310,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
 
     holdVerifyEvents = false;
     verifyGate.release?.();
-    for (let i = 0; i < 80 && promptCalls.length < 4; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => promptCalls.length < 4, 80, 5);
     assert.equal(promptCalls.length, 4);
     assert.equal(promptCalls[3]!.mode, 'queue');
     assert.equal(promptCalls[3]!.text, '进度');
@@ -9747,9 +8341,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       },
     });
     emit({ type: 'turn/end', data: { turn: 352, reason: { kind: 'completed' } } });
-    for (let i = 0; i < 60 && !sentWechat.some((s) => s.text === 'Own reply 352'); i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => !sentWechat.some((s) => s.text === 'Own reply 352'), 60, 5);
 
     assert.equal(sentWechat.some((s) => String(s.text).includes('Web answer')), false);
     assert.deepEqual(
@@ -9806,16 +8398,12 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     ];
 
     for (const tc of cases) {
-      const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-p0new2-p5-'));
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const db = openRouterDb({ inMemory: true });
+      const { homeDir, hub, db } = createTestEnv('dsh-router-p0new2-p5-');
       const sentWechat: WechatSendInput[] = [];
       const ownerAlerts: Array<{ title?: string }> = [];
       const promptCalls: Array<{ requestId: string; text: string }> = [];
       const followupCalls: Array<{ requestId: string; text: string }> = [];
-      const sessionListeners: Array<
-        (session: { id?: string }, event: Record<string, unknown>) => void
-      > = [];
+      const sessionBus = createSessionEventList();
       let liveOwnerId = 'wxid_owner_a_p5';
       let liveOwnerRevision = 1;
       let armRetryRaceOnNextStatus = false;
@@ -9825,23 +8413,8 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       let throwOnNextInitialSubmit = false;
       let routerRef: ReturnType<typeof createRouterRuntime> | null = null;
 
-      hub.registerWechatTransport({
-        send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-          sentWechat.push(input);
-          return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-        },
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
+      registerMockWechatTransport(hub, {
+        sentTo: sentWechat,
         status: async () => {
           if (armRetryRaceOnNextStatus) {
             armRetryRaceOnNextStatus = false;
@@ -9931,14 +8504,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       const ctx: CordisRouterContext = {
         hub,
         logger: { warn: () => {} },
-        on: (event: string, listener: (...args: any[]) => unknown) => {
-          if (event === 'session/event') {
-            sessionListeners.push(
-              listener as (session: { id?: string }, event: Record<string, unknown>) => void,
-            );
-          }
-          return () => {};
-        },
+        on: sessionBus.on,
         sessionController,
         agents: {
           withoutInitiator: <T>(fn: () => T): T => fn(),
@@ -9963,16 +8529,10 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       });
       routerRef = router;
       t.after(() => {
-        router.dispose();
-        db.close();
-        fs.rmSync(homeDir, { recursive: true, force: true });
+        cleanupRouterEnv(router, db, homeDir);
       });
 
-      const emit = (event: Record<string, unknown>): void => {
-        for (const listener of sessionListeners) {
-          listener({ id: 'sess-owner-p0new2-p5' }, event);
-        }
-      };
+      const emit = (event: Record<string, unknown>): void => sessionBus.emit(event, 'sess-owner-p0new2-p5');
 
       await router.handleAdminWechatMessage({
         session: 'wxid_owner_a_p5',
@@ -10020,9 +8580,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         },
       });
       emit({ type: 'turn/end', data: { turn: 700, reason: { kind: 'completed' } } });
-      for (let i = 0; i < 40 && router.ownerSession.getActiveRunId() !== null; i += 1) {
-        await delay(5);
-      }
+      await delayWhile(() => router.ownerSession.getActiveRunId() !== null, 40, 5);
       await delay(10);
 
       throwOnNextInitialSubmit = true;
@@ -10032,15 +8590,11 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         text: '哪件事？',
         seq: 2,
       });
-      for (let i = 0; i < 60 && !raceFired; i += 1) {
-        await delay(5);
-      }
+      await delayWhile(() => !raceFired, 60, 5);
       if (concurrentRefreshPromise) {
         await concurrentRefreshPromise;
       }
-      for (let i = 0; i < 60 && router.ownerSession.getActiveRunId() !== null; i += 1) {
-        await delay(5);
-      }
+      await delayWhile(() => router.ownerSession.getActiveRunId() !== null, 60, 5);
       await delay(30);
 
       assert.equal(raceFired, true, tc.label);
@@ -10055,43 +8609,22 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         assert.equal(followupCalls.length, 0, tc.label);
       }
 
-      router.dispose();
-      db.close();
-      fs.rmSync(homeDir, { recursive: true, force: true });
+      cleanupRouterEnv(router, db, homeDir);
     }
   });
 
   it('requeues and alerts neutrally on transient verifyOwnerBeforeRetry timeout instead of silently dropping ordinary messages (P1-B Pass-5)', async (t) => {
-    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-p1b-pass5-'));
-    const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-    const db = openRouterDb({ inMemory: true });
+    const { homeDir, hub, db } = createTestEnv('dsh-router-p1b-pass5-');
     const sentWechat: WechatSendInput[] = [];
     const ownerAlerts: Array<{ title?: string; message?: string; dedupeKey?: string }> = [];
     const promptCalls: Array<{ requestId: string; text: string }> = [];
-    const sessionListeners: Array<
-      (session: { id?: string }, event: Record<string, unknown>) => void
-    > = [];
+    const sessionBus = createSessionEventList();
     let failInitialPromptDisposed = false;
     let hangNextStatusCalls = 0;
     let statusCalls = 0;
 
-    hub.registerWechatTransport({
-      send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-        sentWechat.push(input);
-        return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-      },
-      recentMessages: async () => [],
-      getAtmosphere: async ({ chatId }) => ({
-        chatId,
-        healthy: true,
-        paused: false,
-        messageCount: 0,
-        lastMessageAt: null,
-        secondsSinceLastMessage: null,
-        ownSpokeSince: false,
-        quiet: true,
-        recentMessages: [],
-      }),
+    registerMockWechatTransport(hub, {
+      sentTo: sentWechat,
       status: async () => {
         statusCalls += 1;
         if (hangNextStatusCalls > 0) {
@@ -10112,19 +8645,10 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     const ctx: CordisRouterContext = {
       hub,
       logger: { warn: () => {} },
-      on: (event: string, listener: (...args: any[]) => unknown) => {
-        if (event === 'session/event') {
-          sessionListeners.push(
-            listener as (session: { id?: string }, event: Record<string, unknown>) => void,
-          );
-        }
-        return () => {};
-      },
+      on: sessionBus.on,
       sessionController: {
         create: async () => ({ sessionId: 'sess-owner-p1b' }),
-        resolveAgent: async (sessionId) => ({
-          agent: { id: sessionId, session: { id: sessionId }, inject: () => {} },
-        }),
+        resolveAgent: async (sessionId) => ({ agent: makeBasicAgent(sessionId) }),
         prompt: async (req) => {
           const text = ((req.content as Array<{ text?: string }>) ?? [])
             .map((p) => p.text ?? '')
@@ -10169,14 +8693,12 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       ownerProgressFirstDelayMs: 5_000,
     });
     t.after(() => {
-      router.dispose();
-      db.close();
-      fs.rmSync(homeDir, { recursive: true, force: true });
+      cleanupRouterEnv(router, db, homeDir);
     });
 
     const emit = (event: Record<string, unknown>): void => {
       p1bEventLog.record(event);
-      for (const listener of sessionListeners) {
+      for (const listener of sessionBus.listeners) {
         listener({ id: 'sess-owner-p1b' }, event);
       }
     };
@@ -10190,16 +8712,12 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       text: 'recoverable after transient timeout',
       seq: 1,
     });
-    for (let i = 0; i < 40 && promptCalls.length < 1; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => promptCalls.length < 1, 40, 5);
     assert.equal(promptCalls.length, 1);
     const recoveredReqId = promptCalls[0]!.requestId;
 
     failInitialPromptDisposed = false;
-    for (let i = 0; i < 80 && promptCalls.length < 2; i += 1) {
-      await delay(10);
-    }
+    await delayWhile(() => promptCalls.length < 2, 80, 10);
     assert.equal(promptCalls.length, 2);
     assert.equal(promptCalls[1]!.requestId, recoveredReqId);
     assert.equal(promptCalls[1]!.text, 'recoverable after transient timeout');
@@ -10219,9 +8737,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       },
     });
     emit({ type: 'turn/end', data: { turn: 800, reason: { kind: 'completed' } } });
-    for (let i = 0; i < 60 && !sentWechat.some((s) => s.text === 'Recovered ok'); i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => !sentWechat.some((s) => s.text === 'Recovered ok'), 60, 5);
     assert.equal(sentWechat.some((s) => s.text === 'Recovered ok'), true);
     assert.equal(ownerAlerts.length, 0);
 
@@ -10233,9 +8749,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       text: 'secret personal text 9981',
       seq: 2,
     });
-    for (let i = 0; i < 120 && ownerAlerts.length < 1; i += 1) {
-      await delay(15);
-    }
+    await delayWhile(() => ownerAlerts.length < 1, 120, 15);
     assert.equal(promptCalls.length, callsBeforeExhaust + 3);
     assert.equal(promptCalls[callsBeforeExhaust]!.requestId, promptCalls[callsBeforeExhaust + 1]!.requestId);
     assert.equal(promptCalls[callsBeforeExhaust]!.requestId, promptCalls[callsBeforeExhaust + 2]!.requestId);
@@ -10257,14 +8771,10 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     ];
 
     for (const mode of modes) {
-      const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), `dsh-router-p0-2a-${mode}-`));
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const db = openRouterDb({ inMemory: true });
+      const { homeDir, hub, db } = createTestEnv(`dsh-router-p0-2a-${mode}-`);
       const sentWechat: WechatSendInput[] = [];
       const promptCalls: Array<{ requestId: string; mode: string; text: string }> = [];
-      const sessionListeners: Array<
-        (session: { id?: string }, event: Record<string, unknown>) => void
-      > = [];
+      const sessionBus = createSessionEventList();
       let reqA = '';
       let reqB = '';
       let eventsEnabled = mode !== 'events_permanently_absent';
@@ -10273,53 +8783,19 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       let turn350Ended = false;
       let turn351Started = false;
 
-      hub.registerWechatTransport({
-        send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-          sentWechat.push(input);
-          return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-        },
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
-        status: async () => ({
-          ok: true,
-          mode: 'cordis',
-          healthy: true,
-          controllerId: 'wxid_owner_p02a',
-          ownerRevision: 1,
-        }),
+      registerMockWechatTransport(hub, {
+        sentTo: sentWechat,
+        ownerId: 'wxid_owner_p02a',
+        ownerRevision: 1,
       });
 
       const baseEvents = async () => {
         const baseRecords = [
           { type: 'event' as const, event: { seq: 10, type: 'turn/start', data: { turn: 350 } } },
-          {
-            type: 'event' as const,
-            event: {
-              seq: 11,
-              type: 'user/message',
-              data: { turn: 350, source: { kind: 'user', rpcId: reqA } },
-            },
-          },
+          makeEventRecord(11, 'user/message', { turn: 350, source: { kind: 'user', rpcId: reqA } }),
           ...(turn350Ended
             ? [
-                {
-                  type: 'event' as const,
-                  event: {
-                    seq: 12,
-                    type: 'turn/end',
-                    data: { turn: 350, reason: { kind: 'completed' } },
-                  },
-                },
+                makeEventRecord(12, 'turn/end', { turn: 350, reason: { kind: 'completed' } }),
               ]
             : []),
         ];
@@ -10330,38 +8806,14 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           records: [
             ...baseRecords,
             { type: 'event' as const, event: { seq: 20, type: 'turn/start', data: { turn: 351 } } },
-            {
-              type: 'event' as const,
-              event: {
-                seq: 21,
-                type: 'user/message',
-                data: { turn: 351, source: { kind: 'web' } },
-              },
-            },
-            {
-              type: 'event' as const,
-              event: {
-                seq: 22,
-                type: 'user/message',
-                data: { turn: 351, source: { kind: 'user', rpcId: reqB } },
-              },
-            },
-            {
-              type: 'event' as const,
-              event: {
-                seq: 23,
-                type: 'assistant/message',
-                data: {
-                  turn: 351,
-                  step: 1,
-                  message: { role: 'assistant', content: [{ type: 'text', text: 'Web answer' }] },
-                },
-              },
-            },
-            {
-              type: 'event' as const,
-              event: { seq: 24, type: 'turn/end', data: { turn: 351, reason: { kind: 'completed' } } },
-            },
+            makeEventRecord(21, 'user/message', { turn: 351, source: { kind: 'web' } }),
+            makeEventRecord(22, 'user/message', { turn: 351, source: { kind: 'user', rpcId: reqB } }),
+            makeEventRecord(23, 'assistant/message', {
+                turn: 351,
+                step: 1,
+                message: { role: 'assistant', content: [{ type: 'text', text: 'Web answer' }] },
+              }),
+            makeEventRecord(24, 'turn/end', { turn: 351, reason: { kind: 'completed' } }),
           ],
           hasMore: false,
           cursor: 24,
@@ -10370,9 +8822,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
 
       const baseController = {
         create: async () => ({ sessionId: 'sess-p02a' }),
-        resolveAgent: async (sessionId: string) => ({
-          agent: { id: sessionId, session: { id: sessionId }, inject: () => {} },
-        }),
+        resolveAgent: async (sessionId: string) => ({ agent: makeBasicAgent(sessionId) }),
         prompt: async (req: Record<string, unknown>) => {
           const rid = String(req.requestId ?? '');
           const m = String(req.mode ?? 'queue');
@@ -10408,14 +8858,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       const ctx: CordisRouterContext = {
         hub,
         logger: { warn: () => {} },
-        on: (event: string, listener: (...args: any[]) => unknown) => {
-          if (event === 'session/event') {
-            sessionListeners.push(
-              listener as (session: { id?: string }, event: Record<string, unknown>) => void,
-            );
-          }
-          return () => {};
-        },
+        on: sessionBus.on,
         get: (key: string) => {
           if (key === 'sessionController') {
             if (!controllerMounted) return undefined;
@@ -10443,11 +8886,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         ownerProgressFirstDelayMs: 5_000,
       });
 
-      const emit = (event: Record<string, unknown>): void => {
-        for (const listener of sessionListeners) {
-          listener({ id: 'sess-p02a' }, event);
-        }
-      };
+      const emit = (event: Record<string, unknown>): void => sessionBus.emit(event, 'sess-p02a');
 
       await router.ownerSession.ensureSession();
 
@@ -10457,9 +8896,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         text: 'A question',
         seq: 1,
       });
-      for (let i = 0; i < 40 && !reqA; i += 1) {
-        await delay(5);
-      }
+      await delayWhile(() => !reqA, 40, 5);
       assert.ok(reqA, mode);
 
       emit({ type: 'turn/start', data: { turn: 350 } });
@@ -10474,9 +8911,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         text: 'B steer',
         seq: 2,
       });
-      for (let i = 0; i < 40 && !reqB; i += 1) {
-        await delay(5);
-      }
+      await delayWhile(() => !reqB, 40, 5);
       assert.ok(reqB, mode);
 
       emit({
@@ -10490,9 +8925,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       turn350Ended = true;
       emit({ type: 'turn/end', data: { turn: 350, reason: { kind: 'completed' } } });
 
-      for (let i = 0; i < 80 && !sentWechat.some((s) => s.text === 'A'); i += 1) {
-        await delay(10);
-      }
+      await delayWhile(() => !sentWechat.some((s) => s.text === 'A'), 80, 10);
       assert.equal(sentWechat.some((s) => s.text === 'A'), true, mode);
 
       for (
@@ -10543,9 +8976,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         mode,
       );
 
-      router.dispose();
-      db.close();
-      fs.rmSync(homeDir, { recursive: true, force: true });
+      cleanupRouterEnv(router, db, homeDir);
     }
   });
 
@@ -10553,48 +8984,20 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     const reqB = 'req-b-p02b';
     const crossTurnRecords = [
       { type: 'event' as const, event: { seq: 1, type: 'turn/start', data: { turn: 351 } } },
-      {
-        type: 'event' as const,
-        event: {
-          seq: 2,
-          type: 'user/message',
-          data: { turn: 351, source: { kind: 'user', rpcId: reqB } },
-        },
-      },
-      {
-        type: 'event' as const,
-        event: {
-          seq: 3,
-          type: 'assistant/message',
-          data: {
-            turn: 351,
-            step: 1,
-            message: { role: 'assistant', content: [{ type: 'text', text: 'B own answer' }] },
-          },
-        },
-      },
+      makeEventRecord(2, 'user/message', { turn: 351, source: { kind: 'user', rpcId: reqB } }),
+      makeEventRecord(3, 'assistant/message', {
+          turn: 351,
+          step: 1,
+          message: { role: 'assistant', content: [{ type: 'text', text: 'B own answer' }] },
+        }),
       { type: 'event' as const, event: { seq: 4, type: 'turn/end', data: { turn: 351, reason: { kind: 'completed' } } } },
       { type: 'event' as const, event: { seq: 5, type: 'turn/start', data: { turn: 352 } } },
-      {
-        type: 'event' as const,
-        event: {
-          seq: 6,
-          type: 'user/message',
-          data: { turn: 352, source: { kind: 'web', rpcId: 'web-req-352' } },
-        },
-      },
-      {
-        type: 'event' as const,
-        event: {
-          seq: 7,
-          type: 'assistant/message',
-          data: {
-            turn: 352,
-            step: 1,
-            message: { role: 'assistant', content: [{ type: 'text', text: 'Web answer' }] },
-          },
-        },
-      },
+      makeEventRecord(6, 'user/message', { turn: 352, source: { kind: 'web', rpcId: 'web-req-352' } }),
+      makeEventRecord(7, 'assistant/message', {
+          turn: 352,
+          step: 1,
+          message: { role: 'assistant', content: [{ type: 'text', text: 'Web answer' }] },
+        }),
       { type: 'event' as const, event: { seq: 8, type: 'turn/end', data: { turn: 352, reason: { kind: 'completed' } } } },
     ];
 
@@ -10618,60 +9021,27 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     assert.equal(missingBound.turnNumber, null);
     assert.equal(missingBound.firstUserMatchedPrimary, false);
 
-    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-p0-2b-'));
-    const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-    const db = openRouterDb({ inMemory: true });
+    const { homeDir, hub, db } = createTestEnv('dsh-router-p0-2b-');
     const sentWechat: WechatSendInput[] = [];
-    const sessionListeners: Array<
-      (session: { id?: string }, event: Record<string, unknown>) => void
-    > = [];
+    const sessionBus = createSessionEventList();
     let capturedReqA = '';
     let capturedReqB = '';
     let turn350Ended = false;
     let turn352Started = false;
 
-    hub.registerWechatTransport({
-      send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-        sentWechat.push(input);
-        return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-      },
-      recentMessages: async () => [],
-      getAtmosphere: async ({ chatId }) => ({
-        chatId,
-        healthy: true,
-        paused: false,
-        messageCount: 0,
-        lastMessageAt: null,
-        secondsSinceLastMessage: null,
-        ownSpokeSince: false,
-        quiet: true,
-        recentMessages: [],
-      }),
-      status: async () => ({
-        ok: true,
-        mode: 'cordis',
-        healthy: true,
-        controllerId: 'wxid_owner_p02b',
-        ownerRevision: 1,
-      }),
+    registerMockWechatTransport(hub, {
+      sentTo: sentWechat,
+      ownerId: 'wxid_owner_p02b',
+      ownerRevision: 1,
     });
 
     const ctx: CordisRouterContext = {
       hub,
       logger: { warn: () => {} },
-      on: (event: string, listener: (...args: any[]) => unknown) => {
-        if (event === 'session/event') {
-          sessionListeners.push(
-            listener as (session: { id?: string }, event: Record<string, unknown>) => void,
-          );
-        }
-        return () => {};
-      },
+      on: sessionBus.on,
       sessionController: {
         create: async () => ({ sessionId: 'sess-p02b' }),
-        resolveAgent: async (sessionId) => ({
-          agent: { id: sessionId, session: { id: sessionId }, inject: () => {} },
-        }),
+        resolveAgent: async (sessionId) => ({ agent: makeBasicAgent(sessionId) }),
         prompt: async (req) => {
           const rid = String(req.requestId ?? '');
           if (req.mode === 'steer') {
@@ -10695,58 +9065,23 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           records: turn352Started
             ? [
                 { type: 'event' as const, event: { seq: 1, type: 'turn/start', data: { turn: 351 } } },
-                {
-                  type: 'event' as const,
-                  event: {
-                    seq: 2,
-                    type: 'user/message',
-                    data: { turn: 351, source: { kind: 'user', rpcId: capturedReqB } },
-                  },
-                },
+                makeEventRecord(2, 'user/message', { turn: 351, source: { kind: 'user', rpcId: capturedReqB } }),
                 { type: 'event' as const, event: { seq: 3, type: 'turn/end', data: { turn: 351, reason: { kind: 'completed' } } } },
                 { type: 'event' as const, event: { seq: 4, type: 'turn/start', data: { turn: 352 } } },
-                {
-                  type: 'event' as const,
-                  event: {
-                    seq: 5,
-                    type: 'user/message',
-                    data: { turn: 352, source: { kind: 'web', rpcId: 'web-req-352' } },
-                  },
-                },
-                {
-                  type: 'event' as const,
-                  event: {
-                    seq: 6,
-                    type: 'assistant/message',
-                    data: {
-                      turn: 352,
-                      step: 1,
-                      message: { role: 'assistant', content: [{ type: 'text', text: 'Web answer' }] },
-                    },
-                  },
-                },
+                makeEventRecord(5, 'user/message', { turn: 352, source: { kind: 'web', rpcId: 'web-req-352' } }),
+                makeEventRecord(6, 'assistant/message', {
+                    turn: 352,
+                    step: 1,
+                    message: { role: 'assistant', content: [{ type: 'text', text: 'Web answer' }] },
+                  }),
                 { type: 'event' as const, event: { seq: 7, type: 'turn/end', data: { turn: 352, reason: { kind: 'completed' } } } },
               ]
             : [
                 { type: 'event' as const, event: { seq: 1, type: 'turn/start', data: { turn: 350 } } },
-                {
-                  type: 'event' as const,
-                  event: {
-                    seq: 2,
-                    type: 'user/message',
-                    data: { turn: 350, source: { kind: 'user', rpcId: capturedReqA } },
-                  },
-                },
+                makeEventRecord(2, 'user/message', { turn: 350, source: { kind: 'user', rpcId: capturedReqA } }),
                 ...(turn350Ended
                   ? [
-                      {
-                        type: 'event' as const,
-                        event: {
-                          seq: 3,
-                          type: 'turn/end',
-                          data: { turn: 350, reason: { kind: 'completed' } },
-                        },
-                      },
+                      makeEventRecord(3, 'turn/end', { turn: 350, reason: { kind: 'completed' } }),
                     ]
                   : []),
               ],
@@ -10771,16 +9106,10 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       ownerProgressFirstDelayMs: 5_000,
     });
     t.after(() => {
-      router.dispose();
-      db.close();
-      fs.rmSync(homeDir, { recursive: true, force: true });
+      cleanupRouterEnv(router, db, homeDir);
     });
 
-    const emit = (event: Record<string, unknown>): void => {
-      for (const listener of sessionListeners) {
-        listener({ id: 'sess-p02b' }, event);
-      }
-    };
+    const emit = (event: Record<string, unknown>): void => sessionBus.emit(event, 'sess-p02b');
 
     await router.ownerSession.ensureSession();
 
@@ -10790,9 +9119,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       text: 'A question',
       seq: 1,
     });
-    for (let i = 0; i < 40 && !capturedReqA; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => !capturedReqA, 40, 5);
     emit({ type: 'turn/start', data: { turn: 350 } });
     emit({
       type: 'user/message',
@@ -10805,9 +9132,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       text: 'B steer',
       seq: 2,
     });
-    for (let i = 0; i < 40 && !capturedReqB; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => !capturedReqB, 40, 5);
 
     emit({
       type: 'assistant/message',
@@ -10819,9 +9144,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     });
     turn350Ended = true;
     emit({ type: 'turn/end', data: { turn: 350, reason: { kind: 'completed' } } });
-    for (let i = 0; i < 40 && router.ownerSession.getActiveRunId() !== null; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => router.ownerSession.getActiveRunId() !== null, 40, 5);
 
     const internalBridge = router.ownerSession as unknown as {
       steeredTurns: Map<string, unknown>;
@@ -10854,9 +9177,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     });
     emit({ type: 'turn/end', data: { turn: 352, reason: { kind: 'completed' } } });
 
-    for (let i = 0; i < 60 && router.ownerSession.getActiveRunId() !== null; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => router.ownerSession.getActiveRunId() !== null, 60, 5);
     assert.equal(router.ownerSession.getActiveRunId(), null);
     assert.deepEqual(
       sentWechat.map((s) => s.text),
@@ -10865,36 +9186,15 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
   });
 
   it('re-verifies live owner after resolveAgent on initial followup fallback before submitting (P0-NEW-2 Pass-6)', async (t) => {
-    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-p0-new2-init-followup-'));
-    const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-    const db = openRouterDb({ inMemory: true });
+    const { homeDir, hub, db } = createTestEnv('dsh-router-p0-new2-init-followup-');
     let currentOwner = 'wxid_owner_a_init';
     let currentRevision = 1;
     const followupBodies: string[] = [];
     let releaseResolveAgent: (() => void) | null = null;
     let resolveAgentPaused = false;
 
-    hub.registerWechatTransport({
-      send: async (): Promise<WechatSendResult> => ({ status: 'sent', deliveryId: 'del-1' }),
-      recentMessages: async () => [],
-      getAtmosphere: async ({ chatId }) => ({
-        chatId,
-        healthy: true,
-        paused: false,
-        messageCount: 0,
-        lastMessageAt: null,
-        secondsSinceLastMessage: null,
-        ownSpokeSince: false,
-        quiet: true,
-        recentMessages: [],
-      }),
-      status: async () => ({
-        ok: true,
-        mode: 'cordis',
-        healthy: true,
-        controllerId: currentOwner,
-        ownerRevision: currentRevision,
-      }),
+    registerMockWechatTransport(hub, {
+      status: async () => makeOkStatus(currentOwner, currentRevision),
     });
 
     const ctx: CordisRouterContext = {
@@ -10939,9 +9239,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       ownerPromptTimeoutMs: 500,
     });
     t.after(() => {
-      router.dispose();
-      db.close();
-      fs.rmSync(homeDir, { recursive: true, force: true });
+      cleanupRouterEnv(router, db, homeDir);
     });
 
     db.setMeta('owner_session_id', 'sess-init-followup');
@@ -10984,24 +9282,18 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       text: '新主人消息 C',
       seq: 2,
     });
-    for (let i = 0; i < 40 && followupBodies.length < 1; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => followupBodies.length < 1, 40, 5);
     assert.equal(followupBodies.length, 1);
     assert.equal(followupBodies[0]!.includes('新主人消息 C'), true);
     assert.equal(followupBodies[0]!.includes('记得喝水'), false);
   });
 
   it('distinguishes transient status errors, same-owner stale refreshes, and late-bound turns in verifyOwnerBeforeRetry (P1-B Pass-6)', async (t) => {
-    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-p1b-pass6-'));
-    const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-    const db = openRouterDb({ inMemory: true });
+    const { homeDir, hub, db } = createTestEnv('dsh-router-p1b-pass6-');
     const sentWechat: WechatSendInput[] = [];
     const ownerAlerts: Array<{ code?: string }> = [];
     const promptCalls: Array<{ requestId: string; text: string }> = [];
-    const sessionListeners: Array<
-      (session: { id?: string }, event: Record<string, unknown>) => void
-    > = [];
+    const sessionBus = createSessionEventList();
     let nextDisposedStatusBehavior:
       | 'none'
       | 'throw_once'
@@ -11017,23 +9309,8 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     let statusStaleHit = 0;
     let statusHangHit = 0;
 
-    hub.registerWechatTransport({
-      send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-        sentWechat.push(input);
-        return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-      },
-      recentMessages: async () => [],
-      getAtmosphere: async ({ chatId }) => ({
-        chatId,
-        healthy: true,
-        paused: false,
-        messageCount: 0,
-        lastMessageAt: null,
-        secondsSinceLastMessage: null,
-        ownSpokeSince: false,
-        quiet: true,
-        recentMessages: [],
-      }),
+    registerMockWechatTransport(hub, {
+      sentTo: sentWechat,
       status: async () => {
         if (statusBehavior === 'throw_once') {
           statusBehavior = 'ok';
@@ -11083,19 +9360,10 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     const ctx: CordisRouterContext = {
       hub,
       logger: { warn: () => {} },
-      on: (event: string, listener: (...args: any[]) => unknown) => {
-        if (event === 'session/event') {
-          sessionListeners.push(
-            listener as (session: { id?: string }, event: Record<string, unknown>) => void,
-          );
-        }
-        return () => {};
-      },
+      on: sessionBus.on,
       sessionController: {
         create: async () => ({ sessionId: 'sess-p1b6' }),
-        resolveAgent: async (sessionId) => ({
-          agent: { id: sessionId, session: { id: sessionId }, inject: () => {} },
-        }),
+        resolveAgent: async (sessionId) => ({ agent: makeBasicAgent(sessionId) }),
         prompt: async (req) => {
           const text = ((req.content as Array<{ text?: string }>) ?? [])
             .map((p) => p.text ?? '')
@@ -11141,14 +9409,12 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       ownerProgressFirstDelayMs: 5_000,
     });
     t.after(() => {
-      router.dispose();
-      db.close();
-      fs.rmSync(homeDir, { recursive: true, force: true });
+      cleanupRouterEnv(router, db, homeDir);
     });
 
     const emit = (event: Record<string, unknown>): void => {
       p1b6EventLog.record(event);
-      for (const listener of sessionListeners) {
+      for (const listener of sessionBus.listeners) {
         listener({ id: 'sess-p1b6' }, event);
       }
     };
@@ -11162,9 +9428,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       text: 'msg-a-throw',
       seq: 1,
     });
-    for (let i = 0; i < 60 && promptCalls.length < 2; i += 1) {
-      await delay(10);
-    }
+    await delayWhile(() => promptCalls.length < 2, 60, 10);
     assert.equal(statusThrowHit, 1);
     assert.equal(promptCalls.length, 2);
     const req1 = promptCalls[0]!.requestId;
@@ -11180,9 +9444,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       },
     });
     emit({ type: 'turn/end', data: { turn: 901, reason: { kind: 'completed' } } });
-    for (let i = 0; i < 40 && !sentWechat.some((s) => s.text === 'Reply A'); i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => !sentWechat.some((s) => s.text === 'Reply A'), 40, 5);
     assert.equal(sentWechat.some((s) => s.text === 'Reply A'), true);
     assert.equal(ownerAlerts.length, 0);
 
@@ -11194,9 +9456,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       text: 'msg-a2-ok-false',
       seq: 2,
     });
-    for (let i = 0; i < 60 && promptCalls.length < beforeOkFalse + 2; i += 1) {
-      await delay(10);
-    }
+    await delayWhile(() => promptCalls.length < beforeOkFalse + 2, 60, 10);
     assert.equal(statusOkFalseHit, 1);
     assert.equal(promptCalls.length, beforeOkFalse + 2);
     const req1b = promptCalls[beforeOkFalse]!.requestId;
@@ -11212,9 +9472,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       },
     });
     emit({ type: 'turn/end', data: { turn: 9011, reason: { kind: 'completed' } } });
-    for (let i = 0; i < 40 && !sentWechat.some((s) => s.text === 'Reply A2'); i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => !sentWechat.some((s) => s.text === 'Reply A2'), 40, 5);
     assert.equal(sentWechat.some((s) => s.text === 'Reply A2'), true);
 
     const beforeStale = promptCalls.length;
@@ -11234,9 +9492,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     assert.ok(releaseDelayedStatus);
     await router.ownerSession.refreshOwnerChatId();
     releaseDelayedStatus!();
-    for (let i = 0; i < 60 && promptCalls.length < beforeStale + 2; i += 1) {
-      await delay(10);
-    }
+    await delayWhile(() => promptCalls.length < beforeStale + 2, 60, 10);
     assert.equal(promptCalls.length, beforeStale + 2);
     const req2 = promptCalls[beforeStale + 1]!.requestId;
     assert.equal(promptCalls[beforeStale + 1]!.text, 'msg-b-stale');
@@ -11251,9 +9507,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       },
     });
     emit({ type: 'turn/end', data: { turn: 902, reason: { kind: 'completed' } } });
-    for (let i = 0; i < 40 && !sentWechat.some((s) => s.text === 'Reply B'); i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => !sentWechat.some((s) => s.text === 'Reply B'), 40, 5);
     assert.equal(sentWechat.some((s) => s.text === 'Reply B'), true);
 
     const beforeBound = promptCalls.length;
@@ -11264,9 +9518,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       text: 'msg-c-late-bound',
       seq: 4,
     });
-    for (let i = 0; i < 40 && statusHangHit < 1; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => statusHangHit < 1, 40, 5);
     assert.equal(statusHangHit, 1);
     const req3 = promptCalls[beforeBound]!.requestId;
     emit({ type: 'turn/start', data: { turn: 903 } });
@@ -11283,56 +9535,28 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       },
     });
     emit({ type: 'turn/end', data: { turn: 903, reason: { kind: 'completed' } } });
-    for (let i = 0; i < 60 && !sentWechat.some((s) => s.text === 'Reply C bound'); i += 1) {
-      await delay(10);
-    }
+    await delayWhile(() => !sentWechat.some((s) => s.text === 'Reply C bound'), 60, 10);
     assert.equal(sentWechat.some((s) => s.text === 'Reply C bound'), true);
     assert.equal(ownerAlerts.length, 0);
   });
 
   it('keeps liveness polling alive across brief controller disconnect and recovers completed reply on reconnect (P1-C Pass-6)', async (t) => {
-    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-p1c-pass6-'));
-    const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-    const db = openRouterDb({ inMemory: true });
+    const { homeDir, hub, db } = createTestEnv('dsh-router-p1c-pass6-');
     const sentWechat: WechatSendInput[] = [];
-    const sessionListeners: Array<
-      (session: { id?: string }, event: Record<string, unknown>) => void
-    > = [];
+    const sessionBus = createSessionEventList();
     let controllerConnected = true;
     let dshRunning = true;
     let reqId = '';
 
-    hub.registerWechatTransport({
-      send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-        sentWechat.push(input);
-        return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-      },
-      recentMessages: async () => [],
-      getAtmosphere: async ({ chatId }) => ({
-        chatId,
-        healthy: true,
-        paused: false,
-        messageCount: 0,
-        lastMessageAt: null,
-        secondsSinceLastMessage: null,
-        ownSpokeSince: false,
-        quiet: true,
-        recentMessages: [],
-      }),
-      status: async () => ({
-        ok: true,
-        mode: 'cordis',
-        healthy: true,
-        controllerId: 'wxid_owner_p1c',
-        ownerRevision: 1,
-      }),
+    registerMockWechatTransport(hub, {
+      sentTo: sentWechat,
+      ownerId: 'wxid_owner_p1c',
+      ownerRevision: 1,
     });
 
     const controllerObj = {
       create: async () => ({ sessionId: 'sess-p1c' }),
-      resolveAgent: async (sessionId: string) => ({
-        agent: { id: sessionId, session: { id: sessionId }, inject: () => {} },
-      }),
+      resolveAgent: async (sessionId: string) => ({ agent: makeBasicAgent(sessionId) }),
       prompt: async (req: Record<string, unknown>) => {
         reqId = String(req.requestId ?? '');
         return { accepted: true };
@@ -11347,33 +9571,16 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       events: async () => ({
         records: [
           { type: 'event' as const, event: { seq: 11, type: 'turn/start', data: { turn: 501 } } },
-          {
-            type: 'event' as const,
-            event: {
-              seq: 12,
-              type: 'user/message',
-              data: { turn: 501, source: { kind: 'user', rpcId: reqId } },
-            },
-          },
-          {
-            type: 'event' as const,
-            event: {
-              seq: 13,
-              type: 'assistant/message',
-              data: {
-                turn: 501,
-                step: 1,
-                message: {
-                  role: 'assistant',
-                  content: [{ type: 'text', text: 'Recovered after reconnect' }],
-                },
+          makeEventRecord(12, 'user/message', { turn: 501, source: { kind: 'user', rpcId: reqId } }),
+          makeEventRecord(13, 'assistant/message', {
+              turn: 501,
+              step: 1,
+              message: {
+                role: 'assistant',
+                content: [{ type: 'text', text: 'Recovered after reconnect' }],
               },
-            },
-          },
-          {
-            type: 'event' as const,
-            event: { seq: 14, type: 'turn/end', data: { turn: 501, reason: { kind: 'completed' } } },
-          },
+            }),
+          makeEventRecord(14, 'turn/end', { turn: 501, reason: { kind: 'completed' } }),
         ],
         hasMore: false,
         cursor: 14,
@@ -11383,14 +9590,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     const ctx: CordisRouterContext = {
       hub,
       logger: { warn: () => {} },
-      on: (event: string, listener: (...args: any[]) => unknown) => {
-        if (event === 'session/event') {
-          sessionListeners.push(
-            listener as (session: { id?: string }, event: Record<string, unknown>) => void,
-          );
-        }
-        return () => {};
-      },
+      on: sessionBus.on,
       get: (key: string) => {
         if (key === 'sessionController') {
           return controllerConnected ? controllerObj : undefined;
@@ -11417,9 +9617,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       ownerProgressFirstDelayMs: 5_000,
     });
     t.after(() => {
-      router.dispose();
-      db.close();
-      fs.rmSync(homeDir, { recursive: true, force: true });
+      cleanupRouterEnv(router, db, homeDir);
     });
 
     await router.ownerSession.ensureSession();
@@ -11429,12 +9627,10 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       text: 'check reconnect',
       seq: 1,
     });
-    for (let i = 0; i < 40 && !reqId; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => !reqId, 40, 5);
     assert.ok(reqId);
 
-    for (const listener of sessionListeners) {
+    for (const listener of sessionBus.listeners) {
       listener({ id: 'sess-p1c' }, { type: 'turn/start', data: { turn: 501 } });
       listener(
         { id: 'sess-p1c' },
@@ -11459,35 +9655,12 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
   });
 
   it('bounds async hanging followup() with promptTimeoutMs instead of wedging submitting (P1-D Pass-6)', async (t) => {
-    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-p1d-pass6-'));
-    const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-    const db = openRouterDb({ inMemory: true });
+    const { homeDir, hub, db } = createTestEnv('dsh-router-p1d-pass6-');
     const ownerAlerts: Array<{ code?: string }> = [];
     const followupBodies: string[] = [];
     let hangFirstFollowup = true;
 
-    hub.registerWechatTransport({
-      send: async (): Promise<WechatSendResult> => ({ status: 'sent', deliveryId: 'del-1' }),
-      recentMessages: async () => [],
-      getAtmosphere: async ({ chatId }) => ({
-        chatId,
-        healthy: true,
-        paused: false,
-        messageCount: 0,
-        lastMessageAt: null,
-        secondsSinceLastMessage: null,
-        ownSpokeSince: false,
-        quiet: true,
-        recentMessages: [],
-      }),
-      status: async () => ({
-        ok: true,
-        mode: 'cordis',
-        healthy: true,
-        controllerId: 'wxid_owner_p1d',
-        ownerRevision: 1,
-      }),
-    });
+    registerMockWechatTransport(hub, { ownerId: 'wxid_owner_p1d', ownerRevision: 1 });
 
     const ctx: CordisRouterContext = {
       hub,
@@ -11540,9 +9713,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       ownerLivenessPollMs: 5_000,
     });
     t.after(() => {
-      router.dispose();
-      db.close();
-      fs.rmSync(homeDir, { recursive: true, force: true });
+      cleanupRouterEnv(router, db, homeDir);
     });
 
     await router.ownerSession.ensureSession();
@@ -11554,9 +9725,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       seq: 1,
     });
 
-    for (let i = 0; i < 60 && ownerAlerts.length < 1; i += 1) {
-      await delay(10);
-    }
+    await delayWhile(() => ownerAlerts.length < 1, 60, 10);
     assert.equal(ownerAlerts.length, 1);
     assert.equal(ownerAlerts[0]!.code, 'owner_prompt_timeout');
     assert.equal(router.ownerSession.getActiveRunId(), null);
@@ -11567,9 +9736,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       text: 'next message unblocked',
       seq: 2,
     });
-    for (let i = 0; i < 40 && followupBodies.length < 2; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => followupBodies.length < 2, 40, 5);
     assert.equal(followupBodies.length, 2);
     assert.equal(followupBodies[1]!, 'next message unblocked');
   });
@@ -11577,10 +9744,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
   it('never confirms promoted steer ownership from start-only history carrying requestId (P0 Pass-7)', async () => {
     const startOnlyReconciled = reconcileTurnFromEventRecords(
       [
-        {
-          type: 'event',
-          event: { seq: 10, type: 'turn/start', data: { turn: 351, requestId: 'req-b-p7' } },
-        },
+        makeEventRecord(10, 'turn/start', { turn: 351, requestId: 'req-b-p7' }),
       ],
       new Set(['req-b-p7']),
       351,
@@ -11593,18 +9757,8 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
 
     const startAndEndNoUser = reconcileTurnFromEventRecords(
       [
-        {
-          type: 'event',
-          event: { seq: 10, type: 'turn/start', data: { turn: 351, requestId: 'req-b-p7' } },
-        },
-        {
-          type: 'event',
-          event: {
-            seq: 11,
-            type: 'turn/end',
-            data: { turn: 351, requestId: 'req-b-p7', reason: { kind: 'completed' } },
-          },
-        },
+        makeEventRecord(10, 'turn/start', { turn: 351, requestId: 'req-b-p7' }),
+        makeEventRecord(11, 'turn/end', { turn: 351, requestId: 'req-b-p7', reason: { kind: 'completed' } }),
       ],
       new Set(['req-b-p7']),
       351,
@@ -11614,13 +9768,9 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     assert.equal(startAndEndNoUser.firstUserMatchedPrimary, false);
 
     for (const outcome of ['web_user_follows', 'own_user_follows'] as const) {
-      const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), `dsh-router-p0-pass7-${outcome}-`));
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const db = openRouterDb({ inMemory: true });
+      const { homeDir, hub, db } = createTestEnv(`dsh-router-p0-pass7-${outcome}-`);
       const sentWechat: WechatSendInput[] = [];
-      const sessionListeners: Array<
-        (session: { id?: string }, event: Record<string, unknown>) => void
-      > = [];
+      const sessionBus = createSessionEventList();
       let reqA = '';
       let reqB = '';
       let steerTimedOut = false;
@@ -11628,48 +9778,19 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       let turn351Started = false;
       let turn351HistoryCalls = 0;
 
-      hub.registerWechatTransport({
-        send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-          sentWechat.push(input);
-          return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-        },
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
-        status: async () => ({
-          ok: true,
-          mode: 'cordis',
-          healthy: true,
-          controllerId: 'wxid_owner_p0_p7',
-          ownerRevision: 1,
-        }),
+      registerMockWechatTransport(hub, {
+        sentTo: sentWechat,
+        ownerId: 'wxid_owner_p0_p7',
+        ownerRevision: 1,
       });
 
       const ctx: CordisRouterContext = {
         hub,
         logger: { warn: () => {} },
-        on: (event: string, listener: (...args: any[]) => unknown) => {
-          if (event === 'session/event') {
-            sessionListeners.push(
-              listener as (session: { id?: string }, event: Record<string, unknown>) => void,
-            );
-          }
-          return () => {};
-        },
+        on: sessionBus.on,
         sessionController: {
           create: async () => ({ sessionId: `sess-p0-p7-${outcome}` }),
-          resolveAgent: async (sessionId) => ({
-            agent: { id: sessionId, session: { id: sessionId }, inject: () => {} },
-          }),
+          resolveAgent: async (sessionId) => ({ agent: makeBasicAgent(sessionId) }),
           prompt: async (req) => {
             const rid = String(req.requestId ?? '');
             if (req.mode === 'steer' && !steerTimedOut) {
@@ -11692,24 +9813,10 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           events: async () => {
             const baseRecords = [
               { type: 'event' as const, event: { seq: 10, type: 'turn/start', data: { turn: 350 } } },
-              {
-                type: 'event' as const,
-                event: {
-                  seq: 11,
-                  type: 'user/message',
-                  data: { turn: 350, source: { kind: 'user', rpcId: reqA } },
-                },
-              },
+              makeEventRecord(11, 'user/message', { turn: 350, source: { kind: 'user', rpcId: reqA } }),
               ...(turn350Ended
                 ? [
-                    {
-                      type: 'event' as const,
-                      event: {
-                        seq: 12,
-                        type: 'turn/end',
-                        data: { turn: 350, reason: { kind: 'completed' } },
-                      },
-                    },
+                    makeEventRecord(12, 'turn/end', { turn: 350, reason: { kind: 'completed' } }),
                   ]
                 : []),
             ];
@@ -11719,10 +9826,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
             turn351HistoryCalls += 1;
             const startOnly = [
               ...baseRecords,
-              {
-                type: 'event' as const,
-                event: { seq: 20, type: 'turn/start', data: { turn: 351, requestId: reqB } },
-              },
+              makeEventRecord(20, 'turn/start', { turn: 351, requestId: reqB }),
             ];
             if (turn351HistoryCalls === 1) {
               return { records: startOnly, hasMore: false, cursor: 20 };
@@ -11731,30 +9835,13 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
               return {
                 records: [
                   ...startOnly,
-                  {
-                    type: 'event' as const,
-                    event: {
-                      seq: 21,
-                      type: 'user/message',
-                      data: { turn: 351, source: { kind: 'web' } },
-                    },
-                  },
-                  {
-                    type: 'event' as const,
-                    event: {
-                      seq: 22,
-                      type: 'assistant/message',
-                      data: {
-                        turn: 351,
-                        step: 1,
-                        message: { role: 'assistant', content: [{ type: 'text', text: 'Web answer' }] },
-                      },
-                    },
-                  },
-                  {
-                    type: 'event' as const,
-                    event: { seq: 23, type: 'turn/end', data: { turn: 351, reason: { kind: 'completed' } } },
-                  },
+                  makeEventRecord(21, 'user/message', { turn: 351, source: { kind: 'web' } }),
+                  makeEventRecord(22, 'assistant/message', {
+                      turn: 351,
+                      step: 1,
+                      message: { role: 'assistant', content: [{ type: 'text', text: 'Web answer' }] },
+                    }),
+                  makeEventRecord(23, 'turn/end', { turn: 351, reason: { kind: 'completed' } }),
                 ],
                 hasMore: false,
                 cursor: 23,
@@ -11763,14 +9850,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
             return {
               records: [
                 ...startOnly,
-                {
-                  type: 'event' as const,
-                  event: {
-                    seq: 21,
-                    type: 'user/message',
-                    data: { turn: 351, source: { kind: 'user', rpcId: reqB } },
-                  },
-                },
+                makeEventRecord(21, 'user/message', { turn: 351, source: { kind: 'user', rpcId: reqB } }),
               ],
               hasMore: false,
               cursor: 21,
@@ -11796,7 +9876,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       });
 
       const emit = (event: Record<string, unknown>): void => {
-        for (const listener of sessionListeners) {
+        for (const listener of sessionBus.listeners) {
           listener({ id: `sess-p0-p7-${outcome}` }, event);
         }
       };
@@ -11809,9 +9889,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           text: 'Question A',
           seq: 1,
         });
-        for (let i = 0; i < 40 && !reqA; i += 1) {
-          await delay(5);
-        }
+        await delayWhile(() => !reqA, 40, 5);
         emit({ type: 'turn/start', data: { turn: 350 } });
         emit({
           type: 'user/message',
@@ -11824,9 +9902,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           text: 'Steer B',
           seq: 2,
         });
-        for (let i = 0; i < 40 && !reqB; i += 1) {
-          await delay(5);
-        }
+        await delayWhile(() => !reqB, 40, 5);
         await delay(60);
 
         emit({
@@ -11839,9 +9915,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         });
         turn350Ended = true;
         emit({ type: 'turn/end', data: { turn: 350, reason: { kind: 'completed' } } });
-        for (let i = 0; i < 60 && !sentWechat.some((s) => s.text === 'A'); i += 1) {
-          await delay(5);
-        }
+        await delayWhile(() => !sentWechat.some((s) => s.text === 'A'), 60, 5);
 
         const internalBridge = router.ownerSession as unknown as {
           activeTurn: {
@@ -11851,9 +9925,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           } | null;
         };
         const readActiveTurn = () => internalBridge.activeTurn;
-        for (let i = 0; i < 60 && !readActiveTurn(); i += 1) {
-          await delay(5);
-        }
+        await delayWhile(() => !readActiveTurn(), 60, 5);
         assert.ok(readActiveTurn());
         assert.equal(readActiveTurn()?.promotedFromSteer, true);
         assert.equal(readActiveTurn()?.ownershipStatus, 'unverified');
@@ -11861,15 +9933,11 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         turn351Started = true;
         emit({ type: 'turn/start', data: { turn: 351, requestId: reqB } });
 
-        for (let i = 0; i < 40 && turn351HistoryCalls < 1; i += 1) {
-          await delay(5);
-        }
+        await delayWhile(() => turn351HistoryCalls < 1, 40, 5);
         assert.equal(readActiveTurn()?.ownershipStatus, 'unverified');
 
         if (outcome === 'web_user_follows') {
-          for (let i = 0; i < 60 && router.ownerSession.getActiveRunId() !== null; i += 1) {
-            await delay(10);
-          }
+          await delayWhile(() => router.ownerSession.getActiveRunId() !== null, 60, 10);
           emit({
             type: 'user/message',
             data: { turn: 351, source: { kind: 'web' } },
@@ -11909,53 +9977,30 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
             },
           });
           emit({ type: 'turn/end', data: { turn: 351, reason: { kind: 'completed' } } });
-          for (let i = 0; i < 60 && !sentWechat.some((s) => s.text === 'B own answer'); i += 1) {
-            await delay(5);
-          }
+          await delayWhile(() => !sentWechat.some((s) => s.text === 'B own answer'), 60, 5);
           assert.deepEqual(
             sentWechat.map((s) => s.text),
             ['A', 'B own answer'],
           );
         }
       } finally {
-        router.dispose();
-        db.close();
-        fs.rmSync(homeDir, { recursive: true, force: true });
+        cleanupRouterEnv(router, db, homeDir);
       }
     }
   });
 
   it('retries live steer instead of silently dropping on transient status() error and drops only on confirmed owner change (P1-NEW-1 Pass-7)', async (t) => {
-    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-p1-new1-pass7-'));
-    const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-    const db = openRouterDb({ inMemory: true });
+    const { homeDir, hub, db } = createTestEnv('dsh-router-p1-new1-pass7-');
     const sentWechat: WechatSendInput[] = [];
     const ownerAlerts: Array<{ code?: string; message: string }> = [];
     const promptCalls: Array<{ requestId: string; mode: string; text: string }> = [];
-    const sessionListeners: Array<
-      (session: { id?: string }, event: Record<string, unknown>) => void
-    > = [];
+    const sessionBus = createSessionEventList();
     let statusBehavior: 'ok' | 'throw_once_then_ok' | 'always_throw' | 'owner_changed' = 'ok';
     let throwCount = 0;
     let reqA = '';
 
-    hub.registerWechatTransport({
-      send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-        sentWechat.push(input);
-        return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-      },
-      recentMessages: async () => [],
-      getAtmosphere: async ({ chatId }) => ({
-        chatId,
-        healthy: true,
-        paused: false,
-        messageCount: 0,
-        lastMessageAt: null,
-        secondsSinceLastMessage: null,
-        ownSpokeSince: false,
-        quiet: true,
-        recentMessages: [],
-      }),
+    registerMockWechatTransport(hub, {
+      sentTo: sentWechat,
       status: async () => {
         if (statusBehavior === 'throw_once_then_ok') {
           throwCount += 1;
@@ -11993,19 +10038,10 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     const ctx: CordisRouterContext = {
       hub,
       logger: { warn: () => {} },
-      on: (event: string, listener: (...args: any[]) => unknown) => {
-        if (event === 'session/event') {
-          sessionListeners.push(
-            listener as (session: { id?: string }, event: Record<string, unknown>) => void,
-          );
-        }
-        return () => {};
-      },
+      on: sessionBus.on,
       sessionController: {
         create: async () => ({ sessionId: 'sess-p1-new1' }),
-        resolveAgent: async (sessionId) => ({
-          agent: { id: sessionId, session: { id: sessionId }, inject: () => {} },
-        }),
+        resolveAgent: async (sessionId) => ({ agent: makeBasicAgent(sessionId) }),
         prompt: async (req) => {
           const rid = String(req.requestId ?? '');
           const m = String(req.mode ?? 'queue');
@@ -12029,14 +10065,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           records: reqA
             ? [
                 { type: 'event' as const, event: { seq: 1, type: 'turn/start', data: { turn: 400 } } },
-                {
-                  type: 'event' as const,
-                  event: {
-                    seq: 2,
-                    type: 'user/message',
-                    data: { turn: 400, source: { kind: 'user', rpcId: reqA } },
-                  },
-                },
+                makeEventRecord(2, 'user/message', { turn: 400, source: { kind: 'user', rpcId: reqA } }),
               ]
             : [],
           hasMore: false,
@@ -12062,16 +10091,10 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       ownerProgressFirstDelayMs: 5_000,
     });
     t.after(() => {
-      router.dispose();
-      db.close();
-      fs.rmSync(homeDir, { recursive: true, force: true });
+      cleanupRouterEnv(router, db, homeDir);
     });
 
-    const emit = (event: Record<string, unknown>): void => {
-      for (const listener of sessionListeners) {
-        listener({ id: 'sess-p1-new1' }, event);
-      }
-    };
+    const emit = (event: Record<string, unknown>): void => sessionBus.emit(event, 'sess-p1-new1');
 
     await router.ownerSession.ensureSession();
 
@@ -12081,9 +10104,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       text: 'Task A',
       seq: 1,
     });
-    for (let i = 0; i < 40 && !reqA; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => !reqA, 40, 5);
     emit({ type: 'turn/start', data: { turn: 400 } });
     emit({
       type: 'user/message',
@@ -12123,9 +10144,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       seq: 3,
     });
     statusBehavior = 'always_throw';
-    for (let i = 0; i < 80 && ownerAlerts.length < 1; i += 1) {
-      await delay(10);
-    }
+    await delayWhile(() => ownerAlerts.length < 1, 80, 10);
     assert.equal(ownerAlerts.length, 1);
     assert.equal(ownerAlerts[0]!.code, 'owner_message_failed');
     assert.equal(ownerAlerts[0]!.message.includes('Steer B2 exhausted secret payload'), false);
@@ -12149,43 +10168,19 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
   });
 
   it('preserves turn bound during handlePromptTimeout async history query instead of settling timeout (P1-NEW-2 Pass-7)', async (t) => {
-    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-p1-new2-pass7-'));
-    const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-    const db = openRouterDb({ inMemory: true });
+    const { homeDir, hub, db } = createTestEnv('dsh-router-p1-new2-pass7-');
     const sentWechat: WechatSendInput[] = [];
     const ownerAlerts: Array<{ code?: string }> = [];
-    const sessionListeners: Array<
-      (session: { id?: string }, event: Record<string, unknown>) => void
-    > = [];
+    const sessionBus = createSessionEventList();
     let capturedReqId = '';
     let releaseEventsProbe: (() => void) | undefined;
     let eventsProbeStarted = false;
     let eventsCalls = 0;
 
-    hub.registerWechatTransport({
-      send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-        sentWechat.push(input);
-        return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-      },
-      recentMessages: async () => [],
-      getAtmosphere: async ({ chatId }) => ({
-        chatId,
-        healthy: true,
-        paused: false,
-        messageCount: 0,
-        lastMessageAt: null,
-        secondsSinceLastMessage: null,
-        ownSpokeSince: false,
-        quiet: true,
-        recentMessages: [],
-      }),
-      status: async () => ({
-        ok: true,
-        mode: 'cordis',
-        healthy: true,
-        controllerId: 'wxid_owner_p1_new2',
-        ownerRevision: 1,
-      }),
+    registerMockWechatTransport(hub, {
+      sentTo: sentWechat,
+      ownerId: 'wxid_owner_p1_new2',
+      ownerRevision: 1,
     });
 
     hub.registerOwnerAlertHandler(async (alert) => {
@@ -12196,14 +10191,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     const ctx: CordisRouterContext = {
       hub,
       logger: { warn: () => {} },
-      on: (event: string, listener: (...args: any[]) => unknown) => {
-        if (event === 'session/event') {
-          sessionListeners.push(
-            listener as (session: { id?: string }, event: Record<string, unknown>) => void,
-          );
-        }
-        return () => {};
-      },
+      on: sessionBus.on,
       sessionController: {
         create: async () => ({ sessionId: 'sess-p1-new2' }),
         resolveAgent: async (sessionId) => ({
@@ -12235,18 +10223,8 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           }
           return {
             records: [
-              {
-                type: 'event',
-                event: { seq: 1, type: 'turn/start', data: { turn: 800, requestId: capturedReqId } },
-              },
-              {
-                type: 'event',
-                event: {
-                  seq: 2,
-                  type: 'user/message',
-                  data: { turn: 800, source: { kind: 'user', rpcId: capturedReqId } },
-                },
-              },
+              makeEventRecord(1, 'turn/start', { turn: 800, requestId: capturedReqId }),
+              makeEventRecord(2, 'user/message', { turn: 800, source: { kind: 'user', rpcId: capturedReqId } }),
             ],
             hasMore: false,
             cursor: 2,
@@ -12269,16 +10247,10 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       ownerLivenessPollMs: 5_000,
     });
     t.after(() => {
-      router.dispose();
-      db.close();
-      fs.rmSync(homeDir, { recursive: true, force: true });
+      cleanupRouterEnv(router, db, homeDir);
     });
 
-    const emit = (event: Record<string, unknown>): void => {
-      for (const listener of sessionListeners) {
-        listener({ id: 'sess-p1-new2' }, event);
-      }
-    };
+    const emit = (event: Record<string, unknown>): void => sessionBus.emit(event, 'sess-p1-new2');
 
     await router.ownerSession.ensureSession();
 
@@ -12289,9 +10261,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       seq: 1,
     });
 
-    for (let i = 0; i < 60 && !eventsProbeStarted; i += 1) {
-      await delay(10);
-    }
+    await delayWhile(() => !eventsProbeStarted, 60, 10);
     assert.equal(eventsProbeStarted, true);
     assert.ok(capturedReqId);
 
@@ -12332,9 +10302,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     });
     emit({ type: 'turn/end', data: { turn: 800, reason: { kind: 'completed' } } });
 
-    for (let i = 0; i < 60 && !sentWechat.some((s) => s.text === 'Turn 800 final reply'); i += 1) {
-      await delay(10);
-    }
+    await delayWhile(() => !sentWechat.some((s) => s.text === 'Turn 800 final reply'), 60, 10);
     assert.ok(eventsCalls >= 2);
     assert.deepEqual(
       sentWechat.map((s) => s.text),
@@ -12355,43 +10323,19 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     ] as const;
 
     for (const scenario of scenarios) {
-      const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), `dsh-router-pass8-p0-${scenario}-`));
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const db = openRouterDb({ inMemory: true });
+      const { homeDir, hub, db } = createTestEnv(`dsh-router-pass8-p0-${scenario}-`);
       const sentWechat: WechatSendInput[] = [];
       const ownerAlerts: Array<{ code?: string }> = [];
-      const sessionListeners: Array<
-        (session: { id?: string }, event: Record<string, unknown>) => void
-      > = [];
+      const sessionBus = createSessionEventList();
       let capturedReqId = '';
       let releaseEventsProbe: (() => void) | undefined;
       let eventsProbeStarted = false;
       let eventsCalls = 0;
 
-      hub.registerWechatTransport({
-        send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-          sentWechat.push(input);
-          return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-        },
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
-        status: async () => ({
-          ok: true,
-          mode: 'cordis',
-          healthy: true,
-          controllerId: 'wxid_owner_pass8_p0',
-          ownerRevision: 1,
-        }),
+      registerMockWechatTransport(hub, {
+        sentTo: sentWechat,
+        ownerId: 'wxid_owner_pass8_p0',
+        ownerRevision: 1,
       });
 
       hub.registerOwnerAlertHandler(async (alert) => {
@@ -12402,14 +10346,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       const ctx: CordisRouterContext = {
         hub,
         logger: { warn: () => {} },
-        on: (event: string, listener: (...args: any[]) => unknown) => {
-          if (event === 'session/event') {
-            sessionListeners.push(
-              listener as (session: { id?: string }, event: Record<string, unknown>) => void,
-            );
-          }
-          return () => {};
-        },
+        on: sessionBus.on,
         sessionController: {
           create: async () => ({ sessionId: `sess-pass8-p0-${scenario}` }),
           resolveAgent: async (sessionId) => ({
@@ -12441,45 +10378,17 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
             if (scenario === 'web_in_probed_history') {
               return {
                 records: [
-                  {
-                    type: 'event',
-                    event: {
-                      seq: 1,
-                      type: 'turn/start',
-                      data: { turn: 800, requestId: capturedReqId },
-                    },
-                  },
-                  {
-                    type: 'event',
-                    event: {
-                      seq: 2,
-                      type: 'user/message',
-                      data: { turn: 800, source: { kind: 'web', rpcId: 'web-req-800' } },
-                    },
-                  },
-                  {
-                    type: 'event',
-                    event: {
-                      seq: 3,
-                      type: 'assistant/message',
-                      data: {
-                        turn: 800,
-                        step: 1,
-                        message: {
-                          role: 'assistant',
-                          content: [{ type: 'text', text: 'Web answer' }],
-                        },
+                  makeEventRecord(1, 'turn/start', { turn: 800, requestId: capturedReqId }),
+                  makeEventRecord(2, 'user/message', { turn: 800, source: { kind: 'web', rpcId: 'web-req-800' } }),
+                  makeEventRecord(3, 'assistant/message', {
+                      turn: 800,
+                      step: 1,
+                      message: {
+                        role: 'assistant',
+                        content: [{ type: 'text', text: 'Web answer' }],
                       },
-                    },
-                  },
-                  {
-                    type: 'event',
-                    event: {
-                      seq: 4,
-                      type: 'turn/end',
-                      data: { turn: 800, reason: { kind: 'completed' } },
-                    },
-                  },
+                    }),
+                  makeEventRecord(4, 'turn/end', { turn: 800, reason: { kind: 'completed' } }),
                 ],
                 hasMore: false,
               };
@@ -12487,22 +10396,8 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
             if (scenario === 'web_no_live_user_message' && eventsCalls >= 2) {
               return {
                 records: [
-                  {
-                    type: 'event',
-                    event: {
-                      seq: 1,
-                      type: 'turn/start',
-                      data: { turn: 800, requestId: capturedReqId },
-                    },
-                  },
-                  {
-                    type: 'event',
-                    event: {
-                      seq: 2,
-                      type: 'user/message',
-                      data: { turn: 800, source: { kind: 'web' } },
-                    },
-                  },
+                  makeEventRecord(1, 'turn/start', { turn: 800, requestId: capturedReqId }),
+                  makeEventRecord(2, 'user/message', { turn: 800, source: { kind: 'web' } }),
                 ],
                 hasMore: false,
               };
@@ -12510,22 +10405,8 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
             if (scenario === 'wechat_matches_after_probe' && eventsCalls >= 2) {
               return {
                 records: [
-                  {
-                    type: 'event',
-                    event: {
-                      seq: 1,
-                      type: 'turn/start',
-                      data: { turn: 800, requestId: capturedReqId },
-                    },
-                  },
-                  {
-                    type: 'event',
-                    event: {
-                      seq: 2,
-                      type: 'user/message',
-                      data: { turn: 800, source: { kind: 'user', rpcId: capturedReqId } },
-                    },
-                  },
+                  makeEventRecord(1, 'turn/start', { turn: 800, requestId: capturedReqId }),
+                  makeEventRecord(2, 'user/message', { turn: 800, source: { kind: 'user', rpcId: capturedReqId } }),
                 ],
                 hasMore: false,
               };
@@ -12552,7 +10433,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
 
       try {
         const emit = (event: Record<string, unknown>): void => {
-          for (const listener of sessionListeners) {
+          for (const listener of sessionBus.listeners) {
             listener({ id: `sess-pass8-p0-${scenario}` }, event);
           }
         };
@@ -12565,9 +10446,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           seq: 1,
         });
 
-        for (let i = 0; i < 60 && !eventsProbeStarted; i += 1) {
-          await delay(10);
-        }
+        await delayWhile(() => !eventsProbeStarted, 60, 10);
         assert.equal(eventsProbeStarted, true, scenario);
         assert.ok(capturedReqId, scenario);
 
@@ -12661,18 +10540,14 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         }
 
         if (scenario === 'wechat_matches_after_probe') {
-          for (let i = 0; i < 60 && !sentWechat.some((s) => s.text === 'Own answer'); i += 1) {
-            await delay(10);
-          }
+          await delayWhile(() => !sentWechat.some((s) => s.text === 'Own answer'), 60, 10);
           assert.deepEqual(
             sentWechat.map((s) => s.text),
             ['Own answer'],
             scenario,
           );
         } else {
-          for (let i = 0; i < 60 && router.ownerSession.getActiveRunId() !== null; i += 1) {
-            await delay(10);
-          }
+          await delayWhile(() => router.ownerSession.getActiveRunId() !== null, 60, 10);
           await delay(40);
           assert.equal(router.ownerSession.getActiveRunId(), null, scenario);
           assert.equal(
@@ -12688,9 +10563,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         }
         assert.equal(ownerAlerts.length, 0, scenario);
       } finally {
-        router.dispose();
-        db.close();
-        fs.rmSync(homeDir, { recursive: true, force: true });
+        cleanupRouterEnv(router, db, homeDir);
       }
     }
   });
@@ -12704,45 +10577,20 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     ] as const;
 
     for (const mode of modes) {
-      const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), `dsh-router-pass8-p1-${mode}-`));
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const db = openRouterDb({ inMemory: true });
+      const { homeDir, hub, db } = createTestEnv(`dsh-router-pass8-p1-${mode}-`);
       const sentWechat: WechatSendInput[] = [];
       const ownerAlerts: Array<{ code?: string }> = [];
-      const sessionListeners: Array<
-        (session: { id?: string }, event: Record<string, unknown>) => void
-      > = [];
+      const sessionBus = createSessionEventList();
       let reqA = '';
       let reqB = '';
-      let originTurnEnded = false;
       let eventsQueryCount = 0;
       let userMessageAvailable = false;
       let stateRunning = true;
 
-      hub.registerWechatTransport({
-        send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-          sentWechat.push(input);
-          return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-        },
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
-        status: async () => ({
-          ok: true,
-          mode: 'cordis',
-          healthy: true,
-          controllerId: 'wxid_owner_pass8_p1',
-          ownerRevision: 1,
-        }),
+      registerMockWechatTransport(hub, {
+        sentTo: sentWechat,
+        ownerId: 'wxid_owner_pass8_p1',
+        ownerRevision: 1,
       });
 
       hub.registerOwnerAlertHandler(async (alert) => {
@@ -12754,19 +10602,10 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       const ctx: CordisRouterContext = {
         hub,
         logger: { warn: () => {} },
-        on: (event: string, listener: (...args: any[]) => unknown) => {
-          if (event === 'session/event') {
-            sessionListeners.push(
-              listener as (session: { id?: string }, event: Record<string, unknown>) => void,
-            );
-          }
-          return () => {};
-        },
+        on: sessionBus.on,
         sessionController: {
           create: async () => ({ sessionId }),
-          resolveAgent: async (sid) => ({
-            agent: { id: sid, session: { id: sid }, inject: () => {} },
-          }),
+          resolveAgent: async (sid) => ({ agent: makeBasicAgent(sid) }),
           prompt: async (req) => {
             const rid = String(req.requestId ?? '');
             const promptMode = String(req.mode ?? 'queue');
@@ -12796,18 +10635,8 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
               const originTurn = mode === 'steer_timeout_probe_recovers' ? 610 : 600;
               return {
                 records: [
-                  {
-                    type: 'event',
-                    event: { seq: 1, type: 'turn/start', data: { turn: originTurn } },
-                  },
-                  {
-                    type: 'event',
-                    event: {
-                      seq: 2,
-                      type: 'user/message',
-                      data: { turn: originTurn, source: { kind: 'user', rpcId: reqA } },
-                    },
-                  },
+                  makeEventRecord(1, 'turn/start', { turn: originTurn }),
+                  makeEventRecord(2, 'user/message', { turn: originTurn, source: { kind: 'user', rpcId: reqA } }),
                 ],
                 hasMore: false,
               };
@@ -12823,51 +10652,24 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
               if (!userMessageAvailable) {
                 return {
                   records: [
-                    {
-                      type: 'event',
-                      event: { seq: 10, type: 'turn/start', data: { turn: 620, requestId: reqA } },
-                    },
+                    makeEventRecord(10, 'turn/start', { turn: 620, requestId: reqA }),
                   ],
                   hasMore: false,
                 };
               }
               return {
                 records: [
-                  {
-                    type: 'event',
-                    event: { seq: 10, type: 'turn/start', data: { turn: 620, requestId: reqA } },
-                  },
-                  {
-                    type: 'event',
-                    event: {
-                      seq: 11,
-                      type: 'user/message',
-                      data: { turn: 620, source: { kind: 'user', rpcId: reqA } },
-                    },
-                  },
-                  {
-                    type: 'event',
-                    event: {
-                      seq: 12,
-                      type: 'assistant/message',
-                      data: {
-                        turn: 620,
-                        step: 1,
-                        message: {
-                          role: 'assistant',
-                          content: [{ type: 'text', text: 'Own answer' }],
-                        },
+                  makeEventRecord(10, 'turn/start', { turn: 620, requestId: reqA }),
+                  makeEventRecord(11, 'user/message', { turn: 620, source: { kind: 'user', rpcId: reqA } }),
+                  makeEventRecord(12, 'assistant/message', {
+                      turn: 620,
+                      step: 1,
+                      message: {
+                        role: 'assistant',
+                        content: [{ type: 'text', text: 'Own answer' }],
                       },
-                    },
-                  },
-                  {
-                    type: 'event',
-                    event: {
-                      seq: 13,
-                      type: 'turn/end',
-                      data: { turn: 620, reason: { kind: 'completed' } },
-                    },
-                  },
+                    }),
+                  makeEventRecord(13, 'turn/end', { turn: 620, reason: { kind: 'completed' } }),
                 ],
                 hasMore: false,
               };
@@ -12875,68 +10677,23 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
             const rolloverTurn = mode === 'steer_timeout_probe_recovers' ? 611 : 601;
             const originTurn = mode === 'steer_timeout_probe_recovers' ? 610 : 600;
             const baseRecords: Array<{ type: 'event'; event: Record<string, unknown> }> = [
-              {
-                type: 'event',
-                event: { seq: 1, type: 'turn/start', data: { turn: originTurn } },
-              },
-              {
-                type: 'event',
-                event: {
-                  seq: 2,
-                  type: 'user/message',
-                  data: { turn: originTurn, source: { kind: 'user', rpcId: reqA } },
-                },
-              },
-              {
-                type: 'event',
-                event: {
-                  seq: 3,
-                  type: 'turn/end',
-                  data: { turn: originTurn, reason: { kind: 'completed' } },
-                },
-              },
-              {
-                type: 'event',
-                event: {
-                  seq: 10,
-                  type: 'turn/start',
-                  data: { turn: rolloverTurn, requestId: reqB },
-                },
-              },
+              makeEventRecord(1, 'turn/start', { turn: originTurn }),
+              makeEventRecord(2, 'user/message', { turn: originTurn, source: { kind: 'user', rpcId: reqA } }),
+              makeEventRecord(3, 'turn/end', { turn: originTurn, reason: { kind: 'completed' } }),
+              makeEventRecord(10, 'turn/start', { turn: rolloverTurn, requestId: reqB }),
             ];
             if (userMessageAvailable) {
               baseRecords.push(
-                {
-                  type: 'event',
-                  event: {
-                    seq: 11,
-                    type: 'user/message',
-                    data: { turn: rolloverTurn, source: { kind: 'user', rpcId: reqB } },
-                  },
-                },
-                {
-                  type: 'event',
-                  event: {
-                    seq: 12,
-                    type: 'assistant/message',
-                    data: {
-                      turn: rolloverTurn,
-                      step: 1,
-                      message: {
-                        role: 'assistant',
-                        content: [{ type: 'text', text: 'B own answer' }],
-                      },
+                makeEventRecord(11, 'user/message', { turn: rolloverTurn, source: { kind: 'user', rpcId: reqB } }),
+                makeEventRecord(12, 'assistant/message', {
+                    turn: rolloverTurn,
+                    step: 1,
+                    message: {
+                      role: 'assistant',
+                      content: [{ type: 'text', text: 'B own answer' }],
                     },
-                  },
-                },
-                {
-                  type: 'event',
-                  event: {
-                    seq: 13,
-                    type: 'turn/end',
-                    data: { turn: rolloverTurn, reason: { kind: 'completed' } },
-                  },
-                },
+                  }),
+                makeEventRecord(13, 'turn/end', { turn: rolloverTurn, reason: { kind: 'completed' } }),
               );
             }
             return { records: baseRecords, hasMore: false };
@@ -12961,11 +10718,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       });
 
       try {
-        const emit = (event: Record<string, unknown>): void => {
-          for (const listener of sessionListeners) {
-            listener({ id: sessionId }, event);
-          }
-        };
+        const emit = (event: Record<string, unknown>): void => sessionBus.emit(event, sessionId);
 
         await router.ownerSession.ensureSession();
 
@@ -12977,9 +10730,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
             text: 'Normal prompt start-only recovery',
             seq: 1,
           });
-          for (let i = 0; i < 80 && !sentWechat.some((s) => s.text === 'Own answer'); i += 1) {
-            await delay(10);
-          }
+          await delayWhile(() => !sentWechat.some((s) => s.text === 'Own answer'), 80, 10);
           assert.ok(eventsQueryCount >= 2, mode);
           assert.deepEqual(
             sentWechat.map((s) => s.text),
@@ -12998,9 +10749,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           text: 'Task A',
           seq: 1,
         });
-        for (let i = 0; i < 40 && !reqA; i += 1) {
-          await delay(5);
-        }
+        await delayWhile(() => !reqA, 40, 5);
         emit({ type: 'turn/start', data: { turn: originTurn } });
         emit({
           type: 'user/message',
@@ -13013,9 +10762,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           text: 'Followup B',
           seq: 2,
         });
-        for (let i = 0; i < 40 && !reqB; i += 1) {
-          await delay(5);
-        }
+        await delayWhile(() => !reqB, 40, 5);
 
         if (mode === 'steer_timeout_probe_recovers') {
           emit({
@@ -13027,9 +10774,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
             },
           });
           emit({ type: 'turn/end', data: { turn: originTurn, reason: { kind: 'completed' } } });
-          for (let i = 0; i < 100 && !sentWechat.some((s) => s.text === 'B own answer'); i += 1) {
-            await delay(10);
-          }
+          await delayWhile(() => !sentWechat.some((s) => s.text === 'B own answer'), 100, 10);
           assert.ok(eventsQueryCount >= 2, mode);
           assert.deepEqual(
             sentWechat.map((s) => s.text),
@@ -13050,9 +10795,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           emit({ type: 'turn/end', data: { turn: originTurn, reason: { kind: 'completed' } } });
 
           if (mode === 'cleanup_stale_steer_recovers') {
-            for (let i = 0; i < 100 && !sentWechat.some((s) => s.text === 'B own answer'); i += 1) {
-              await delay(10);
-            }
+            await delayWhile(() => !sentWechat.some((s) => s.text === 'B own answer'), 100, 10);
             assert.ok(eventsQueryCount >= 2, mode);
             assert.deepEqual(
               sentWechat.map((s) => s.text),
@@ -13082,58 +10825,32 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           }
         }
       } finally {
-        router.dispose();
-        db.close();
-        fs.rmSync(homeDir, { recursive: true, force: true });
+        cleanupRouterEnv(router, db, homeDir);
       }
     }
   });
 
   it('fails closed for start-only bound normal turn when controller.events disappears on both normal and abnormal end (Pass-9 P0-1)', async () => {
     for (const mode of ['normal_end', 'abnormal_end'] as const) {
-      const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), `dsh-router-pass9-p0-1-${mode}-`));
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const db = openRouterDb({ inMemory: true });
+      const { homeDir, hub, db } = createTestEnv(`dsh-router-pass9-p0-1-${mode}-`);
       const sentWechat: WechatSendInput[] = [];
       const ownerAlerts: Array<{ code?: string }> = [];
       hub.registerOwnerAlertHandler?.(async (alert) => {
         ownerAlerts.push({ code: alert.code });
         return true;
       });
-      hub.registerWechatTransport({
-        send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-          sentWechat.push(input);
-          return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-        },
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
-        status: async () => ({
-          ok: true,
-          mode: 'cordis',
-          healthy: true,
-          controllerId: 'wxid_owner_pass9_p0_1',
-          ownerRevision: 1,
-        }),
+      registerMockWechatTransport(hub, {
+        sentTo: sentWechat,
+        ownerId: 'wxid_owner_pass9_p0_1',
+        ownerRevision: 1,
       });
 
       const sessionId = `sess-pass9-p0-1-${mode}`;
-      const sessionListeners = new Set<(session: { id?: string }, event: Record<string, unknown>) => void>();
+      const sessionBus = createSessionEventBus();
       let capturedReqId = '';
       const sessionController: Record<string, unknown> = {
         create: async () => ({ sessionId }),
-        resolveAgent: async (sid: string) => ({
-          agent: { id: sid, session: { id: sid }, inject: () => {} },
-        }),
+        resolveAgent: async (sid: string) => ({ agent: makeBasicAgent(sid) }),
         prompt: async (input: { requestId?: string }) => {
           capturedReqId = String(input.requestId ?? '');
           return {};
@@ -13144,18 +10861,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       const ctx: CordisRouterContext = {
         hub,
         logger: { warn: () => {} },
-        on: (name: string, fn: (...args: any[]) => unknown) => {
-          if (name === 'session/event') {
-            sessionListeners.add(fn as (session: { id?: string }, event: Record<string, unknown>) => void);
-          }
-          return () => {
-            if (name === 'session/event') {
-              sessionListeners.delete(
-                fn as (session: { id?: string }, event: Record<string, unknown>) => void,
-              );
-            }
-          };
-        },
+        on: sessionBus.on,
         sessionController: sessionController as CordisRouterContext['sessionController'],
       };
 
@@ -13172,11 +10878,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       });
 
       try {
-        const emit = (event: Record<string, unknown>): void => {
-          for (const listener of sessionListeners) {
-            listener({ id: sessionId }, event);
-          }
-        };
+        const emit = (event: Record<string, unknown>): void => sessionBus.emit(event, sessionId);
 
         await router.ownerSession.ensureSession();
         await router.handleAdminWechatMessage({
@@ -13185,9 +10887,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           text: 'Check missing events fail closed',
           seq: 1,
         });
-        for (let i = 0; i < 40 && !capturedReqId; i += 1) {
-          await delay(5);
-        }
+        await delayWhile(() => !capturedReqId, 40, 5);
         assert.ok(capturedReqId, mode);
 
         emit({ type: 'turn/start', data: { turn: 810, requestId: capturedReqId } });
@@ -13207,61 +10907,35 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           emit({ type: 'turn/end', data: { turn: 810, reason: { kind: 'interrupted' } } });
         }
 
-        for (let i = 0; i < 60 && router.ownerSession.getActiveRunId() !== null; i += 1) {
-          await delay(10);
-        }
+        await delayWhile(() => router.ownerSession.getActiveRunId() !== null, 60, 10);
         await delay(30);
 
         assert.equal(router.ownerSession.getActiveRunId(), null, mode);
         assert.deepEqual(sentWechat, [], mode);
         assert.deepEqual(ownerAlerts, [], mode);
       } finally {
-        router.dispose();
-        db.close();
-        fs.rmSync(homeDir, { recursive: true, force: true });
+        cleanupRouterEnv(router, db, homeDir);
       }
     }
   });
 
   it('awaits in-flight timeout history probe before sending on early live turn/end and blocks unbound assistant/turn/end compat bypass (Pass-9 P0-2)', async () => {
     {
-      const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-pass9-p0-2a-'));
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const db = openRouterDb({ inMemory: true });
+      const { homeDir, hub, db } = createTestEnv('dsh-router-pass9-p0-2a-');
       const sentWechat: WechatSendInput[] = [];
       const ownerAlerts: Array<{ code?: string }> = [];
       hub.registerOwnerAlertHandler?.(async (alert) => {
         ownerAlerts.push({ code: alert.code });
         return true;
       });
-      hub.registerWechatTransport({
-        send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-          sentWechat.push(input);
-          return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-        },
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
-        status: async () => ({
-          ok: true,
-          mode: 'cordis',
-          healthy: true,
-          controllerId: 'wxid_owner_pass9_p0_2a',
-          ownerRevision: 1,
-        }),
+      registerMockWechatTransport(hub, {
+        sentTo: sentWechat,
+        ownerId: 'wxid_owner_pass9_p0_2a',
+        ownerRevision: 1,
       });
 
       const sessionId = 'sess-pass9-p0-2a';
-      const sessionListeners = new Set<(session: { id?: string }, event: Record<string, unknown>) => void>();
+      const sessionBus = createSessionEventBus();
       let capturedReqId = '';
       let eventsStarted!: () => void;
       const eventsStartedPromise = new Promise<void>((resolve) => {
@@ -13275,23 +10949,10 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       const ctx: CordisRouterContext = {
         hub,
         logger: { warn: () => {} },
-        on: (name: string, fn: (...args: any[]) => unknown) => {
-          if (name === 'session/event') {
-            sessionListeners.add(fn as (session: { id?: string }, event: Record<string, unknown>) => void);
-          }
-          return () => {
-            if (name === 'session/event') {
-              sessionListeners.delete(
-                fn as (session: { id?: string }, event: Record<string, unknown>) => void,
-              );
-            }
-          };
-        },
+        on: sessionBus.on,
         sessionController: {
           create: async () => ({ sessionId }),
-          resolveAgent: async (sid: string) => ({
-            agent: { id: sid, session: { id: sid }, inject: () => {} },
-          }),
+          resolveAgent: async (sid: string) => ({ agent: makeBasicAgent(sid) }),
           prompt: async (input: { requestId?: string }) => {
             capturedReqId = String(input.requestId ?? '');
             return new Promise<Record<string, unknown>>(() => {});
@@ -13302,42 +10963,15 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
             await eventsGate;
             return {
               records: [
-                {
-                  type: 'event' as const,
-                  event: { seq: 10, type: 'turn/start', data: { turn: 820, requestId: capturedReqId } },
-                },
-                {
-                  type: 'event' as const,
-                  event: {
-                    seq: 11,
-                    type: 'user/message',
-                    data: { turn: 820, source: { kind: 'web', rpcId: 'web-req-820' } },
-                  },
-                },
-                {
-                  type: 'event' as const,
-                  event: {
-                    seq: 12,
-                    type: 'user/message',
-                    data: { turn: 820, source: { kind: 'user', rpcId: capturedReqId } },
-                  },
-                },
-                {
-                  type: 'event' as const,
-                  event: {
-                    seq: 13,
-                    type: 'assistant/message',
-                    data: {
-                      turn: 820,
-                      step: 1,
-                      message: { role: 'assistant', content: [{ type: 'text', text: 'Web answer' }] },
-                    },
-                  },
-                },
-                {
-                  type: 'event' as const,
-                  event: { seq: 14, type: 'turn/end', data: { turn: 820, reason: { kind: 'completed' } } },
-                },
+                makeEventRecord(10, 'turn/start', { turn: 820, requestId: capturedReqId }),
+                makeEventRecord(11, 'user/message', { turn: 820, source: { kind: 'web', rpcId: 'web-req-820' } }),
+                makeEventRecord(12, 'user/message', { turn: 820, source: { kind: 'user', rpcId: capturedReqId } }),
+                makeEventRecord(13, 'assistant/message', {
+                    turn: 820,
+                    step: 1,
+                    message: { role: 'assistant', content: [{ type: 'text', text: 'Web answer' }] },
+                  }),
+                makeEventRecord(14, 'turn/end', { turn: 820, reason: { kind: 'completed' } }),
               ],
               hasMore: false,
               cursor: 30,
@@ -13359,11 +10993,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       });
 
       try {
-        const emit = (event: Record<string, unknown>): void => {
-          for (const listener of sessionListeners) {
-            listener({ id: sessionId }, event);
-          }
-        };
+        const emit = (event: Record<string, unknown>): void => sessionBus.emit(event, sessionId);
 
         await router.ownerSession.ensureSession();
         await router.handleAdminWechatMessage({
@@ -13393,9 +11023,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         assert.equal(sentWechat.length, 0);
 
         releaseEvents();
-        for (let i = 0; i < 60 && router.ownerSession.getActiveRunId() !== null; i += 1) {
-          await delay(10);
-        }
+        await delayWhile(() => router.ownerSession.getActiveRunId() !== null, 60, 10);
         await delay(25);
 
         assert.equal(router.ownerSession.getActiveRunId(), null);
@@ -13403,66 +11031,29 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         assert.deepEqual(ownerAlerts, []);
       } finally {
         releaseEvents();
-        router.dispose();
-        db.close();
-        fs.rmSync(homeDir, { recursive: true, force: true });
+        cleanupRouterEnv(router, db, homeDir);
       }
     }
 
     {
-      const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-pass9-p0-2b-'));
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const db = openRouterDb({ inMemory: true });
+      const { homeDir, hub, db } = createTestEnv('dsh-router-pass9-p0-2b-');
       const sentWechat: WechatSendInput[] = [];
-      hub.registerWechatTransport({
-        send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-          sentWechat.push(input);
-          return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-        },
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
-        status: async () => ({
-          ok: true,
-          mode: 'cordis',
-          healthy: true,
-          controllerId: 'wxid_owner_pass9_p0_2b',
-          ownerRevision: 1,
-        }),
+      registerMockWechatTransport(hub, {
+        sentTo: sentWechat,
+        ownerId: 'wxid_owner_pass9_p0_2b',
+        ownerRevision: 1,
       });
 
       const sessionId = 'sess-pass9-p0-2b';
-      const sessionListeners = new Set<(session: { id?: string }, event: Record<string, unknown>) => void>();
+      const sessionBus = createSessionEventBus();
       let capturedReqId = '';
       const ctx: CordisRouterContext = {
         hub,
         logger: { warn: () => {} },
-        on: (name: string, fn: (...args: any[]) => unknown) => {
-          if (name === 'session/event') {
-            sessionListeners.add(fn as (session: { id?: string }, event: Record<string, unknown>) => void);
-          }
-          return () => {
-            if (name === 'session/event') {
-              sessionListeners.delete(
-                fn as (session: { id?: string }, event: Record<string, unknown>) => void,
-              );
-            }
-          };
-        },
+        on: sessionBus.on,
         sessionController: {
           create: async () => ({ sessionId }),
-          resolveAgent: async (sid: string) => ({
-            agent: { id: sid, session: { id: sid }, inject: () => {} },
-          }),
+          resolveAgent: async (sid: string) => ({ agent: makeBasicAgent(sid) }),
           prompt: async (input: { requestId?: string }) => {
             capturedReqId = String(input.requestId ?? '');
             return {};
@@ -13482,11 +11073,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       });
 
       try {
-        const emit = (event: Record<string, unknown>): void => {
-          for (const listener of sessionListeners) {
-            listener({ id: sessionId }, event);
-          }
-        };
+        const emit = (event: Record<string, unknown>): void => sessionBus.emit(event, sessionId);
 
         await router.ownerSession.ensureSession();
         await router.handleAdminWechatMessage({
@@ -13495,9 +11082,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           text: 'Block unbound compat bypass',
           seq: 1,
         });
-        for (let i = 0; i < 40 && !capturedReqId; i += 1) {
-          await delay(5);
-        }
+        await delayWhile(() => !capturedReqId, 40, 5);
         assert.ok(capturedReqId);
 
         emit({
@@ -13534,9 +11119,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         assert.equal(sentWechat.length, 0);
         assert.ok(router.ownerSession.getActiveRunId() !== null);
       } finally {
-        router.dispose();
-        db.close();
-        fs.rmSync(homeDir, { recursive: true, force: true });
+        cleanupRouterEnv(router, db, homeDir);
       }
     }
   });
@@ -13549,43 +11132,21 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     ] as const;
 
     for (const mode of modes) {
-      const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), `dsh-router-pass9-p1-1-${mode}-`));
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const db = openRouterDb({ inMemory: true });
+      const { homeDir, hub, db } = createTestEnv(`dsh-router-pass9-p1-1-${mode}-`);
       const sentWechat: WechatSendInput[] = [];
       const ownerAlerts: Array<{ code?: string }> = [];
       hub.registerOwnerAlertHandler?.(async (alert) => {
         ownerAlerts.push({ code: alert.code });
         return true;
       });
-      hub.registerWechatTransport({
-        send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-          sentWechat.push(input);
-          return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-        },
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
-        status: async () => ({
-          ok: true,
-          mode: 'cordis',
-          healthy: true,
-          controllerId: 'wxid_owner_pass9_p1_1',
-          ownerRevision: 1,
-        }),
+      registerMockWechatTransport(hub, {
+        sentTo: sentWechat,
+        ownerId: 'wxid_owner_pass9_p1_1',
+        ownerRevision: 1,
       });
 
       const sessionId = `sess-pass9-p1-1-${mode}`;
-      const sessionListeners = new Set<(session: { id?: string }, event: Record<string, unknown>) => void>();
+      const sessionBus = createSessionEventBus();
       let reqA = '';
       let reqB = '';
       let originTurnEnded = false;
@@ -13594,23 +11155,10 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       const ctx: CordisRouterContext = {
         hub,
         logger: { warn: () => {} },
-        on: (name: string, fn: (...args: any[]) => unknown) => {
-          if (name === 'session/event') {
-            sessionListeners.add(fn as (session: { id?: string }, event: Record<string, unknown>) => void);
-          }
-          return () => {
-            if (name === 'session/event') {
-              sessionListeners.delete(
-                fn as (session: { id?: string }, event: Record<string, unknown>) => void,
-              );
-            }
-          };
-        },
+        on: sessionBus.on,
         sessionController: {
           create: async () => ({ sessionId }),
-          resolveAgent: async (sid: string) => ({
-            agent: { id: sid, session: { id: sid }, inject: () => {} },
-          }),
+          resolveAgent: async (sid: string) => ({ agent: makeBasicAgent(sid) }),
           prompt: async (input: { requestId?: string; mode?: string }) => {
             const rid = String(input.requestId ?? '');
             if (input.mode === 'steer') {
@@ -13630,18 +11178,8 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
             if (!originTurnEnded) {
               return {
                 records: [
-                  {
-                    type: 'event' as const,
-                    event: { seq: 1, type: 'turn/start', data: { turn: originTurn } },
-                  },
-                  {
-                    type: 'event' as const,
-                    event: {
-                      seq: 2,
-                      type: 'user/message',
-                      data: { turn: originTurn, source: { kind: 'user', rpcId: reqA } },
-                    },
-                  },
+                  makeEventRecord(1, 'turn/start', { turn: originTurn }),
+                  makeEventRecord(2, 'user/message', { turn: originTurn, source: { kind: 'user', rpcId: reqA } }),
                 ],
                 hasMore: false,
                 cursor: 2,
@@ -13652,39 +11190,16 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
               throw new Error('transient_history_error');
             }
             const baseRecords = [
-              {
-                type: 'event' as const,
-                event: { seq: 1, type: 'turn/start', data: { turn: originTurn } },
-              },
-              {
-                type: 'event' as const,
-                event: {
-                  seq: 2,
-                  type: 'user/message',
-                  data: { turn: originTurn, source: { kind: 'user', rpcId: reqA } },
-                },
-              },
-              {
-                type: 'event' as const,
-                event: { seq: 3, type: 'turn/end', data: { turn: originTurn, reason: { kind: 'completed' } } },
-              },
-              {
-                type: 'event' as const,
-                event: { seq: 20, type: 'turn/start', data: { turn: bTurn, requestId: reqB } },
-              },
+              makeEventRecord(1, 'turn/start', { turn: originTurn }),
+              makeEventRecord(2, 'user/message', { turn: originTurn, source: { kind: 'user', rpcId: reqA } }),
+              makeEventRecord(3, 'turn/end', { turn: originTurn, reason: { kind: 'completed' } }),
+              makeEventRecord(20, 'turn/start', { turn: bTurn, requestId: reqB }),
             ];
             if (mode === 'idle_accepted_no_turn_end_cleans_up') {
               return {
                 records: [
                   ...baseRecords,
-                  {
-                    type: 'event' as const,
-                    event: {
-                      seq: 21,
-                      type: 'user/message',
-                      data: { turn: bTurn, source: { kind: 'user', rpcId: reqB } },
-                    },
-                  },
+                  makeEventRecord(21, 'user/message', { turn: bTurn, source: { kind: 'user', rpcId: reqB } }),
                 ],
                 hasMore: false,
                 cursor: 40,
@@ -13696,30 +11211,13 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
             return {
               records: [
                 ...baseRecords,
-                {
-                  type: 'event' as const,
-                  event: {
-                    seq: 21,
-                    type: 'user/message',
-                    data: { turn: bTurn, source: { kind: 'user', rpcId: reqB } },
-                  },
-                },
-                {
-                  type: 'event' as const,
-                  event: {
-                    seq: 22,
-                    type: 'assistant/message',
-                    data: {
-                      turn: bTurn,
-                      step: 1,
-                      message: { role: 'assistant', content: [{ type: 'text', text: 'B own answer' }] },
-                    },
-                  },
-                },
-                {
-                  type: 'event' as const,
-                  event: { seq: 23, type: 'turn/end', data: { turn: bTurn, reason: { kind: 'completed' } } },
-                },
+                makeEventRecord(21, 'user/message', { turn: bTurn, source: { kind: 'user', rpcId: reqB } }),
+                makeEventRecord(22, 'assistant/message', {
+                    turn: bTurn,
+                    step: 1,
+                    message: { role: 'assistant', content: [{ type: 'text', text: 'B own answer' }] },
+                  }),
+                makeEventRecord(23, 'turn/end', { turn: bTurn, reason: { kind: 'completed' } }),
               ],
               hasMore: false,
               cursor: 40,
@@ -13741,11 +11239,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       });
 
       try {
-        const emit = (event: Record<string, unknown>): void => {
-          for (const listener of sessionListeners) {
-            listener({ id: sessionId }, event);
-          }
-        };
+        const emit = (event: Record<string, unknown>): void => sessionBus.emit(event, sessionId);
 
         await router.ownerSession.ensureSession();
         await router.handleAdminWechatMessage({
@@ -13754,9 +11248,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           text: 'Task A',
           seq: 1,
         });
-        for (let i = 0; i < 40 && !reqA; i += 1) {
-          await delay(5);
-        }
+        await delayWhile(() => !reqA, 40, 5);
         emit({ type: 'turn/start', data: { turn: 650 } });
         emit({
           type: 'user/message',
@@ -13769,9 +11261,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           text: 'Followup B',
           seq: 2,
         });
-        for (let i = 0; i < 40 && !reqB; i += 1) {
-          await delay(5);
-        }
+        await delayWhile(() => !reqB, 40, 5);
         if (mode !== 'steer_timeout_throw_once') {
           await delay(15);
         }
@@ -13812,9 +11302,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
             mode,
           );
         } else {
-          for (let i = 0; i < 100 && !sentWechat.some((s) => s.text === 'B own answer'); i += 1) {
-            await delay(10);
-          }
+          await delayWhile(() => !sentWechat.some((s) => s.text === 'B own answer'), 100, 10);
           assert.equal(eventsQueryCount, 3, mode);
           assert.equal(internalBridge.steeredTurns.size, 0, mode);
           assert.deepEqual(
@@ -13825,54 +11313,29 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           assert.deepEqual(ownerAlerts, [], mode);
         }
       } finally {
-        router.dispose();
-        db.close();
-        fs.rmSync(homeDir, { recursive: true, force: true });
+        cleanupRouterEnv(router, db, homeDir);
       }
     }
   });
 
   it('preserves pre-probe confirmed ownership, re-verifies unverified live-A start-only timeout probes, and retries idle unbound start-only recovery (Pass-9 P1-2 / Pass-14 P0-1)', async () => {
     for (const mode of ['retry_recovers', 'permanently_start_only_fails_closed'] as const) {
-      const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), `dsh-router-pass9-p1-2a-${mode}-`));
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const db = openRouterDb({ inMemory: true });
+      const { homeDir, hub, db } = createTestEnv(`dsh-router-pass9-p1-2a-${mode}-`);
       const sentWechat: WechatSendInput[] = [];
       const ownerAlerts: Array<{ code?: string }> = [];
       hub.registerOwnerAlertHandler?.(async (alert) => {
         ownerAlerts.push({ code: alert.code });
         return true;
       });
-      hub.registerWechatTransport({
-        send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-          sentWechat.push(input);
-          return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-        },
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
-        status: async () => ({
-          ok: true,
-          mode: 'cordis',
-          healthy: true,
-          controllerId: 'wxid_owner_pass9_p1_2a',
-          ownerRevision: 1,
-        }),
+      registerMockWechatTransport(hub, {
+        sentTo: sentWechat,
+        ownerId: 'wxid_owner_pass9_p1_2a',
+        ownerRevision: 1,
       });
 
       const sessionId = `sess-pass9-p1-2a-${mode}`;
-      const sessionListeners = new Set<(session: { id?: string }, event: Record<string, unknown>) => void>();
+      const sessionBus = createSessionEventBus();
       let capturedReqId = '';
-      let preConfirmCount = 0;
       let eventsQueryCount = 0;
       let eventsStarted!: () => void;
       const eventsStartedPromise = new Promise<void>((resolve) => {
@@ -13886,23 +11349,10 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       const ctx: CordisRouterContext = {
         hub,
         logger: { warn: () => {} },
-        on: (name: string, fn: (...args: any[]) => unknown) => {
-          if (name === 'session/event') {
-            sessionListeners.add(fn as (session: { id?: string }, event: Record<string, unknown>) => void);
-          }
-          return () => {
-            if (name === 'session/event') {
-              sessionListeners.delete(
-                fn as (session: { id?: string }, event: Record<string, unknown>) => void,
-              );
-            }
-          };
-        },
+        on: sessionBus.on,
         sessionController: {
           create: async () => ({ sessionId }),
-          resolveAgent: async (sid: string) => ({
-            agent: { id: sid, session: { id: sid }, inject: () => {} },
-          }),
+          resolveAgent: async (sid: string) => ({ agent: makeBasicAgent(sid) }),
           prompt: async (input: { requestId?: string }) => {
             capturedReqId = String(input.requestId ?? '');
             return new Promise<Record<string, unknown>>(() => {});
@@ -13915,10 +11365,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
               await eventsGate;
               return {
                 records: [
-                  {
-                    type: 'event' as const,
-                    event: { seq: 10, type: 'turn/start', data: { turn: 830, requestId: capturedReqId } },
-                  },
+                  makeEventRecord(10, 'turn/start', { turn: 830, requestId: capturedReqId }),
                 ],
                 hasMore: false,
                 cursor: 10,
@@ -13927,18 +11374,8 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
             if (mode === 'retry_recovers') {
               return {
                 records: [
-                  {
-                    type: 'event' as const,
-                    event: { seq: 10, type: 'turn/start', data: { turn: 830, requestId: capturedReqId } },
-                  },
-                  {
-                    type: 'event' as const,
-                    event: {
-                      seq: 11,
-                      type: 'user/message',
-                      data: { turn: 830, source: { kind: 'user', rpcId: capturedReqId } },
-                    },
-                  },
+                  makeEventRecord(10, 'turn/start', { turn: 830, requestId: capturedReqId }),
+                  makeEventRecord(11, 'user/message', { turn: 830, source: { kind: 'user', rpcId: capturedReqId } }),
                 ],
                 hasMore: false,
                 cursor: 11,
@@ -13946,10 +11383,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
             }
             return {
               records: [
-                {
-                  type: 'event' as const,
-                  event: { seq: 10, type: 'turn/start', data: { turn: 830, requestId: capturedReqId } },
-                },
+                makeEventRecord(10, 'turn/start', { turn: 830, requestId: capturedReqId }),
               ],
               hasMore: false,
               cursor: 10,
@@ -13971,11 +11405,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       });
 
       try {
-        const emit = (event: Record<string, unknown>): void => {
-          for (const listener of sessionListeners) {
-            listener({ id: sessionId }, event);
-          }
-        };
+        const emit = (event: Record<string, unknown>): void => sessionBus.emit(event, sessionId);
 
         await router.ownerSession.ensureSession();
         await router.handleAdminWechatMessage({
@@ -14005,9 +11435,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         });
         emit({ type: 'turn/end', data: { turn: 830, reason: { kind: 'completed' } } });
 
-        for (let i = 0; i < 120 && router.ownerSession.getActiveRunId() !== null; i += 1) {
-          await delay(10);
-        }
+        await delayWhile(() => router.ownerSession.getActiveRunId() !== null, 120, 10);
         await delay(20);
         assert.equal(router.ownerSession.getActiveRunId(), null, mode);
         assert.ok(eventsQueryCount >= 2, mode);
@@ -14019,50 +11447,26 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         assert.deepEqual(ownerAlerts, [], mode);
       } finally {
         releaseEvents();
-        router.dispose();
-        db.close();
-        fs.rmSync(homeDir, { recursive: true, force: true });
+        cleanupRouterEnv(router, db, homeDir);
       }
     }
 
     {
-      const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-pass9-p1-2a-preconfirmed-'));
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const db = openRouterDb({ inMemory: true });
+      const { homeDir, hub, db } = createTestEnv('dsh-router-pass9-p1-2a-preconfirmed-');
       const sentWechat: WechatSendInput[] = [];
       const ownerAlerts: Array<{ code?: string }> = [];
       hub.registerOwnerAlertHandler?.(async (alert) => {
         ownerAlerts.push({ code: alert.code });
         return true;
       });
-      hub.registerWechatTransport({
-        send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-          sentWechat.push(input);
-          return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-        },
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
-        status: async () => ({
-          ok: true,
-          mode: 'cordis',
-          healthy: true,
-          controllerId: 'wxid_owner_pass9_p1_2a_pre',
-          ownerRevision: 1,
-        }),
+      registerMockWechatTransport(hub, {
+        sentTo: sentWechat,
+        ownerId: 'wxid_owner_pass9_p1_2a_pre',
+        ownerRevision: 1,
       });
 
       const sessionId = 'sess-pass9-p1-2a-preconfirmed';
-      const sessionListeners = new Set<(session: { id?: string }, event: Record<string, unknown>) => void>();
+      const sessionBus = createSessionEventBus();
       let capturedReqId = '';
       let preConfirmCount = 0;
       let eventsQueryCount = 0;
@@ -14070,23 +11474,10 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       const ctx: CordisRouterContext = {
         hub,
         logger: { warn: () => {} },
-        on: (name: string, fn: (...args: any[]) => unknown) => {
-          if (name === 'session/event') {
-            sessionListeners.add(fn as (session: { id?: string }, event: Record<string, unknown>) => void);
-          }
-          return () => {
-            if (name === 'session/event') {
-              sessionListeners.delete(
-                fn as (session: { id?: string }, event: Record<string, unknown>) => void,
-              );
-            }
-          };
-        },
+        on: sessionBus.on,
         sessionController: {
           create: async () => ({ sessionId }),
-          resolveAgent: async (sid: string) => ({
-            agent: { id: sid, session: { id: sid }, inject: () => {} },
-          }),
+          resolveAgent: async (sid: string) => ({ agent: makeBasicAgent(sid) }),
           prompt: async (input: { requestId?: string }) => {
             capturedReqId = String(input.requestId ?? '');
             return new Promise<Record<string, unknown>>(() => {});
@@ -14097,18 +11488,8 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
               preConfirmCount += 1;
               return {
                 records: [
-                  {
-                    type: 'event' as const,
-                    event: { seq: 10, type: 'turn/start', data: { turn: 832, requestId: capturedReqId } },
-                  },
-                  {
-                    type: 'event' as const,
-                    event: {
-                      seq: 11,
-                      type: 'user/message',
-                      data: { turn: 832, source: { kind: 'user', rpcId: capturedReqId } },
-                    },
-                  },
+                  makeEventRecord(10, 'turn/start', { turn: 832, requestId: capturedReqId }),
+                  makeEventRecord(11, 'user/message', { turn: 832, source: { kind: 'user', rpcId: capturedReqId } }),
                 ],
                 hasMore: false,
                 cursor: 11,
@@ -14117,10 +11498,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
             eventsQueryCount += 1;
             return {
               records: [
-                {
-                  type: 'event' as const,
-                  event: { seq: 10, type: 'turn/start', data: { turn: 832, requestId: capturedReqId } },
-                },
+                makeEventRecord(10, 'turn/start', { turn: 832, requestId: capturedReqId }),
               ],
               hasMore: false,
               cursor: 10,
@@ -14142,11 +11520,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       });
 
       try {
-        const emit = (event: Record<string, unknown>): void => {
-          for (const listener of sessionListeners) {
-            listener({ id: sessionId }, event);
-          }
-        };
+        const emit = (event: Record<string, unknown>): void => sessionBus.emit(event, sessionId);
 
         await router.ownerSession.ensureSession();
         await router.handleAdminWechatMessage({
@@ -14155,9 +11529,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           text: 'Confirmed before timeout probe begins',
           seq: 1,
         });
-        for (let i = 0; i < 40 && !capturedReqId; i += 1) {
-          await delay(5);
-        }
+        await delayWhile(() => !capturedReqId, 40, 5);
         assert.ok(capturedReqId);
 
         emit({ type: 'turn/start', data: { turn: 832, requestId: capturedReqId } });
@@ -14180,9 +11552,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         });
         emit({ type: 'turn/end', data: { turn: 832, reason: { kind: 'completed' } } });
 
-        for (let i = 0; i < 60 && sentWechat.length === 0; i += 1) {
-          await delay(10);
-        }
+        await delayWhile(() => sentWechat.length === 0, 60, 10);
         assert.deepEqual(
           sentWechat.map((s) => s.text),
           ['Pre-confirmed answer'],
@@ -14190,46 +11560,21 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         assert.equal(eventsQueryCount, 0);
         assert.deepEqual(ownerAlerts, []);
       } finally {
-        router.dispose();
-        db.close();
-        fs.rmSync(homeDir, { recursive: true, force: true });
+        cleanupRouterEnv(router, db, homeDir);
       }
     }
 
     {
-      const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-pass9-p1-2b-'));
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const db = openRouterDb({ inMemory: true });
+      const { homeDir, hub, db } = createTestEnv('dsh-router-pass9-p1-2b-');
       const sentWechat: WechatSendInput[] = [];
-      hub.registerWechatTransport({
-        send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-          sentWechat.push(input);
-          return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-        },
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
-        status: async () => ({
-          ok: true,
-          mode: 'cordis',
-          healthy: true,
-          controllerId: 'wxid_owner_pass9_p1_2b',
-          ownerRevision: 1,
-        }),
+      registerMockWechatTransport(hub, {
+        sentTo: sentWechat,
+        ownerId: 'wxid_owner_pass9_p1_2b',
+        ownerRevision: 1,
       });
 
       const sessionId = 'sess-pass9-p1-2b';
       let capturedReqId = '';
-      let preConfirmCount = 0;
       let eventsQueryCount = 0;
       let userMessageReady = false;
 
@@ -14239,9 +11584,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         on: () => () => {},
         sessionController: {
           create: async () => ({ sessionId }),
-          resolveAgent: async (sid: string) => ({
-            agent: { id: sid, session: { id: sid }, inject: () => {} },
-          }),
+          resolveAgent: async (sid: string) => ({ agent: makeBasicAgent(sid) }),
           prompt: async (input: { requestId?: string }) => {
             capturedReqId = String(input.requestId ?? '');
             return {};
@@ -14261,10 +11604,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
               }, 10);
               return {
                 records: [
-                  {
-                    type: 'event' as const,
-                    event: { seq: 20, type: 'turn/start', data: { turn: 831, requestId: capturedReqId } },
-                  },
+                  makeEventRecord(20, 'turn/start', { turn: 831, requestId: capturedReqId }),
                 ],
                 hasMore: false,
                 cursor: 20,
@@ -14272,34 +11612,14 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
             }
             return {
               records: [
-                {
-                  type: 'event' as const,
-                  event: { seq: 20, type: 'turn/start', data: { turn: 831, requestId: capturedReqId } },
-                },
-                {
-                  type: 'event' as const,
-                  event: {
-                    seq: 21,
-                    type: 'user/message',
-                    data: { turn: 831, source: { kind: 'user', rpcId: capturedReqId } },
-                  },
-                },
-                {
-                  type: 'event' as const,
-                  event: {
-                    seq: 22,
-                    type: 'assistant/message',
-                    data: {
-                      turn: 831,
-                      step: 1,
-                      message: { role: 'assistant', content: [{ type: 'text', text: 'Idle start-only recovered' }] },
-                    },
-                  },
-                },
-                {
-                  type: 'event' as const,
-                  event: { seq: 23, type: 'turn/end', data: { turn: 831, reason: { kind: 'completed' } } },
-                },
+                makeEventRecord(20, 'turn/start', { turn: 831, requestId: capturedReqId }),
+                makeEventRecord(21, 'user/message', { turn: 831, source: { kind: 'user', rpcId: capturedReqId } }),
+                makeEventRecord(22, 'assistant/message', {
+                    turn: 831,
+                    step: 1,
+                    message: { role: 'assistant', content: [{ type: 'text', text: 'Idle start-only recovered' }] },
+                  }),
+                makeEventRecord(23, 'turn/end', { turn: 831, reason: { kind: 'completed' } }),
               ],
               hasMore: false,
               cursor: 24,
@@ -14328,77 +11648,38 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           text: 'Idle unbound start-only retry',
           seq: 1,
         });
-        for (let i = 0; i < 80 && sentWechat.length === 0; i += 1) {
-          await delay(10);
-        }
+        await delayWhile(() => sentWechat.length === 0, 80, 10);
         assert.ok(eventsQueryCount >= 2);
         assert.deepEqual(
           sentWechat.map((s) => s.text),
           ['Idle start-only recovered'],
         );
       } finally {
-        router.dispose();
-        db.close();
-        fs.rmSync(homeDir, { recursive: true, force: true });
+        cleanupRouterEnv(router, db, homeDir);
       }
     }
   });
 
   it('avoids 0ms watchdog spin-loop while awaiting approval past turnMaxMs and caps turnFirstUserRequestIds at 64 across history recoveries (Pass-9 P1-3)', async () => {
     {
-      const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-pass9-p1-3a-'));
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const db = openRouterDb({ inMemory: true });
+      const { homeDir, hub, db } = createTestEnv('dsh-router-pass9-p1-3a-');
       const sentWechat: WechatSendInput[] = [];
-      hub.registerWechatTransport({
-        send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-          sentWechat.push(input);
-          return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-        },
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
-        status: async () => ({
-          ok: true,
-          mode: 'cordis',
-          healthy: true,
-          controllerId: 'wxid_owner_pass9_p1_3a',
-          ownerRevision: 1,
-        }),
+      registerMockWechatTransport(hub, {
+        sentTo: sentWechat,
+        ownerId: 'wxid_owner_pass9_p1_3a',
+        ownerRevision: 1,
       });
 
       const sessionId = 'sess-pass9-p1-3a';
-      const sessionListeners = new Set<(session: { id?: string }, event: Record<string, unknown>) => void>();
+      const sessionBus = createSessionEventBus();
       let capturedReqId = '';
       const ctx: CordisRouterContext = {
         hub,
         logger: { warn: () => {} },
-        on: (name: string, fn: (...args: any[]) => unknown) => {
-          if (name === 'session/event') {
-            sessionListeners.add(fn as (session: { id?: string }, event: Record<string, unknown>) => void);
-          }
-          return () => {
-            if (name === 'session/event') {
-              sessionListeners.delete(
-                fn as (session: { id?: string }, event: Record<string, unknown>) => void,
-              );
-            }
-          };
-        },
+        on: sessionBus.on,
         sessionController: {
           create: async () => ({ sessionId }),
-          resolveAgent: async (sid: string) => ({
-            agent: { id: sid, session: { id: sid }, inject: () => {} },
-          }),
+          resolveAgent: async (sid: string) => ({ agent: makeBasicAgent(sid) }),
           prompt: async (input: { requestId?: string }) => {
             capturedReqId = String(input.requestId ?? '');
             return {};
@@ -14434,11 +11715,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       }) as typeof setTimeout;
 
       try {
-        const emit = (event: Record<string, unknown>): void => {
-          for (const listener of sessionListeners) {
-            listener({ id: sessionId }, event);
-          }
-        };
+        const emit = (event: Record<string, unknown>): void => sessionBus.emit(event, sessionId);
 
         await router.ownerSession.ensureSession();
         await router.handleAdminWechatMessage({
@@ -14447,9 +11724,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           text: 'Approval past turnMaxMs',
           seq: 1,
         });
-        for (let i = 0; i < 40 && !capturedReqId; i += 1) {
-          await delay(5);
-        }
+        await delayWhile(() => !capturedReqId, 40, 5);
         emit({ type: 'turn/start', data: { turn: 840, requestId: capturedReqId } });
         emit({
           type: 'user/message',
@@ -14487,41 +11762,17 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         );
       } finally {
         (globalThis as unknown as { setTimeout: typeof setTimeout }).setTimeout = originalSetTimeout;
-        router.dispose();
-        db.close();
-        fs.rmSync(homeDir, { recursive: true, force: true });
+        cleanupRouterEnv(router, db, homeDir);
       }
     }
 
     {
-      const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-pass9-p1-3b-'));
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const db = openRouterDb({ inMemory: true });
+      const { homeDir, hub, db } = createTestEnv('dsh-router-pass9-p1-3b-');
       const sentWechat: WechatSendInput[] = [];
-      hub.registerWechatTransport({
-        send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-          sentWechat.push(input);
-          return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-        },
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
-        status: async () => ({
-          ok: true,
-          mode: 'cordis',
-          healthy: true,
-          controllerId: 'wxid_owner_pass9_p1_3b',
-          ownerRevision: 1,
-        }),
+      registerMockWechatTransport(hub, {
+        sentTo: sentWechat,
+        ownerId: 'wxid_owner_pass9_p1_3b',
+        ownerRevision: 1,
       });
 
       const sessionId = 'sess-pass9-p1-3b';
@@ -14533,9 +11784,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         on: () => () => {},
         sessionController: {
           create: async () => ({ sessionId }),
-          resolveAgent: async (sid: string) => ({
-            agent: { id: sid, session: { id: sid }, inject: () => {} },
-          }),
+          resolveAgent: async (sid: string) => ({ agent: makeBasicAgent(sid) }),
           prompt: async (input: { requestId?: string }) => {
             currentTurn += 1;
             currentReqId = String(input.requestId ?? '');
@@ -14550,41 +11799,17 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           }),
           events: async () => ({
             records: [
-              {
-                type: 'event' as const,
-                event: { seq: currentTurn * 10 - 3, type: 'turn/start', data: { turn: currentTurn } },
-              },
-              {
-                type: 'event' as const,
-                event: {
-                  seq: currentTurn * 10 - 2,
-                  type: 'user/message',
-                  data: { turn: currentTurn, source: { kind: 'user', rpcId: currentReqId } },
-                },
-              },
-              {
-                type: 'event' as const,
-                event: {
-                  seq: currentTurn * 10 - 1,
-                  type: 'assistant/message',
-                  data: {
-                    turn: currentTurn,
-                    step: 1,
-                    message: {
-                      role: 'assistant',
-                      content: [{ type: 'text', text: `History reply ${currentTurn}` }],
-                    },
+              makeEventRecord(currentTurn * 10 - 3, 'turn/start', { turn: currentTurn }),
+              makeEventRecord(currentTurn * 10 - 2, 'user/message', { turn: currentTurn, source: { kind: 'user', rpcId: currentReqId } }),
+              makeEventRecord(currentTurn * 10 - 1, 'assistant/message', {
+                  turn: currentTurn,
+                  step: 1,
+                  message: {
+                    role: 'assistant',
+                    content: [{ type: 'text', text: `History reply ${currentTurn}` }],
                   },
-                },
-              },
-              {
-                type: 'event' as const,
-                event: {
-                  seq: currentTurn * 10,
-                  type: 'turn/end',
-                  data: { turn: currentTurn, reason: { kind: 'completed' } },
-                },
-              },
+                }),
+              makeEventRecord(currentTurn * 10, 'turn/end', { turn: currentTurn, reason: { kind: 'completed' } }),
             ],
             hasMore: false,
             cursor: currentTurn * 10,
@@ -14626,54 +11851,29 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         assert.equal(internalBridge.turnFirstUserRequestIds.size, 64);
         assert.equal(internalBridge.sentTurnKeys.size, 64);
       } finally {
-        router.dispose();
-        db.close();
-        fs.rmSync(homeDir, { recursive: true, force: true });
+        cleanupRouterEnv(router, db, homeDir);
       }
     }
   });
 
   it('blocks live confirm and revokes normal and abnormal ends when secondary ownershipVerifyPromise returns conflicting Web-first history (Pass-10 P0-1)', async () => {
     for (const endReason of ['completed', 'error'] as const) {
-      const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), `dsh-router-pass10-p0-1-${endReason}-`));
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const db = openRouterDb({ inMemory: true });
+      const { homeDir, hub, db } = createTestEnv(`dsh-router-pass10-p0-1-${endReason}-`);
       const sentWechat: WechatSendInput[] = [];
       const ownerAlerts: Array<{ code?: string }> = [];
       hub.registerOwnerAlertHandler?.(async (alert) => {
         ownerAlerts.push({ code: alert.code });
         return true;
       });
-      hub.registerWechatTransport({
-        send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-          sentWechat.push(input);
-          return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-        },
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
-        status: async () => ({
-          ok: true,
-          mode: 'cordis',
-          healthy: true,
-          controllerId: 'wxid_owner_pass10_p0_1',
-          ownerRevision: 1,
-        }),
+      registerMockWechatTransport(hub, {
+        sentTo: sentWechat,
+        ownerId: 'wxid_owner_pass10_p0_1',
+        ownerRevision: 1,
       });
 
       const sessionId = `sess-pass10-p0-1-${endReason}`;
-      const sessionListeners = new Set<(session: { id?: string }, event: Record<string, unknown>) => void>();
+      const sessionBus = createSessionEventBus();
       let capturedReqId = '';
-      let preConfirmCount = 0;
       let eventsQueryCount = 0;
       let secondQueryStarted!: () => void;
       const secondQueryStartedPromise = new Promise<void>((resolve) => {
@@ -14687,23 +11887,10 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       const ctx: CordisRouterContext = {
         hub,
         logger: { warn: () => {} },
-        on: (name: string, fn: (...args: any[]) => unknown) => {
-          if (name === 'session/event') {
-            sessionListeners.add(fn as (session: { id?: string }, event: Record<string, unknown>) => void);
-          }
-          return () => {
-            if (name === 'session/event') {
-              sessionListeners.delete(
-                fn as (session: { id?: string }, event: Record<string, unknown>) => void,
-              );
-            }
-          };
-        },
+        on: sessionBus.on,
         sessionController: {
           create: async () => ({ sessionId }),
-          resolveAgent: async (sid: string) => ({
-            agent: { id: sid, session: { id: sid }, inject: () => {} },
-          }),
+          resolveAgent: async (sid: string) => ({ agent: makeBasicAgent(sid) }),
           prompt: async (input: { requestId?: string }) => {
             capturedReqId = String(input.requestId ?? '');
             return new Promise<Record<string, unknown>>(() => {});
@@ -14714,10 +11901,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
             if (eventsQueryCount === 1) {
               return {
                 records: [
-                  {
-                    type: 'event' as const,
-                    event: { seq: 10, type: 'turn/start', data: { turn: 820, requestId: capturedReqId } },
-                  },
+                  makeEventRecord(10, 'turn/start', { turn: 820, requestId: capturedReqId }),
                 ],
                 hasMore: false,
                 cursor: 10,
@@ -14729,42 +11913,15 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
             }
             return {
               records: [
-                {
-                  type: 'event' as const,
-                  event: { seq: 10, type: 'turn/start', data: { turn: 820 } },
-                },
-                {
-                  type: 'event' as const,
-                  event: {
-                    seq: 11,
-                    type: 'user/message',
-                    data: { turn: 820, source: { kind: 'user', rpcId: 'web-first-820' } },
-                  },
-                },
-                {
-                  type: 'event' as const,
-                  event: {
-                    seq: 12,
-                    type: 'user/message',
-                    data: { turn: 820, source: { kind: 'user', rpcId: capturedReqId } },
-                  },
-                },
-                {
-                  type: 'event' as const,
-                  event: {
-                    seq: 13,
-                    type: 'assistant/message',
-                    data: {
-                      turn: 820,
-                      step: 1,
-                      message: { role: 'assistant', content: [{ type: 'text', text: 'Web answer' }] },
-                    },
-                  },
-                },
-                {
-                  type: 'event' as const,
-                  event: { seq: 14, type: 'turn/end', data: { turn: 820, reason: { kind: endReason } } },
-                },
+                makeEventRecord(10, 'turn/start', { turn: 820 }),
+                makeEventRecord(11, 'user/message', { turn: 820, source: { kind: 'user', rpcId: 'web-first-820' } }),
+                makeEventRecord(12, 'user/message', { turn: 820, source: { kind: 'user', rpcId: capturedReqId } }),
+                makeEventRecord(13, 'assistant/message', {
+                    turn: 820,
+                    step: 1,
+                    message: { role: 'assistant', content: [{ type: 'text', text: 'Web answer' }] },
+                  }),
+                makeEventRecord(14, 'turn/end', { turn: 820, reason: { kind: endReason } }),
               ],
               hasMore: false,
               cursor: 14,
@@ -14786,11 +11943,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       });
 
       try {
-        const emit = (event: Record<string, unknown>): void => {
-          for (const listener of sessionListeners) {
-            listener({ id: sessionId }, event);
-          }
-        };
+        const emit = (event: Record<string, unknown>): void => sessionBus.emit(event, sessionId);
 
         await router.ownerSession.ensureSession();
         await router.handleAdminWechatMessage({
@@ -14824,9 +11977,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         assert.equal(sentWechat.length, 0, endReason);
 
         releaseSecondQuery();
-        for (let i = 0; i < 60 && router.ownerSession.getActiveRunId() !== null; i += 1) {
-          await delay(10);
-        }
+        await delayWhile(() => router.ownerSession.getActiveRunId() !== null, 60, 10);
 
         assert.equal(router.ownerSession.getActiveRunId(), null, endReason);
         assert.equal(eventsQueryCount, 2, endReason);
@@ -14834,9 +11985,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         assert.deepEqual(ownerAlerts, [], endReason);
       } finally {
         releaseSecondQuery();
-        router.dispose();
-        db.close();
-        fs.rmSync(homeDir, { recursive: true, force: true });
+        cleanupRouterEnv(router, db, homeDir);
       }
     }
   });
@@ -14853,43 +12002,21 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
 
     for (const tc of cases) {
       const label = `${tc.pathKind}-${tc.endReason}-${tc.preConfirmed ? 'preconfirmed' : 'unverified'}`;
-      const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), `dsh-router-pass10-p0-2-${label}-`));
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const db = openRouterDb({ inMemory: true });
+      const { homeDir, hub, db } = createTestEnv(`dsh-router-pass10-p0-2-${label}-`);
       const sentWechat: WechatSendInput[] = [];
       const ownerAlerts: Array<{ code?: string }> = [];
       hub.registerOwnerAlertHandler?.(async (alert) => {
         ownerAlerts.push({ code: alert.code });
         return true;
       });
-      hub.registerWechatTransport({
-        send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-          sentWechat.push(input);
-          return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-        },
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
-        status: async () => ({
-          ok: true,
-          mode: 'cordis',
-          healthy: true,
-          controllerId: 'wxid_owner_pass10_p0_2',
-          ownerRevision: 1,
-        }),
+      registerMockWechatTransport(hub, {
+        sentTo: sentWechat,
+        ownerId: 'wxid_owner_pass10_p0_2',
+        ownerRevision: 1,
       });
 
       const sessionId = `sess-pass10-p0-2-${label}`;
-      const sessionListeners = new Set<(session: { id?: string }, event: Record<string, unknown>) => void>();
+      const sessionBus = createSessionEventBus();
       let capturedReqId = '';
       let eventsStarted!: () => void;
       const eventsStartedPromise = new Promise<void>((resolve) => {
@@ -14904,23 +12031,10 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       const ctx: CordisRouterContext = {
         hub,
         logger: { warn: () => {} },
-        on: (name: string, fn: (...args: any[]) => unknown) => {
-          if (name === 'session/event') {
-            sessionListeners.add(fn as (session: { id?: string }, event: Record<string, unknown>) => void);
-          }
-          return () => {
-            if (name === 'session/event') {
-              sessionListeners.delete(
-                fn as (session: { id?: string }, event: Record<string, unknown>) => void,
-              );
-            }
-          };
-        },
+        on: sessionBus.on,
         sessionController: {
           create: async () => ({ sessionId }),
-          resolveAgent: async (sid: string) => ({
-            agent: { id: sid, session: { id: sid }, inject: () => {} },
-          }),
+          resolveAgent: async (sid: string) => ({ agent: makeBasicAgent(sid) }),
           prompt: async (input: { requestId?: string }) => {
             capturedReqId = String(input.requestId ?? '');
             return { turn: 825 };
@@ -14940,42 +12054,15 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
             }
             return {
               records: [
-                {
-                  type: 'event' as const,
-                  event: { seq: 20, type: 'turn/start', data: { turn: 825 } },
-                },
-                {
-                  type: 'event' as const,
-                  event: {
-                    seq: 21,
-                    type: 'user/message',
-                    data: { turn: 825, source: { kind: 'user', rpcId: 'web-first-825' } },
-                  },
-                },
-                {
-                  type: 'event' as const,
-                  event: {
-                    seq: 22,
-                    type: 'user/message',
-                    data: { turn: 825, source: { kind: 'user', rpcId: capturedReqId } },
-                  },
-                },
-                {
-                  type: 'event' as const,
-                  event: {
-                    seq: 23,
-                    type: 'assistant/message',
-                    data: {
-                      turn: 825,
-                      step: 1,
-                      message: { role: 'assistant', content: [{ type: 'text', text: 'Web answer' }] },
-                    },
-                  },
-                },
-                {
-                  type: 'event' as const,
-                  event: { seq: 24, type: 'turn/end', data: { turn: 825, reason: { kind: tc.endReason } } },
-                },
+                makeEventRecord(20, 'turn/start', { turn: 825 }),
+                makeEventRecord(21, 'user/message', { turn: 825, source: { kind: 'user', rpcId: 'web-first-825' } }),
+                makeEventRecord(22, 'user/message', { turn: 825, source: { kind: 'user', rpcId: capturedReqId } }),
+                makeEventRecord(23, 'assistant/message', {
+                    turn: 825,
+                    step: 1,
+                    message: { role: 'assistant', content: [{ type: 'text', text: 'Web answer' }] },
+                  }),
+                makeEventRecord(24, 'turn/end', { turn: 825, reason: { kind: tc.endReason } }),
               ],
               hasMore: false,
               cursor: 30,
@@ -15000,11 +12087,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       }
 
       try {
-        const emit = (event: Record<string, unknown>): void => {
-          for (const listener of sessionListeners) {
-            listener({ id: sessionId }, event);
-          }
-        };
+        const emit = (event: Record<string, unknown>): void => sessionBus.emit(event, sessionId);
 
         await router.ownerSession.ensureSession();
         await router.handleAdminWechatMessage({
@@ -15013,9 +12096,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           text: `Reconcile race ${label}`,
           seq: 1,
         });
-        for (let i = 0; i < 40 && !capturedReqId; i += 1) {
-          await delay(5);
-        }
+        await delayWhile(() => !capturedReqId, 40, 5);
         if (tc.preConfirmed) {
           emit({
             type: 'user/message',
@@ -15056,18 +12137,14 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         assert.equal(sentWechat.length, 0, label);
 
         releaseEvents();
-        for (let i = 0; i < 60 && router.ownerSession.getActiveRunId() !== null; i += 1) {
-          await delay(10);
-        }
+        await delayWhile(() => router.ownerSession.getActiveRunId() !== null, 60, 10);
 
         assert.equal(router.ownerSession.getActiveRunId(), null, label);
         assert.equal(sentWechat.length, 0, label);
         assert.deepEqual(ownerAlerts, [], label);
       } finally {
         releaseEvents();
-        router.dispose();
-        db.close();
-        fs.rmSync(homeDir, { recursive: true, force: true });
+        cleanupRouterEnv(router, db, homeDir);
       }
     }
   });
@@ -15081,43 +12158,21 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     ] as const;
 
     for (const mode of modes) {
-      const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), `dsh-router-pass10-p1-1-${mode}-`));
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const db = openRouterDb({ inMemory: true });
+      const { homeDir, hub, db } = createTestEnv(`dsh-router-pass10-p1-1-${mode}-`);
       const sentWechat: WechatSendInput[] = [];
       const ownerAlerts: Array<{ code?: string }> = [];
       hub.registerOwnerAlertHandler?.(async (alert) => {
         ownerAlerts.push({ code: alert.code });
         return true;
       });
-      hub.registerWechatTransport({
-        send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-          sentWechat.push(input);
-          return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-        },
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
-        status: async () => ({
-          ok: true,
-          mode: 'cordis',
-          healthy: true,
-          controllerId: 'wxid_owner_pass10_p1_1',
-          ownerRevision: 1,
-        }),
+      registerMockWechatTransport(hub, {
+        sentTo: sentWechat,
+        ownerId: 'wxid_owner_pass10_p1_1',
+        ownerRevision: 1,
       });
 
       const sessionId = `sess-pass10-p1-1-${mode}`;
-      const sessionListeners = new Set<(session: { id?: string }, event: Record<string, unknown>) => void>();
+      const sessionBus = createSessionEventBus();
       let reqA = '';
       let reqB = '';
       let originTurnEnded = false;
@@ -15137,18 +12192,8 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         if (!originTurnEnded) {
           return {
             records: [
-              {
-                type: 'event' as const,
-                event: { seq: 1, type: 'turn/start', data: { turn: originTurn } },
-              },
-              {
-                type: 'event' as const,
-                event: {
-                  seq: 2,
-                  type: 'user/message',
-                  data: { turn: originTurn, source: { kind: 'user', rpcId: reqA } },
-                },
-              },
+              makeEventRecord(1, 'turn/start', { turn: originTurn }),
+              makeEventRecord(2, 'user/message', { turn: originTurn, source: { kind: 'user', rpcId: reqA } }),
             ],
             hasMore: false,
             cursor: 2,
@@ -15156,26 +12201,10 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         }
         eventsQueryCount += 1;
         const baseRecords = [
-          {
-            type: 'event' as const,
-            event: { seq: 1, type: 'turn/start', data: { turn: originTurn } },
-          },
-          {
-            type: 'event' as const,
-            event: {
-              seq: 2,
-              type: 'user/message',
-              data: { turn: originTurn, source: { kind: 'user', rpcId: reqA } },
-            },
-          },
-          {
-            type: 'event' as const,
-            event: { seq: 3, type: 'turn/end', data: { turn: originTurn, reason: { kind: 'completed' } } },
-          },
-          {
-            type: 'event' as const,
-            event: { seq: 20, type: 'turn/start', data: { turn: bTurn, requestId: reqB } },
-          },
+          makeEventRecord(1, 'turn/start', { turn: originTurn }),
+          makeEventRecord(2, 'user/message', { turn: originTurn, source: { kind: 'user', rpcId: reqA } }),
+          makeEventRecord(3, 'turn/end', { turn: originTurn, reason: { kind: 'completed' } }),
+          makeEventRecord(20, 'turn/start', { turn: bTurn, requestId: reqB }),
         ];
         if (eventsQueryCount === 1) {
           if (mode === 'cleanup_missing_state_80ms' || mode === 'steer_timeout_missing_state_80ms') {
@@ -15196,30 +12225,13 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         return {
           records: [
             ...baseRecords,
-            {
-              type: 'event' as const,
-              event: {
-                seq: 21,
-                type: 'user/message',
-                data: { turn: bTurn, source: { kind: 'user', rpcId: reqB } },
-              },
-            },
-            {
-              type: 'event' as const,
-              event: {
-                seq: 22,
-                type: 'assistant/message',
-                data: {
-                  turn: bTurn,
-                  step: 1,
-                  message: { role: 'assistant', content: [{ type: 'text', text: 'B own answer' }] },
-                },
-              },
-            },
-            {
-              type: 'event' as const,
-              event: { seq: 23, type: 'turn/end', data: { turn: bTurn, reason: { kind: 'completed' } } },
-            },
+            makeEventRecord(21, 'user/message', { turn: bTurn, source: { kind: 'user', rpcId: reqB } }),
+            makeEventRecord(22, 'assistant/message', {
+                turn: bTurn,
+                step: 1,
+                message: { role: 'assistant', content: [{ type: 'text', text: 'B own answer' }] },
+              }),
+            makeEventRecord(23, 'turn/end', { turn: bTurn, reason: { kind: 'completed' } }),
           ],
           hasMore: false,
           cursor: 40,
@@ -15234,9 +12246,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         events?: typeof eventsFn;
       } = {
         create: async () => ({ sessionId }),
-        resolveAgent: async (sid: string) => ({
-          agent: { id: sid, session: { id: sid }, inject: () => {} },
-        }),
+        resolveAgent: async (sid: string) => ({ agent: makeBasicAgent(sid) }),
         prompt: async (input: { requestId?: string; mode?: string }) => {
           const rid = String(input.requestId ?? '');
           if (input.mode === 'steer') {
@@ -15259,18 +12269,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       const ctx: CordisRouterContext = {
         hub,
         logger: { warn: () => {} },
-        on: (name: string, fn: (...args: any[]) => unknown) => {
-          if (name === 'session/event') {
-            sessionListeners.add(fn as (session: { id?: string }, event: Record<string, unknown>) => void);
-          }
-          return () => {
-            if (name === 'session/event') {
-              sessionListeners.delete(
-                fn as (session: { id?: string }, event: Record<string, unknown>) => void,
-              );
-            }
-          };
-        },
+        on: sessionBus.on,
         sessionController,
       };
 
@@ -15287,11 +12286,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       });
 
       try {
-        const emit = (event: Record<string, unknown>): void => {
-          for (const listener of sessionListeners) {
-            listener({ id: sessionId }, event);
-          }
-        };
+        const emit = (event: Record<string, unknown>): void => sessionBus.emit(event, sessionId);
 
         await router.ownerSession.ensureSession();
         await router.handleAdminWechatMessage({
@@ -15300,9 +12295,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           text: 'Task A',
           seq: 1,
         });
-        for (let i = 0; i < 40 && !reqA; i += 1) {
-          await delay(5);
-        }
+        await delayWhile(() => !reqA, 40, 5);
         emit({ type: 'turn/start', data: { turn: 660 } });
         emit({
           type: 'user/message',
@@ -15315,9 +12308,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           text: 'Followup B',
           seq: 2,
         });
-        for (let i = 0; i < 40 && !reqB; i += 1) {
-          await delay(5);
-        }
+        await delayWhile(() => !reqB, 40, 5);
         if (mode === 'cleanup_missing_state_80ms' || mode === 'cleanup_missing_events_80ms') {
           await delay(15);
         }
@@ -15332,9 +12323,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         originTurnEnded = true;
         emit({ type: 'turn/end', data: { turn: 660, reason: { kind: 'completed' } } });
 
-        for (let i = 0; i < 120 && !sentWechat.some((s) => s.text === 'B own answer'); i += 1) {
-          await delay(10);
-        }
+        await delayWhile(() => !sentWechat.some((s) => s.text === 'B own answer'), 120, 10);
 
         const internalBridge = router.ownerSession as unknown as {
           steeredTurns: Map<string, unknown>;
@@ -15350,72 +12339,35 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         for (const t of restoreTimers) {
           clearTimeout(t);
         }
-        router.dispose();
-        db.close();
-        fs.rmSync(homeDir, { recursive: true, force: true });
+        cleanupRouterEnv(router, db, homeDir);
       }
     }
   });
 
   it('excludes approval-wait duration from turnMaxMs on missing-controller.state compat path so resumed turn does not immediately time out (Pass-10 P1-2)', async () => {
-    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-pass10-p1-2-'));
-    const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-    const db = openRouterDb({ inMemory: true });
+    const { homeDir, hub, db } = createTestEnv('dsh-router-pass10-p1-2-');
     const sentWechat: WechatSendInput[] = [];
     const ownerAlerts: Array<{ code?: string; title?: string }> = [];
     hub.registerOwnerAlertHandler?.(async (alert) => {
       ownerAlerts.push({ code: alert.code, title: alert.title });
       return true;
     });
-    hub.registerWechatTransport({
-      send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-        sentWechat.push(input);
-        return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-      },
-      recentMessages: async () => [],
-      getAtmosphere: async ({ chatId }) => ({
-        chatId,
-        healthy: true,
-        paused: false,
-        messageCount: 0,
-        lastMessageAt: null,
-        secondsSinceLastMessage: null,
-        ownSpokeSince: false,
-        quiet: true,
-        recentMessages: [],
-      }),
-      status: async () => ({
-        ok: true,
-        mode: 'cordis',
-        healthy: true,
-        controllerId: 'wxid_owner_pass10_p1_2',
-        ownerRevision: 1,
-      }),
+    registerMockWechatTransport(hub, {
+      sentTo: sentWechat,
+      ownerId: 'wxid_owner_pass10_p1_2',
+      ownerRevision: 1,
     });
 
     const sessionId = 'sess-pass10-p1-2';
-    const sessionListeners = new Set<(session: { id?: string }, event: Record<string, unknown>) => void>();
+    const sessionBus = createSessionEventBus();
     let capturedReqId = '';
     const ctx: CordisRouterContext = {
       hub,
       logger: { warn: () => {} },
-      on: (name: string, fn: (...args: any[]) => unknown) => {
-        if (name === 'session/event') {
-          sessionListeners.add(fn as (session: { id?: string }, event: Record<string, unknown>) => void);
-        }
-        return () => {
-          if (name === 'session/event') {
-            sessionListeners.delete(
-              fn as (session: { id?: string }, event: Record<string, unknown>) => void,
-            );
-          }
-        };
-      },
+      on: sessionBus.on,
       sessionController: {
         create: async () => ({ sessionId }),
-        resolveAgent: async (sid: string) => ({
-          agent: { id: sid, session: { id: sid }, inject: () => {} },
-        }),
+        resolveAgent: async (sid: string) => ({ agent: makeBasicAgent(sid) }),
         prompt: async (input: { requestId?: string }) => {
           capturedReqId = String(input.requestId ?? '');
           return {};
@@ -15436,11 +12388,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     });
 
     try {
-      const emit = (event: Record<string, unknown>): void => {
-        for (const listener of sessionListeners) {
-          listener({ id: sessionId }, event);
-        }
-      };
+      const emit = (event: Record<string, unknown>): void => sessionBus.emit(event, sessionId);
 
       await router.ownerSession.ensureSession();
       await router.handleAdminWechatMessage({
@@ -15449,9 +12397,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         text: 'Long approval wait past 600ms turnMaxMs',
         seq: 1,
       });
-      for (let i = 0; i < 40 && !capturedReqId; i += 1) {
-        await delay(5);
-      }
+      await delayWhile(() => !capturedReqId, 40, 5);
       emit({ type: 'turn/start', data: { turn: 845, requestId: capturedReqId } });
       emit({
         type: 'user/message',
@@ -15478,18 +12424,14 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       });
       emit({ type: 'turn/end', data: { turn: 845, reason: { kind: 'completed' } } });
 
-      for (let i = 0; i < 40 && sentWechat.length === 0; i += 1) {
-        await delay(10);
-      }
+      await delayWhile(() => sentWechat.length === 0, 40, 10);
       assert.deepEqual(
         sentWechat.map((s) => s.text),
         ['Approved answer'],
       );
       assert.deepEqual(ownerAlerts, []);
     } finally {
-      router.dispose();
-      db.close();
-      fs.rmSync(homeDir, { recursive: true, force: true });
+      cleanupRouterEnv(router, db, homeDir);
     }
   });
 
@@ -15502,45 +12444,21 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     ] as const;
 
     for (const scenario of scenarios) {
-      const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), `dsh-router-pass11-p0-1-${scenario.mode}-`));
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const db = openRouterDb({ inMemory: true });
+      const { homeDir, hub, db } = createTestEnv(`dsh-router-pass11-p0-1-${scenario.mode}-`);
       const sentWechat: WechatSendInput[] = [];
       const ownerAlerts: Array<{ code?: string; title?: string }> = [];
       hub.registerOwnerAlertHandler?.(async (alert) => {
         ownerAlerts.push({ code: alert.code, title: alert.title });
         return true;
       });
-      hub.registerWechatTransport({
-        send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-          sentWechat.push(input);
-          return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-        },
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
-        status: async () => ({
-          ok: true,
-          mode: 'cordis',
-          healthy: true,
-          controllerId: 'wxid_owner_pass11_p0_1',
-          ownerRevision: 1,
-        }),
+      registerMockWechatTransport(hub, {
+        sentTo: sentWechat,
+        ownerId: 'wxid_owner_pass11_p0_1',
+        ownerRevision: 1,
       });
 
       const sessionId = `sess-pass11-p0-1-${scenario.mode}`;
-      const sessionListeners = new Set<
-        (session: { id?: string }, event: Record<string, unknown>) => void
-      >();
+      const sessionBus = createSessionEventBus();
       let reqA = '';
       let reqB = '';
       let dshRunning = true;
@@ -15554,25 +12472,10 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       const ctx: CordisRouterContext = {
         hub,
         logger: { warn: () => {} },
-        on: (name: string, fn: (...args: any[]) => unknown) => {
-          if (name === 'session/event') {
-            sessionListeners.add(
-              fn as (session: { id?: string }, event: Record<string, unknown>) => void,
-            );
-          }
-          return () => {
-            if (name === 'session/event') {
-              sessionListeners.delete(
-                fn as (session: { id?: string }, event: Record<string, unknown>) => void,
-              );
-            }
-          };
-        },
+        on: sessionBus.on,
         sessionController: {
           create: async () => ({ sessionId }),
-          resolveAgent: async (sid: string) => ({
-            agent: { id: sid, session: { id: sid }, inject: () => {} },
-          }),
+          resolveAgent: async (sid: string) => ({ agent: makeBasicAgent(sid) }),
           prompt: async (input: { requestId?: string; mode?: string }) => {
             const rid = String(input.requestId ?? '');
             if (input.mode === 'steer') {
@@ -15705,11 +12608,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       });
 
       try {
-        const emit = (event: Record<string, unknown>): void => {
-          for (const listener of sessionListeners) {
-            listener({ id: sessionId }, event);
-          }
-        };
+        const emit = (event: Record<string, unknown>): void => sessionBus.emit(event, sessionId);
 
         await router.ownerSession.ensureSession();
         await router.handleAdminWechatMessage({
@@ -15718,9 +12617,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           text: 'Initial prompt A',
           seq: 1,
         });
-        for (let i = 0; i < 40 && !reqA; i += 1) {
-          await delay(5);
-        }
+        await delayWhile(() => !reqA, 40, 5);
         emit({ type: 'turn/start', data: { turn: 825 } });
         emit({
           type: 'user/message',
@@ -15733,17 +12630,13 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           text: 'Steered followup B',
           seq: 2,
         });
-        for (let i = 0; i < 40 && !reqB; i += 1) {
-          await delay(5);
-        }
+        await delayWhile(() => !reqB, 40, 5);
 
         dshCursor = 25;
         if (scenario.path === 'idle') {
           dshRunning = false;
         }
-        for (let i = 0; i < 60 && oldEventsQueryCount === 0; i += 1) {
-          await delay(10);
-        }
+        await delayWhile(() => oldEventsQueryCount === 0, 60, 10);
         assert.ok(oldEventsQueryCount >= 1, scenario.mode);
 
         emit({
@@ -15784,9 +12677,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         });
         emit({ type: 'turn/end', data: { turn: 826, reason: { kind: 'completed' } } });
 
-        for (let i = 0; i < 60 && sentWechat.length < 1; i += 1) {
-          await delay(10);
-        }
+        await delayWhile(() => sentWechat.length < 1, 60, 10);
         await delay(30);
 
         assert.deepEqual(
@@ -15798,9 +12689,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         assert.equal(router.ownerSession.getActiveRunId(), null, scenario.mode);
       } finally {
         oldHistoryGate.release?.();
-        router.dispose();
-        db.close();
-        fs.rmSync(homeDir, { recursive: true, force: true });
+        cleanupRouterEnv(router, db, homeDir);
       }
     }
   });
@@ -15813,45 +12702,21 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     ] as const;
 
     for (const scenario of scenarios) {
-      const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), `dsh-router-pass11-p1-1-${scenario.mode}-`));
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const db = openRouterDb({ inMemory: true });
+      const { homeDir, hub, db } = createTestEnv(`dsh-router-pass11-p1-1-${scenario.mode}-`);
       const sentWechat: WechatSendInput[] = [];
       const ownerAlerts: Array<{ code?: string; title?: string }> = [];
       hub.registerOwnerAlertHandler?.(async (alert) => {
         ownerAlerts.push({ code: alert.code, title: alert.title });
         return true;
       });
-      hub.registerWechatTransport({
-        send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-          sentWechat.push(input);
-          return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-        },
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
-        status: async () => ({
-          ok: true,
-          mode: 'cordis',
-          healthy: true,
-          controllerId: 'wxid_owner_pass11_p1_1',
-          ownerRevision: 1,
-        }),
+      registerMockWechatTransport(hub, {
+        sentTo: sentWechat,
+        ownerId: 'wxid_owner_pass11_p1_1',
+        ownerRevision: 1,
       });
 
       const sessionId = `sess-pass11-p1-1-${scenario.mode}`;
-      const sessionListeners = new Set<
-        (session: { id?: string }, event: Record<string, unknown>) => void
-      >();
+      const sessionBus = createSessionEventBus();
       let reqA = '';
       let reqB = '';
       let dshRunning = true;
@@ -15944,25 +12809,10 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       const ctx: CordisRouterContext = {
         hub,
         logger: { warn: () => {} },
-        on: (name: string, fn: (...args: any[]) => unknown) => {
-          if (name === 'session/event') {
-            sessionListeners.add(
-              fn as (session: { id?: string }, event: Record<string, unknown>) => void,
-            );
-          }
-          return () => {
-            if (name === 'session/event') {
-              sessionListeners.delete(
-                fn as (session: { id?: string }, event: Record<string, unknown>) => void,
-              );
-            }
-          };
-        },
+        on: sessionBus.on,
         sessionController: {
           create: async () => ({ sessionId }),
-          resolveAgent: async (sid: string) => ({
-            agent: { id: sid, session: { id: sid }, inject: () => {} },
-          }),
+          resolveAgent: async (sid: string) => ({ agent: makeBasicAgent(sid) }),
           prompt: async (input: { requestId?: string; mode?: string }) => {
             const rid = String(input.requestId ?? '');
             if (input.mode === 'steer') {
@@ -16037,11 +12887,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       });
 
       try {
-        const emit = (event: Record<string, unknown>): void => {
-          for (const listener of sessionListeners) {
-            listener({ id: sessionId }, event);
-          }
-        };
+        const emit = (event: Record<string, unknown>): void => sessionBus.emit(event, sessionId);
 
         await router.ownerSession.ensureSession();
         await router.handleAdminWechatMessage({
@@ -16050,9 +12896,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           text: 'Long 180-event task A',
           seq: 1,
         });
-        for (let i = 0; i < 40 && !reqA; i += 1) {
-          await delay(5);
-        }
+        await delayWhile(() => !reqA, 40, 5);
         emit({ type: 'turn/start', data: { turn: 830 } });
         emit({
           type: 'user/message',
@@ -16065,9 +12909,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           text: 'Legit steer B',
           seq: 2,
         });
-        for (let i = 0; i < 40 && !reqB; i += 1) {
-          await delay(5);
-        }
+        await delayWhile(() => !reqB, 40, 5);
 
         const internalBridge11 = router.ownerSession as unknown as {
           activeTurn: { historyOwnershipConfirmed?: boolean } | null;
@@ -16079,9 +12921,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           buildLog(false);
           dshCursor = 178;
           dshRunning = true;
-          for (let i = 0; i < 60 && !sawPageBeyondFive; i += 1) {
-            await delay(10);
-          }
+          await delayWhile(() => !sawPageBeyondFive, 60, 10);
           assert.equal(sawPageBeyondFive, true, scenario.mode);
           assert.ok(router.ownerSession.getActiveRunId() !== null, scenario.mode);
 
@@ -16094,9 +12934,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
             },
           });
           emit({ type: 'turn/end', data: { turn: 830, reason: { kind: 'completed' } } });
-          for (let i = 0; i < 60 && sentWechat.length < 1; i += 1) {
-            await delay(10);
-          }
+          await delayWhile(() => sentWechat.length < 1, 60, 10);
           assert.deepEqual(
             sentWechat.map((s) => s.text),
             ['180-event answer'],
@@ -16123,53 +12961,27 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         }
         assert.deepEqual(ownerAlerts, [], scenario.mode);
       } finally {
-        router.dispose();
-        db.close();
-        fs.rmSync(homeDir, { recursive: true, force: true });
+        cleanupRouterEnv(router, db, homeDir);
       }
     }
   });
 
   it('resumes progress timer and queued follow-up steer immediately after promoted turn verification clears ownershipVerifyPromise (Pass-11 P1-2)', async () => {
-    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-pass11-p1-2-'));
-    const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-    const db = openRouterDb({ inMemory: true });
+    const { homeDir, hub, db } = createTestEnv('dsh-router-pass11-p1-2-');
     const sentWechat: WechatSendInput[] = [];
     const ownerAlerts: Array<{ code?: string; title?: string }> = [];
     hub.registerOwnerAlertHandler?.(async (alert) => {
       ownerAlerts.push({ code: alert.code, title: alert.title });
       return true;
     });
-    hub.registerWechatTransport({
-      send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-        sentWechat.push(input);
-        return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-      },
-      recentMessages: async () => [],
-      getAtmosphere: async ({ chatId }) => ({
-        chatId,
-        healthy: true,
-        paused: false,
-        messageCount: 0,
-        lastMessageAt: null,
-        secondsSinceLastMessage: null,
-        ownSpokeSince: false,
-        quiet: true,
-        recentMessages: [],
-      }),
-      status: async () => ({
-        ok: true,
-        mode: 'cordis',
-        healthy: true,
-        controllerId: 'wxid_owner_pass11_p1_2',
-        ownerRevision: 1,
-      }),
+    registerMockWechatTransport(hub, {
+      sentTo: sentWechat,
+      ownerId: 'wxid_owner_pass11_p1_2',
+      ownerRevision: 1,
     });
 
     const sessionId = 'sess-pass11-p1-2';
-    const sessionListeners = new Set<
-      (session: { id?: string }, event: Record<string, unknown>) => void
-    >();
+    const sessionBus = createSessionEventBus();
     const promptCalls: Array<{ requestId: string; mode?: string; text: string }> = [];
     let turn841Started = false;
     let verifyStarted = false;
@@ -16181,25 +12993,10 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     const ctx: CordisRouterContext = {
       hub,
       logger: { warn: () => {} },
-      on: (name: string, fn: (...args: any[]) => unknown) => {
-        if (name === 'session/event') {
-          sessionListeners.add(
-            fn as (session: { id?: string }, event: Record<string, unknown>) => void,
-          );
-        }
-        return () => {
-          if (name === 'session/event') {
-            sessionListeners.delete(
-              fn as (session: { id?: string }, event: Record<string, unknown>) => void,
-            );
-          }
-        };
-      },
+      on: sessionBus.on,
       sessionController: {
         create: async () => ({ sessionId }),
-        resolveAgent: async (sid: string) => ({
-          agent: { id: sid, session: { id: sid }, inject: () => {} },
-        }),
+        resolveAgent: async (sid: string) => ({ agent: makeBasicAgent(sid) }),
         prompt: async (input: {
           requestId?: string;
           mode?: string;
@@ -16271,11 +13068,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     });
 
     try {
-      const emit = (event: Record<string, unknown>): void => {
-        for (const listener of sessionListeners) {
-          listener({ id: sessionId }, event);
-        }
-      };
+      const emit = (event: Record<string, unknown>): void => sessionBus.emit(event, sessionId);
 
       await router.ownerSession.ensureSession();
       await router.handleAdminWechatMessage({
@@ -16284,9 +13077,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         text: 'Task A',
         seq: 1,
       });
-      for (let i = 0; i < 40 && promptCalls.length < 1; i += 1) {
-        await delay(5);
-      }
+      await delayWhile(() => promptCalls.length < 1, 40, 5);
       const reqA = promptCalls[0]!.requestId;
       emit({ type: 'turn/start', data: { turn: 840 } });
       emit({
@@ -16300,9 +13091,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         text: 'Steer B',
         seq: 2,
       });
-      for (let i = 0; i < 40 && promptCalls.length < 2; i += 1) {
-        await delay(5);
-      }
+      await delayWhile(() => promptCalls.length < 2, 40, 5);
       const reqB = promptCalls[1]!.requestId;
 
       emit({
@@ -16333,9 +13122,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         type: 'user/message',
         data: { turn: 841, source: { kind: 'user', rpcId: reqB } },
       });
-      for (let i = 0; i < 40 && !verifyStarted; i += 1) {
-        await delay(5);
-      }
+      await delayWhile(() => !verifyStarted, 40, 5);
       assert.equal(verifyStarted, true);
 
       await router.handleAdminWechatMessage({
@@ -16377,59 +13164,31 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         },
       });
       emit({ type: 'turn/end', data: { turn: 841, reason: { kind: 'completed' } } });
-      for (let i = 0; i < 40 && !sentWechat.some((s) => s.text === 'B+C done'); i += 1) {
-        await delay(10);
-      }
+      await delayWhile(() => !sentWechat.some((s) => s.text === 'B+C done'), 40, 10);
       assert.ok(sentWechat.some((s) => s.text === 'B+C done'));
       assert.deepEqual(ownerAlerts, []);
     } finally {
       verifyGate.release?.();
-      router.dispose();
-      db.close();
-      fs.rmSync(homeDir, { recursive: true, force: true });
+      cleanupRouterEnv(router, db, homeDir);
     }
   });
 
   it('keeps rechecking accepted SteeredTurnEntry while still in state.queue after controller.state recovers and delivers B when live turn/end is dropped (Pass-11 P1-3)', async () => {
-    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-pass11-p1-3-'));
-    const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-    const db = openRouterDb({ inMemory: true });
+    const { homeDir, hub, db } = createTestEnv('dsh-router-pass11-p1-3-');
     const sentWechat: WechatSendInput[] = [];
     const ownerAlerts: Array<{ code?: string; title?: string }> = [];
     hub.registerOwnerAlertHandler?.(async (alert) => {
       ownerAlerts.push({ code: alert.code, title: alert.title });
       return true;
     });
-    hub.registerWechatTransport({
-      send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-        sentWechat.push(input);
-        return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-      },
-      recentMessages: async () => [],
-      getAtmosphere: async ({ chatId }) => ({
-        chatId,
-        healthy: true,
-        paused: false,
-        messageCount: 0,
-        lastMessageAt: null,
-        secondsSinceLastMessage: null,
-        ownSpokeSince: false,
-        quiet: true,
-        recentMessages: [],
-      }),
-      status: async () => ({
-        ok: true,
-        mode: 'cordis',
-        healthy: true,
-        controllerId: 'wxid_owner_pass11_p1_3',
-        ownerRevision: 1,
-      }),
+    registerMockWechatTransport(hub, {
+      sentTo: sentWechat,
+      ownerId: 'wxid_owner_pass11_p1_3',
+      ownerRevision: 1,
     });
 
     const sessionId = 'sess-pass11-p1-3';
-    const sessionListeners = new Set<
-      (session: { id?: string }, event: Record<string, unknown>) => void
-    >();
+    const sessionBus = createSessionEventBus();
     let reqA = '';
     let reqB = '';
     let bQueued = true;
@@ -16545,9 +13304,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       events?: typeof eventsFn;
     } = {
       create: async () => ({ sessionId }),
-      resolveAgent: async (sid: string) => ({
-        agent: { id: sid, session: { id: sid }, inject: () => {} },
-      }),
+      resolveAgent: async (sid: string) => ({ agent: makeBasicAgent(sid) }),
       prompt: async (input: { requestId?: string; mode?: string }) => {
         const rid = String(input.requestId ?? '');
         if (input.mode === 'steer') {
@@ -16564,20 +13321,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     const ctx: CordisRouterContext = {
       hub,
       logger: { warn: () => {} },
-      on: (name: string, fn: (...args: any[]) => unknown) => {
-        if (name === 'session/event') {
-          sessionListeners.add(
-            fn as (session: { id?: string }, event: Record<string, unknown>) => void,
-          );
-        }
-        return () => {
-          if (name === 'session/event') {
-            sessionListeners.delete(
-              fn as (session: { id?: string }, event: Record<string, unknown>) => void,
-            );
-          }
-        };
-      },
+      on: sessionBus.on,
       sessionController,
     };
 
@@ -16593,11 +13337,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     });
 
     try {
-      const emit = (event: Record<string, unknown>): void => {
-        for (const listener of sessionListeners) {
-          listener({ id: sessionId }, event);
-        }
-      };
+      const emit = (event: Record<string, unknown>): void => sessionBus.emit(event, sessionId);
 
       await router.ownerSession.ensureSession();
       await router.handleAdminWechatMessage({
@@ -16606,9 +13346,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         text: 'Task A',
         seq: 1,
       });
-      for (let i = 0; i < 40 && !reqA; i += 1) {
-        await delay(5);
-      }
+      await delayWhile(() => !reqA, 40, 5);
       emit({ type: 'turn/start', data: { turn: 850 } });
       emit({
         type: 'user/message',
@@ -16621,9 +13359,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         text: 'Followup B still queued',
         seq: 2,
       });
-      for (let i = 0; i < 40 && !reqB; i += 1) {
-        await delay(5);
-      }
+      await delayWhile(() => !reqB, 40, 5);
 
       sessionController.state = undefined;
       const restoreTimer = setTimeout(() => {
@@ -16641,9 +13377,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       });
       emit({ type: 'turn/end', data: { turn: 850, reason: { kind: 'completed' } } });
 
-      for (let i = 0; i < 120 && !sentWechat.some((s) => s.text === 'B recovered after queue'); i += 1) {
-        await delay(10);
-      }
+      await delayWhile(() => !sentWechat.some((s) => s.text === 'B recovered after queue'), 120, 10);
 
       const internalBridge = router.ownerSession as unknown as {
         steeredTurns: Map<string, unknown>;
@@ -16660,9 +13394,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       for (const timer of timers) {
         clearTimeout(timer);
       }
-      router.dispose();
-      db.close();
-      fs.rmSync(homeDir, { recursive: true, force: true });
+      cleanupRouterEnv(router, db, homeDir);
     }
   });
 
@@ -16675,45 +13407,21 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     ] as const;
 
     for (const scenario of scenarios) {
-      const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), `dsh-router-pass12-p0-1ab-${scenario.mode}-`));
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const db = openRouterDb({ inMemory: true });
+      const { homeDir, hub, db } = createTestEnv(`dsh-router-pass12-p0-1ab-${scenario.mode}-`);
       const sentWechat: WechatSendInput[] = [];
       const ownerAlerts: Array<{ code?: string; title?: string }> = [];
       hub.registerOwnerAlertHandler?.(async (alert) => {
         ownerAlerts.push({ code: alert.code, title: alert.title });
         return true;
       });
-      hub.registerWechatTransport({
-        send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-          sentWechat.push(input);
-          return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-        },
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
-        status: async () => ({
-          ok: true,
-          mode: 'cordis',
-          healthy: true,
-          controllerId: 'wxid_owner_pass12_p0_1ab',
-          ownerRevision: 1,
-        }),
+      registerMockWechatTransport(hub, {
+        sentTo: sentWechat,
+        ownerId: 'wxid_owner_pass12_p0_1ab',
+        ownerRevision: 1,
       });
 
       const sessionId = `sess-pass12-p0-1ab-${scenario.mode}`;
-      const sessionListeners = new Set<
-        (session: { id?: string }, event: Record<string, unknown>) => void
-      >();
+      const sessionBus = createSessionEventBus();
       let reqA = '';
       let dshRunning = true;
       let dshCursor = 10;
@@ -16814,25 +13522,10 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       const ctx: CordisRouterContext = {
         hub,
         logger: { warn: () => {} },
-        on: (name: string, fn: (...args: any[]) => unknown) => {
-          if (name === 'session/event') {
-            sessionListeners.add(
-              fn as (session: { id?: string }, event: Record<string, unknown>) => void,
-            );
-          }
-          return () => {
-            if (name === 'session/event') {
-              sessionListeners.delete(
-                fn as (session: { id?: string }, event: Record<string, unknown>) => void,
-              );
-            }
-          };
-        },
+        on: sessionBus.on,
         sessionController: {
           create: async () => ({ sessionId }),
-          resolveAgent: async (sid: string) => ({
-            agent: { id: sid, session: { id: sid }, inject: () => {} },
-          }),
+          resolveAgent: async (sid: string) => ({ agent: makeBasicAgent(sid) }),
           prompt: async (input: { requestId?: string }) => {
             reqA = String(input.requestId ?? '');
             return {};
@@ -16900,11 +13593,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       });
 
       try {
-        const emit = (event: Record<string, unknown>): void => {
-          for (const listener of sessionListeners) {
-            listener({ id: sessionId }, event);
-          }
-        };
+        const emit = (event: Record<string, unknown>): void => sessionBus.emit(event, sessionId);
 
         await router.ownerSession.ensureSession();
         await router.handleAdminWechatMessage({
@@ -16913,9 +13602,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           text: 'WeChat message arriving on web-first 180-event turn',
           seq: 1,
         });
-        for (let i = 0; i < 40 && !reqA; i += 1) {
-          await delay(5);
-        }
+        await delayWhile(() => !reqA, 40, 5);
         emit({ type: 'turn/start', data: { turn: 860 } });
         emit({
           type: 'user/message',
@@ -16964,9 +13651,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         assert.deepEqual(sentWechat, [], scenario.mode);
         assert.deepEqual(ownerAlerts, [], scenario.mode);
       } finally {
-        router.dispose();
-        db.close();
-        fs.rmSync(homeDir, { recursive: true, force: true });
+        cleanupRouterEnv(router, db, homeDir);
       }
     }
   });
@@ -16979,45 +13664,21 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     ] as const;
 
     for (const scenario of scenarios) {
-      const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), `dsh-router-pass12-p0-1c-${scenario.mode}-`));
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const db = openRouterDb({ inMemory: true });
+      const { homeDir, hub, db } = createTestEnv(`dsh-router-pass12-p0-1c-${scenario.mode}-`);
       const sentWechat: WechatSendInput[] = [];
       const ownerAlerts: Array<{ code?: string; title?: string }> = [];
       hub.registerOwnerAlertHandler?.(async (alert) => {
         ownerAlerts.push({ code: alert.code, title: alert.title });
         return true;
       });
-      hub.registerWechatTransport({
-        send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-          sentWechat.push(input);
-          return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-        },
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
-        status: async () => ({
-          ok: true,
-          mode: 'cordis',
-          healthy: true,
-          controllerId: 'wxid_owner_pass12_p0_1c',
-          ownerRevision: 1,
-        }),
+      registerMockWechatTransport(hub, {
+        sentTo: sentWechat,
+        ownerId: 'wxid_owner_pass12_p0_1c',
+        ownerRevision: 1,
       });
 
       const sessionId = `sess-pass12-p0-1c-${scenario.mode}`;
-      const sessionListeners = new Set<
-        (session: { id?: string }, event: Record<string, unknown>) => void
-      >();
+      const sessionBus = createSessionEventBus();
       let reqA = '';
       let dshRunning = true;
       let dshCursor = 10;
@@ -17106,25 +13767,10 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       const ctx: CordisRouterContext = {
         hub,
         logger: { warn: () => {} },
-        on: (name: string, fn: (...args: any[]) => unknown) => {
-          if (name === 'session/event') {
-            sessionListeners.add(
-              fn as (session: { id?: string }, event: Record<string, unknown>) => void,
-            );
-          }
-          return () => {
-            if (name === 'session/event') {
-              sessionListeners.delete(
-                fn as (session: { id?: string }, event: Record<string, unknown>) => void,
-              );
-            }
-          };
-        },
+        on: sessionBus.on,
         sessionController: {
           create: async () => ({ sessionId }),
-          resolveAgent: async (sid: string) => ({
-            agent: { id: sid, session: { id: sid }, inject: () => {} },
-          }),
+          resolveAgent: async (sid: string) => ({ agent: makeBasicAgent(sid) }),
           prompt: async (input: { requestId?: string }) => {
             reqA = String(input.requestId ?? '');
             return {};
@@ -17169,11 +13815,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       });
 
       try {
-        const emit = (event: Record<string, unknown>): void => {
-          for (const listener of sessionListeners) {
-            listener({ id: sessionId }, event);
-          }
-        };
+        const emit = (event: Record<string, unknown>): void => sessionBus.emit(event, sessionId);
 
         await router.ownerSession.ensureSession();
         await router.handleAdminWechatMessage({
@@ -17182,9 +13824,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           text: 'WeChat message on 820-event web-first turn',
           seq: 1,
         });
-        for (let i = 0; i < 40 && !reqA; i += 1) {
-          await delay(5);
-        }
+        await delayWhile(() => !reqA, 40, 5);
         emit({ type: 'turn/start', data: { turn: 870 } });
         emit({
           type: 'user/message',
@@ -17201,9 +13841,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           buildLog(false);
           dshCursor = 818;
           dshRunning = true;
-          for (let i = 0; i < 80 && !sawDeepPage; i += 1) {
-            await delay(10);
-          }
+          await delayWhile(() => !sawDeepPage, 80, 10);
           emit({
             type: 'assistant/message',
             data: {
@@ -17233,9 +13871,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         assert.deepEqual(sentWechat, [], scenario.mode);
         assert.deepEqual(ownerAlerts, [], scenario.mode);
       } finally {
-        router.dispose();
-        db.close();
-        fs.rmSync(homeDir, { recursive: true, force: true });
+        cleanupRouterEnv(router, db, homeDir);
       }
     }
   });
@@ -17248,45 +13884,21 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     ] as const;
 
     for (const scenario of scenarios) {
-      const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), `dsh-router-pass12-p0-1d-${scenario.mode}-`));
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const db = openRouterDb({ inMemory: true });
+      const { homeDir, hub, db } = createTestEnv(`dsh-router-pass12-p0-1d-${scenario.mode}-`);
       const sentWechat: WechatSendInput[] = [];
       const ownerAlerts: Array<{ code?: string; title?: string }> = [];
       hub.registerOwnerAlertHandler?.(async (alert) => {
         ownerAlerts.push({ code: alert.code, title: alert.title });
         return true;
       });
-      hub.registerWechatTransport({
-        send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-          sentWechat.push(input);
-          return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-        },
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
-        status: async () => ({
-          ok: true,
-          mode: 'cordis',
-          healthy: true,
-          controllerId: 'wxid_owner_pass12_p0_1d',
-          ownerRevision: 1,
-        }),
+      registerMockWechatTransport(hub, {
+        sentTo: sentWechat,
+        ownerId: 'wxid_owner_pass12_p0_1d',
+        ownerRevision: 1,
       });
 
       const sessionId = `sess-pass12-p0-1d-${scenario.mode}`;
-      const sessionListeners = new Set<
-        (session: { id?: string }, event: Record<string, unknown>) => void
-      >();
+      const sessionBus = createSessionEventBus();
       let reqA = '';
       let reqB = '';
       let dshRunning = true;
@@ -17361,25 +13973,10 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       const ctx: CordisRouterContext = {
         hub,
         logger: { warn: () => {} },
-        on: (name: string, fn: (...args: any[]) => unknown) => {
-          if (name === 'session/event') {
-            sessionListeners.add(
-              fn as (session: { id?: string }, event: Record<string, unknown>) => void,
-            );
-          }
-          return () => {
-            if (name === 'session/event') {
-              sessionListeners.delete(
-                fn as (session: { id?: string }, event: Record<string, unknown>) => void,
-              );
-            }
-          };
-        },
+        on: sessionBus.on,
         sessionController: {
           create: async () => ({ sessionId }),
-          resolveAgent: async (sid: string) => ({
-            agent: { id: sid, session: { id: sid }, inject: () => {} },
-          }),
+          resolveAgent: async (sid: string) => ({ agent: makeBasicAgent(sid) }),
           prompt: async (input: { requestId?: string; mode?: string }) => {
             const rid = String(input.requestId ?? '');
             if (input.mode === 'steer') {
@@ -17457,11 +14054,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       });
 
       try {
-        const emit = (event: Record<string, unknown>): void => {
-          for (const listener of sessionListeners) {
-            listener({ id: sessionId }, event);
-          }
-        };
+        const emit = (event: Record<string, unknown>): void => sessionBus.emit(event, sessionId);
 
         await router.ownerSession.ensureSession();
         await router.handleAdminWechatMessage({
@@ -17470,9 +14063,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           text: '180-event task with transient page-6 failure',
           seq: 1,
         });
-        for (let i = 0; i < 40 && !reqA; i += 1) {
-          await delay(5);
-        }
+        await delayWhile(() => !reqA, 40, 5);
         emit({ type: 'turn/start', data: { turn: 880 } });
         emit({
           type: 'user/message',
@@ -17485,9 +14076,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           text: 'Followup steer B',
           seq: 2,
         });
-        for (let i = 0; i < 40 && !reqB; i += 1) {
-          await delay(5);
-        }
+        await delayWhile(() => !reqB, 40, 5);
 
         const internalBridge12d = router.ownerSession as unknown as {
           activeTurn: { historyOwnershipConfirmed?: boolean } | null;
@@ -17514,9 +14103,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         assert.equal(sentWechat.length, 0, scenario.mode);
 
         releasePage6();
-        for (let i = 0; i < 120 && router.ownerSession.getActiveRunId() !== null; i += 1) {
-          await delay(10);
-        }
+        await delayWhile(() => router.ownerSession.getActiveRunId() !== null, 120, 10);
         await delay(30);
 
         assert.ok(page6Attempts >= 2, scenario.mode);
@@ -17529,9 +14116,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         assert.deepEqual(ownerAlerts, [], scenario.mode);
       } finally {
         releasePage6();
-        router.dispose();
-        db.close();
-        fs.rmSync(homeDir, { recursive: true, force: true });
+        cleanupRouterEnv(router, db, homeDir);
       }
     }
   });
@@ -17606,36 +14191,14 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         ownerAlerts.push({ code: alert.code, title: alert.title });
         return true;
       });
-      hub.registerWechatTransport({
-        send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-          sentWechat.push(input);
-          return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-        },
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
-        status: async () => ({
-          ok: true,
-          mode: 'cordis',
-          healthy: true,
-          controllerId: 'wxid_owner_pass13_p0_1',
-          ownerRevision: 1,
-        }),
+      registerMockWechatTransport(hub, {
+        sentTo: sentWechat,
+        ownerId: 'wxid_owner_pass13_p0_1',
+        ownerRevision: 1,
       });
 
       const sessionId = `sess-pass13-p0-1-${scenario.mode}`;
-      const sessionListeners = new Set<
-        (session: { id?: string }, event: Record<string, unknown>) => void
-      >();
+      const sessionBus = createSessionEventBus();
       let reqA = '';
       let dshRunning = scenario.path !== 'idle';
       let dshCursor = scenario.totalEvents;
@@ -17760,25 +14323,10 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       const ctx: CordisRouterContext = {
         hub,
         logger: { warn: () => {} },
-        on: (name: string, fn: (...args: any[]) => unknown) => {
-          if (name === 'session/event') {
-            sessionListeners.add(
-              fn as (session: { id?: string }, event: Record<string, unknown>) => void,
-            );
-          }
-          return () => {
-            if (name === 'session/event') {
-              sessionListeners.delete(
-                fn as (session: { id?: string }, event: Record<string, unknown>) => void,
-              );
-            }
-          };
-        },
+        on: sessionBus.on,
         sessionController: {
           create: async () => ({ sessionId }),
-          resolveAgent: async (sid: string) => ({
-            agent: { id: sid, session: { id: sid }, inject: () => {} },
-          }),
+          resolveAgent: async (sid: string) => ({ agent: makeBasicAgent(sid) }),
           prompt: async (input: { requestId?: string }) => {
             reqA = String(input.requestId ?? '');
             buildLog();
@@ -17846,11 +14394,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       });
 
       try {
-        const emit = (event: Record<string, unknown>): void => {
-          for (const listener of sessionListeners) {
-            listener({ id: sessionId }, event);
-          }
-        };
+        const emit = (event: Record<string, unknown>): void => sessionBus.emit(event, sessionId);
 
         await router.ownerSession.ensureSession();
         await router.handleAdminWechatMessage({
@@ -17859,9 +14403,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           text: `Delayed A test ${scenario.mode}`,
           seq: 1,
         });
-        for (let i = 0; i < 40 && !reqA; i += 1) {
-          await delay(5);
-        }
+        await delayWhile(() => !reqA, 40, 5);
         assert.ok(reqA, scenario.mode);
 
         if (scenario.bindBeforeProbe) {
@@ -17924,9 +14466,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           releaseRetry();
         }
 
-        for (let i = 0; i < 160 && router.ownerSession.getActiveRunId() !== null; i += 1) {
-          await delay(10);
-        }
+        await delayWhile(() => router.ownerSession.getActiveRunId() !== null, 160, 10);
         await delay(30);
 
         assert.equal(router.ownerSession.getActiveRunId(), null, scenario.mode);
@@ -17943,9 +14483,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         assert.deepEqual(ownerAlerts, [], scenario.mode);
       } finally {
         releaseRetry();
-        router.dispose();
-        db.close();
-        fs.rmSync(homeDir, { recursive: true, force: true });
+        cleanupRouterEnv(router, db, homeDir);
       }
     }
   });
@@ -17982,36 +14520,14 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         ownerAlerts.push({ code: alert.code, title: alert.title });
         return true;
       });
-      hub.registerWechatTransport({
-        send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-          sentWechat.push(input);
-          return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-        },
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
-        status: async () => ({
-          ok: true,
-          mode: 'cordis',
-          healthy: true,
-          controllerId: 'wxid_owner_pass14_p0_1',
-          ownerRevision: 1,
-        }),
+      registerMockWechatTransport(hub, {
+        sentTo: sentWechat,
+        ownerId: 'wxid_owner_pass14_p0_1',
+        ownerRevision: 1,
       });
 
       const sessionId = `sess-pass14-p0-1-${label}`;
-      const sessionListeners = new Set<
-        (session: { id?: string }, event: Record<string, unknown>) => void
-      >();
+      const sessionBus = createSessionEventBus();
       let reqA = '';
       let eventsCallCount = 0;
       let probeStarted!: () => void;
@@ -18034,25 +14550,10 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       const ctx: CordisRouterContext = {
         hub,
         logger: { warn: () => {} },
-        on: (name: string, fn: (...args: any[]) => unknown) => {
-          if (name === 'session/event') {
-            sessionListeners.add(
-              fn as (session: { id?: string }, event: Record<string, unknown>) => void,
-            );
-          }
-          return () => {
-            if (name === 'session/event') {
-              sessionListeners.delete(
-                fn as (session: { id?: string }, event: Record<string, unknown>) => void,
-              );
-            }
-          };
-        },
+        on: sessionBus.on,
         sessionController: {
           create: async () => ({ sessionId }),
-          resolveAgent: async (sid: string) => ({
-            agent: { id: sid, session: { id: sid }, inject: () => {} },
-          }),
+          resolveAgent: async (sid: string) => ({ agent: makeBasicAgent(sid) }),
           prompt: async (input: { requestId?: string }) => {
             reqA = String(input.requestId ?? '');
             return new Promise<Record<string, unknown>>(() => {});
@@ -18075,22 +14576,9 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
               if (scenario.snapshot === 'prev_turn') {
                 return {
                   records: [
-                    {
-                      type: 'event' as const,
-                      event: { seq: 1, type: 'turn/start', data: { turn: 899, requestId: 'prev-req' } },
-                    },
-                    {
-                      type: 'event' as const,
-                      event: {
-                        seq: 2,
-                        type: 'user/message',
-                        data: { turn: 899, source: { kind: 'user', rpcId: 'prev-req' } },
-                      },
-                    },
-                    {
-                      type: 'event' as const,
-                      event: { seq: 3, type: 'turn/end', data: { turn: 899, reason: { kind: 'completed' } } },
-                    },
+                    makeEventRecord(1, 'turn/start', { turn: 899, requestId: 'prev-req' }),
+                    makeEventRecord(2, 'user/message', { turn: 899, source: { kind: 'user', rpcId: 'prev-req' } }),
+                    makeEventRecord(3, 'turn/end', { turn: 899, reason: { kind: 'completed' } }),
                   ],
                   hasMore: false,
                   cursor: 3,
@@ -18098,14 +14586,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
               }
               return {
                 records: [
-                  {
-                    type: 'event' as const,
-                    event: {
-                      seq: 10,
-                      type: 'turn/start',
-                      data: scenario.webFirst ? { turn: 900 } : { turn: 900, requestId: reqA },
-                    },
-                  },
+                  makeEventRecord(10, 'turn/start', scenario.webFirst ? { turn: 900 } : { turn: 900, requestId: reqA }),
                 ],
                 hasMore: false,
                 cursor: 10,
@@ -18117,40 +14598,13 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
             }
             const authoritativeRecords = scenario.webFirst
               ? [
-                  {
-                    type: 'event' as const,
-                    event: { seq: 10, type: 'turn/start', data: { turn: 900 } },
-                  },
-                  {
-                    type: 'event' as const,
-                    event: {
-                      seq: 11,
-                      type: 'user/message',
-                      data: { turn: 900, source: { kind: 'user', rpcId: 'web-first-900' } },
-                    },
-                  },
-                  {
-                    type: 'event' as const,
-                    event: {
-                      seq: 12,
-                      type: 'user/message',
-                      data: { turn: 900, source: { kind: 'user', rpcId: reqA } },
-                    },
-                  },
+                  makeEventRecord(10, 'turn/start', { turn: 900 }),
+                  makeEventRecord(11, 'user/message', { turn: 900, source: { kind: 'user', rpcId: 'web-first-900' } }),
+                  makeEventRecord(12, 'user/message', { turn: 900, source: { kind: 'user', rpcId: reqA } }),
                 ]
               : [
-                  {
-                    type: 'event' as const,
-                    event: { seq: 10, type: 'turn/start', data: { turn: 900, requestId: reqA } },
-                  },
-                  {
-                    type: 'event' as const,
-                    event: {
-                      seq: 11,
-                      type: 'user/message',
-                      data: { turn: 900, source: { kind: 'user', rpcId: reqA } },
-                    },
-                  },
+                  makeEventRecord(10, 'turn/start', { turn: 900, requestId: reqA }),
+                  makeEventRecord(11, 'user/message', { turn: 900, source: { kind: 'user', rpcId: reqA } }),
                 ];
             return {
               records: authoritativeRecords,
@@ -18174,11 +14628,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       });
 
       try {
-        const emit = (event: Record<string, unknown>): void => {
-          for (const listener of sessionListeners) {
-            listener({ id: sessionId }, event);
-          }
-        };
+        const emit = (event: Record<string, unknown>): void => sessionBus.emit(event, sessionId);
 
         await router.ownerSession.ensureSession();
         await router.handleAdminWechatMessage({
@@ -18187,9 +14637,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           text: `Pass14 timeout replay ${label}`,
           seq: 1,
         });
-        for (let i = 0; i < 40 && !reqA; i += 1) {
-          await delay(5);
-        }
+        await delayWhile(() => !reqA, 40, 5);
         assert.ok(reqA, label);
 
         if (scenario.arrival === 'after_probe') {
@@ -18247,9 +14695,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         assert.equal(sentWechat.length, 0, label);
         releaseVerify();
 
-        for (let i = 0; i < 120 && router.ownerSession.getActiveRunId() !== null; i += 1) {
-          await delay(10);
-        }
+        await delayWhile(() => router.ownerSession.getActiveRunId() !== null, 120, 10);
         await delay(25);
 
         assert.equal(router.ownerSession.getActiveRunId(), null, label);
@@ -18263,9 +14709,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       } finally {
         releaseProbe();
         releaseVerify();
-        router.dispose();
-        db.close();
-        fs.rmSync(homeDir, { recursive: true, force: true });
+        cleanupRouterEnv(router, db, homeDir);
       }
     }
   });
@@ -18296,36 +14740,14 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         ownerAlerts.push({ code: alert.code, title: alert.title });
         return true;
       });
-      hub.registerWechatTransport({
-        send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-          sentWechat.push(input);
-          return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-        },
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
-        status: async () => ({
-          ok: true,
-          mode: 'cordis',
-          healthy: true,
-          controllerId: 'wxid_owner_pass15_p0_1',
-          ownerRevision: 1,
-        }),
+      registerMockWechatTransport(hub, {
+        sentTo: sentWechat,
+        ownerId: 'wxid_owner_pass15_p0_1',
+        ownerRevision: 1,
       });
 
       const sessionId = `sess-pass15-p0-1-${label}`;
-      const sessionListeners = new Set<
-        (session: { id?: string }, event: Record<string, unknown>) => void
-      >();
+      const sessionBus = createSessionEventBus();
       let reqA = '';
       let eventsCallCount = 0;
       let stateCalled!: () => void;
@@ -18357,40 +14779,13 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         }
         const records = scenario.webFirst
           ? [
-              {
-                type: 'event' as const,
-                event: { seq: 10, type: 'turn/start', data: { turn: 910 } },
-              },
-              {
-                type: 'event' as const,
-                event: {
-                  seq: 11,
-                  type: 'user/message',
-                  data: { turn: 910, source: { kind: 'user', rpcId: 'web-first-910' } },
-                },
-              },
-              {
-                type: 'event' as const,
-                event: {
-                  seq: 12,
-                  type: 'user/message',
-                  data: { turn: 910, source: { kind: 'user', rpcId: reqA } },
-                },
-              },
+              makeEventRecord(10, 'turn/start', { turn: 910 }),
+              makeEventRecord(11, 'user/message', { turn: 910, source: { kind: 'user', rpcId: 'web-first-910' } }),
+              makeEventRecord(12, 'user/message', { turn: 910, source: { kind: 'user', rpcId: reqA } }),
             ]
           : [
-              {
-                type: 'event' as const,
-                event: { seq: 10, type: 'turn/start', data: { turn: 910, requestId: reqA } },
-              },
-              {
-                type: 'event' as const,
-                event: {
-                  seq: 11,
-                  type: 'user/message',
-                  data: { turn: 910, source: { kind: 'user', rpcId: reqA } },
-                },
-              },
+              makeEventRecord(10, 'turn/start', { turn: 910, requestId: reqA }),
+              makeEventRecord(11, 'user/message', { turn: 910, source: { kind: 'user', rpcId: reqA } }),
             ];
         return {
           records,
@@ -18415,9 +14810,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         events?: typeof authoritativeEvents;
       } = {
         create: async () => ({ sessionId }),
-        resolveAgent: async (sid: string) => ({
-          agent: { id: sid, session: { id: sid }, inject: () => {} },
-        }),
+        resolveAgent: async (sid: string) => ({ agent: makeBasicAgent(sid) }),
         prompt: async (input: { requestId?: string }) => {
           reqA = String(input.requestId ?? '');
           return new Promise<Record<string, unknown>>(() => {});
@@ -18451,20 +14844,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
             }
           },
         },
-        on: (name: string, fn: (...args: any[]) => unknown) => {
-          if (name === 'session/event') {
-            sessionListeners.add(
-              fn as (session: { id?: string }, event: Record<string, unknown>) => void,
-            );
-          }
-          return () => {
-            if (name === 'session/event') {
-              sessionListeners.delete(
-                fn as (session: { id?: string }, event: Record<string, unknown>) => void,
-              );
-            }
-          };
-        },
+        on: sessionBus.on,
         sessionController,
       };
 
@@ -18481,11 +14861,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       });
 
       try {
-        const emit = (event: Record<string, unknown>): void => {
-          for (const listener of sessionListeners) {
-            listener({ id: sessionId }, event);
-          }
-        };
+        const emit = (event: Record<string, unknown>): void => sessionBus.emit(event, sessionId);
 
         await router.ownerSession.ensureSession();
         await router.handleAdminWechatMessage({
@@ -18494,9 +14870,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           text: `Pass15 timeout disconnect replay ${label}`,
           seq: 1,
         });
-        for (let i = 0; i < 40 && !reqA; i += 1) {
-          await delay(5);
-        }
+        await delayWhile(() => !reqA, 40, 5);
         assert.ok(reqA, label);
 
         if (scenario.mode === 'missing_events') {
@@ -18553,9 +14927,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         assert.equal(sentWechat.length, 0, label);
         releaseVerify();
 
-        for (let i = 0; i < 120 && router.ownerSession.getActiveRunId() !== null; i += 1) {
-          await delay(10);
-        }
+        await delayWhile(() => router.ownerSession.getActiveRunId() !== null, 120, 10);
         await delay(25);
 
         assert.equal(router.ownerSession.getActiveRunId(), null, label);
@@ -18569,9 +14941,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       } finally {
         releaseState();
         releaseVerify();
-        router.dispose();
-        db.close();
-        fs.rmSync(homeDir, { recursive: true, force: true });
+        cleanupRouterEnv(router, db, homeDir);
       }
     }
   });
@@ -18598,36 +14968,14 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
               ownerAlerts.push({ code: alert.code, title: alert.title });
               return true;
             });
-            hub.registerWechatTransport({
-              send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-                sentWechat.push(input);
-                return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-              },
-              recentMessages: async () => [],
-              getAtmosphere: async ({ chatId }) => ({
-                chatId,
-                healthy: true,
-                paused: false,
-                messageCount: 0,
-                lastMessageAt: null,
-                secondsSinceLastMessage: null,
-                ownSpokeSince: false,
-                quiet: true,
-                recentMessages: [],
-              }),
-              status: async () => ({
-                ok: true,
-                mode: 'cordis',
-                healthy: true,
-                controllerId: 'wxid_owner_pass16_p0_1',
-                ownerRevision: 1,
-              }),
+            registerMockWechatTransport(hub, {
+              sentTo: sentWechat,
+              ownerId: 'wxid_owner_pass16_p0_1',
+              ownerRevision: 1,
             });
 
             const sessionId = `sess-pass16-p0-1-${label}`;
-            const sessionListeners = new Set<
-              (session: { id?: string }, event: Record<string, unknown>) => void
-            >();
+            const sessionBus = createSessionEventBus();
             let reqA = '';
             let promptCount = 0;
             let eventsCallCount = 0;
@@ -18653,40 +15001,13 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
               }
               const records = webFirst
                 ? [
-                    {
-                      type: 'event' as const,
-                      event: { seq: 20, type: 'turn/start', data: { turn: 920 } },
-                    },
-                    {
-                      type: 'event' as const,
-                      event: {
-                        seq: 21,
-                        type: 'user/message',
-                        data: { turn: 920, source: { kind: 'user', rpcId: 'web-first-920' } },
-                      },
-                    },
-                    {
-                      type: 'event' as const,
-                      event: {
-                        seq: 22,
-                        type: 'user/message',
-                        data: { turn: 920, source: { kind: 'user', rpcId: reqA } },
-                      },
-                    },
+                    makeEventRecord(20, 'turn/start', { turn: 920 }),
+                    makeEventRecord(21, 'user/message', { turn: 920, source: { kind: 'user', rpcId: 'web-first-920' } }),
+                    makeEventRecord(22, 'user/message', { turn: 920, source: { kind: 'user', rpcId: reqA } }),
                   ]
                 : [
-                    {
-                      type: 'event' as const,
-                      event: { seq: 20, type: 'turn/start', data: { turn: 920, requestId: reqA } },
-                    },
-                    {
-                      type: 'event' as const,
-                      event: {
-                        seq: 21,
-                        type: 'user/message',
-                        data: { turn: 920, source: { kind: 'user', rpcId: reqA } },
-                      },
-                    },
+                    makeEventRecord(20, 'turn/start', { turn: 920, requestId: reqA }),
+                    makeEventRecord(21, 'user/message', { turn: 920, source: { kind: 'user', rpcId: reqA } }),
                   ];
               return {
                 records,
@@ -18711,9 +15032,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
               events?: typeof authoritativeEvents;
             } = {
               create: async () => ({ sessionId }),
-              resolveAgent: async (sid: string) => ({
-                agent: { id: sid, session: { id: sid }, inject: () => {} },
-              }),
+              resolveAgent: async (sid: string) => ({ agent: makeBasicAgent(sid) }),
               prompt: async (input: { requestId?: string }) => {
                 promptCount += 1;
                 reqA = String(input.requestId ?? '');
@@ -18739,20 +15058,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
                   }
                 },
               },
-              on: (name: string, fn: (...args: any[]) => unknown) => {
-                if (name === 'session/event') {
-                  sessionListeners.add(
-                    fn as (session: { id?: string }, event: Record<string, unknown>) => void,
-                  );
-                }
-                return () => {
-                  if (name === 'session/event') {
-                    sessionListeners.delete(
-                      fn as (session: { id?: string }, event: Record<string, unknown>) => void,
-                    );
-                  }
-                };
-              },
+              on: sessionBus.on,
               sessionController,
             };
 
@@ -18769,11 +15075,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
             });
 
             try {
-              const emit = (event: Record<string, unknown>): void => {
-                for (const listener of sessionListeners) {
-                  listener({ id: sessionId }, event);
-                }
-              };
+              const emit = (event: Record<string, unknown>): void => sessionBus.emit(event, sessionId);
 
               await router.ownerSession.ensureSession();
               if (webFirst) {
@@ -18785,9 +15087,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
                 text: `Pass16 queued replay ${label}`,
                 seq: 1,
               });
-              for (let i = 0; i < 40 && !reqA; i += 1) {
-                await delay(5);
-              }
+              await delayWhile(() => !reqA, 40, 5);
               assert.ok(reqA, label);
 
               await queuedWarnPromise;
@@ -18847,9 +15147,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
               assert.equal(sentWechat.length, 0, label);
               releaseVerify();
 
-              for (let i = 0; i < 120 && router.ownerSession.getActiveRunId() !== null; i += 1) {
-                await delay(10);
-              }
+              await delayWhile(() => router.ownerSession.getActiveRunId() !== null, 120, 10);
               await delay(20);
 
               assert.equal(router.ownerSession.getActiveRunId(), null, label);
@@ -18869,9 +15167,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
               assert.deepEqual(ownerAlerts, [], label);
             } finally {
               releaseVerify();
-              router.dispose();
-              db.close();
-              fs.rmSync(homeDir, { recursive: true, force: true });
+              cleanupRouterEnv(router, db, homeDir);
             }
           }
         }
@@ -18894,36 +15190,14 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         ownerAlerts.push({ code: alert.code, title: alert.title });
         return true;
       });
-      hub.registerWechatTransport({
-        send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-          sentWechat.push(input);
-          return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-        },
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
-        status: async () => ({
-          ok: true,
-          mode: 'cordis',
-          healthy: true,
-          controllerId: 'wxid_owner_pass16_swap',
-          ownerRevision: 1,
-        }),
+      registerMockWechatTransport(hub, {
+        sentTo: sentWechat,
+        ownerId: 'wxid_owner_pass16_swap',
+        ownerRevision: 1,
       });
 
       const sessionId = `sess-pass16-swap-${mode}`;
-      const sessionListeners = new Set<
-        (session: { id?: string }, event: Record<string, unknown>) => void
-      >();
+      const sessionBus = createSessionEventBus();
       let reqA = '';
       let v1EventsCalls = 0;
       let v2EventsCalls = 0;
@@ -18942,33 +15216,14 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       });
 
       const webFirstRecords = () => [
-        {
-          type: 'event' as const,
-          event: { seq: 10, type: 'turn/start', data: { turn: 930 } },
-        },
-        {
-          type: 'event' as const,
-          event: {
-            seq: 11,
-            type: 'user/message',
-            data: { turn: 930, source: { kind: 'user', rpcId: 'web-first-930' } },
-          },
-        },
-        {
-          type: 'event' as const,
-          event: {
-            seq: 12,
-            type: 'user/message',
-            data: { turn: 930, source: { kind: 'user', rpcId: reqA } },
-          },
-        },
+        makeEventRecord(10, 'turn/start', { turn: 930 }),
+        makeEventRecord(11, 'user/message', { turn: 930, source: { kind: 'user', rpcId: 'web-first-930' } }),
+        makeEventRecord(12, 'user/message', { turn: 930, source: { kind: 'user', rpcId: reqA } }),
       ];
 
       const controllerV1 = {
         create: async () => ({ sessionId }),
-        resolveAgent: async (sid: string) => ({
-          agent: { id: sid, session: { id: sid }, inject: () => {} },
-        }),
+        resolveAgent: async (sid: string) => ({ agent: makeBasicAgent(sid) }),
         prompt: async (input: { requestId?: string }) => {
           reqA = String(input.requestId ?? '');
           return new Promise<Record<string, unknown>>(() => {});
@@ -18988,18 +15243,8 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           v1EventsCalls += 1;
           return {
             records: [
-              {
-                type: 'event' as const,
-                event: { seq: 10, type: 'turn/start', data: { turn: 930, requestId: reqA } },
-              },
-              {
-                type: 'event' as const,
-                event: {
-                  seq: 11,
-                  type: 'user/message',
-                  data: { turn: 930, source: { kind: 'user', rpcId: reqA } },
-                },
-              },
+              makeEventRecord(10, 'turn/start', { turn: 930, requestId: reqA }),
+              makeEventRecord(11, 'user/message', { turn: 930, source: { kind: 'user', rpcId: reqA } }),
             ],
             hasMore: false,
             cursor: 11,
@@ -19011,9 +15256,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         mode === 'replacement_has_events'
           ? {
               create: async () => ({ sessionId }),
-              resolveAgent: async (sid: string) => ({
-                agent: { id: sid, session: { id: sid }, inject: () => {} },
-              }),
+              resolveAgent: async (sid: string) => ({ agent: makeBasicAgent(sid) }),
               prompt: async () => new Promise<Record<string, unknown>>(() => {}),
               state: async () => ({
                 cursor: 30,
@@ -19033,9 +15276,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
             }
           : {
               create: async () => ({ sessionId }),
-              resolveAgent: async (sid: string) => ({
-                agent: { id: sid, session: { id: sid }, inject: () => {} },
-              }),
+              resolveAgent: async (sid: string) => ({ agent: makeBasicAgent(sid) }),
               prompt: async () => new Promise<Record<string, unknown>>(() => {}),
               state: async () => ({
                 cursor: 30,
@@ -19048,9 +15289,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
 
       const controllerV3 = {
         create: async () => ({ sessionId }),
-        resolveAgent: async (sid: string) => ({
-          agent: { id: sid, session: { id: sid }, inject: () => {} },
-        }),
+        resolveAgent: async (sid: string) => ({ agent: makeBasicAgent(sid) }),
         prompt: async () => new Promise<Record<string, unknown>>(() => {}),
         state: async () => ({
           cursor: 30,
@@ -19079,20 +15318,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
             }
           },
         },
-        on: (name: string, fn: (...args: any[]) => unknown) => {
-          if (name === 'session/event') {
-            sessionListeners.add(
-              fn as (session: { id?: string }, event: Record<string, unknown>) => void,
-            );
-          }
-          return () => {
-            if (name === 'session/event') {
-              sessionListeners.delete(
-                fn as (session: { id?: string }, event: Record<string, unknown>) => void,
-              );
-            }
-          };
-        },
+        on: sessionBus.on,
         sessionController: controllerV1,
       };
 
@@ -19109,11 +15335,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       });
 
       try {
-        const emit = (event: Record<string, unknown>): void => {
-          for (const listener of sessionListeners) {
-            listener({ id: sessionId }, event);
-          }
-        };
+        const emit = (event: Record<string, unknown>): void => sessionBus.emit(event, sessionId);
 
         await router.ownerSession.ensureSession();
         await router.handleAdminWechatMessage({
@@ -19122,9 +15344,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           text: `Controller swap test ${mode}`,
           seq: 1,
         });
-        for (let i = 0; i < 40 && !reqA; i += 1) {
-          await delay(5);
-        }
+        await delayWhile(() => !reqA, 40, 5);
         assert.ok(reqA, mode);
 
         await stateEnteredPromise;
@@ -19133,9 +15353,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         releaseState();
 
         if (mode === 'replacement_has_events') {
-          for (let i = 0; i < 120 && router.ownerSession.getActiveRunId() !== null; i += 1) {
-            await delay(10);
-          }
+          await delayWhile(() => router.ownerSession.getActiveRunId() !== null, 120, 10);
           await delay(20);
           assert.equal(v1EventsCalls, 0, mode);
           assert.ok(v2EventsCalls >= 1, mode);
@@ -19175,9 +15393,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           });
           emit({ type: 'turn/end', data: { turn: 930, reason: { kind: 'completed' } } });
 
-          for (let i = 0; i < 120 && router.ownerSession.getActiveRunId() !== null; i += 1) {
-            await delay(10);
-          }
+          await delayWhile(() => router.ownerSession.getActiveRunId() !== null, 120, 10);
           await delay(20);
           assert.equal(v1EventsCalls, 0, mode);
           assert.ok(v3EventsCalls >= 1, mode);
@@ -19187,9 +15403,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         assert.deepEqual(ownerAlerts, [], mode);
       } finally {
         releaseState();
-        router.dispose();
-        db.close();
-        fs.rmSync(homeDir, { recursive: true, force: true });
+        cleanupRouterEnv(router, db, homeDir);
       }
     }
   });
@@ -19204,45 +15418,21 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
 
     for (const c of cases) {
       const label = `poll_${c.placement}_${c.webFirst ? 'web' : 'wechat'}`;
-      const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), `dsh-router-pass16-poll-${label}-`));
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const db = openRouterDb({ inMemory: true });
+      const { homeDir, hub, db } = createTestEnv(`dsh-router-pass16-poll-${label}-`);
       const sentWechat: WechatSendInput[] = [];
       const ownerAlerts: Array<{ code?: string; title?: string }> = [];
       hub.registerOwnerAlertHandler?.(async (alert) => {
         ownerAlerts.push({ code: alert.code, title: alert.title });
         return true;
       });
-      hub.registerWechatTransport({
-        send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-          sentWechat.push(input);
-          return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-        },
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
-        status: async () => ({
-          ok: true,
-          mode: 'cordis',
-          healthy: true,
-          controllerId: 'wxid_owner_pass16_poll',
-          ownerRevision: 1,
-        }),
+      registerMockWechatTransport(hub, {
+        sentTo: sentWechat,
+        ownerId: 'wxid_owner_pass16_poll',
+        ownerRevision: 1,
       });
 
       const sessionId = `sess-pass16-poll-${label}`;
-      const sessionListeners = new Set<
-        (session: { id?: string }, event: Record<string, unknown>) => void
-      >();
+      const sessionBus = createSessionEventBus();
       let reqA = '';
       let inQueue = true;
       let eventsCallCount = 0;
@@ -19254,25 +15444,10 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       const ctx: CordisRouterContext = {
         hub,
         logger: { warn: () => {} },
-        on: (name: string, fn: (...args: any[]) => unknown) => {
-          if (name === 'session/event') {
-            sessionListeners.add(
-              fn as (session: { id?: string }, event: Record<string, unknown>) => void,
-            );
-          }
-          return () => {
-            if (name === 'session/event') {
-              sessionListeners.delete(
-                fn as (session: { id?: string }, event: Record<string, unknown>) => void,
-              );
-            }
-          };
-        },
+        on: sessionBus.on,
         sessionController: {
           create: async () => ({ sessionId }),
-          resolveAgent: async (sid: string) => ({
-            agent: { id: sid, session: { id: sid }, inject: () => {} },
-          }),
+          resolveAgent: async (sid: string) => ({ agent: makeBasicAgent(sid) }),
           prompt: async (input: { requestId?: string }) => {
             reqA = String(input.requestId ?? '');
             return { accepted: true };
@@ -19292,40 +15467,13 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
             return {
               records: c.webFirst
                 ? [
-                    {
-                      type: 'event' as const,
-                      event: { seq: 20, type: 'turn/start', data: { turn: 940 } },
-                    },
-                    {
-                      type: 'event' as const,
-                      event: {
-                        seq: 21,
-                        type: 'user/message',
-                        data: { turn: 940, source: { kind: 'user', rpcId: 'web-first-940' } },
-                      },
-                    },
-                    {
-                      type: 'event' as const,
-                      event: {
-                        seq: 22,
-                        type: 'user/message',
-                        data: { turn: 940, source: { kind: 'user', rpcId: reqA } },
-                      },
-                    },
+                    makeEventRecord(20, 'turn/start', { turn: 940 }),
+                    makeEventRecord(21, 'user/message', { turn: 940, source: { kind: 'user', rpcId: 'web-first-940' } }),
+                    makeEventRecord(22, 'user/message', { turn: 940, source: { kind: 'user', rpcId: reqA } }),
                   ]
                 : [
-                    {
-                      type: 'event' as const,
-                      event: { seq: 20, type: 'turn/start', data: { turn: 940, requestId: reqA } },
-                    },
-                    {
-                      type: 'event' as const,
-                      event: {
-                        seq: 21,
-                        type: 'user/message',
-                        data: { turn: 940, source: { kind: 'user', rpcId: reqA } },
-                      },
-                    },
+                    makeEventRecord(20, 'turn/start', { turn: 940, requestId: reqA }),
+                    makeEventRecord(21, 'user/message', { turn: 940, source: { kind: 'user', rpcId: reqA } }),
                   ],
               hasMore: false,
               cursor: 22,
@@ -19347,11 +15495,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       });
 
       try {
-        const emit = (event: Record<string, unknown>): void => {
-          for (const listener of sessionListeners) {
-            listener({ id: sessionId }, event);
-          }
-        };
+        const emit = (event: Record<string, unknown>): void => sessionBus.emit(event, sessionId);
 
         await router.ownerSession.ensureSession();
         if (c.webFirst) {
@@ -19399,9 +15543,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         });
         emit({ type: 'turn/end', data: { turn: 940, reason: { kind: 'completed' } } });
 
-        for (let i = 0; i < 120 && router.ownerSession.getActiveRunId() !== null; i += 1) {
-          await delay(10);
-        }
+        await delayWhile(() => router.ownerSession.getActiveRunId() !== null, 120, 10);
         await delay(20);
 
         assert.equal(router.ownerSession.getActiveRunId(), null, label);
@@ -19413,9 +15555,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         );
         assert.deepEqual(ownerAlerts, [], label);
       } finally {
-        router.dispose();
-        db.close();
-        fs.rmSync(homeDir, { recursive: true, force: true });
+        cleanupRouterEnv(router, db, homeDir);
       }
     }
   });
@@ -19443,36 +15583,14 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
               ownerAlerts.push({ code: alert.code, title: alert.title });
               return true;
             });
-            hub.registerWechatTransport({
-              send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-                sentWechat.push(input);
-                return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-              },
-              recentMessages: async () => [],
-              getAtmosphere: async ({ chatId }) => ({
-                chatId,
-                healthy: true,
-                paused: false,
-                messageCount: 0,
-                lastMessageAt: null,
-                secondsSinceLastMessage: null,
-                ownSpokeSince: false,
-                quiet: true,
-                recentMessages: [],
-              }),
-              status: async () => ({
-                ok: true,
-                mode: 'cordis',
-                healthy: true,
-                controllerId: 'wxid_owner_p17_p01',
-                ownerRevision: 1,
-              }),
+            registerMockWechatTransport(hub, {
+              sentTo: sentWechat,
+              ownerId: 'wxid_owner_p17_p01',
+              ownerRevision: 1,
             });
 
             const sessionId = `sess-p17-p01-${label}`;
-            const sessionListeners = new Set<
-              (session: { id?: string }, event: Record<string, unknown>) => void
-            >();
+            const sessionBus = createSessionEventBus();
             let reqA = '';
             let inQueue = true;
             let hasPendingInput = timing === 'during_pending_input';
@@ -19498,25 +15616,10 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
             const ctx: CordisRouterContext = {
               hub,
               logger: { warn: () => {} },
-              on: (name: string, fn: (...args: any[]) => unknown) => {
-                if (name === 'session/event') {
-                  sessionListeners.add(
-                    fn as (session: { id?: string }, event: Record<string, unknown>) => void,
-                  );
-                }
-                return () => {
-                  if (name === 'session/event') {
-                    sessionListeners.delete(
-                      fn as (session: { id?: string }, event: Record<string, unknown>) => void,
-                    );
-                  }
-                };
-              },
+              on: sessionBus.on,
               sessionController: {
                 create: async () => ({ sessionId }),
-                resolveAgent: async (sid: string) => ({
-                  agent: { id: sid, session: { id: sid }, inject: () => {} },
-                }),
+                resolveAgent: async (sid: string) => ({ agent: makeBasicAgent(sid) }),
                 prompt: async (input: { requestId?: string }) => {
                   if (!reqA) {
                     reqA = String(input.requestId ?? '');
@@ -19546,40 +15649,13 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
                   return {
                     records: webFirst
                       ? [
-                          {
-                            type: 'event' as const,
-                            event: { seq: 10, type: 'turn/start', data: { turn: 950 } },
-                          },
-                          {
-                            type: 'event' as const,
-                            event: {
-                              seq: 11,
-                              type: 'user/message',
-                              data: { source: { kind: 'user', rpcId: 'web-first-950' } },
-                            },
-                          },
-                          {
-                            type: 'event' as const,
-                            event: {
-                              seq: 12,
-                              type: 'user/message',
-                              data: { source: { kind: 'user', rpcId: reqA } },
-                            },
-                          },
+                          makeEventRecord(10, 'turn/start', { turn: 950 }),
+                          makeEventRecord(11, 'user/message', { source: { kind: 'user', rpcId: 'web-first-950' } }),
+                          makeEventRecord(12, 'user/message', { source: { kind: 'user', rpcId: reqA } }),
                         ]
                       : [
-                          {
-                            type: 'event' as const,
-                            event: { seq: 10, type: 'turn/start', data: { turn: 950 } },
-                          },
-                          {
-                            type: 'event' as const,
-                            event: {
-                              seq: 11,
-                              type: 'user/message',
-                              data: { source: { kind: 'user', rpcId: reqA } },
-                            },
-                          },
+                          makeEventRecord(10, 'turn/start', { turn: 950 }),
+                          makeEventRecord(11, 'user/message', { source: { kind: 'user', rpcId: reqA } }),
                         ],
                     hasMore: false,
                     cursor: 12,
@@ -19601,11 +15677,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
             });
 
             try {
-              const emit = (event: Record<string, unknown>): void => {
-                for (const listener of sessionListeners) {
-                  listener({ id: sessionId }, event);
-                }
-              };
+              const emit = (event: Record<string, unknown>): void => sessionBus.emit(event, sessionId);
               const internalBridge = router.ownerSession as unknown as {
                 activeTurn: {
                   turnNumber: number | null;
@@ -19626,9 +15698,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
                 text: `P0-1 test ${label}`,
                 seq: 1,
               });
-              for (let i = 0; i < 40 && !reqA; i += 1) {
-                await delay(5);
-              }
+              await delayWhile(() => !reqA, 40, 5);
               assert.ok(reqA, label);
 
               if (timing === 'before_first_poll') {
@@ -19693,9 +15763,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
               }
               emit({ type: 'turn/end', data: { turn: 950, reason: { kind: endReason } } });
 
-              for (let i = 0; i < 120 && router.ownerSession.getActiveRunId() !== null; i += 1) {
-                await delay(10);
-              }
+              await delayWhile(() => router.ownerSession.getActiveRunId() !== null, 120, 10);
               await delay(15);
 
               assert.equal(router.ownerSession.getActiveRunId(), null, label);
@@ -19719,9 +15787,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
             } finally {
               releaseState();
               releaseEvents();
-              router.dispose();
-              db.close();
-              fs.rmSync(homeDir, { recursive: true, force: true });
+              cleanupRouterEnv(router, db, homeDir);
             }
           }
         }
@@ -19733,63 +15799,26 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     const cases = ['web_first_reply', 'web_first_ignore', 'memo_first_verified'] as const;
 
     for (const mode of cases) {
-      const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), `dsh-router-p17-p02-${mode}-`));
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const db = openRouterDb({ inMemory: true });
+      const { homeDir, hub, db } = createTestEnv(`dsh-router-p17-p02-${mode}-`);
       const sentWechat: WechatSendInput[] = [];
       let cancelCalls = 0;
       let settleSilenceCalls = 0;
       hub.checkMemoDeliveryEligibility = () => ({ eligible: true });
-      hub.registerWechatTransport({
-        send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-          sentWechat.push(input);
-          return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-        },
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
-        status: async () => ({
-          ok: true,
-          mode: 'cordis',
-          healthy: true,
-          controllerId: 'wxid_owner_p17_p02',
-          ownerRevision: 1,
-        }),
+      registerMockWechatTransport(hub, {
+        sentTo: sentWechat,
+        ownerId: 'wxid_owner_p17_p02',
+        ownerRevision: 1,
       });
 
       const sessionId = `sess-p17-p02-${mode}`;
-      const sessionListeners = new Set<
-        (session: { id?: string }, event: Record<string, unknown>) => void
-      >();
+      const sessionBus = createSessionEventBus();
       const promptReqIds: string[] = [];
       let eventsCallCount = 0;
 
       const ctx: CordisRouterContext = {
         hub,
         logger: { warn: () => {} },
-        on: (name: string, fn: (...args: any[]) => unknown) => {
-          if (name === 'session/event') {
-            sessionListeners.add(
-              fn as (session: { id?: string }, event: Record<string, unknown>) => void,
-            );
-          }
-          return () => {
-            if (name === 'session/event') {
-              sessionListeners.delete(
-                fn as (session: { id?: string }, event: Record<string, unknown>) => void,
-              );
-            }
-          };
-        },
+        on: sessionBus.on,
         sessionController: {
           create: async () => ({ sessionId }),
           resolveAgent: async (sid: string) => ({
@@ -19815,18 +15844,8 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
             if (promptReqIds.length >= 2) {
               return {
                 records: [
-                  {
-                    type: 'event' as const,
-                    event: { seq: 20, type: 'turn/start', data: { turn: 961 } },
-                  },
-                  {
-                    type: 'event' as const,
-                    event: {
-                      seq: 21,
-                      type: 'user/message',
-                      data: { source: { kind: 'user', rpcId: currentReq } },
-                    },
-                  },
+                  makeEventRecord(20, 'turn/start', { turn: 961 }),
+                  makeEventRecord(21, 'user/message', { source: { kind: 'user', rpcId: currentReq } }),
                 ],
                 hasMore: false,
                 cursor: 21,
@@ -19836,40 +15855,13 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
               records:
                 mode === 'memo_first_verified'
                   ? [
-                      {
-                        type: 'event' as const,
-                        event: { seq: 10, type: 'turn/start', data: { turn: 960 } },
-                      },
-                      {
-                        type: 'event' as const,
-                        event: {
-                          seq: 11,
-                          type: 'user/message',
-                          data: { source: { kind: 'user', rpcId: currentReq } },
-                        },
-                      },
+                      makeEventRecord(10, 'turn/start', { turn: 960 }),
+                      makeEventRecord(11, 'user/message', { source: { kind: 'user', rpcId: currentReq } }),
                     ]
                   : [
-                      {
-                        type: 'event' as const,
-                        event: { seq: 10, type: 'turn/start', data: { turn: 960 } },
-                      },
-                      {
-                        type: 'event' as const,
-                        event: {
-                          seq: 11,
-                          type: 'user/message',
-                          data: { source: { kind: 'user', rpcId: 'web-first-960' } },
-                        },
-                      },
-                      {
-                        type: 'event' as const,
-                        event: {
-                          seq: 12,
-                          type: 'user/message',
-                          data: { source: { kind: 'user', rpcId: currentReq } },
-                        },
-                      },
+                      makeEventRecord(10, 'turn/start', { turn: 960 }),
+                      makeEventRecord(11, 'user/message', { source: { kind: 'user', rpcId: 'web-first-960' } }),
+                      makeEventRecord(12, 'user/message', { source: { kind: 'user', rpcId: currentReq } }),
                     ],
               hasMore: false,
               cursor: 12,
@@ -19890,11 +15882,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       });
 
       try {
-        const emit = (event: Record<string, unknown>): void => {
-          for (const listener of sessionListeners) {
-            listener({ id: sessionId }, event);
-          }
-        };
+        const emit = (event: Record<string, unknown>): void => sessionBus.emit(event, sessionId);
 
         await router.ownerSession.ensureSession();
         emit({ type: 'turn/start', data: { turn: 960 } });
@@ -19907,9 +15895,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         };
         const memoPromise = router.ownerSession.enqueueMemo(memoInput, 'wxid_owner_p17_p02');
 
-        for (let i = 0; i < 40 && promptReqIds.length < 1; i += 1) {
-          await delay(5);
-        }
+        await delayWhile(() => promptReqIds.length < 1, 40, 5);
         assert.equal(promptReqIds.length, 1, mode);
 
         emit({
@@ -19960,9 +15946,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           assert.equal(db.getMeta(`owner_memo:${memoInput.memoId}`), undefined, mode);
 
           const retryPromise = router.ownerSession.enqueueMemo(memoInput, 'wxid_owner_p17_p02');
-          for (let i = 0; i < 40 && promptReqIds.length < 2; i += 1) {
-            await delay(5);
-          }
+          await delayWhile(() => promptReqIds.length < 2, 40, 5);
           assert.equal(promptReqIds.length, 2, mode);
           emit({ type: 'turn/start', data: { turn: 961 } });
           emit({
@@ -19991,9 +15975,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           );
         }
       } finally {
-        router.dispose();
-        db.close();
-        fs.rmSync(homeDir, { recursive: true, force: true });
+        cleanupRouterEnv(router, db, homeDir);
       }
     }
   });
@@ -20002,40 +15984,16 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     const idleModes = ['v1_missing_events_legit_reply', 'v1_stale_events_web_first'] as const;
 
     for (const mode of idleModes) {
-      const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), `dsh-router-p17-p11-idle-${mode}-`));
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const db = openRouterDb({ inMemory: true });
+      const { homeDir, hub, db } = createTestEnv(`dsh-router-p17-p11-idle-${mode}-`);
       const sentWechat: WechatSendInput[] = [];
-      hub.registerWechatTransport({
-        send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-          sentWechat.push(input);
-          return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-        },
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
-        status: async () => ({
-          ok: true,
-          mode: 'cordis',
-          healthy: true,
-          controllerId: 'wxid_owner_p17_p11',
-          ownerRevision: 1,
-        }),
+      registerMockWechatTransport(hub, {
+        sentTo: sentWechat,
+        ownerId: 'wxid_owner_p17_p11',
+        ownerRevision: 1,
       });
 
       const sessionId = `sess-p17-p11-${mode}`;
-      const sessionListeners = new Set<
-        (session: { id?: string }, event: Record<string, unknown>) => void
-      >();
+      const sessionBus = createSessionEventBus();
       let reqA = '';
       let stateCalls = 0;
       let swappedToV2 = false;
@@ -20052,9 +16010,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
 
       const controllerV1 = {
         create: async () => ({ sessionId }),
-        resolveAgent: async (sid: string) => ({
-          agent: { id: sid, session: { id: sid }, inject: () => {} },
-        }),
+        resolveAgent: async (sid: string) => ({ agent: makeBasicAgent(sid) }),
         prompt: async (input: { requestId?: string }) => {
           reqA = String(input.requestId ?? '');
           return { accepted: true };
@@ -20082,18 +16038,8 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
                 if (stateCalls < 2) {
                   return {
                     records: [
-                      {
-                        type: 'event' as const,
-                        event: { seq: 10, type: 'turn/start', data: { turn: 970 } },
-                      },
-                      {
-                        type: 'event' as const,
-                        event: {
-                          seq: 11,
-                          type: 'user/message',
-                          data: { source: { kind: 'user', rpcId: reqA } },
-                        },
-                      },
+                      makeEventRecord(10, 'turn/start', { turn: 970 }),
+                      makeEventRecord(11, 'user/message', { source: { kind: 'user', rpcId: reqA } }),
                     ],
                     hasMore: false,
                     cursor: 11,
@@ -20101,40 +16047,16 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
                 }
                 return {
                   records: [
-                    {
-                      type: 'event' as const,
-                      event: { seq: 10, type: 'turn/start', data: { turn: 970 } },
-                    },
-                    {
-                      type: 'event' as const,
-                      event: {
-                        seq: 11,
-                        type: 'user/message',
-                        data: { source: { kind: 'user', rpcId: reqA } },
-                      },
-                    },
-                    {
-                      type: 'event' as const,
-                      event: {
-                        seq: 12,
-                        type: 'assistant/message',
-                        data: {
-                          turn: 970,
-                          message: {
-                            role: 'assistant',
-                            content: [{ type: 'text', text: 'STALE-WRONG-REPLY' }],
-                          },
+                    makeEventRecord(10, 'turn/start', { turn: 970 }),
+                    makeEventRecord(11, 'user/message', { source: { kind: 'user', rpcId: reqA } }),
+                    makeEventRecord(12, 'assistant/message', {
+                        turn: 970,
+                        message: {
+                          role: 'assistant',
+                          content: [{ type: 'text', text: 'STALE-WRONG-REPLY' }],
                         },
-                      },
-                    },
-                    {
-                      type: 'event' as const,
-                      event: {
-                        seq: 13,
-                        type: 'turn/end',
-                        data: { turn: 970, reason: { kind: 'completed' } },
-                      },
-                    },
+                      }),
+                    makeEventRecord(13, 'turn/end', { turn: 970, reason: { kind: 'completed' } }),
                   ],
                   hasMore: false,
                   cursor: 13,
@@ -20146,9 +16068,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
 
       const controllerV2 = {
         create: async () => ({ sessionId }),
-        resolveAgent: async (sid: string) => ({
-          agent: { id: sid, session: { id: sid }, inject: () => {} },
-        }),
+        resolveAgent: async (sid: string) => ({ agent: makeBasicAgent(sid) }),
         prompt: async () => ({ accepted: true }),
         state: async () => ({
           cursor: 30,
@@ -20163,84 +16083,29 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
             records:
               mode === 'v1_missing_events_legit_reply'
                 ? [
-                    {
-                      type: 'event' as const,
-                      event: { seq: 10, type: 'turn/start', data: { turn: 970 } },
-                    },
-                    {
-                      type: 'event' as const,
-                      event: {
-                        seq: 11,
-                        type: 'user/message',
-                        data: { source: { kind: 'user', rpcId: reqA } },
-                      },
-                    },
-                    {
-                      type: 'event' as const,
-                      event: {
-                        seq: 12,
-                        type: 'assistant/message',
-                        data: {
-                          turn: 970,
-                          message: {
-                            role: 'assistant',
-                            content: [{ type: 'text', text: 'RECOVERED-FROM-V2' }],
-                          },
+                    makeEventRecord(10, 'turn/start', { turn: 970 }),
+                    makeEventRecord(11, 'user/message', { source: { kind: 'user', rpcId: reqA } }),
+                    makeEventRecord(12, 'assistant/message', {
+                        turn: 970,
+                        message: {
+                          role: 'assistant',
+                          content: [{ type: 'text', text: 'RECOVERED-FROM-V2' }],
                         },
-                      },
-                    },
-                    {
-                      type: 'event' as const,
-                      event: {
-                        seq: 13,
-                        type: 'turn/end',
-                        data: { turn: 970, reason: { kind: 'completed' } },
-                      },
-                    },
+                      }),
+                    makeEventRecord(13, 'turn/end', { turn: 970, reason: { kind: 'completed' } }),
                   ]
                 : [
-                    {
-                      type: 'event' as const,
-                      event: { seq: 10, type: 'turn/start', data: { turn: 970 } },
-                    },
-                    {
-                      type: 'event' as const,
-                      event: {
-                        seq: 11,
-                        type: 'user/message',
-                        data: { source: { kind: 'user', rpcId: 'web-first-970' } },
-                      },
-                    },
-                    {
-                      type: 'event' as const,
-                      event: {
-                        seq: 12,
-                        type: 'user/message',
-                        data: { source: { kind: 'user', rpcId: reqA } },
-                      },
-                    },
-                    {
-                      type: 'event' as const,
-                      event: {
-                        seq: 13,
-                        type: 'assistant/message',
-                        data: {
-                          turn: 970,
-                          message: {
-                            role: 'assistant',
-                            content: [{ type: 'text', text: 'WEB-PRIVATE-970' }],
-                          },
+                    makeEventRecord(10, 'turn/start', { turn: 970 }),
+                    makeEventRecord(11, 'user/message', { source: { kind: 'user', rpcId: 'web-first-970' } }),
+                    makeEventRecord(12, 'user/message', { source: { kind: 'user', rpcId: reqA } }),
+                    makeEventRecord(13, 'assistant/message', {
+                        turn: 970,
+                        message: {
+                          role: 'assistant',
+                          content: [{ type: 'text', text: 'WEB-PRIVATE-970' }],
                         },
-                      },
-                    },
-                    {
-                      type: 'event' as const,
-                      event: {
-                        seq: 14,
-                        type: 'turn/end',
-                        data: { turn: 970, reason: { kind: 'completed' } },
-                      },
-                    },
+                      }),
+                    makeEventRecord(14, 'turn/end', { turn: 970, reason: { kind: 'completed' } }),
                   ],
             hasMore: false,
             cursor: 14,
@@ -20251,20 +16116,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       const ctx: CordisRouterContext = {
         hub,
         logger: { warn: () => {} },
-        on: (name: string, fn: (...args: any[]) => unknown) => {
-          if (name === 'session/event') {
-            sessionListeners.add(
-              fn as (session: { id?: string }, event: Record<string, unknown>) => void,
-            );
-          }
-          return () => {
-            if (name === 'session/event') {
-              sessionListeners.delete(
-                fn as (session: { id?: string }, event: Record<string, unknown>) => void,
-              );
-            }
-          };
-        },
+        on: sessionBus.on,
         sessionController: controllerV1,
       };
 
@@ -20282,11 +16134,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       });
 
       try {
-        const emit = (event: Record<string, unknown>): void => {
-          for (const listener of sessionListeners) {
-            listener({ id: sessionId }, event);
-          }
-        };
+        const emit = (event: Record<string, unknown>): void => sessionBus.emit(event, sessionId);
 
         await router.ownerSession.ensureSession();
         await router.handleAdminWechatMessage({
@@ -20295,9 +16143,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           text: `Idle controller swap ${mode}`,
           seq: 1,
         });
-        for (let i = 0; i < 40 && !reqA; i += 1) {
-          await delay(5);
-        }
+        await delayWhile(() => !reqA, 40, 5);
         assert.ok(reqA, mode);
         emit({ type: 'turn/start', data: { turn: 970 } });
         emit({ type: 'user/message', data: { source: { kind: 'user', rpcId: reqA } } });
@@ -20307,9 +16153,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         ctx.sessionController = controllerV2;
         releaseSecondIdle();
 
-        for (let i = 0; i < 120 && router.ownerSession.getActiveRunId() !== null; i += 1) {
-          await delay(10);
-        }
+        await delayWhile(() => router.ownerSession.getActiveRunId() !== null, 120, 10);
         await delay(20);
 
         assert.equal(v1EventsCallsAfterSwap, 0, mode);
@@ -20322,9 +16166,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         );
       } finally {
         releaseSecondIdle();
-        router.dispose();
-        db.close();
-        fs.rmSync(homeDir, { recursive: true, force: true });
+        cleanupRouterEnv(router, db, homeDir);
       }
     }
 
@@ -20332,28 +16174,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     const orphanHub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
     const orphanDb = openRouterDb({ inMemory: true });
     orphanHub.checkMemoDeliveryEligibility = () => ({ eligible: true });
-    orphanHub.registerWechatTransport({
-      send: async () => ({ status: 'sent', deliveryId: 'del-1' }),
-      recentMessages: async () => [],
-      getAtmosphere: async ({ chatId }) => ({
-        chatId,
-        healthy: true,
-        paused: false,
-        messageCount: 0,
-        lastMessageAt: null,
-        secondsSinceLastMessage: null,
-        ownSpokeSince: false,
-        quiet: true,
-        recentMessages: [],
-      }),
-      status: async () => ({
-        ok: true,
-        mode: 'cordis',
-        healthy: true,
-        controllerId: 'wxid_owner_p17_orphan',
-        ownerRevision: 1,
-      }),
-    });
+    registerMockWechatTransport(orphanHub, { ownerId: 'wxid_owner_p17_orphan', ownerRevision: 1 });
 
     const orphanSessionId = 'sess-p17-p11-orphan';
     let memoReqId = '';
@@ -20372,9 +16193,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
 
     const orphanV1 = {
       create: async () => ({ sessionId: orphanSessionId }),
-      resolveAgent: async (sid: string) => ({
-        agent: { id: sid, session: { id: sid }, inject: () => {} },
-      }),
+      resolveAgent: async (sid: string) => ({ agent: makeBasicAgent(sid) }),
       prompt: async (input: { requestId?: string }) => {
         memoReqId = String(input.requestId ?? '');
         return { accepted: true };
@@ -20394,9 +16213,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     };
     const orphanV2 = {
       create: async () => ({ sessionId: orphanSessionId }),
-      resolveAgent: async (sid: string) => ({
-        agent: { id: sid, session: { id: sid }, inject: () => {} },
-      }),
+      resolveAgent: async (sid: string) => ({ agent: makeBasicAgent(sid) }),
       prompt: async () => ({ accepted: true }),
       state: async () => ({
         cursor: 20,
@@ -20409,18 +16226,8 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         v2EventsCalls += 1;
         return {
           records: [
-            {
-              type: 'event' as const,
-              event: { seq: 10, type: 'turn/start', data: { turn: 975, requestId: memoReqId } },
-            },
-            {
-              type: 'event' as const,
-              event: {
-                seq: 11,
-                type: 'user/message',
-                data: { turn: 975, source: { kind: 'user', rpcId: memoReqId } },
-              },
-            },
+            makeEventRecord(10, 'turn/start', { turn: 975, requestId: memoReqId }),
+            makeEventRecord(11, 'user/message', { turn: 975, source: { kind: 'user', rpcId: memoReqId } }),
           ],
           hasMore: false,
           cursor: 11,
@@ -20465,18 +16272,14 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       orphanCtx.sessionController = orphanV2;
       releaseState();
 
-      for (let i = 0; i < 80 && v2CancelCalls === 0; i += 1) {
-        await delay(10);
-      }
+      await delayWhile(() => v2CancelCalls === 0, 80, 10);
       assert.equal(v1EventsCalls, 0);
       assert.equal(v1CancelCalls, 0);
       assert.ok(v2EventsCalls >= 1);
       assert.equal(v2CancelCalls, 1);
     } finally {
       releaseState();
-      orphanRouter.dispose();
-      orphanDb.close();
-      fs.rmSync(orphanHomeDir, { recursive: true, force: true });
+      cleanupRouterEnv(orphanRouter, orphanDb, orphanHomeDir);
     }
   });
 
@@ -20484,45 +16287,21 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     const placements = ['queued', 'steering'] as const;
 
     for (const placement of placements) {
-      const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), `dsh-router-p17-p12-${placement}-`));
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const db = openRouterDb({ inMemory: true });
+      const { homeDir, hub, db } = createTestEnv(`dsh-router-p17-p12-${placement}-`);
       const sentWechat: WechatSendInput[] = [];
       const ownerAlerts: Array<{ code?: string; title?: string }> = [];
       hub.registerOwnerAlertHandler?.(async (alert) => {
         ownerAlerts.push({ code: alert.code, title: alert.title });
         return true;
       });
-      hub.registerWechatTransport({
-        send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-          sentWechat.push(input);
-          return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-        },
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
-        status: async () => ({
-          ok: true,
-          mode: 'cordis',
-          healthy: true,
-          controllerId: 'wxid_owner_p17_p12',
-          ownerRevision: 1,
-        }),
+      registerMockWechatTransport(hub, {
+        sentTo: sentWechat,
+        ownerId: 'wxid_owner_p17_p12',
+        ownerRevision: 1,
       });
 
       const sessionId = `sess-p17-p12-${placement}`;
-      const sessionListeners = new Set<
-        (session: { id?: string }, event: Record<string, unknown>) => void
-      >();
+      const sessionBus = createSessionEventBus();
       let reqA = '';
       let reqB = '';
       let bInQueue = true;
@@ -20532,25 +16311,10 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       const ctx: CordisRouterContext = {
         hub,
         logger: { warn: () => {} },
-        on: (name: string, fn: (...args: any[]) => unknown) => {
-          if (name === 'session/event') {
-            sessionListeners.add(
-              fn as (session: { id?: string }, event: Record<string, unknown>) => void,
-            );
-          }
-          return () => {
-            if (name === 'session/event') {
-              sessionListeners.delete(
-                fn as (session: { id?: string }, event: Record<string, unknown>) => void,
-              );
-            }
-          };
-        },
+        on: sessionBus.on,
         sessionController: {
           create: async () => ({ sessionId }),
-          resolveAgent: async (sid: string) => ({
-            agent: { id: sid, session: { id: sid }, inject: () => {} },
-          }),
+          resolveAgent: async (sid: string) => ({ agent: makeBasicAgent(sid) }),
           prompt: async (input: { requestId?: string; mode?: string }) => {
             if (input.mode === 'steer') {
               reqB = String(input.requestId ?? '');
@@ -20579,56 +16343,22 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
             records: [
               ...(reqA
                 ? [
-                    {
-                      type: 'event' as const,
-                      event: { seq: 10, type: 'turn/start', data: { turn: 981 } },
-                    },
-                    {
-                      type: 'event' as const,
-                      event: {
-                        seq: 11,
-                        type: 'user/message',
-                        data: { source: { kind: 'user', rpcId: reqA } },
-                      },
-                    },
+                    makeEventRecord(10, 'turn/start', { turn: 981 }),
+                    makeEventRecord(11, 'user/message', { source: { kind: 'user', rpcId: reqA } }),
                   ]
                 : []),
               ...(bDoneInHistory
                 ? [
-                    {
-                      type: 'event' as const,
-                      event: { seq: 30, type: 'turn/start', data: { turn: 982 } },
-                    },
-                    {
-                      type: 'event' as const,
-                      event: {
-                        seq: 31,
-                        type: 'user/message',
-                        data: { source: { kind: 'user', rpcId: reqB } },
-                      },
-                    },
-                    {
-                      type: 'event' as const,
-                      event: {
-                        seq: 32,
-                        type: 'assistant/message',
-                        data: {
-                          turn: 982,
-                          message: {
-                            role: 'assistant',
-                            content: [{ type: 'text', text: `B-DELIVERED-${placement}` }],
-                          },
+                    makeEventRecord(30, 'turn/start', { turn: 982 }),
+                    makeEventRecord(31, 'user/message', { source: { kind: 'user', rpcId: reqB } }),
+                    makeEventRecord(32, 'assistant/message', {
+                        turn: 982,
+                        message: {
+                          role: 'assistant',
+                          content: [{ type: 'text', text: `B-DELIVERED-${placement}` }],
                         },
-                      },
-                    },
-                    {
-                      type: 'event' as const,
-                      event: {
-                        seq: 33,
-                        type: 'turn/end',
-                        data: { turn: 982, reason: { kind: 'completed' } },
-                      },
-                    },
+                      }),
+                    makeEventRecord(33, 'turn/end', { turn: 982, reason: { kind: 'completed' } }),
                   ]
                 : []),
             ],
@@ -20651,11 +16381,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       });
 
       try {
-        const emit = (event: Record<string, unknown>): void => {
-          for (const listener of sessionListeners) {
-            listener({ id: sessionId }, event);
-          }
-        };
+        const emit = (event: Record<string, unknown>): void => sessionBus.emit(event, sessionId);
 
         await router.ownerSession.ensureSession();
         await router.handleAdminWechatMessage({
@@ -20664,9 +16390,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           text: `Turn A ${placement}`,
           seq: 1,
         });
-        for (let i = 0; i < 40 && !reqA; i += 1) {
-          await delay(5);
-        }
+        await delayWhile(() => !reqA, 40, 5);
         assert.ok(reqA, placement);
         emit({ type: 'turn/start', data: { turn: 981 } });
         emit({ type: 'user/message', data: { source: { kind: 'user', rpcId: reqA } } });
@@ -20677,9 +16401,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           text: `Steer B ${placement}`,
           seq: 2,
         });
-        for (let i = 0; i < 40 && !reqB; i += 1) {
-          await delay(5);
-        }
+        await delayWhile(() => !reqB, 40, 5);
         assert.ok(reqB, placement);
 
         emit({
@@ -20692,9 +16414,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         });
         emit({ type: 'turn/end', data: { turn: 981, reason: { kind: 'completed' } } });
 
-        for (let i = 0; i < 160 && sentWechat.length < 2; i += 1) {
-          await delay(15);
-        }
+        await delayWhile(() => sentWechat.length < 2, 160, 15);
         await delay(20);
 
         const internalBridge = router.ownerSession as unknown as {
@@ -20709,37 +16429,18 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         assert.equal(router.ownerSession.getActiveRunId(), null, placement);
         assert.deepEqual(ownerAlerts, [], placement);
       } finally {
-        router.dispose();
-        db.close();
-        fs.rmSync(homeDir, { recursive: true, force: true });
+        cleanupRouterEnv(router, db, homeDir);
       }
     }
   });
 
   it('keeps transient WeChat status lookup errors retryable on busy exact memos and normal memo finalize without persisting skipped (Pass-17 P1-3)', async () => {
-    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-p17-p13-'));
-    const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-    const db = openRouterDb({ inMemory: true });
+    const { homeDir, hub, db } = createTestEnv('dsh-router-p17-p13-');
     const sentWechat: WechatSendInput[] = [];
     let statusMode: 'ok' | 'throw' | 'not_ok' | 'changed' = 'ok';
     hub.checkMemoDeliveryEligibility = () => ({ eligible: true });
-    hub.registerWechatTransport({
-      send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-        sentWechat.push(input);
-        return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-      },
-      recentMessages: async () => [],
-      getAtmosphere: async ({ chatId }) => ({
-        chatId,
-        healthy: true,
-        paused: false,
-        messageCount: 0,
-        lastMessageAt: null,
-        secondsSinceLastMessage: null,
-        ownSpokeSince: false,
-        quiet: true,
-        recentMessages: [],
-      }),
+    registerMockWechatTransport(hub, {
+      sentTo: sentWechat,
       status: async () => {
         if (statusMode === 'throw') {
           throw new Error('transient wxarc rpc timeout');
@@ -20767,34 +16468,17 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     });
 
     const sessionId = 'sess-p17-p13';
-    const sessionListeners = new Set<
-      (session: { id?: string }, event: Record<string, unknown>) => void
-    >();
+    const sessionBus = createSessionEventBus();
     let promptCalls = 0;
     const promptReqIds: string[] = [];
 
     const ctx: CordisRouterContext = {
       hub,
       logger: { warn: () => {} },
-      on: (name: string, fn: (...args: any[]) => unknown) => {
-        if (name === 'session/event') {
-          sessionListeners.add(
-            fn as (session: { id?: string }, event: Record<string, unknown>) => void,
-          );
-        }
-        return () => {
-          if (name === 'session/event') {
-            sessionListeners.delete(
-              fn as (session: { id?: string }, event: Record<string, unknown>) => void,
-            );
-          }
-        };
-      },
+      on: sessionBus.on,
       sessionController: {
         create: async () => ({ sessionId }),
-        resolveAgent: async (sid: string) => ({
-          agent: { id: sid, session: { id: sid }, inject: () => {} },
-        }),
+        resolveAgent: async (sid: string) => ({ agent: makeBasicAgent(sid) }),
         prompt: async (input: { requestId?: string }) => {
           promptCalls += 1;
           promptReqIds.push(String(input.requestId ?? ''));
@@ -20815,11 +16499,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     });
 
     try {
-      const emit = (event: Record<string, unknown>): void => {
-        for (const listener of sessionListeners) {
-          listener({ id: sessionId }, event);
-        }
-      };
+      const emit = (event: Record<string, unknown>): void => sessionBus.emit(event, sessionId);
 
       await router.ownerSession.ensureSession();
       await router.handleAdminWechatMessage({
@@ -20828,9 +16508,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         text: 'Long running task',
         seq: 1,
       });
-      for (let i = 0; i < 40 && promptReqIds.length < 1; i += 1) {
-        await delay(5);
-      }
+      await delayWhile(() => promptReqIds.length < 1, 40, 5);
       emit({ type: 'turn/start', data: { turn: 985 } });
       emit({ type: 'user/message', data: { source: { kind: 'user', rpcId: promptReqIds[0] } } });
 
@@ -20871,9 +16549,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         },
       });
       emit({ type: 'turn/end', data: { turn: 985, reason: { kind: 'completed' } } });
-      for (let i = 0; i < 60 && router.ownerSession.getActiveRunId() !== null; i += 1) {
-        await delay(10);
-      }
+      await delayWhile(() => router.ownerSession.getActiveRunId() !== null, 60, 10);
 
       const normalMemo = {
         memoId: 'memo-p13-normal-finalize',
@@ -20882,9 +16558,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         basis: '普通便签收尾查询故障',
       };
       const normalPromise = router.ownerSession.enqueueMemo(normalMemo, 'wxid_owner_p17_p13');
-      for (let i = 0; i < 40 && promptReqIds.length < 2; i += 1) {
-        await delay(5);
-      }
+      await delayWhile(() => promptReqIds.length < 2, 40, 5);
       assert.equal(promptReqIds.length, 2);
       const promptCallsBeforeRetry = promptCalls;
       emit({ type: 'turn/start', data: { turn: 986 } });
@@ -20917,9 +16591,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         text: 'Second long running task',
         seq: 2,
       });
-      for (let i = 0; i < 40 && promptReqIds.length < 3; i += 1) {
-        await delay(5);
-      }
+      await delayWhile(() => promptReqIds.length < 3, 40, 5);
       emit({ type: 'turn/start', data: { turn: 987 } });
       emit({ type: 'user/message', data: { source: { kind: 'user', rpcId: promptReqIds[2] } } });
 
@@ -20944,55 +16616,25 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       assert.equal(secondTry?.status, 'skipped');
       assert.equal(secondTry?.detail, 'already_addressed');
     } finally {
-      router.dispose();
-      db.close();
-      fs.rmSync(homeDir, { recursive: true, force: true });
+      cleanupRouterEnv(router, db, homeDir);
     }
   });
 
   it('covers microtask bind during handlePromptTimeout queued return and controller replacement during steer cleanup and steer timeout (Pass-17 test gaps)', async () => {
     for (const webFirst of [true, false]) {
       const label = `microtask_queued_${webFirst ? 'web' : 'wechat'}`;
-      const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), `dsh-router-p17-gap-${label}-`));
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const db = openRouterDb({ inMemory: true });
+      const { homeDir, hub, db } = createTestEnv(`dsh-router-p17-gap-${label}-`);
       const sentWechat: WechatSendInput[] = [];
       const warns: string[] = [];
-      hub.registerWechatTransport({
-        send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-          sentWechat.push(input);
-          return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-        },
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
-        status: async () => ({
-          ok: true,
-          mode: 'cordis',
-          healthy: true,
-          controllerId: 'wxid_owner_p17_gap',
-          ownerRevision: 1,
-        }),
+      registerMockWechatTransport(hub, {
+        sentTo: sentWechat,
+        ownerId: 'wxid_owner_p17_gap',
+        ownerRevision: 1,
       });
 
       const sessionId = `sess-p17-gap-${label}`;
-      const sessionListeners = new Set<
-        (session: { id?: string }, event: Record<string, unknown>) => void
-      >();
-      const emit = (event: Record<string, unknown>): void => {
-        for (const listener of sessionListeners) {
-          listener({ id: sessionId }, event);
-        }
-      };
+      const sessionBus = createSessionEventBus();
+      const emit = (event: Record<string, unknown>): void => sessionBus.emit(event, sessionId);
       let reqA = '';
       let eventsCallCount = 0;
 
@@ -21003,25 +16645,10 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
             warns.push(String(args[0] ?? ''));
           },
         },
-        on: (name: string, fn: (...args: any[]) => unknown) => {
-          if (name === 'session/event') {
-            sessionListeners.add(
-              fn as (session: { id?: string }, event: Record<string, unknown>) => void,
-            );
-          }
-          return () => {
-            if (name === 'session/event') {
-              sessionListeners.delete(
-                fn as (session: { id?: string }, event: Record<string, unknown>) => void,
-              );
-            }
-          };
-        },
+        on: sessionBus.on,
         sessionController: {
           create: async () => ({ sessionId }),
-          resolveAgent: async (sid: string) => ({
-            agent: { id: sid, session: { id: sid }, inject: () => {} },
-          }),
+          resolveAgent: async (sid: string) => ({ agent: makeBasicAgent(sid) }),
           prompt: async (input: { requestId?: string }) => {
             reqA = String(input.requestId ?? '');
             return new Promise<Record<string, unknown>>(() => {});
@@ -21051,40 +16678,13 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
             return {
               records: webFirst
                 ? [
-                    {
-                      type: 'event' as const,
-                      event: { seq: 10, type: 'turn/start', data: { turn: 990 } },
-                    },
-                    {
-                      type: 'event' as const,
-                      event: {
-                        seq: 11,
-                        type: 'user/message',
-                        data: { source: { kind: 'user', rpcId: 'web-first-990' } },
-                      },
-                    },
-                    {
-                      type: 'event' as const,
-                      event: {
-                        seq: 12,
-                        type: 'user/message',
-                        data: { source: { kind: 'user', rpcId: reqA } },
-                      },
-                    },
+                    makeEventRecord(10, 'turn/start', { turn: 990 }),
+                    makeEventRecord(11, 'user/message', { source: { kind: 'user', rpcId: 'web-first-990' } }),
+                    makeEventRecord(12, 'user/message', { source: { kind: 'user', rpcId: reqA } }),
                   ]
                 : [
-                    {
-                      type: 'event' as const,
-                      event: { seq: 10, type: 'turn/start', data: { turn: 990 } },
-                    },
-                    {
-                      type: 'event' as const,
-                      event: {
-                        seq: 11,
-                        type: 'user/message',
-                        data: { source: { kind: 'user', rpcId: reqA } },
-                      },
-                    },
+                    makeEventRecord(10, 'turn/start', { turn: 990 }),
+                    makeEventRecord(11, 'user/message', { source: { kind: 'user', rpcId: reqA } }),
                   ],
               hasMore: false,
               cursor: 12,
@@ -21114,9 +16714,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           seq: 1,
         });
 
-        for (let i = 0; i < 80 && eventsCallCount === 0; i += 1) {
-          await delay(10);
-        }
+        await delayWhile(() => eventsCallCount === 0, 80, 10);
         assert.ok(eventsCallCount >= 1, `${label}:proactive_verify_before_turn_end`);
         await delay(15);
         emit({
@@ -21132,9 +16730,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         });
         emit({ type: 'turn/end', data: { turn: 990, reason: { kind: 'completed' } } });
 
-        for (let i = 0; i < 100 && router.ownerSession.getActiveRunId() !== null; i += 1) {
-          await delay(10);
-        }
+        await delayWhile(() => router.ownerSession.getActiveRunId() !== null, 100, 10);
         await delay(15);
 
         assert.ok(
@@ -21148,47 +16744,21 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           label,
         );
       } finally {
-        router.dispose();
-        db.close();
-        fs.rmSync(homeDir, { recursive: true, force: true });
+        cleanupRouterEnv(router, db, homeDir);
       }
     }
 
     for (const swapPhase of ['steer_cleanup', 'steer_timeout'] as const) {
-      const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), `dsh-router-p17-gap-${swapPhase}-`));
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const db = openRouterDb({ inMemory: true });
+      const { homeDir, hub, db } = createTestEnv(`dsh-router-p17-gap-${swapPhase}-`);
       const sentWechat: WechatSendInput[] = [];
-      hub.registerWechatTransport({
-        send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-          sentWechat.push(input);
-          return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-        },
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
-        status: async () => ({
-          ok: true,
-          mode: 'cordis',
-          healthy: true,
-          controllerId: 'wxid_owner_p17_steer_swap',
-          ownerRevision: 1,
-        }),
+      registerMockWechatTransport(hub, {
+        sentTo: sentWechat,
+        ownerId: 'wxid_owner_p17_steer_swap',
+        ownerRevision: 1,
       });
 
       const sessionId = `sess-p17-gap-${swapPhase}`;
-      const sessionListeners = new Set<
-        (session: { id?: string }, event: Record<string, unknown>) => void
-      >();
+      const sessionBus = createSessionEventBus();
       let reqA = '';
       let reqB = '';
       let v1StateCalls = 0;
@@ -21208,9 +16778,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
 
       const controllerV1 = {
         create: async () => ({ sessionId }),
-        resolveAgent: async (sid: string) => ({
-          agent: { id: sid, session: { id: sid }, inject: () => {} },
-        }),
+        resolveAgent: async (sid: string) => ({ agent: makeBasicAgent(sid) }),
         prompt: async (input: { requestId?: string; mode?: string }) => {
           if (input.mode === 'steer') {
             reqB = String(input.requestId ?? '');
@@ -21240,18 +16808,8 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           return {
             records: reqA
               ? [
-                  {
-                    type: 'event' as const,
-                    event: { seq: 10, type: 'turn/start', data: { turn: 994 } },
-                  },
-                  {
-                    type: 'event' as const,
-                    event: {
-                      seq: 11,
-                      type: 'user/message',
-                      data: { source: { kind: 'user', rpcId: reqA } },
-                    },
-                  },
+                  makeEventRecord(10, 'turn/start', { turn: 994 }),
+                  makeEventRecord(11, 'user/message', { source: { kind: 'user', rpcId: reqA } }),
                 ]
               : [],
             hasMore: false,
@@ -21262,9 +16820,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
 
       const controllerV2 = {
         create: async () => ({ sessionId }),
-        resolveAgent: async (sid: string) => ({
-          agent: { id: sid, session: { id: sid }, inject: () => {} },
-        }),
+        resolveAgent: async (sid: string) => ({ agent: makeBasicAgent(sid) }),
         prompt: async () => ({ accepted: true }),
         state: async () => {
           v2StateCalls += 1;
@@ -21280,40 +16836,16 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           v2EventsCalls += 1;
           v2ThroughSeqs.push(req.throughSeq);
           const allRecords = [
-            {
-              type: 'event' as const,
-              event: { seq: 20, type: 'turn/start', data: { turn: 995 } },
-            },
-            {
-              type: 'event' as const,
-              event: {
-                seq: 21,
-                type: 'user/message',
-                data: { source: { kind: 'user', rpcId: reqB } },
-              },
-            },
-            {
-              type: 'event' as const,
-              event: {
-                seq: 22,
-                type: 'assistant/message',
-                data: {
-                  turn: 995,
-                  message: {
-                    role: 'assistant',
-                    content: [{ type: 'text', text: `B-FROM-V2-${swapPhase}` }],
-                  },
+            makeEventRecord(20, 'turn/start', { turn: 995 }),
+            makeEventRecord(21, 'user/message', { source: { kind: 'user', rpcId: reqB } }),
+            makeEventRecord(22, 'assistant/message', {
+                turn: 995,
+                message: {
+                  role: 'assistant',
+                  content: [{ type: 'text', text: `B-FROM-V2-${swapPhase}` }],
                 },
-              },
-            },
-            {
-              type: 'event' as const,
-              event: {
-                seq: 23,
-                type: 'turn/end',
-                data: { turn: 995, reason: { kind: 'completed' } },
-              },
-            },
+              }),
+            makeEventRecord(23, 'turn/end', { turn: 995, reason: { kind: 'completed' } }),
           ];
           const filtered =
             typeof req.throughSeq === 'number'
@@ -21330,20 +16862,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       const ctx: CordisRouterContext = {
         hub,
         logger: { warn: () => {} },
-        on: (name: string, fn: (...args: any[]) => unknown) => {
-          if (name === 'session/event') {
-            sessionListeners.add(
-              fn as (session: { id?: string }, event: Record<string, unknown>) => void,
-            );
-          }
-          return () => {
-            if (name === 'session/event') {
-              sessionListeners.delete(
-                fn as (session: { id?: string }, event: Record<string, unknown>) => void,
-              );
-            }
-          };
-        },
+        on: sessionBus.on,
         sessionController: controllerV1,
       };
 
@@ -21360,11 +16879,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       });
 
       try {
-        const emit = (event: Record<string, unknown>): void => {
-          for (const listener of sessionListeners) {
-            listener({ id: sessionId }, event);
-          }
-        };
+        const emit = (event: Record<string, unknown>): void => sessionBus.emit(event, sessionId);
 
         await router.ownerSession.ensureSession();
         await router.handleAdminWechatMessage({
@@ -21373,9 +16888,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           text: `Turn A ${swapPhase}`,
           seq: 1,
         });
-        for (let i = 0; i < 40 && !reqA; i += 1) {
-          await delay(5);
-        }
+        await delayWhile(() => !reqA, 40, 5);
         emit({ type: 'turn/start', data: { turn: 994 } });
         emit({ type: 'user/message', data: { source: { kind: 'user', rpcId: reqA } } });
 
@@ -21385,9 +16898,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           text: `Steer B ${swapPhase}`,
           seq: 2,
         });
-        for (let i = 0; i < 40 && !reqB; i += 1) {
-          await delay(5);
-        }
+        await delayWhile(() => !reqB, 40, 5);
         if (swapPhase === 'steer_cleanup') {
           await delay(10);
         }
@@ -21407,9 +16918,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         ctx.sessionController = controllerV2;
         releaseState();
 
-        for (let i = 0; i < 120 && sentWechat.length < 2; i += 1) {
-          await delay(15);
-        }
+        await delayWhile(() => sentWechat.length < 2, 120, 15);
         await delay(20);
 
         assert.equal(v1EventsCallsAfterSwap, 0, swapPhase);
@@ -21427,9 +16936,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         );
       } finally {
         releaseState();
-        router.dispose();
-        db.close();
-        fs.rmSync(homeDir, { recursive: true, force: true });
+        cleanupRouterEnv(router, db, homeDir);
       }
     }
   });
@@ -21447,45 +16954,21 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
 
     for (const tc of ordinaryCases) {
       const label = `ordinary:${tc.kind}:${tc.endReason}:${tc.webFirst ? 'web' : 'wechat'}`;
-      const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-p18-p01-ord-'));
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const db = openRouterDb({ inMemory: true });
+      const { homeDir, hub, db } = createTestEnv('dsh-router-p18-p01-ord-');
       const sentWechat: WechatSendInput[] = [];
       const ownerAlerts: Array<{ code?: string }> = [];
       hub.registerOwnerAlertHandler?.(async (alert) => {
         ownerAlerts.push({ code: alert.code });
         return true;
       });
-      hub.registerWechatTransport({
-        send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-          sentWechat.push(input);
-          return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-        },
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
-        status: async () => ({
-          ok: true,
-          mode: 'cordis',
-          healthy: true,
-          controllerId: 'wxid_owner_p18_p01',
-          ownerRevision: 1,
-        }),
+      registerMockWechatTransport(hub, {
+        sentTo: sentWechat,
+        ownerId: 'wxid_owner_p18_p01',
+        ownerRevision: 1,
       });
 
       const sessionId = `sess-p18-p01-${tc.kind}-${tc.endReason}-${tc.webFirst ? 'web' : 'wx'}`;
-      const sessionListeners = new Set<
-        (session: { id?: string }, event: Record<string, unknown>) => void
-      >();
+      const sessionBus = createSessionEventBus();
       let reqA = '';
       let eventsCallCount = 0;
       let stateEntered!: () => void;
@@ -21500,25 +16983,10 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       const ctx: CordisRouterContext = {
         hub,
         logger: { warn: () => {} },
-        on: (name: string, fn: (...args: any[]) => unknown) => {
-          if (name === 'session/event') {
-            sessionListeners.add(
-              fn as (session: { id?: string }, event: Record<string, unknown>) => void,
-            );
-          }
-          return () => {
-            if (name === 'session/event') {
-              sessionListeners.delete(
-                fn as (session: { id?: string }, event: Record<string, unknown>) => void,
-              );
-            }
-          };
-        },
+        on: sessionBus.on,
         sessionController: {
           create: async () => ({ sessionId }),
-          resolveAgent: async (sid: string) => ({
-            agent: { id: sid, session: { id: sid }, inject: () => {} },
-          }),
+          resolveAgent: async (sid: string) => ({ agent: makeBasicAgent(sid) }),
           prompt: async (input: { requestId?: string }) => {
             reqA = String(input.requestId ?? '');
             return { accepted: true };
@@ -21543,33 +17011,12 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
               records: tc.webFirst
                 ? [
                     { type: 'event' as const, event: { seq: 10, type: 'turn/start', data: { turn: turnNum } } },
-                    {
-                      type: 'event' as const,
-                      event: {
-                        seq: 11,
-                        type: 'user/message',
-                        data: { turn: turnNum, source: { kind: 'user', rpcId: 'web-first-955' } },
-                      },
-                    },
-                    {
-                      type: 'event' as const,
-                      event: {
-                        seq: 12,
-                        type: 'user/message',
-                        data: { turn: turnNum, source: { kind: 'user', rpcId: reqA } },
-                      },
-                    },
+                    makeEventRecord(11, 'user/message', { turn: turnNum, source: { kind: 'user', rpcId: 'web-first-955' } }),
+                    makeEventRecord(12, 'user/message', { turn: turnNum, source: { kind: 'user', rpcId: reqA } }),
                   ]
                 : [
                     { type: 'event' as const, event: { seq: 10, type: 'turn/start', data: { turn: turnNum } } },
-                    {
-                      type: 'event' as const,
-                      event: {
-                        seq: 11,
-                        type: 'user/message',
-                        data: { turn: turnNum, source: { kind: 'user', rpcId: reqA } },
-                      },
-                    },
+                    makeEventRecord(11, 'user/message', { turn: turnNum, source: { kind: 'user', rpcId: reqA } }),
                   ],
               hasMore: false,
               cursor: 12,
@@ -21591,11 +17038,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       });
 
       try {
-        const emit = (event: Record<string, unknown>): void => {
-          for (const listener of sessionListeners) {
-            listener({ id: sessionId }, event);
-          }
-        };
+        const emit = (event: Record<string, unknown>): void => sessionBus.emit(event, sessionId);
         const internalBridge = router.ownerSession as unknown as {
           activeTurn: unknown;
           canSteerActiveTurn: (turn: unknown) => boolean;
@@ -21608,9 +17051,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           text: `P18 P0-1 ${label}`,
           seq: 1,
         });
-        for (let i = 0; i < 40 && !reqA; i += 1) {
-          await delay(5);
-        }
+        await delayWhile(() => !reqA, 40, 5);
         assert.ok(reqA, label);
 
         if (tc.kind === 'early_end_before_state') {
@@ -21659,9 +17100,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           emit({ type: 'turn/end', data: { turn: 955, reason: { kind: tc.endReason } } });
         }
 
-        for (let i = 0; i < 120 && router.ownerSession.getActiveRunId() !== null; i += 1) {
-          await delay(10);
-        }
+        await delayWhile(() => router.ownerSession.getActiveRunId() !== null, 120, 10);
         await delay(15);
 
         assert.equal(router.ownerSession.getActiveRunId(), null, label);
@@ -21678,9 +17117,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         }
       } finally {
         releaseState();
-        router.dispose();
-        db.close();
-        fs.rmSync(homeDir, { recursive: true, force: true });
+        cleanupRouterEnv(router, db, homeDir);
       }
     }
 
@@ -21695,62 +17132,25 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
 
     for (const tc of memoCases) {
       const label = `memo:${tc.kind}:${tc.replyText}:${tc.endReason}`;
-      const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-p18-p01-memo-'));
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const db = openRouterDb({ inMemory: true });
+      const { homeDir, hub, db } = createTestEnv('dsh-router-p18-p01-memo-');
       const sentWechat: WechatSendInput[] = [];
       let cancelCalls = 0;
       let settleSilenceCalls = 0;
       hub.checkMemoDeliveryEligibility = () => ({ eligible: true });
-      hub.registerWechatTransport({
-        send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-          sentWechat.push(input);
-          return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-        },
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
-        status: async () => ({
-          ok: true,
-          mode: 'cordis',
-          healthy: true,
-          controllerId: 'wxid_owner_p18_memo',
-          ownerRevision: 1,
-        }),
+      registerMockWechatTransport(hub, {
+        sentTo: sentWechat,
+        ownerId: 'wxid_owner_p18_memo',
+        ownerRevision: 1,
       });
 
       const sessionId = `sess-p18-p01-memo-${tc.kind}-${tc.replyText}-${tc.endReason}`;
-      const sessionListeners = new Set<
-        (session: { id?: string }, event: Record<string, unknown>) => void
-      >();
+      const sessionBus = createSessionEventBus();
       const promptReqIds: string[] = [];
 
       const ctx: CordisRouterContext = {
         hub,
         logger: { warn: () => {} },
-        on: (name: string, fn: (...args: any[]) => unknown) => {
-          if (name === 'session/event') {
-            sessionListeners.add(
-              fn as (session: { id?: string }, event: Record<string, unknown>) => void,
-            );
-          }
-          return () => {
-            if (name === 'session/event') {
-              sessionListeners.delete(
-                fn as (session: { id?: string }, event: Record<string, unknown>) => void,
-              );
-            }
-          };
-        },
+        on: sessionBus.on,
         sessionController: {
           create: async () => ({ sessionId }),
           resolveAgent: async (sid: string) => ({
@@ -21778,14 +17178,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
               return {
                 records: [
                   { type: 'event' as const, event: { seq: 20, type: 'turn/start', data: { turn: 957 } } },
-                  {
-                    type: 'event' as const,
-                    event: {
-                      seq: 21,
-                      type: 'user/message',
-                      data: { turn: 957, source: { kind: 'user', rpcId: promptReqIds[1] } },
-                    },
-                  },
+                  makeEventRecord(21, 'user/message', { turn: 957, source: { kind: 'user', rpcId: promptReqIds[1] } }),
                 ],
                 hasMore: false,
                 cursor: 21,
@@ -21794,22 +17187,8 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
             return {
               records: [
                 { type: 'event' as const, event: { seq: 10, type: 'turn/start', data: { turn: 956 } } },
-                {
-                  type: 'event' as const,
-                  event: {
-                    seq: 11,
-                    type: 'user/message',
-                    data: { turn: 956, source: { kind: 'user', rpcId: 'web-first-956' } },
-                  },
-                },
-                {
-                  type: 'event' as const,
-                  event: {
-                    seq: 12,
-                    type: 'user/message',
-                    data: { turn: 956, source: { kind: 'user', rpcId: promptReqIds[0] } },
-                  },
-                },
+                makeEventRecord(11, 'user/message', { turn: 956, source: { kind: 'user', rpcId: 'web-first-956' } }),
+                makeEventRecord(12, 'user/message', { turn: 956, source: { kind: 'user', rpcId: promptReqIds[0] } }),
               ],
               hasMore: false,
               cursor: 12,
@@ -21829,11 +17208,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       });
 
       try {
-        const emit = (event: Record<string, unknown>): void => {
-          for (const listener of sessionListeners) {
-            listener({ id: sessionId }, event);
-          }
-        };
+        const emit = (event: Record<string, unknown>): void => sessionBus.emit(event, sessionId);
         await router.ownerSession.ensureSession();
         const memoInput = {
           memoId: `memo-p18-p01-${tc.kind}-${tc.replyText}-${tc.endReason}`,
@@ -21842,9 +17217,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           basis: '喝水提醒',
         };
         const firstRun = router.ownerSession.enqueueMemo(memoInput, 'wxid_owner_p18_memo');
-        for (let i = 0; i < 40 && promptReqIds.length < 1; i += 1) {
-          await delay(5);
-        }
+        await delayWhile(() => promptReqIds.length < 1, 40, 5);
         assert.equal(promptReqIds.length, 1, label);
 
         if (tc.kind === 'early_end_dropped_web_user') {
@@ -21877,9 +17250,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         assert.equal(db.getMeta(`owner_memo:${memoInput.memoId}`), undefined, label);
 
         const retryRun = router.ownerSession.enqueueMemo(memoInput, 'wxid_owner_p18_memo');
-        for (let i = 0; i < 40 && promptReqIds.length < 2; i += 1) {
-          await delay(5);
-        }
+        await delayWhile(() => promptReqIds.length < 2, 40, 5);
         emit({ type: 'turn/start', data: { turn: 957 } });
         emit({ type: 'user/message', data: { source: { kind: 'user', rpcId: promptReqIds[1] } } });
         emit({
@@ -21899,50 +17270,24 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           label,
         );
       } finally {
-        router.dispose();
-        db.close();
-        fs.rmSync(homeDir, { recursive: true, force: true });
+        cleanupRouterEnv(router, db, homeDir);
       }
     }
   });
 
   it('discards stale V1 pagination pages on mid-pagination controller swap and re-reads controller on submit retry (Pass-18 P0-2)', async () => {
     for (const scenario of ['ordinary', 'memo', 'steered'] as const) {
-      const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), `dsh-router-p18-p02-${scenario}-`));
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const db = openRouterDb({ inMemory: true });
+      const { homeDir, hub, db } = createTestEnv(`dsh-router-p18-p02-${scenario}-`);
       const sentWechat: WechatSendInput[] = [];
       hub.checkMemoDeliveryEligibility = () => ({ eligible: true });
-      hub.registerWechatTransport({
-        send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-          sentWechat.push(input);
-          return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-        },
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
-        status: async () => ({
-          ok: true,
-          mode: 'cordis',
-          healthy: true,
-          controllerId: 'wxid_owner_p18_p02',
-          ownerRevision: 1,
-        }),
+      registerMockWechatTransport(hub, {
+        sentTo: sentWechat,
+        ownerId: 'wxid_owner_p18_p02',
+        ownerRevision: 1,
       });
 
       const sessionId = `sess-p18-p02-${scenario}`;
-      const sessionListeners = new Set<
-        (session: { id?: string }, event: Record<string, unknown>) => void
-      >();
+      const sessionBus = createSessionEventBus();
       let reqA = '';
       let reqB = '';
       let v1Page1Calls = 0;
@@ -21964,9 +17309,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
 
       const controllerV1 = {
         create: async () => ({ sessionId }),
-        resolveAgent: async (sid: string) => ({
-          agent: { id: sid, session: { id: sid }, inject: () => {} },
-        }),
+        resolveAgent: async (sid: string) => ({ agent: makeBasicAgent(sid) }),
         prompt: async (input: { requestId?: string; mode?: string }) => {
           if (input.mode === 'steer') {
             reqB = String(input.requestId ?? '');
@@ -21987,14 +17330,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
             return {
               records: [
                 { type: 'event' as const, event: { seq: 1, type: 'turn/start', data: { turn: 963 } } },
-                {
-                  type: 'event' as const,
-                  event: {
-                    seq: 2,
-                    type: 'user/message',
-                    data: { turn: 963, source: { kind: 'user', rpcId: reqA } },
-                  },
-                },
+                makeEventRecord(2, 'user/message', { turn: 963, source: { kind: 'user', rpcId: reqA } }),
               ],
               hasMore: false,
               cursor: 2,
@@ -22006,30 +17342,13 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
             await page1Gate;
             return {
               records: [
-                {
-                  type: 'event' as const,
-                  event: {
-                    seq: 48,
-                    type: 'user/message',
-                    data: { turn: targetTurn, source: { kind: 'user', rpcId: getTargetReq() } },
-                  },
-                },
-                {
-                  type: 'event' as const,
-                  event: {
-                    seq: 49,
-                    type: 'assistant/message',
-                    data: {
-                      turn: targetTurn,
-                      step: 1,
-                      message: { role: 'assistant', content: [{ type: 'text', text: 'WEB-PRIVATE' }] },
-                    },
-                  },
-                },
-                {
-                  type: 'event' as const,
-                  event: { seq: 50, type: 'turn/end', data: { turn: targetTurn, reason: { kind: 'completed' } } },
-                },
+                makeEventRecord(48, 'user/message', { turn: targetTurn, source: { kind: 'user', rpcId: getTargetReq() } }),
+                makeEventRecord(49, 'assistant/message', {
+                    turn: targetTurn,
+                    step: 1,
+                    message: { role: 'assistant', content: [{ type: 'text', text: 'WEB-PRIVATE' }] },
+                  }),
+                makeEventRecord(50, 'turn/end', { turn: targetTurn, reason: { kind: 'completed' } }),
               ],
               hasMore: true,
               cursor: 50,
@@ -22039,14 +17358,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           return {
             records: [
               { type: 'event' as const, event: { seq: 40, type: 'turn/start', data: { turn: targetTurn } } },
-              {
-                type: 'event' as const,
-                event: {
-                  seq: 41,
-                  type: 'user/message',
-                  data: { turn: targetTurn, source: { kind: 'user', rpcId: getTargetReq() } },
-                },
-              },
+              makeEventRecord(41, 'user/message', { turn: targetTurn, source: { kind: 'user', rpcId: getTargetReq() } }),
             ],
             hasMore: false,
             cursor: 50,
@@ -22056,9 +17368,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
 
       const controllerV2 = {
         create: async () => ({ sessionId }),
-        resolveAgent: async (sid: string) => ({
-          agent: { id: sid, session: { id: sid }, inject: () => {} },
-        }),
+        resolveAgent: async (sid: string) => ({ agent: makeBasicAgent(sid) }),
         prompt: async () => ({ accepted: true }),
         state: async () => ({
           cursor: 50,
@@ -22075,38 +17385,14 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           return {
             records: [
               { type: 'event' as const, event: { seq: 40, type: 'turn/start', data: { turn: targetTurn } } },
-              {
-                type: 'event' as const,
-                event: {
-                  seq: 41,
-                  type: 'user/message',
-                  data: { turn: targetTurn, source: { kind: 'user', rpcId: 'web-first-v2' } },
-                },
-              },
-              {
-                type: 'event' as const,
-                event: {
-                  seq: 48,
-                  type: 'user/message',
-                  data: { turn: targetTurn, source: { kind: 'user', rpcId: getTargetReq() } },
-                },
-              },
-              {
-                type: 'event' as const,
-                event: {
-                  seq: 49,
-                  type: 'assistant/message',
-                  data: {
-                    turn: targetTurn,
-                    step: 1,
-                    message: { role: 'assistant', content: [{ type: 'text', text: 'WEB-PRIVATE' }] },
-                  },
-                },
-              },
-              {
-                type: 'event' as const,
-                event: { seq: 50, type: 'turn/end', data: { turn: targetTurn, reason: { kind: 'completed' } } },
-              },
+              makeEventRecord(41, 'user/message', { turn: targetTurn, source: { kind: 'user', rpcId: 'web-first-v2' } }),
+              makeEventRecord(48, 'user/message', { turn: targetTurn, source: { kind: 'user', rpcId: getTargetReq() } }),
+              makeEventRecord(49, 'assistant/message', {
+                  turn: targetTurn,
+                  step: 1,
+                  message: { role: 'assistant', content: [{ type: 'text', text: 'WEB-PRIVATE' }] },
+                }),
+              makeEventRecord(50, 'turn/end', { turn: targetTurn, reason: { kind: 'completed' } }),
             ],
             hasMore: false,
             cursor: 50,
@@ -22117,20 +17403,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       const ctx: CordisRouterContext = {
         hub,
         logger: { warn: () => {} },
-        on: (name: string, fn: (...args: any[]) => unknown) => {
-          if (name === 'session/event') {
-            sessionListeners.add(
-              fn as (session: { id?: string }, event: Record<string, unknown>) => void,
-            );
-          }
-          return () => {
-            if (name === 'session/event') {
-              sessionListeners.delete(
-                fn as (session: { id?: string }, event: Record<string, unknown>) => void,
-              );
-            }
-          };
-        },
+        on: sessionBus.on,
         sessionController: controllerV1,
       };
 
@@ -22146,11 +17419,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       });
 
       try {
-        const emit = (event: Record<string, unknown>): void => {
-          for (const listener of sessionListeners) {
-            listener({ id: sessionId }, event);
-          }
-        };
+        const emit = (event: Record<string, unknown>): void => sessionBus.emit(event, sessionId);
         await router.ownerSession.ensureSession();
 
         if (scenario === 'ordinary') {
@@ -22160,9 +17429,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
             text: 'mid-page swap ordinary',
             seq: 1,
           });
-          for (let i = 0; i < 40 && !reqA; i += 1) {
-            await delay(5);
-          }
+          await delayWhile(() => !reqA, 40, 5);
           emit({ type: 'turn/start', data: { turn: targetTurn } });
           emit({ type: 'user/message', data: { source: { kind: 'user', rpcId: reqA } } });
           await waitForWithTimeout(page1EnteredPromise, 3_000, `${scenario}:page1Entered`);
@@ -22177,9 +17444,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
             },
           });
           emit({ type: 'turn/end', data: { turn: targetTurn, reason: { kind: 'completed' } } });
-          for (let i = 0; i < 120 && router.ownerSession.getActiveRunId() !== null; i += 1) {
-            await delay(10);
-          }
+          await delayWhile(() => router.ownerSession.getActiveRunId() !== null, 120, 10);
           await delay(20);
           assert.deepEqual(sentWechat, [], scenario);
         } else if (scenario === 'memo') {
@@ -22192,9 +17457,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
             },
             'wxid_owner_p18_p02',
           );
-          for (let i = 0; i < 40 && !reqA; i += 1) {
-            await delay(5);
-          }
+          await delayWhile(() => !reqA, 40, 5);
           emit({ type: 'turn/start', data: { turn: targetTurn } });
           emit({ type: 'user/message', data: { source: { kind: 'user', rpcId: reqA } } });
           await waitForWithTimeout(page1EnteredPromise, 3_000, `${scenario}:page1Entered`);
@@ -22220,9 +17483,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
             text: 'Turn A before steered swap',
             seq: 1,
           });
-          for (let i = 0; i < 40 && !reqA; i += 1) {
-            await delay(5);
-          }
+          await delayWhile(() => !reqA, 40, 5);
           emit({ type: 'turn/start', data: { turn: 963 } });
           emit({ type: 'user/message', data: { source: { kind: 'user', rpcId: reqA } } });
           await delay(15);
@@ -22232,9 +17493,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
             text: 'Steer B mid-page swap',
             seq: 2,
           });
-          for (let i = 0; i < 40 && !reqB; i += 1) {
-            await delay(5);
-          }
+          await delayWhile(() => !reqB, 40, 5);
           await delay(10);
           armMidPageSwap = true;
           emit({
@@ -22249,9 +17508,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           await waitForWithTimeout(page1EnteredPromise, 3_000, `${scenario}:page1Entered`);
           ctx.sessionController = controllerV2;
           releasePage1();
-          for (let i = 0; i < 120 && v2Calls === 0; i += 1) {
-            await delay(10);
-          }
+          await delayWhile(() => v2Calls === 0, 120, 10);
           await delay(30);
           assert.deepEqual(
             sentWechat.map((s) => s.text),
@@ -22266,16 +17523,12 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         assert.equal(v2FirstCallBeforeSeq, undefined, scenario);
       } finally {
         releasePage1();
-        router.dispose();
-        db.close();
-        fs.rmSync(homeDir, { recursive: true, force: true });
+        cleanupRouterEnv(router, db, homeDir);
       }
     }
 
     {
-      const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-p18-p02-retry-'));
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const db = openRouterDb({ inMemory: true });
+      const { homeDir, hub, db } = createTestEnv('dsh-router-p18-p02-retry-');
       const sentWechat: WechatSendInput[] = [];
       let statusCalls = 0;
       let retryStatusEntered!: () => void;
@@ -22288,23 +17541,8 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       });
       let armStatusPause = false;
 
-      hub.registerWechatTransport({
-        send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-          sentWechat.push(input);
-          return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-        },
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
+      registerMockWechatTransport(hub, {
+        sentTo: sentWechat,
         status: async () => {
           statusCalls += 1;
           if (armStatusPause) {
@@ -22323,18 +17561,14 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       });
 
       const sessionId = 'sess-p18-p02-retry';
-      const sessionListeners = new Set<
-        (session: { id?: string }, event: Record<string, unknown>) => void
-      >();
+      const sessionBus = createSessionEventBus();
       let v1PromptCalls = 0;
       let v2PromptCalls = 0;
       let reqId = '';
 
       const controllerV1 = {
         create: async () => ({ sessionId }),
-        resolveAgent: async (sid: string) => ({
-          agent: { id: sid, session: { id: sid }, inject: () => {} },
-        }),
+        resolveAgent: async (sid: string) => ({ agent: makeBasicAgent(sid) }),
         prompt: async (input: { requestId?: string }) => {
           v1PromptCalls += 1;
           reqId = String(input.requestId ?? '');
@@ -22348,9 +17582,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
 
       const controllerV2 = {
         create: async () => ({ sessionId }),
-        resolveAgent: async (sid: string) => ({
-          agent: { id: sid, session: { id: sid }, inject: () => {} },
-        }),
+        resolveAgent: async (sid: string) => ({ agent: makeBasicAgent(sid) }),
         prompt: async (input: { requestId?: string }) => {
           v2PromptCalls += 1;
           reqId = String(input.requestId ?? '');
@@ -22361,14 +17593,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       const ctx: CordisRouterContext = {
         hub,
         logger: { warn: () => {} },
-        on: (name: string, fn: (...args: any[]) => unknown) => {
-          if (name === 'session/event') {
-            sessionListeners.add(
-              fn as (session: { id?: string }, event: Record<string, unknown>) => void,
-            );
-          }
-          return () => {};
-        },
+        on: sessionBus.on,
         sessionController: controllerV1,
       };
 
@@ -22394,9 +17619,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         ctx.sessionController = controllerV2;
         releaseRetryStatus();
 
-        for (let i = 0; i < 80 && sentWechat.length < 1; i += 1) {
-          await delay(10);
-        }
+        await delayWhile(() => sentWechat.length < 1, 80, 10);
         assert.ok(statusCalls >= 2);
         assert.ok(reqId);
         assert.equal(v1PromptCalls, 1);
@@ -22407,9 +17630,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         );
       } finally {
         releaseRetryStatus();
-        router.dispose();
-        db.close();
-        fs.rmSync(homeDir, { recursive: true, force: true });
+        cleanupRouterEnv(router, db, homeDir);
       }
     }
   });
@@ -22424,40 +17645,15 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     ] as const;
 
     for (const mode of modes) {
-      const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), `dsh-router-p18-p11-${mode}-`));
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const db = openRouterDb({ inMemory: true });
+      const { homeDir, hub, db } = createTestEnv(`dsh-router-p18-p11-${mode}-`);
       let v1CancelCalls = 0;
       let v2CancelCalls = 0;
       let memoReqId = '';
       hub.checkMemoDeliveryEligibility = () => ({ eligible: true });
-      hub.registerWechatTransport({
-        send: async (): Promise<WechatSendResult> => ({ status: 'sent', deliveryId: 'del-1' }),
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
-        status: async () => ({
-          ok: true,
-          mode: 'cordis',
-          healthy: true,
-          controllerId: 'wxid_owner_p18_p11',
-          ownerRevision: 1,
-        }),
-      });
+      registerMockWechatTransport(hub, { ownerId: 'wxid_owner_p18_p11', ownerRevision: 1 });
 
       const sessionId = `sess-p18-p11-${mode}`;
-      const sessionListeners = new Set<
-        (session: { id?: string }, event: Record<string, unknown>) => void
-      >();
+      const sessionBus = createSessionEventBus();
       let eventsEntered!: () => void;
       const eventsEnteredPromise = new Promise<void>((resolve) => {
         eventsEntered = resolve;
@@ -22470,9 +17666,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
 
       const controllerV1 = {
         create: async () => ({ sessionId }),
-        resolveAgent: async (sid: string) => ({
-          agent: { id: sid, session: { id: sid }, inject: () => {} },
-        }),
+        resolveAgent: async (sid: string) => ({ agent: makeBasicAgent(sid) }),
         prompt: async (input: { requestId?: string }) => {
           memoReqId = String(input.requestId ?? '');
           return { accepted: true };
@@ -22496,14 +17690,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
             return {
               records: [
                 { type: 'event' as const, event: { seq: 10, type: 'turn/start', data: { turn: 971 } } },
-                {
-                  type: 'event' as const,
-                  event: {
-                    seq: 11,
-                    type: 'user/message',
-                    data: { turn: 971, source: { kind: 'user', rpcId: memoReqId } },
-                  },
-                },
+                makeEventRecord(11, 'user/message', { turn: 971, source: { kind: 'user', rpcId: memoReqId } }),
               ],
               hasMore: false,
               cursor: 11,
@@ -22513,14 +17700,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
             return {
               records: [
                 { type: 'event' as const, event: { seq: 10, type: 'turn/start', data: { turn: 971 } } },
-                {
-                  type: 'event' as const,
-                  event: {
-                    seq: 11,
-                    type: 'user/message',
-                    data: { turn: 971, source: { kind: 'user', rpcId: memoReqId } },
-                  },
-                },
+                makeEventRecord(11, 'user/message', { turn: 971, source: { kind: 'user', rpcId: memoReqId } }),
               ],
               hasMore: false,
               cursor: 11,
@@ -22529,22 +17709,8 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           return {
             records: [
               { type: 'event' as const, event: { seq: 10, type: 'turn/start', data: { turn: 971 } } },
-              {
-                type: 'event' as const,
-                event: {
-                  seq: 11,
-                  type: 'user/message',
-                  data: { turn: 971, source: { kind: 'user', rpcId: 'web-first-971' } },
-                },
-              },
-              {
-                type: 'event' as const,
-                event: {
-                  seq: 12,
-                  type: 'user/message',
-                  data: { turn: 971, source: { kind: 'user', rpcId: memoReqId } },
-                },
-              },
+              makeEventRecord(11, 'user/message', { turn: 971, source: { kind: 'user', rpcId: 'web-first-971' } }),
+              makeEventRecord(12, 'user/message', { turn: 971, source: { kind: 'user', rpcId: memoReqId } }),
             ],
             hasMore: false,
             cursor: 12,
@@ -22557,9 +17723,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
 
       const controllerV2 = {
         create: async () => ({ sessionId }),
-        resolveAgent: async (sid: string) => ({
-          agent: { id: sid, session: { id: sid }, inject: () => {} },
-        }),
+        resolveAgent: async (sid: string) => ({ agent: makeBasicAgent(sid) }),
         prompt: async () => ({ accepted: true }),
         state: async () => ({
           cursor: 30,
@@ -22571,24 +17735,10 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         events: async () => ({
           records: [
             { type: 'event' as const, event: { seq: 10, type: 'turn/start', data: { turn: 971 } } },
-            {
-              type: 'event' as const,
-              event: {
-                seq: 11,
-                type: 'user/message',
-                data: { turn: 971, source: { kind: 'user', rpcId: memoReqId } },
-              },
-            },
+            makeEventRecord(11, 'user/message', { turn: 971, source: { kind: 'user', rpcId: memoReqId } }),
             { type: 'event' as const, event: { seq: 12, type: 'turn/end', data: { turn: 971, reason: { kind: 'completed' } } } },
             { type: 'event' as const, event: { seq: 20, type: 'turn/start', data: { turn: 972 } } },
-            {
-              type: 'event' as const,
-              event: {
-                seq: 21,
-                type: 'user/message',
-                data: { turn: 972, source: { kind: 'user', rpcId: 'new-web-turn-972' } },
-              },
-            },
+            makeEventRecord(21, 'user/message', { turn: 972, source: { kind: 'user', rpcId: 'new-web-turn-972' } }),
           ],
           hasMore: false,
           cursor: 21,
@@ -22601,20 +17751,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       const ctx: CordisRouterContext = {
         hub,
         logger: { warn: () => {} },
-        on: (name: string, fn: (...args: any[]) => unknown) => {
-          if (name === 'session/event') {
-            sessionListeners.add(
-              fn as (session: { id?: string }, event: Record<string, unknown>) => void,
-            );
-          }
-          return () => {
-            if (name === 'session/event') {
-              sessionListeners.delete(
-                fn as (session: { id?: string }, event: Record<string, unknown>) => void,
-              );
-            }
-          };
-        },
+        on: sessionBus.on,
         sessionController: controllerV1,
       };
 
@@ -22630,11 +17767,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       });
 
       try {
-        const emit = (event: Record<string, unknown>): void => {
-          for (const listener of sessionListeners) {
-            listener({ id: sessionId }, event);
-          }
-        };
+        const emit = (event: Record<string, unknown>): void => sessionBus.emit(event, sessionId);
         await router.ownerSession.ensureSession();
 
         if (mode === 'clean_web_first') {
@@ -22651,9 +17784,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           },
           'wxid_owner_p18_p11',
         );
-        for (let i = 0; i < 40 && !memoReqId; i += 1) {
-          await delay(5);
-        }
+        await delayWhile(() => !memoReqId, 40, 5);
         assert.ok(memoReqId, mode);
 
         if (mode === 'clean_web_first') {
@@ -22693,55 +17824,27 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         } else {
           const res = await waitForWithTimeout(memoPromise, 3_000, `${mode}:memoPromise`);
           assert.equal(res?.status, 'failed', mode);
-          for (let i = 0; i < 60 && v1CancelCalls < 1; i += 1) {
-            await delay(10);
-          }
+          await delayWhile(() => v1CancelCalls < 1, 60, 10);
           assert.equal(v1CancelCalls, 1, mode);
         }
       } finally {
         releaseEvents();
-        router.dispose();
-        db.close();
-        fs.rmSync(homeDir, { recursive: true, force: true });
+        cleanupRouterEnv(router, db, homeDir);
       }
     }
   });
 
   it('retries transiently missing controller.events on 2nd idle check and delivers completed reply with zero interrupt notices (Pass-18 P1-2)', async (t) => {
-    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-p18-p12-'));
-    const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-    const db = openRouterDb({ inMemory: true });
+    const { homeDir, hub, db } = createTestEnv('dsh-router-p18-p12-');
     const sentWechat: WechatSendInput[] = [];
-    hub.registerWechatTransport({
-      send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-        sentWechat.push(input);
-        return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-      },
-      recentMessages: async () => [],
-      getAtmosphere: async ({ chatId }) => ({
-        chatId,
-        healthy: true,
-        paused: false,
-        messageCount: 0,
-        lastMessageAt: null,
-        secondsSinceLastMessage: null,
-        ownSpokeSince: false,
-        quiet: true,
-        recentMessages: [],
-      }),
-      status: async () => ({
-        ok: true,
-        mode: 'cordis',
-        healthy: true,
-        controllerId: 'wxid_owner_p18_p12',
-        ownerRevision: 1,
-      }),
+    registerMockWechatTransport(hub, {
+      sentTo: sentWechat,
+      ownerId: 'wxid_owner_p18_p12',
+      ownerRevision: 1,
     });
 
     const sessionId = 'sess-p18-p12';
-    const sessionListeners = new Set<
-      (session: { id?: string }, event: Record<string, unknown>) => void
-    >();
+    const sessionBus = createSessionEventBus();
     let reqA = '';
     let stateCalls = 0;
     let eventsRestored = false;
@@ -22756,35 +17859,18 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       return {
         records: [
           { type: 'event' as const, event: { seq: 10, type: 'turn/start', data: { turn: 980 } } },
-          {
-            type: 'event' as const,
-            event: {
-              seq: 11,
-              type: 'user/message',
-              data: { turn: 980, source: { kind: 'user', rpcId: reqA } },
-            },
-          },
+          makeEventRecord(11, 'user/message', { turn: 980, source: { kind: 'user', rpcId: reqA } }),
           ...(eventsRestored
             ? [
-                {
-                  type: 'event' as const,
-                  event: {
-                    seq: 12,
-                    type: 'assistant/message',
-                    data: {
-                      turn: 980,
-                      step: 1,
-                      message: {
-                        role: 'assistant',
-                        content: [{ type: 'text', text: 'RECOVERED-AFTER-TRANSIENT-MISSING-EVENTS' }],
-                      },
+                makeEventRecord(12, 'assistant/message', {
+                    turn: 980,
+                    step: 1,
+                    message: {
+                      role: 'assistant',
+                      content: [{ type: 'text', text: 'RECOVERED-AFTER-TRANSIENT-MISSING-EVENTS' }],
                     },
-                  },
-                },
-                {
-                  type: 'event' as const,
-                  event: { seq: 13, type: 'turn/end', data: { turn: 980, reason: { kind: 'completed' } } },
-                },
+                  }),
+                makeEventRecord(13, 'turn/end', { turn: 980, reason: { kind: 'completed' } }),
               ]
             : []),
         ],
@@ -22801,9 +17887,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       events?: typeof eventsFn;
     } = {
       create: async () => ({ sessionId }),
-      resolveAgent: async (sid: string) => ({
-        agent: { id: sid, session: { id: sid }, inject: () => {} },
-      }),
+      resolveAgent: async (sid: string) => ({ agent: makeBasicAgent(sid) }),
       prompt: async (input: { requestId?: string }) => {
         reqA = String(input.requestId ?? '');
         return { accepted: true };
@@ -22833,14 +17917,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     const ctx: CordisRouterContext = {
       hub,
       logger: { warn: () => {} },
-      on: (name: string, fn: (...args: any[]) => unknown) => {
-        if (name === 'session/event') {
-          sessionListeners.add(
-            fn as (session: { id?: string }, event: Record<string, unknown>) => void,
-          );
-        }
-        return () => {};
-      },
+      on: sessionBus.on,
       sessionController: controller,
     };
 
@@ -22857,16 +17934,10 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     });
     t.after(() => {
       for (const timer of restoreTimers) clearTimeout(timer);
-      router.dispose();
-      db.close();
-      fs.rmSync(homeDir, { recursive: true, force: true });
+      cleanupRouterEnv(router, db, homeDir);
     });
 
-    const emit = (event: Record<string, unknown>): void => {
-      for (const listener of sessionListeners) {
-        listener({ id: sessionId }, event);
-      }
-    };
+    const emit = (event: Record<string, unknown>): void => sessionBus.emit(event, sessionId);
 
     await router.ownerSession.ensureSession();
     await router.handleAdminWechatMessage({
@@ -22875,18 +17946,14 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       text: 'transient missing events on 2nd idle',
       seq: 1,
     });
-    for (let i = 0; i < 40 && !reqA; i += 1) {
-      await delay(5);
-    }
+    await delayWhile(() => !reqA, 40, 5);
     emit({ type: 'turn/start', data: { turn: 980 } });
     emit({ type: 'user/message', data: { source: { kind: 'user', rpcId: reqA } } });
     await delay(10);
     stateCalls = 0;
     dshRunning = false;
 
-    for (let i = 0; i < 120 && sentWechat.length < 1; i += 1) {
-      await delay(10);
-    }
+    await delayWhile(() => sentWechat.length < 1, 120, 10);
     await delay(25);
 
     assert.ok(eventsCallsAfterRestore >= 1);
@@ -22898,30 +17965,13 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
   });
 
   it('keeps transient stale owner revision on enqueueMemo retryable while preserving reply cache (Pass-18 P1-3)', async (t) => {
-    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-p18-p13-'));
-    const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-    const db = openRouterDb({ inMemory: true });
+    const { homeDir, hub, db } = createTestEnv('dsh-router-p18-p13-');
     const sentWechat: WechatSendInput[] = [];
     let statusQueryCount = 0;
     let returnStaleRev3Once = false;
     hub.checkMemoDeliveryEligibility = () => ({ eligible: true });
-    hub.registerWechatTransport({
-      send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-        sentWechat.push(input);
-        return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-      },
-      recentMessages: async () => [],
-      getAtmosphere: async ({ chatId }) => ({
-        chatId,
-        healthy: true,
-        paused: false,
-        messageCount: 0,
-        lastMessageAt: null,
-        secondsSinceLastMessage: null,
-        ownSpokeSince: false,
-        quiet: true,
-        recentMessages: [],
-      }),
+    registerMockWechatTransport(hub, {
+      sentTo: sentWechat,
       status: async () => {
         statusQueryCount += 1;
         if (returnStaleRev3Once) {
@@ -22950,9 +18000,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       on: () => () => {},
       sessionController: {
         create: async () => ({ sessionId: 'sess-p18-p13' }),
-        resolveAgent: async (sid: string) => ({
-          agent: { id: sid, session: { id: sid }, inject: () => {} },
-        }),
+        resolveAgent: async (sid: string) => ({ agent: makeBasicAgent(sid) }),
         prompt: async () => ({ accepted: true }),
       },
     };
@@ -22966,9 +18014,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       ownerDebounceMs: 0,
     });
     t.after(() => {
-      router.dispose();
-      db.close();
-      fs.rmSync(homeDir, { recursive: true, force: true });
+      cleanupRouterEnv(router, db, homeDir);
     });
 
     await router.ownerSession.ensureSession();
@@ -23012,14 +18058,12 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
 
   it('permanently skips confirmed wxarc skipped/owner_changed on busy-direct and normal memos and rejects busy-direct revision bumps (Pass-18 P1-4)', async () => {
     for (const mode of ['busy_direct_sender_skipped', 'normal_finalize_sender_skipped', 'busy_direct_revision_bump'] as const) {
-      const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), `dsh-router-p18-p14-${mode}-`));
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const db = openRouterDb({ inMemory: true });
+      const { homeDir, hub, db } = createTestEnv(`dsh-router-p18-p14-${mode}-`);
       const sendInputs: WechatSendInput[] = [];
       let liveRevision = 4;
       let senderReportsOwnerChanged = mode !== 'busy_direct_revision_bump';
       hub.checkMemoDeliveryEligibility = () => ({ eligible: true });
-      hub.registerWechatTransport({
+      registerMockWechatTransport(hub, {
         send: async (input: WechatSendInput): Promise<WechatSendResult> => {
           sendInputs.push(input);
           if (senderReportsOwnerChanged) {
@@ -23029,49 +18073,20 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           }
           return { status: 'sent', deliveryId: `del-${sendInputs.length}` };
         },
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
-        status: async () => ({
-          ok: true,
-          mode: 'cordis',
-          healthy: true,
-          controllerId: 'wxid_owner_p18_p14',
-          ownerRevision: liveRevision,
-        }),
+        status: async () => makeOkStatus('wxid_owner_p18_p14', liveRevision),
       });
 
       const sessionId = `sess-p18-p14-${mode}`;
-      const sessionListeners = new Set<
-        (session: { id?: string }, event: Record<string, unknown>) => void
-      >();
+      const sessionBus = createSessionEventBus();
       let reqA = '';
 
       const ctx: CordisRouterContext = {
         hub,
         logger: { warn: () => {} },
-        on: (name: string, fn: (...args: any[]) => unknown) => {
-          if (name === 'session/event') {
-            sessionListeners.add(
-              fn as (session: { id?: string }, event: Record<string, unknown>) => void,
-            );
-          }
-          return () => {};
-        },
+        on: sessionBus.on,
         sessionController: {
           create: async () => ({ sessionId }),
-          resolveAgent: async (sid: string) => ({
-            agent: { id: sid, session: { id: sid }, inject: () => {} },
-          }),
+          resolveAgent: async (sid: string) => ({ agent: makeBasicAgent(sid) }),
           prompt: async (input: { requestId?: string }) => {
             reqA = String(input.requestId ?? '');
             return { accepted: true };
@@ -23087,14 +18102,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
             records: reqA
               ? [
                   { type: 'event' as const, event: { seq: 1, type: 'turn/start', data: { turn: 990 } } },
-                  {
-                    type: 'event' as const,
-                    event: {
-                      seq: 2,
-                      type: 'user/message',
-                      data: { turn: 990, source: { kind: 'user', rpcId: reqA } },
-                    },
-                  },
+                  makeEventRecord(2, 'user/message', { turn: 990, source: { kind: 'user', rpcId: reqA } }),
                 ]
               : [],
             hasMore: false,
@@ -23114,11 +18122,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       });
 
       try {
-        const emit = (event: Record<string, unknown>): void => {
-          for (const listener of sessionListeners) {
-            listener({ id: sessionId }, event);
-          }
-        };
+        const emit = (event: Record<string, unknown>): void => sessionBus.emit(event, sessionId);
         await router.ownerSession.ensureSession();
 
         const memoInput = {
@@ -23139,9 +18143,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
             text: 'occupy active turn at rev 4',
             seq: 1,
           });
-          for (let i = 0; i < 40 && !reqA; i += 1) {
-            await delay(5);
-          }
+          await delayWhile(() => !reqA, 40, 5);
           emit({ type: 'turn/start', data: { turn: 990 } });
           emit({ type: 'user/message', data: { source: { kind: 'user', rpcId: reqA } } });
           await delay(15);
@@ -23179,9 +18181,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           );
         } else {
           const runPromise = router.ownerSession.enqueueMemo(memoInput, 'wxid_owner_p18_p14');
-          for (let i = 0; i < 40 && !reqA; i += 1) {
-            await delay(5);
-          }
+          await delayWhile(() => !reqA, 40, 5);
           emit({ type: 'turn/start', data: { turn: 990 } });
           emit({ type: 'user/message', data: { source: { kind: 'user', rpcId: reqA } } });
           emit({
@@ -23207,9 +18207,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           assert.equal(sendInputs.length, 1, mode);
         }
       } finally {
-        router.dispose();
-        db.close();
-        fs.rmSync(homeDir, { recursive: true, force: true });
+        cleanupRouterEnv(router, db, homeDir);
       }
     }
   });
@@ -23224,9 +18222,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     ] as const;
 
     for (const scenario of scenarios) {
-      const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), `dsh-router-p19-p0a-${scenario}-`));
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const db = openRouterDb({ inMemory: true });
+      const { homeDir, hub, db } = createTestEnv(`dsh-router-p19-p0a-${scenario}-`);
       const sentWechat: WechatSendInput[] = [];
       let settleSilenceCalls = 0;
       let eventsCalls = 0;
@@ -23240,23 +18236,8 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       const isIgnoreScenario = scenario === 'retry_memo_ignore_returned_turn';
 
       hub.checkMemoDeliveryEligibility = () => ({ eligible: true });
-      hub.registerWechatTransport({
-        send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-          sentWechat.push(input);
-          return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-        },
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
+      registerMockWechatTransport(hub, {
+        sentTo: sentWechat,
         status: async () => {
           statusCalls += 1;
           if (swapOnNextStatus) {
@@ -23274,9 +18255,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       });
 
       const sessionId = `sess-p19-p0a-${scenario}`;
-      const sessionListeners = new Set<
-        (session: { id?: string }, event: Record<string, unknown>) => void
-      >();
+      const sessionBus = createSessionEventBus();
       const webFirstEvents = async () => {
         eventsCalls += 1;
         if (isRetryScenario && !promptControllers.includes('V2')) {
@@ -23289,40 +18268,16 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         return {
           records: [
             { type: 'event' as const, event: { seq: 1, type: 'turn/start', data: { turn: 701 } } },
-            {
-              type: 'event' as const,
-              event: {
-                seq: 2,
-                type: 'user/message',
-                data: { turn: 701, source: { kind: 'web', rpcId: 'web-first-701' } },
-              },
-            },
-            {
-              type: 'event' as const,
-              event: {
-                seq: 3,
-                type: 'user/message',
-                data: { turn: 701, source: { kind: 'user', rpcId: capturedReqId } },
-              },
-            },
-            {
-              type: 'event' as const,
-              event: {
-                seq: 4,
-                type: 'assistant/message',
-                data: {
-                  turn: 701,
-                  message: {
-                    role: 'assistant',
-                    content: [{ type: 'text', text: isIgnoreScenario ? 'ignore' : 'WEB-PRIVATE' }],
-                  },
+            makeEventRecord(2, 'user/message', { turn: 701, source: { kind: 'web', rpcId: 'web-first-701' } }),
+            makeEventRecord(3, 'user/message', { turn: 701, source: { kind: 'user', rpcId: capturedReqId } }),
+            makeEventRecord(4, 'assistant/message', {
+                turn: 701,
+                message: {
+                  role: 'assistant',
+                  content: [{ type: 'text', text: isIgnoreScenario ? 'ignore' : 'WEB-PRIVATE' }],
                 },
-              },
-            },
-            {
-              type: 'event' as const,
-              event: { seq: 5, type: 'turn/end', data: { turn: 701, reason: { kind: 'completed' } } },
-            },
+              }),
+            makeEventRecord(5, 'turn/end', { turn: 701, reason: { kind: 'completed' } }),
           ],
           hasMore: false,
           cursor: 5,
@@ -23369,20 +18324,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       const ctx: CordisRouterContext = {
         hub,
         logger: { warn: () => {} },
-        on: (name: string, fn: (...args: any[]) => unknown) => {
-          if (name === 'session/event') {
-            sessionListeners.add(
-              fn as (session: { id?: string }, event: Record<string, unknown>) => void,
-            );
-          }
-          return () => {
-            if (name === 'session/event') {
-              sessionListeners.delete(
-                fn as (session: { id?: string }, event: Record<string, unknown>) => void,
-              );
-            }
-          };
-        },
+        on: sessionBus.on,
         sessionController: controllerV1,
       };
 
@@ -23398,11 +18340,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       });
 
       try {
-        const emit = (event: Record<string, unknown>): void => {
-          for (const listener of sessionListeners) {
-            listener({ id: sessionId }, event);
-          }
-        };
+        const emit = (event: Record<string, unknown>): void => sessionBus.emit(event, sessionId);
         await router.ownerSession.ensureSession();
 
         let memoRun: Promise<unknown> | null = null;
@@ -23426,9 +18364,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         }
 
         const expectedPromptCount = isRetryScenario ? 2 : 1;
-        for (let i = 0; i < 60 && promptControllers.length < expectedPromptCount; i += 1) {
-          await delay(5);
-        }
+        await delayWhile(() => promptControllers.length < expectedPromptCount, 60, 5);
         assert.equal(promptControllers.length, expectedPromptCount, scenario);
         assert.ok(capturedReqId, scenario);
 
@@ -23474,9 +18410,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         assert.equal(settleSilenceCalls, 0, scenario);
         assert.ok(statusCalls >= 1, scenario);
       } finally {
-        router.dispose();
-        db.close();
-        fs.rmSync(homeDir, { recursive: true, force: true });
+        cleanupRouterEnv(router, db, homeDir);
       }
     }
   });
@@ -23492,36 +18426,14 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         const sentWechat: WechatSendInput[] = [];
         let reqId = '';
 
-        hub.registerWechatTransport({
-          send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-            sentWechat.push(input);
-            return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-          },
-          recentMessages: async () => [],
-          getAtmosphere: async ({ chatId }) => ({
-            chatId,
-            healthy: true,
-            paused: false,
-            messageCount: 0,
-            lastMessageAt: null,
-            secondsSinceLastMessage: null,
-            ownSpokeSince: false,
-            quiet: true,
-            recentMessages: [],
-          }),
-          status: async () => ({
-            ok: true,
-            mode: 'cordis',
-            healthy: true,
-            controllerId: 'wxid_owner_p19_p0b',
-            ownerRevision: 1,
-          }),
+        registerMockWechatTransport(hub, {
+          sentTo: sentWechat,
+          ownerId: 'wxid_owner_p19_p0b',
+          ownerRevision: 1,
         });
 
         const sessionId = `sess-p19-p0b-${recoveryPath}-${swapDepth}`;
-        const sessionListeners = new Set<
-          (session: { id?: string }, event: Record<string, unknown>) => void
-        >();
+        const sessionBus = createSessionEventBus();
         let v1EventsCalls = 0;
 
         const scheduleMicrotaskSwap = (): void => {
@@ -23536,9 +18448,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
 
         const controllerV1 = {
           create: async () => ({ sessionId }),
-          resolveAgent: async (sid: string) => ({
-            agent: { id: sid, session: { id: sid }, inject: () => {} },
-          }),
+          resolveAgent: async (sid: string) => ({ agent: makeBasicAgent(sid) }),
           prompt: async (input: { requestId?: string }) => {
             reqId = String(input.requestId ?? '');
             if (recoveryPath === 'timeout') {
@@ -23559,29 +18469,12 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
             return {
               records: [
                 { type: 'event' as const, event: { seq: 1, type: 'turn/start', data: { turn: 710 } } },
-                {
-                  type: 'event' as const,
-                  event: {
-                    seq: 2,
-                    type: 'user/message',
-                    data: { turn: 710, source: { kind: 'user', rpcId: reqId } },
-                  },
-                },
-                {
-                  type: 'event' as const,
-                  event: {
-                    seq: 3,
-                    type: 'assistant/message',
-                    data: {
-                      turn: 710,
-                      message: { role: 'assistant', content: [{ type: 'text', text: 'V1-STALE' }] },
-                    },
-                  },
-                },
-                {
-                  type: 'event' as const,
-                  event: { seq: 4, type: 'turn/end', data: { turn: 710, reason: { kind: 'completed' } } },
-                },
+                makeEventRecord(2, 'user/message', { turn: 710, source: { kind: 'user', rpcId: reqId } }),
+                makeEventRecord(3, 'assistant/message', {
+                    turn: 710,
+                    message: { role: 'assistant', content: [{ type: 'text', text: 'V1-STALE' }] },
+                  }),
+                makeEventRecord(4, 'turn/end', { turn: 710, reason: { kind: 'completed' } }),
               ],
               hasMore: false,
               cursor: 4,
@@ -23591,9 +18484,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
 
         const controllerV2 = {
           create: async () => ({ sessionId }),
-          resolveAgent: async (sid: string) => ({
-            agent: { id: sid, session: { id: sid }, inject: () => {} },
-          }),
+          resolveAgent: async (sid: string) => ({ agent: makeBasicAgent(sid) }),
           prompt: async () => ({ accepted: true }),
           state: async () => ({
             cursor: 5,
@@ -23605,37 +18496,13 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           events: async () => ({
             records: [
               { type: 'event' as const, event: { seq: 1, type: 'turn/start', data: { turn: 710 } } },
-              {
-                type: 'event' as const,
-                event: {
-                  seq: 2,
-                  type: 'user/message',
-                  data: { turn: 710, source: { kind: 'web', rpcId: 'web-first-v2' } },
-                },
-              },
-              {
-                type: 'event' as const,
-                event: {
-                  seq: 3,
-                  type: 'user/message',
-                  data: { turn: 710, source: { kind: 'user', rpcId: reqId } },
-                },
-              },
-              {
-                type: 'event' as const,
-                event: {
-                  seq: 4,
-                  type: 'assistant/message',
-                  data: {
-                    turn: 710,
-                    message: { role: 'assistant', content: [{ type: 'text', text: 'WEB-PRIVATE-V2' }] },
-                  },
-                },
-              },
-              {
-                type: 'event' as const,
-                event: { seq: 5, type: 'turn/end', data: { turn: 710, reason: { kind: 'completed' } } },
-              },
+              makeEventRecord(2, 'user/message', { turn: 710, source: { kind: 'web', rpcId: 'web-first-v2' } }),
+              makeEventRecord(3, 'user/message', { turn: 710, source: { kind: 'user', rpcId: reqId } }),
+              makeEventRecord(4, 'assistant/message', {
+                  turn: 710,
+                  message: { role: 'assistant', content: [{ type: 'text', text: 'WEB-PRIVATE-V2' }] },
+                }),
+              makeEventRecord(5, 'turn/end', { turn: 710, reason: { kind: 'completed' } }),
             ],
             hasMore: false,
             cursor: 5,
@@ -23645,20 +18512,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         const ctx: CordisRouterContext = {
           hub,
           logger: { warn: () => {} },
-          on: (name: string, fn: (...args: any[]) => unknown) => {
-            if (name === 'session/event') {
-              sessionListeners.add(
-                fn as (session: { id?: string }, event: Record<string, unknown>) => void,
-              );
-            }
-            return () => {
-              if (name === 'session/event') {
-                sessionListeners.delete(
-                  fn as (session: { id?: string }, event: Record<string, unknown>) => void,
-                );
-              }
-            };
-          },
+          on: sessionBus.on,
           sessionController: controllerV1,
         };
 
@@ -23684,9 +18538,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
             text: `race ${recoveryPath} ${swapDepth}`,
             seq: 1,
           });
-          for (let i = 0; i < 60 && v1EventsCalls < 1; i += 1) {
-            await delay(10);
-          }
+          await delayWhile(() => v1EventsCalls < 1, 60, 10);
           await delay(60);
           assert.ok(v1EventsCalls >= 1, `${recoveryPath}:${swapDepth}`);
           assert.deepEqual(
@@ -23695,17 +18547,13 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
             `${recoveryPath}:${swapDepth}`,
           );
         } finally {
-          router.dispose();
-          db.close();
-          fs.rmSync(homeDir, { recursive: true, force: true });
+          cleanupRouterEnv(router, db, homeDir);
         }
       }
     }
 
     for (const mode of ['ordinary', 'memo_text', 'memo_ignore'] as const) {
-      const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), `dsh-router-p19-p0b-post-${mode}-`));
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const db = openRouterDb({ inMemory: true });
+      const { homeDir, hub, db } = createTestEnv(`dsh-router-p19-p0b-post-${mode}-`);
       const sentWechat: WechatSendInput[] = [];
       let reqId = '';
       let v1EventsCalls = 0;
@@ -23714,36 +18562,14 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       let settleSilenceCalls = 0;
 
       hub.checkMemoDeliveryEligibility = () => ({ eligible: true });
-      hub.registerWechatTransport({
-        send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-          sentWechat.push(input);
-          return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-        },
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
-        status: async () => ({
-          ok: true,
-          mode: 'cordis',
-          healthy: true,
-          controllerId: 'wxid_owner_p19_p0b_post',
-          ownerRevision: 1,
-        }),
+      registerMockWechatTransport(hub, {
+        sentTo: sentWechat,
+        ownerId: 'wxid_owner_p19_p0b_post',
+        ownerRevision: 1,
       });
 
       const sessionId = `sess-p19-p0b-post-${mode}`;
-      const sessionListeners = new Set<
-        (session: { id?: string }, event: Record<string, unknown>) => void
-      >();
+      const sessionBus = createSessionEventBus();
       const makeAgent = (sid: string) => ({
         id: sid,
         session: { id: sid },
@@ -23772,14 +18598,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           return {
             records: [
               { type: 'event' as const, event: { seq: 1, type: 'turn/start', data: { turn: 711 } } },
-              {
-                type: 'event' as const,
-                event: {
-                  seq: 2,
-                  type: 'user/message',
-                  data: { turn: 711, source: { kind: 'user', rpcId: reqId } },
-                },
-              },
+              makeEventRecord(2, 'user/message', { turn: 711, source: { kind: 'user', rpcId: reqId } }),
             ],
             hasMore: false,
             cursor: 2,
@@ -23802,40 +18621,16 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           return {
             records: [
               { type: 'event' as const, event: { seq: 1, type: 'turn/start', data: { turn: 711 } } },
-              {
-                type: 'event' as const,
-                event: {
-                  seq: 2,
-                  type: 'user/message',
-                  data: { turn: 711, source: { kind: 'web', rpcId: 'web-first-711' } },
-                },
-              },
-              {
-                type: 'event' as const,
-                event: {
-                  seq: 3,
-                  type: 'user/message',
-                  data: { turn: 711, source: { kind: 'user', rpcId: reqId } },
-                },
-              },
-              {
-                type: 'event' as const,
-                event: {
-                  seq: 4,
-                  type: 'assistant/message',
-                  data: {
-                    turn: 711,
-                    message: {
-                      role: 'assistant',
-                      content: [{ type: 'text', text: mode === 'memo_ignore' ? 'ignore' : 'WEB-PRIVATE' }],
-                    },
+              makeEventRecord(2, 'user/message', { turn: 711, source: { kind: 'web', rpcId: 'web-first-711' } }),
+              makeEventRecord(3, 'user/message', { turn: 711, source: { kind: 'user', rpcId: reqId } }),
+              makeEventRecord(4, 'assistant/message', {
+                  turn: 711,
+                  message: {
+                    role: 'assistant',
+                    content: [{ type: 'text', text: mode === 'memo_ignore' ? 'ignore' : 'WEB-PRIVATE' }],
                   },
-                },
-              },
-              {
-                type: 'event' as const,
-                event: { seq: 5, type: 'turn/end', data: { turn: 711, reason: { kind: 'completed' } } },
-              },
+                }),
+              makeEventRecord(5, 'turn/end', { turn: 711, reason: { kind: 'completed' } }),
             ],
             hasMore: false,
             cursor: 5,
@@ -23846,20 +18641,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       const ctx: CordisRouterContext = {
         hub,
         logger: { warn: () => {} },
-        on: (name: string, fn: (...args: any[]) => unknown) => {
-          if (name === 'session/event') {
-            sessionListeners.add(
-              fn as (session: { id?: string }, event: Record<string, unknown>) => void,
-            );
-          }
-          return () => {
-            if (name === 'session/event') {
-              sessionListeners.delete(
-                fn as (session: { id?: string }, event: Record<string, unknown>) => void,
-              );
-            }
-          };
-        },
+        on: sessionBus.on,
         sessionController: controllerV1,
       };
 
@@ -23875,11 +18657,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       });
 
       try {
-        const emit = (event: Record<string, unknown>): void => {
-          for (const listener of sessionListeners) {
-            listener({ id: sessionId }, event);
-          }
-        };
+        const emit = (event: Record<string, unknown>): void => sessionBus.emit(event, sessionId);
         await router.ownerSession.ensureSession();
 
         let memoRun: Promise<unknown> | null = null;
@@ -23902,15 +18680,11 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           );
         }
 
-        for (let i = 0; i < 40 && !reqId; i += 1) {
-          await delay(5);
-        }
+        await delayWhile(() => !reqId, 40, 5);
         assert.ok(reqId, mode);
         emit({ type: 'turn/start', data: { turn: 711 } });
         emit({ type: 'user/message', data: { turn: 711, source: { kind: 'user', rpcId: reqId } } });
-        for (let i = 0; i < 40 && v1EventsCalls < 1; i += 1) {
-          await delay(5);
-        }
+        await delayWhile(() => v1EventsCalls < 1, 40, 5);
         await delay(10);
         if (mode === 'ordinary') {
           assert.ok(router.ownerSession.getActiveTaskSummary() !== null, `${mode}:confirmedOnV1`);
@@ -23962,9 +18736,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         );
         assert.equal(settleSilenceCalls, 0, mode);
       } finally {
-        router.dispose();
-        db.close();
-        fs.rmSync(homeDir, { recursive: true, force: true });
+        cleanupRouterEnv(router, db, homeDir);
       }
     }
   });
@@ -23977,9 +18749,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     ] as const;
 
     for (const mode of modes) {
-      const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), `dsh-router-p19-p1a-${mode}-`));
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const db = openRouterDb({ inMemory: true });
+      const { homeDir, hub, db } = createTestEnv(`dsh-router-p19-p1a-${mode}-`);
       let memoReqId = '';
       let cancelCalls = 0;
       let transitionedToWeb8 = false;
@@ -23994,39 +18764,14 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       let sawCancelCheckEvents = false;
 
       hub.checkMemoDeliveryEligibility = () => ({ eligible: true });
-      hub.registerWechatTransport({
-        send: async (): Promise<WechatSendResult> => ({ status: 'sent', deliveryId: 'del-1' }),
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
-        status: async () => ({
-          ok: true,
-          mode: 'cordis',
-          healthy: true,
-          controllerId: 'wxid_owner_p19_p1a',
-          ownerRevision: 1,
-        }),
-      });
+      registerMockWechatTransport(hub, { ownerId: 'wxid_owner_p19_p1a', ownerRevision: 1 });
 
       const sessionId = `sess-p19-p1a-${mode}`;
-      const sessionListeners = new Set<
-        (session: { id?: string }, event: Record<string, unknown>) => void
-      >();
+      const sessionBus = createSessionEventBus();
 
       const controller = {
         create: async () => ({ sessionId }),
-        resolveAgent: async (sid: string) => ({
-          agent: { id: sid, session: { id: sid }, inject: () => {} },
-        }),
+        resolveAgent: async (sid: string) => ({ agent: makeBasicAgent(sid) }),
         prompt: async (input: { requestId?: string }) => {
           memoReqId = String(input.requestId ?? '');
           return { accepted: true };
@@ -24046,31 +18791,14 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           }
           const memoRecords = [
             { type: 'event' as const, event: { seq: 1, type: 'turn/start', data: { turn: 707 } } },
-            {
-              type: 'event' as const,
-              event: {
-                seq: 2,
-                type: 'user/message',
-                data: { turn: 707, source: { kind: 'user', rpcId: memoReqId } },
-              },
-            },
+            makeEventRecord(2, 'user/message', { turn: 707, source: { kind: 'user', rpcId: memoReqId } }),
           ];
           const allRecords = transitionedToWeb8
             ? [
                 ...memoRecords,
-                {
-                  type: 'event' as const,
-                  event: { seq: 3, type: 'turn/end', data: { turn: 707, reason: { kind: 'completed' } } },
-                },
+                makeEventRecord(3, 'turn/end', { turn: 707, reason: { kind: 'completed' } }),
                 { type: 'event' as const, event: { seq: 4, type: 'turn/start', data: { turn: 708 } } },
-                {
-                  type: 'event' as const,
-                  event: {
-                    seq: 5,
-                    type: 'user/message',
-                    data: { turn: 708, source: { kind: 'web', rpcId: 'web-turn-708' } },
-                  },
-                },
+                makeEventRecord(5, 'user/message', { turn: 708, source: { kind: 'web', rpcId: 'web-turn-708' } }),
               ]
             : memoRecords;
           const filtered =
@@ -24091,20 +18819,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       const ctx: CordisRouterContext = {
         hub,
         logger: { warn: () => {} },
-        on: (name: string, fn: (...args: any[]) => unknown) => {
-          if (name === 'session/event') {
-            sessionListeners.add(
-              fn as (session: { id?: string }, event: Record<string, unknown>) => void,
-            );
-          }
-          return () => {
-            if (name === 'session/event') {
-              sessionListeners.delete(
-                fn as (session: { id?: string }, event: Record<string, unknown>) => void,
-              );
-            }
-          };
-        },
+        on: sessionBus.on,
         sessionController: controller,
       };
 
@@ -24120,11 +18835,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       });
 
       try {
-        const emit = (event: Record<string, unknown>): void => {
-          for (const listener of sessionListeners) {
-            listener({ id: sessionId }, event);
-          }
-        };
+        const emit = (event: Record<string, unknown>): void => sessionBus.emit(event, sessionId);
         await router.ownerSession.ensureSession();
 
         const memoPromise = router.ownerSession.enqueueMemo(
@@ -24136,9 +18847,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           },
           'wxid_owner_p19_p1a',
         );
-        for (let i = 0; i < 40 && !memoReqId; i += 1) {
-          await delay(5);
-        }
+        await delayWhile(() => !memoReqId, 40, 5);
         assert.ok(memoReqId, mode);
         emit({ type: 'turn/start', data: { turn: 707 } });
         emit({ type: 'user/message', data: { turn: 707, source: { kind: 'user', rpcId: memoReqId } } });
@@ -24161,9 +18870,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         releaseCancelCheckEvents();
 
         if (mode === 'legit_memo_unchanged_control') {
-          for (let i = 0; i < 60 && cancelCalls < 1; i += 1) {
-            await delay(10);
-          }
+          await delayWhile(() => cancelCalls < 1, 60, 10);
           assert.equal(cancelCalls, 1, mode);
         } else {
           await delay(60);
@@ -24172,60 +18879,32 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         }
       } finally {
         releaseCancelCheckEvents();
-        router.dispose();
-        db.close();
-        fs.rmSync(homeDir, { recursive: true, force: true });
+        cleanupRouterEnv(router, db, homeDir);
       }
     }
   });
 
   it('discards stale V1 state.cursor when controller swaps before 2nd idle check events() reconcile (Pass-19 P1-B)', async () => {
     for (const staleCursor of [1, 2] as const) {
-      const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), `dsh-router-p19-p1b-${staleCursor}-`));
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const db = openRouterDb({ inMemory: true });
+      const { homeDir, hub, db } = createTestEnv(`dsh-router-p19-p1b-${staleCursor}-`);
       const sentWechat: WechatSendInput[] = [];
       let reqId = '';
       let v1StateCalls = 0;
       let v2StateCalls = 0;
       const v2ThroughSeqs: Array<number | undefined> = [];
 
-      hub.registerWechatTransport({
-        send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-          sentWechat.push(input);
-          return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-        },
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
-        status: async () => ({
-          ok: true,
-          mode: 'cordis',
-          healthy: true,
-          controllerId: 'wxid_owner_p19_p1b',
-          ownerRevision: 1,
-        }),
+      registerMockWechatTransport(hub, {
+        sentTo: sentWechat,
+        ownerId: 'wxid_owner_p19_p1b',
+        ownerRevision: 1,
       });
 
       const sessionId = `sess-p19-p1b-${staleCursor}`;
-      const sessionListeners = new Set<
-        (session: { id?: string }, event: Record<string, unknown>) => void
-      >();
+      const sessionBus = createSessionEventBus();
 
       const controllerV1 = {
         create: async () => ({ sessionId }),
-        resolveAgent: async (sid: string) => ({
-          agent: { id: sid, session: { id: sid }, inject: () => {} },
-        }),
+        resolveAgent: async (sid: string) => ({ agent: makeBasicAgent(sid) }),
         prompt: async (input: { requestId?: string }) => {
           reqId = String(input.requestId ?? '');
           return { accepted: true };
@@ -24242,9 +18921,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
 
       const controllerV2 = {
         create: async () => ({ sessionId }),
-        resolveAgent: async (sid: string) => ({
-          agent: { id: sid, session: { id: sid }, inject: () => {} },
-        }),
+        resolveAgent: async (sid: string) => ({ agent: makeBasicAgent(sid) }),
         prompt: async () => ({ accepted: true }),
         state: async () => {
           v2StateCalls += 1;
@@ -24254,29 +18931,12 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           v2ThroughSeqs.push(req.throughSeq);
           const allRecords = [
             { type: 'event' as const, event: { seq: 1, type: 'turn/start', data: { turn: 720 } } },
-            {
-              type: 'event' as const,
-              event: {
-                seq: 2,
-                type: 'user/message',
-                data: { turn: 720, source: { kind: 'user', rpcId: reqId } },
-              },
-            },
-            {
-              type: 'event' as const,
-              event: {
-                seq: 3,
-                type: 'assistant/message',
-                data: {
-                  turn: 720,
-                  message: { role: 'assistant', content: [{ type: 'text', text: 'WX' }] },
-                },
-              },
-            },
-            {
-              type: 'event' as const,
-              event: { seq: 4, type: 'turn/end', data: { turn: 720, reason: { kind: 'completed' } } },
-            },
+            makeEventRecord(2, 'user/message', { turn: 720, source: { kind: 'user', rpcId: reqId } }),
+            makeEventRecord(3, 'assistant/message', {
+                turn: 720,
+                message: { role: 'assistant', content: [{ type: 'text', text: 'WX' }] },
+              }),
+            makeEventRecord(4, 'turn/end', { turn: 720, reason: { kind: 'completed' } }),
           ];
           const filtered =
             typeof req.throughSeq === 'number'
@@ -24293,20 +18953,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       const ctx: CordisRouterContext = {
         hub,
         logger: { warn: () => {} },
-        on: (name: string, fn: (...args: any[]) => unknown) => {
-          if (name === 'session/event') {
-            sessionListeners.add(
-              fn as (session: { id?: string }, event: Record<string, unknown>) => void,
-            );
-          }
-          return () => {
-            if (name === 'session/event') {
-              sessionListeners.delete(
-                fn as (session: { id?: string }, event: Record<string, unknown>) => void,
-              );
-            }
-          };
-        },
+        on: sessionBus.on,
         sessionController: controllerV1,
       };
 
@@ -24331,9 +18978,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           seq: 1,
         });
 
-        for (let i = 0; i < 80 && sentWechat.length < 1; i += 1) {
-          await delay(10);
-        }
+        await delayWhile(() => sentWechat.length < 1, 80, 10);
         await delay(30);
 
         assert.ok(v2StateCalls >= 2, `cursor=${staleCursor},v2StateCalls=${v2StateCalls}`);
@@ -24349,9 +18994,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           `cursor=${staleCursor}`,
         );
       } finally {
-        router.dispose();
-        db.close();
-        fs.rmSync(homeDir, { recursive: true, force: true });
+        cleanupRouterEnv(router, db, homeDir);
       }
     }
   });
@@ -24371,38 +19014,16 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           let eventsCalls = 0;
 
           hub.checkMemoDeliveryEligibility = () => ({ eligible: true });
-          hub.registerWechatTransport({
-            send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-              sentWechat.push(input);
-              return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-            },
-            recentMessages: async () => [],
-            getAtmosphere: async ({ chatId }) => ({
-              chatId,
-              healthy: true,
-              paused: false,
-              messageCount: 0,
-              lastMessageAt: null,
-              secondsSinceLastMessage: null,
-              ownSpokeSince: false,
-              quiet: true,
-              recentMessages: [],
-            }),
-            status: async () => ({
-              ok: true,
-              mode: 'cordis',
-              healthy: true,
-              controllerId: 'wxid_owner_p19_p1c',
-              ownerRevision: 1,
-            }),
+          registerMockWechatTransport(hub, {
+            sentTo: sentWechat,
+            ownerId: 'wxid_owner_p19_p1c',
+            ownerRevision: 1,
           });
 
           const sessionId = `sess-p19-p1c-${format}-${kind}-${historyMode}`;
           const controller = {
             create: async () => ({ sessionId }),
-            resolveAgent: async (sid: string) => ({
-              agent: { id: sid, session: { id: sid }, inject: () => {} },
-            }),
+            resolveAgent: async (sid: string) => ({ agent: makeBasicAgent(sid) }),
             prompt: async (input: { requestId?: string }) => {
               reqId = String(input.requestId ?? '');
               if (format === 'string') return 'WX';
@@ -24414,52 +19035,21 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
               const userRecords =
                 historyMode === 'wechat_first'
                   ? [
-                      {
-                        type: 'event' as const,
-                        event: {
-                          seq: 2,
-                          type: 'user/message',
-                          data: { turn: 730, source: { kind: 'user', rpcId: reqId } },
-                        },
-                      },
+                      makeEventRecord(2, 'user/message', { turn: 730, source: { kind: 'user', rpcId: reqId } }),
                     ]
                   : [
-                      {
-                        type: 'event' as const,
-                        event: {
-                          seq: 2,
-                          type: 'user/message',
-                          data: { turn: 730, source: { kind: 'web', rpcId: 'web-first-730' } },
-                        },
-                      },
-                      {
-                        type: 'event' as const,
-                        event: {
-                          seq: 3,
-                          type: 'user/message',
-                          data: { turn: 730, source: { kind: 'user', rpcId: reqId } },
-                        },
-                      },
+                      makeEventRecord(2, 'user/message', { turn: 730, source: { kind: 'web', rpcId: 'web-first-730' } }),
+                      makeEventRecord(3, 'user/message', { turn: 730, source: { kind: 'user', rpcId: reqId } }),
                     ];
               return {
                 records: [
                   { type: 'event' as const, event: { seq: 1, type: 'turn/start', data: { turn: 730 } } },
                   ...userRecords,
-                  {
-                    type: 'event' as const,
-                    event: {
-                      seq: 4,
-                      type: 'assistant/message',
-                      data: {
-                        turn: 730,
-                        message: { role: 'assistant', content: [{ type: 'text', text: 'WX' }] },
-                      },
-                    },
-                  },
-                  {
-                    type: 'event' as const,
-                    event: { seq: 5, type: 'turn/end', data: { turn: 730, reason: { kind: 'completed' } } },
-                  },
+                  makeEventRecord(4, 'assistant/message', {
+                      turn: 730,
+                      message: { role: 'assistant', content: [{ type: 'text', text: 'WX' }] },
+                    }),
+                  makeEventRecord(5, 'turn/end', { turn: 730, reason: { kind: 'completed' } }),
                 ],
                 hasMore: false,
                 cursor: 5,
@@ -24520,9 +19110,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
                 text: `direct reply ${label}`,
                 seq: 1,
               });
-              for (let i = 0; i < 60 && eventsCalls < 1; i += 1) {
-                await delay(5);
-              }
+              await delayWhile(() => eventsCalls < 1, 60, 5);
               await delay(30);
               assert.ok(eventsCalls >= 1, label);
               if (historyMode === 'wechat_first') {
@@ -24536,9 +19124,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
               }
             }
           } finally {
-            router.dispose();
-            db.close();
-            fs.rmSync(homeDir, { recursive: true, force: true });
+            cleanupRouterEnv(router, db, homeDir);
           }
         }
       }
@@ -24546,9 +19132,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
   });
 
   it('refuses stale lower-revision owner during seedRecentOwnerHistory and seeds only after current owner returns (Pass-19 stale-owner seed)', async () => {
-    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-p19-seed-stale-'));
-    const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-    const db = openRouterDb({ inMemory: true });
+    const { homeDir, hub, db } = createTestEnv('dsh-router-p19-seed-stale-');
     const queriedRoomKeys: string[] = [];
     const injectedTexts: string[] = [];
     let currentOwner: { controllerId: string; ownerRevision: number } = {
@@ -24556,27 +19140,8 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       ownerRevision: 4,
     };
 
-    hub.registerWechatTransport({
-      send: async (): Promise<WechatSendResult> => ({ status: 'sent', deliveryId: 'del-1' }),
-      recentMessages: async () => [],
-      getAtmosphere: async ({ chatId }) => ({
-        chatId,
-        healthy: true,
-        paused: false,
-        messageCount: 0,
-        lastMessageAt: null,
-        secondsSinceLastMessage: null,
-        ownSpokeSince: false,
-        quiet: true,
-        recentMessages: [],
-      }),
-      status: async () => ({
-        ok: true,
-        mode: 'cordis',
-        healthy: true,
-        controllerId: currentOwner.controllerId,
-        ownerRevision: currentOwner.ownerRevision,
-      }),
+    registerMockWechatTransport(hub, {
+      status: async () => makeOkStatus(currentOwner.controllerId, currentOwner.ownerRevision),
     });
 
     const originalVault = hub.vault;
@@ -24655,9 +19220,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       assert.equal(injectedTexts[0]!.includes('wxid_owner_b'), false);
       assert.equal(db.getMeta('owner_session_history_seeded'), sessionId);
     } finally {
-      router.dispose();
-      db.close();
-      fs.rmSync(homeDir, { recursive: true, force: true });
+      cleanupRouterEnv(router, db, homeDir);
     }
   });
 
@@ -24684,9 +19247,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     for (const scenario of scenarios) {
       let blockedCount = 0;
       for (const depth of [0, 1, 2, 3, 4, 5, 6, 7] as const) {
-        const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), `dsh-router-p20-p01-${scenario}-${depth}-`));
-        const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-        const db = openRouterDb({ inMemory: true });
+        const { homeDir, hub, db } = createTestEnv(`dsh-router-p20-p01-${scenario}-${depth}-`);
         const sentWechat: Array<{ input: WechatSendInput; swappedAtCall: boolean }> = [];
         let settleSilenceCalls = 0;
         let settleSilenceAfterSwap = 0;
@@ -24695,14 +19256,8 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         let readyToSwap = false;
         let swapped = false;
         const sessionId = `sess-p20-p01-${scenario}-${depth}`;
-        const sessionListeners = new Set<
-          (session: { id?: string }, event: Record<string, unknown>) => void
-        >();
-        const emit = (event: Record<string, unknown>): void => {
-          for (const listener of sessionListeners) {
-            listener({ id: sessionId }, event);
-          }
-        };
+        const sessionBus = createSessionEventBus();
+        const emit = (event: Record<string, unknown>): void => sessionBus.emit(event, sessionId);
 
         const controllerV2 = {
           create: async () => ({ sessionId }),
@@ -24722,21 +19277,11 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           events: async () => ({
             records: [
               { type: 'event' as const, event: { seq: 1, type: 'turn/start', data: { turn: 801 } } },
-              {
-                type: 'event' as const,
-                event: { seq: 2, type: 'user/message', data: { turn: 801, source: { kind: 'web', rpcId: 'web-only' } } },
-              },
-              {
-                type: 'event' as const,
-                event: {
-                  seq: 3,
-                  type: 'assistant/message',
-                  data: {
-                    turn: 801,
-                    message: { role: 'assistant', content: [{ type: 'text', text: 'WEB-PRIVATE' }] },
-                  },
-                },
-              },
+              makeEventRecord(2, 'user/message', { turn: 801, source: { kind: 'web', rpcId: 'web-only' } }),
+              makeEventRecord(3, 'assistant/message', {
+                  turn: 801,
+                  message: { role: 'assistant', content: [{ type: 'text', text: 'WEB-PRIVATE' }] },
+                }),
               { type: 'event' as const, event: { seq: 4, type: 'turn/end', data: { turn: 801, reason: { kind: 'completed' } } } },
             ],
             hasMore: false,
@@ -24790,47 +19335,19 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
                     scenario === 'steer_comp_swap' && reqB
                       ? [
                           { type: 'event' as const, event: { seq: 10, type: 'turn/start', data: { turn: 801 } } },
-                          {
-                            type: 'event' as const,
-                            event: {
-                              seq: 11,
-                              type: 'user/message',
-                              data: { turn: 801, source: { kind: 'user', rpcId: reqA } },
-                            },
-                          },
+                          makeEventRecord(11, 'user/message', { turn: 801, source: { kind: 'user', rpcId: reqA } }),
                           { type: 'event' as const, event: { seq: 12, type: 'turn/end', data: { turn: 801, reason: { kind: 'completed' } } } },
                           { type: 'event' as const, event: { seq: 13, type: 'turn/start', data: { turn: 802 } } },
-                          {
-                            type: 'event' as const,
-                            event: {
-                              seq: 14,
-                              type: 'user/message',
-                              data: { turn: 802, source: { kind: 'user', rpcId: reqB } },
-                            },
-                          },
-                          {
-                            type: 'event' as const,
-                            event: {
-                              seq: 15,
-                              type: 'assistant/message',
-                              data: {
-                                turn: 802,
-                                message: { role: 'assistant', content: [{ type: 'text', text: 'STEER-STALE' }] },
-                              },
-                            },
-                          },
+                          makeEventRecord(14, 'user/message', { turn: 802, source: { kind: 'user', rpcId: reqB } }),
+                          makeEventRecord(15, 'assistant/message', {
+                              turn: 802,
+                              message: { role: 'assistant', content: [{ type: 'text', text: 'STEER-STALE' }] },
+                            }),
                           { type: 'event' as const, event: { seq: 16, type: 'turn/end', data: { turn: 802, reason: { kind: 'completed' } } } },
                         ]
                       : [
                           { type: 'event' as const, event: { seq: 1, type: 'turn/start', data: { turn: 801 } } },
-                          {
-                            type: 'event' as const,
-                            event: {
-                              seq: 2,
-                              type: 'user/message',
-                              data: { turn: 801, source: { kind: 'user', rpcId: reqA } },
-                            },
-                          },
+                          makeEventRecord(2, 'user/message', { turn: 801, source: { kind: 'user', rpcId: reqA } }),
                         ],
                   hasMore: false,
                   cursor: 16,
@@ -24852,7 +19369,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         };
 
         hub.checkMemoDeliveryEligibility = () => ({ eligible: true });
-        hub.registerWechatTransport({
+        registerMockWechatTransport(hub, {
           send: async (input: WechatSendInput): Promise<WechatSendResult> => {
             sentWechat.push({ input, swappedAtCall: swapped });
             if (scenario === 'steer_comp_swap' && input.text === 'A-OK') {
@@ -24860,18 +19377,6 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
             }
             return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
           },
-          recentMessages: async () => [],
-          getAtmosphere: async ({ chatId }) => ({
-            chatId,
-            healthy: true,
-            paused: false,
-            messageCount: 0,
-            lastMessageAt: null,
-            secondsSinceLastMessage: null,
-            ownSpokeSince: false,
-            quiet: true,
-            recentMessages: [],
-          }),
           status: async () => {
             if (
               readyToSwap &&
@@ -24897,14 +19402,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         const ctx: CordisRouterContext = {
           hub,
           logger: { warn: () => {} },
-          on: (name: string, fn: (...args: any[]) => unknown) => {
-            if (name === 'session/event') {
-              sessionListeners.add(
-                fn as (session: { id?: string }, event: Record<string, unknown>) => void,
-              );
-            }
-            return () => {};
-          },
+          on: sessionBus.on,
           sessionController: controllerV1,
         };
 
@@ -24937,9 +19435,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
               },
               'wxid_owner_p20_p01',
             );
-            for (let i = 0; i < 40 && !reqA; i += 1) {
-              await delay(5);
-            }
+            await delayWhile(() => !reqA, 40, 5);
             emit({ type: 'turn/start', data: { turn: 801 } });
             emit({ type: 'user/message', data: { turn: 801, source: { kind: 'user', rpcId: reqA } } });
             await delay(15);
@@ -24990,9 +19486,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
               text: '查一下慢任务',
               seq: 1,
             });
-            for (let i = 0; i < 40 && !reqA; i += 1) {
-              await delay(5);
-            }
+            await delayWhile(() => !reqA, 40, 5);
             emit({ type: 'turn/start', data: { turn: 801 } });
             emit({ type: 'user/message', data: { turn: 801, source: { kind: 'user', rpcId: reqA } } });
             await delay(10);
@@ -25014,9 +19508,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
               text: '主轮次 A',
               seq: 1,
             });
-            for (let i = 0; i < 40 && !reqA; i += 1) {
-              await delay(5);
-            }
+            await delayWhile(() => !reqA, 40, 5);
             emit({ type: 'turn/start', data: { turn: 801 } });
             emit({ type: 'user/message', data: { turn: 801, source: { kind: 'user', rpcId: reqA } } });
             await delay(15);
@@ -25026,9 +19518,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
               text: '插话 B',
               seq: 2,
             });
-            for (let i = 0; i < 40 && !reqB; i += 1) {
-              await delay(5);
-            }
+            await delayWhile(() => !reqB, 40, 5);
             emit({
               type: 'assistant/message',
               data: {
@@ -25054,9 +19544,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
               text: '普通私聊',
               seq: 1,
             });
-            for (let i = 0; i < 40 && !reqA; i += 1) {
-              await delay(5);
-            }
+            await delayWhile(() => !reqA, 40, 5);
             emit({ type: 'turn/start', data: { turn: 801 } });
             emit({ type: 'user/message', data: { turn: 801, source: { kind: 'user', rpcId: reqA } } });
             await delay(15);
@@ -25085,18 +19573,14 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
             }
           }
         } finally {
-          router.dispose();
-          db.close();
-          fs.rmSync(homeDir, { recursive: true, force: true });
+          cleanupRouterEnv(router, db, homeDir);
         }
       }
       assert.ok(blockedCount >= 1, `${scenario}:blockedCount=${blockedCount}`);
     }
 
     for (const cacheMode of ['controller_swap', 'same_controller_gain_events'] as const) {
-      const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), `dsh-router-p20-p01-cache-${cacheMode}-`));
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const db = openRouterDb({ inMemory: true });
+      const { homeDir, hub, db } = createTestEnv(`dsh-router-p20-p01-cache-${cacheMode}-`);
       const sentWechat: WechatSendInput[] = [];
       let failFirstSend = true;
       let v1PromptCalls = 0;
@@ -25104,17 +19588,11 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       let v2EventsCalls = 0;
       let latestReqId = '';
       const sessionId = `sess-p20-p01-cache-${cacheMode}`;
-      const sessionListeners = new Set<
-        (session: { id?: string }, event: Record<string, unknown>) => void
-      >();
-      const emit = (event: Record<string, unknown>): void => {
-        for (const listener of sessionListeners) {
-          listener({ id: sessionId }, event);
-        }
-      };
+      const sessionBus = createSessionEventBus();
+      const emit = (event: Record<string, unknown>): void => sessionBus.emit(event, sessionId);
 
       hub.checkMemoDeliveryEligibility = () => ({ eligible: true });
-      hub.registerWechatTransport({
+      registerMockWechatTransport(hub, {
         send: async (input: WechatSendInput): Promise<WechatSendResult> => {
           sentWechat.push(input);
           if (failFirstSend) {
@@ -25123,32 +19601,13 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           }
           return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
         },
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
-        status: async () => ({
-          ok: true,
-          mode: 'cordis',
-          healthy: true,
-          controllerId: 'wxid_owner_p20_cache',
-          ownerRevision: 1,
-        }),
+        ownerId: 'wxid_owner_p20_cache',
+        ownerRevision: 1,
       });
 
       const controllerV1: NonNullable<CordisRouterContext['sessionController']> = {
         create: async () => ({ sessionId }),
-        resolveAgent: async (sid: string) => ({
-          agent: { id: sid, session: { id: sid }, inject: () => {} },
-        }),
+        resolveAgent: async (sid: string) => ({ agent: makeBasicAgent(sid) }),
         prompt: async (input: { requestId?: string }) => {
           v1PromptCalls += 1;
           latestReqId = String(input.requestId ?? '');
@@ -25159,10 +19618,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
               events: async () => ({
                 records: [
                   { type: 'event' as const, event: { seq: 1, type: 'turn/start', data: { turn: 901 } } },
-                  {
-                    type: 'event' as const,
-                    event: { seq: 2, type: 'user/message', data: { turn: 901, source: { kind: 'user', rpcId: latestReqId } } },
-                  },
+                  makeEventRecord(2, 'user/message', { turn: 901, source: { kind: 'user', rpcId: latestReqId } }),
                 ],
                 hasMore: false,
                 cursor: 2,
@@ -25173,9 +19629,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
 
       const controllerV2 = {
         create: async () => ({ sessionId }),
-        resolveAgent: async (sid: string) => ({
-          agent: { id: sid, session: { id: sid }, inject: () => {} },
-        }),
+        resolveAgent: async (sid: string) => ({ agent: makeBasicAgent(sid) }),
         prompt: async (input: { requestId?: string }) => {
           v2PromptCalls += 1;
           latestReqId = String(input.requestId ?? '');
@@ -25186,10 +19640,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           return {
             records: [
               { type: 'event' as const, event: { seq: 10, type: 'turn/start', data: { turn: 902 } } },
-              {
-                type: 'event' as const,
-                event: { seq: 11, type: 'user/message', data: { turn: 902, source: { kind: 'user', rpcId: latestReqId } } },
-              },
+              makeEventRecord(11, 'user/message', { turn: 902, source: { kind: 'user', rpcId: latestReqId } }),
             ],
             hasMore: false,
             cursor: 11,
@@ -25200,14 +19651,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       const ctx: CordisRouterContext = {
         hub,
         logger: { warn: () => {} },
-        on: (name: string, fn: (...args: any[]) => unknown) => {
-          if (name === 'session/event') {
-            sessionListeners.add(
-              fn as (session: { id?: string }, event: Record<string, unknown>) => void,
-            );
-          }
-          return () => {};
-        },
+        on: sessionBus.on,
         sessionController: controllerV1,
       };
 
@@ -25230,9 +19674,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           basis: '控制器切换后不能复用旧缓存',
         };
         const firstPromise = router.ownerSession.enqueueMemo(memoInput, 'wxid_owner_p20_cache');
-        for (let i = 0; i < 40 && !latestReqId; i += 1) {
-          await delay(5);
-        }
+        await delayWhile(() => !latestReqId, 40, 5);
         emit({ type: 'turn/start', data: { turn: 901 } });
         emit({ type: 'user/message', data: { turn: 901, source: { kind: 'user', rpcId: latestReqId } } });
         await delay(15);
@@ -25258,10 +19700,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
             return {
               records: [
                 { type: 'event', event: { seq: 10, type: 'turn/start', data: { turn: 902 } } },
-                {
-                  type: 'event',
-                  event: { seq: 11, type: 'user/message', data: { turn: 902, source: { kind: 'user', rpcId: latestReqId } } },
-                },
+                makeEventRecord(11, 'user/message', { turn: 902, source: { kind: 'user', rpcId: latestReqId } }),
               ],
               hasMore: false,
               cursor: 11,
@@ -25270,9 +19709,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         }
 
         const retryPromise = router.ownerSession.enqueueMemo(memoInput, 'wxid_owner_p20_cache');
-        for (let i = 0; i < 40 && !latestReqId; i += 1) {
-          await delay(5);
-        }
+        await delayWhile(() => !latestReqId, 40, 5);
         emit({ type: 'turn/start', data: { turn: 902 } });
         emit({ type: 'user/message', data: { turn: 902, source: { kind: 'user', rpcId: latestReqId } } });
         await delay(15);
@@ -25295,9 +19732,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           cacheMode,
         );
       } finally {
-        router.dispose();
-        db.close();
-        fs.rmSync(homeDir, { recursive: true, force: true });
+        cleanupRouterEnv(router, db, homeDir);
       }
     }
   });
@@ -25314,9 +19749,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
 
     for (const tc of cases) {
       const label = `${tc.kind}:${tc.withTurn ? 'withTurn' : 'noTurn'}:${typeof tc.v1Return === 'string' ? tc.v1Return : tc.v1Return.text}`;
-      const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-p20-p02-'));
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const db = openRouterDb({ inMemory: true });
+      const { homeDir, hub, db } = createTestEnv('dsh-router-p20-p02-');
       const sentWechat: WechatSendInput[] = [];
       let settleSilenceCalls = 0;
       let reqId = '';
@@ -25328,30 +19761,10 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       });
 
       hub.checkMemoDeliveryEligibility = () => ({ eligible: true });
-      hub.registerWechatTransport({
-        send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-          sentWechat.push(input);
-          return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-        },
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
-        status: async () => ({
-          ok: true,
-          mode: 'cordis',
-          healthy: true,
-          controllerId: 'wxid_owner_p20_p02',
-          ownerRevision: 1,
-        }),
+      registerMockWechatTransport(hub, {
+        sentTo: sentWechat,
+        ownerId: 'wxid_owner_p20_p02',
+        ownerRevision: 1,
       });
 
       const sessionId = 'sess-p20-p02';
@@ -25386,21 +19799,11 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           return {
             records: [
               { type: 'event' as const, event: { seq: 1, type: 'turn/start', data: { turn: 21 } } },
-              {
-                type: 'event' as const,
-                event: { seq: 2, type: 'user/message', data: { turn: 21, source: { kind: 'user', rpcId: reqId } } },
-              },
-              {
-                type: 'event' as const,
-                event: {
-                  seq: 3,
-                  type: 'assistant/message',
-                  data: {
-                    turn: 21,
-                    message: { role: 'assistant', content: [{ type: 'text', text: 'WX' }] },
-                  },
-                },
-              },
+              makeEventRecord(2, 'user/message', { turn: 21, source: { kind: 'user', rpcId: reqId } }),
+              makeEventRecord(3, 'assistant/message', {
+                  turn: 21,
+                  message: { role: 'assistant', content: [{ type: 'text', text: 'WX' }] },
+                }),
               { type: 'event' as const, event: { seq: 4, type: 'turn/end', data: { turn: 21, reason: { kind: 'completed' } } } },
             ],
             hasMore: false,
@@ -25456,9 +19859,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           const memoRes = await memoPromise;
           assert.equal(memoRes?.status, 'queued', label);
         } else {
-          for (let i = 0; i < 60 && sentWechat.length < 1; i += 1) {
-            await delay(10);
-          }
+          await delayWhile(() => sentWechat.length < 1, 60, 10);
         }
         await delay(20);
 
@@ -25470,37 +19871,20 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           label,
         );
       } finally {
-        router.dispose();
-        db.close();
-        fs.rmSync(homeDir, { recursive: true, force: true });
+        cleanupRouterEnv(router, db, homeDir);
       }
     }
   });
 
   it('re-queries live owner via refreshOwnerState() after Vault search in seedRecentOwnerHistory without relying on external refreshes (Pass-20 P0-3)', async () => {
     for (const changeStage of ['during_vault', 'during_inject'] as const) {
-      const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), `dsh-router-p20-p03-${changeStage}-`));
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const db = openRouterDb({ inMemory: true });
+      const { homeDir, hub, db } = createTestEnv(`dsh-router-p20-p03-${changeStage}-`);
       const injectedTexts: string[] = [];
       let statusCalls = 0;
       let statusCallsAtVaultReturn = 0;
       let currentOwner = { controllerId: 'wxid_owner_a', ownerRevision: 4 };
 
-      hub.registerWechatTransport({
-        send: async (): Promise<WechatSendResult> => ({ status: 'sent', deliveryId: 'del-1' }),
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
+      registerMockWechatTransport(hub, {
         status: async () => {
           statusCalls += 1;
           return {
@@ -25576,17 +19960,13 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         }
         assert.equal(db.getMeta('owner_session_history_seeded'), undefined, changeStage);
       } finally {
-        router.dispose();
-        db.close();
-        fs.rmSync(homeDir, { recursive: true, force: true });
+        cleanupRouterEnv(router, db, homeDir);
       }
     }
   });
 
   it('forbids cross-controller orphan memo cancel inheritance when neither controller has events() (Pass-20 P1-1)', async () => {
-    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-p20-p11-'));
-    const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-    const db = openRouterDb({ inMemory: true });
+    const { homeDir, hub, db } = createTestEnv('dsh-router-p20-p11-');
     let reqId = '';
     let v1CancelCalls = 0;
     let v2CancelCalls = 0;
@@ -25601,44 +19981,15 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     });
 
     hub.checkMemoDeliveryEligibility = () => ({ eligible: true });
-    hub.registerWechatTransport({
-      send: async (): Promise<WechatSendResult> => ({ status: 'sent', deliveryId: 'del-1' }),
-      recentMessages: async () => [],
-      getAtmosphere: async ({ chatId }) => ({
-        chatId,
-        healthy: true,
-        paused: false,
-        messageCount: 0,
-        lastMessageAt: null,
-        secondsSinceLastMessage: null,
-        ownSpokeSince: false,
-        quiet: true,
-        recentMessages: [],
-      }),
-      status: async () => ({
-        ok: true,
-        mode: 'cordis',
-        healthy: true,
-        controllerId: 'wxid_owner_p20_p11',
-        ownerRevision: 1,
-      }),
-    });
+    registerMockWechatTransport(hub, { ownerId: 'wxid_owner_p20_p11', ownerRevision: 1 });
 
     const sessionId = 'sess-p20-p11';
-    const sessionListeners = new Set<
-      (session: { id?: string }, event: Record<string, unknown>) => void
-    >();
-    const emit = (event: Record<string, unknown>): void => {
-      for (const listener of sessionListeners) {
-        listener({ id: sessionId }, event);
-      }
-    };
+    const sessionBus = createSessionEventBus();
+    const emit = (event: Record<string, unknown>): void => sessionBus.emit(event, sessionId);
 
     const controllerV1 = {
       create: async () => ({ sessionId }),
-      resolveAgent: async (sid: string) => ({
-        agent: { id: sid, session: { id: sid }, inject: () => {} },
-      }),
+      resolveAgent: async (sid: string) => ({ agent: makeBasicAgent(sid) }),
       prompt: async (input: { requestId?: string }) => {
         reqId = String(input.requestId ?? '');
         return { accepted: true };
@@ -25655,9 +20006,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
 
     const controllerV2 = {
       create: async () => ({ sessionId }),
-      resolveAgent: async (sid: string) => ({
-        agent: { id: sid, session: { id: sid }, inject: () => {} },
-      }),
+      resolveAgent: async (sid: string) => ({ agent: makeBasicAgent(sid) }),
       prompt: async () => ({ accepted: true }),
       state: async () => {
         v2StateCalls += 1;
@@ -25671,14 +20020,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     const ctx: CordisRouterContext = {
       hub,
       logger: { warn: () => {} },
-      on: (name: string, fn: (...args: any[]) => unknown) => {
-        if (name === 'session/event') {
-          sessionListeners.add(
-            fn as (session: { id?: string }, event: Record<string, unknown>) => void,
-          );
-        }
-        return () => {};
-      },
+      on: sessionBus.on,
       sessionController: controllerV1,
     };
 
@@ -25704,9 +20046,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         },
         'wxid_owner_p20_p11',
       );
-      for (let i = 0; i < 40 && !reqId; i += 1) {
-        await delay(5);
-      }
+      await delayWhile(() => !reqId, 40, 5);
       emit({ type: 'turn/start', data: { turn: 7 } });
       emit({ type: 'user/message', data: { turn: 7, source: { kind: 'user', rpcId: reqId } } });
 
@@ -25724,63 +20064,31 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       assert.equal(v2StateCalls, 0);
     } finally {
       releaseV1State();
-      router.dispose();
-      db.close();
-      fs.rmSync(homeDir, { recursive: true, force: true });
+      cleanupRouterEnv(router, db, homeDir);
     }
   });
 
   it('never inherits V1 2nd idle verdict onto a still-running replacement V2 controller and delivers WX when V2 finishes (Pass-20 P1-2)', async () => {
-    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-p20-p12-'));
-    const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-    const db = openRouterDb({ inMemory: true });
+    const { homeDir, hub, db } = createTestEnv('dsh-router-p20-p12-');
     const sentWechat: WechatSendInput[] = [];
     let reqId = '';
     let v1StateCalls = 0;
     let v2StateCalls = 0;
     let v2Running = true;
 
-    hub.registerWechatTransport({
-      send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-        sentWechat.push(input);
-        return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-      },
-      recentMessages: async () => [],
-      getAtmosphere: async ({ chatId }) => ({
-        chatId,
-        healthy: true,
-        paused: false,
-        messageCount: 0,
-        lastMessageAt: null,
-        secondsSinceLastMessage: null,
-        ownSpokeSince: false,
-        quiet: true,
-        recentMessages: [],
-      }),
-      status: async () => ({
-        ok: true,
-        mode: 'cordis',
-        healthy: true,
-        controllerId: 'wxid_owner_p20_p12',
-        ownerRevision: 1,
-      }),
+    registerMockWechatTransport(hub, {
+      sentTo: sentWechat,
+      ownerId: 'wxid_owner_p20_p12',
+      ownerRevision: 1,
     });
 
     const sessionId = 'sess-p20-p12';
-    const sessionListeners = new Set<
-      (session: { id?: string }, event: Record<string, unknown>) => void
-    >();
-    const emit = (event: Record<string, unknown>): void => {
-      for (const listener of sessionListeners) {
-        listener({ id: sessionId }, event);
-      }
-    };
+    const sessionBus = createSessionEventBus();
+    const emit = (event: Record<string, unknown>): void => sessionBus.emit(event, sessionId);
 
     const controllerV1 = {
       create: async () => ({ sessionId }),
-      resolveAgent: async (sid: string) => ({
-        agent: { id: sid, session: { id: sid }, inject: () => {} },
-      }),
+      resolveAgent: async (sid: string) => ({ agent: makeBasicAgent(sid) }),
       prompt: async (input: { requestId?: string }) => {
         reqId = String(input.requestId ?? '');
         return { accepted: true };
@@ -25797,9 +20105,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
 
     const controllerV2 = {
       create: async () => ({ sessionId }),
-      resolveAgent: async (sid: string) => ({
-        agent: { id: sid, session: { id: sid }, inject: () => {} },
-      }),
+      resolveAgent: async (sid: string) => ({ agent: makeBasicAgent(sid) }),
       prompt: async () => ({ accepted: true }),
       state: async () => {
         v2StateCalls += 1;
@@ -25809,28 +20115,15 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         records: v2Running
           ? [
               { type: 'event' as const, event: { seq: 1, type: 'turn/start', data: { turn: 512 } } },
-              {
-                type: 'event' as const,
-                event: { seq: 2, type: 'user/message', data: { turn: 512, source: { kind: 'user', rpcId: reqId } } },
-              },
+              makeEventRecord(2, 'user/message', { turn: 512, source: { kind: 'user', rpcId: reqId } }),
             ]
           : [
               { type: 'event' as const, event: { seq: 1, type: 'turn/start', data: { turn: 512 } } },
-              {
-                type: 'event' as const,
-                event: { seq: 2, type: 'user/message', data: { turn: 512, source: { kind: 'user', rpcId: reqId } } },
-              },
-              {
-                type: 'event' as const,
-                event: {
-                  seq: 3,
-                  type: 'assistant/message',
-                  data: {
-                    turn: 512,
-                    message: { role: 'assistant', content: [{ type: 'text', text: 'WX' }] },
-                  },
-                },
-              },
+              makeEventRecord(2, 'user/message', { turn: 512, source: { kind: 'user', rpcId: reqId } }),
+              makeEventRecord(3, 'assistant/message', {
+                  turn: 512,
+                  message: { role: 'assistant', content: [{ type: 'text', text: 'WX' }] },
+                }),
               { type: 'event' as const, event: { seq: 4, type: 'turn/end', data: { turn: 512, reason: { kind: 'completed' } } } },
             ],
         hasMore: false,
@@ -25841,14 +20134,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     const ctx: CordisRouterContext = {
       hub,
       logger: { warn: () => {} },
-      on: (name: string, fn: (...args: any[]) => unknown) => {
-        if (name === 'session/event') {
-          sessionListeners.add(
-            fn as (session: { id?: string }, event: Record<string, unknown>) => void,
-          );
-        }
-        return () => {};
-      },
+      on: sessionBus.on,
       sessionController: controllerV1,
     };
 
@@ -25872,15 +20158,11 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         text: '测试 V2 仍在运行',
         seq: 1,
       });
-      for (let i = 0; i < 40 && !reqId; i += 1) {
-        await delay(5);
-      }
+      await delayWhile(() => !reqId, 40, 5);
       emit({ type: 'turn/start', data: { turn: 512 } });
       emit({ type: 'user/message', data: { turn: 512, source: { kind: 'user', rpcId: reqId } } });
 
-      for (let i = 0; i < 80 && v2StateCalls < 1; i += 1) {
-        await delay(10);
-      }
+      await delayWhile(() => v2StateCalls < 1, 80, 10);
       await delay(30);
       assert.ok(v2StateCalls >= 1);
       assert.equal(sentWechat.length, 0);
@@ -25895,9 +20177,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       });
       emit({ type: 'turn/end', data: { turn: 512, reason: { kind: 'completed' } } });
 
-      for (let i = 0; i < 60 && sentWechat.length < 1; i += 1) {
-        await delay(10);
-      }
+      await delayWhile(() => sentWechat.length < 1, 60, 10);
       await delay(20);
 
       assert.deepEqual(
@@ -25905,9 +20185,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         ['WX'],
       );
     } finally {
-      router.dispose();
-      db.close();
-      fs.rmSync(homeDir, { recursive: true, force: true });
+      cleanupRouterEnv(router, db, homeDir);
     }
   });
 
@@ -25926,39 +20204,17 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
 
     for (const tc of directCases) {
       const label = `${tc.kind}:${tc.format}`;
-      const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-p20-p13-uniq-'));
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const db = openRouterDb({ inMemory: true });
+      const { homeDir, hub, db } = createTestEnv('dsh-router-p20-p13-uniq-');
       const sentWechat: WechatSendInput[] = [];
       let settleSilenceCalls = 0;
       let reqId = '';
       let maxPageRead = 0;
 
       hub.checkMemoDeliveryEligibility = () => ({ eligible: true });
-      hub.registerWechatTransport({
-        send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-          sentWechat.push(input);
-          return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-        },
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
-        status: async () => ({
-          ok: true,
-          mode: 'cordis',
-          healthy: true,
-          controllerId: 'wxid_owner_p20_p13',
-          ownerRevision: 1,
-        }),
+      registerMockWechatTransport(hub, {
+        sentTo: sentWechat,
+        ownerId: 'wxid_owner_p20_p13',
+        ownerRevision: 1,
       });
 
       const sessionId = 'sess-p20-p13-uniq';
@@ -25990,21 +20246,11 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
               return {
                 records: [
                   { type: 'event' as const, event: { seq: 20, type: 'turn/start', data: { turn: 202 } } },
-                  {
-                    type: 'event' as const,
-                    event: { seq: 21, type: 'user/message', data: { turn: 202, source: { kind: 'user', rpcId: reqId } } },
-                  },
-                  {
-                    type: 'event' as const,
-                    event: {
-                      seq: 22,
-                      type: 'assistant/message',
-                      data: {
-                        turn: 202,
-                        message: { role: 'assistant', content: [{ type: 'text', text: tc.reply }] },
-                      },
-                    },
-                  },
+                  makeEventRecord(21, 'user/message', { turn: 202, source: { kind: 'user', rpcId: reqId } }),
+                  makeEventRecord(22, 'assistant/message', {
+                      turn: 202,
+                      message: { role: 'assistant', content: [{ type: 'text', text: tc.reply }] },
+                    }),
                   { type: 'event' as const, event: { seq: 23, type: 'turn/end', data: { turn: 202, reason: { kind: 'completed' } } } },
                 ],
                 hasMore: true,
@@ -26015,21 +20261,11 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
             return {
               records: [
                 { type: 'event' as const, event: { seq: 10, type: 'turn/start', data: { turn: 101 } } },
-                {
-                  type: 'event' as const,
-                  event: { seq: 11, type: 'user/message', data: { turn: 101, source: { kind: 'user', rpcId: reqId } } },
-                },
-                {
-                  type: 'event' as const,
-                  event: {
-                    seq: 12,
-                    type: 'assistant/message',
-                    data: {
-                      turn: 101,
-                      message: { role: 'assistant', content: [{ type: 'text', text: 'OLDER-DUP' }] },
-                    },
-                  },
-                },
+                makeEventRecord(11, 'user/message', { turn: 101, source: { kind: 'user', rpcId: reqId } }),
+                makeEventRecord(12, 'assistant/message', {
+                    turn: 101,
+                    message: { role: 'assistant', content: [{ type: 'text', text: 'OLDER-DUP' }] },
+                  }),
                 { type: 'event' as const, event: { seq: 13, type: 'turn/end', data: { turn: 101, reason: { kind: 'completed' } } } },
               ],
               hasMore: false,
@@ -26076,15 +20312,11 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         assert.equal(sentWechat.length, 0, label);
         assert.equal(settleSilenceCalls, 0, label);
       } finally {
-        router.dispose();
-        db.close();
-        fs.rmSync(homeDir, { recursive: true, force: true });
+        cleanupRouterEnv(router, db, homeDir);
       }
     }
 
-    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-p20-p13-swap25-'));
-    const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-    const db = openRouterDb({ inMemory: true });
+    const { homeDir, hub, db } = createTestEnv('dsh-router-p20-p13-swap25-');
     const sentWechat: WechatSendInput[] = [];
     let reqId = '';
     let v1Running = true;
@@ -26092,47 +20324,19 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     let v1StopPages = 0;
     let v2Pages = 0;
 
-    hub.registerWechatTransport({
-      send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-        sentWechat.push(input);
-        return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-      },
-      recentMessages: async () => [],
-      getAtmosphere: async ({ chatId }) => ({
-        chatId,
-        healthy: true,
-        paused: false,
-        messageCount: 0,
-        lastMessageAt: null,
-        secondsSinceLastMessage: null,
-        ownSpokeSince: false,
-        quiet: true,
-        recentMessages: [],
-      }),
-      status: async () => ({
-        ok: true,
-        mode: 'cordis',
-        healthy: true,
-        controllerId: 'wxid_owner_p20_swap25',
-        ownerRevision: 1,
-      }),
+    registerMockWechatTransport(hub, {
+      sentTo: sentWechat,
+      ownerId: 'wxid_owner_p20_swap25',
+      ownerRevision: 1,
     });
 
     const sessionId = 'sess-p20-p13-swap25';
-    const sessionListeners = new Set<
-      (session: { id?: string }, event: Record<string, unknown>) => void
-    >();
-    const emit = (event: Record<string, unknown>): void => {
-      for (const listener of sessionListeners) {
-        listener({ id: sessionId }, event);
-      }
-    };
+    const sessionBus = createSessionEventBus();
+    const emit = (event: Record<string, unknown>): void => sessionBus.emit(event, sessionId);
 
     const controllerV1 = {
       create: async () => ({ sessionId }),
-      resolveAgent: async (sid: string) => ({
-        agent: { id: sid, session: { id: sid }, inject: () => {} },
-      }),
+      resolveAgent: async (sid: string) => ({ agent: makeBasicAgent(sid) }),
       prompt: async (input: { requestId?: string }) => {
         reqId = String(input.requestId ?? '');
         return { accepted: true };
@@ -26150,10 +20354,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           return {
             records: [
               { type: 'event' as const, event: { seq: 1, type: 'turn/start', data: { turn: 610 } } },
-              {
-                type: 'event' as const,
-                event: { seq: 2, type: 'user/message', data: { turn: 610, source: { kind: 'user', rpcId: reqId } } },
-              },
+              makeEventRecord(2, 'user/message', { turn: 610, source: { kind: 'user', rpcId: reqId } }),
             ],
             hasMore: false,
             cursor: 2,
@@ -26173,9 +20374,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
 
     const controllerV2 = {
       create: async () => ({ sessionId }),
-      resolveAgent: async (sid: string) => ({
-        agent: { id: sid, session: { id: sid }, inject: () => {} },
-      }),
+      resolveAgent: async (sid: string) => ({ agent: makeBasicAgent(sid) }),
       prompt: async () => ({ accepted: true }),
       state: async () => ({ cursor: 800, active: true, running: false, queue: [], pendingInput: [] }),
       events: async (req: { beforeSeq?: number }) => {
@@ -26184,17 +20383,10 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         if (pageNum === 1) {
           return {
             records: [
-              {
-                type: 'event' as const,
-                event: {
-                  seq: 700,
-                  type: 'assistant/message',
-                  data: {
-                    turn: 610,
-                    message: { role: 'assistant', content: [{ type: 'text', text: 'V2-PAGE-8-WX' }] },
-                  },
-                },
-              },
+              makeEventRecord(700, 'assistant/message', {
+                  turn: 610,
+                  message: { role: 'assistant', content: [{ type: 'text', text: 'V2-PAGE-8-WX' }] },
+                }),
               { type: 'event' as const, event: { seq: 701, type: 'turn/end', data: { turn: 610, reason: { kind: 'completed' } } } },
             ],
             hasMore: true,
@@ -26214,10 +20406,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         return {
           records: [
             { type: 'event' as const, event: { seq: 10, type: 'turn/start', data: { turn: 610 } } },
-            {
-              type: 'event' as const,
-              event: { seq: 11, type: 'user/message', data: { turn: 610, source: { kind: 'user', rpcId: reqId } } },
-            },
+            makeEventRecord(11, 'user/message', { turn: 610, source: { kind: 'user', rpcId: reqId } }),
           ],
           hasMore: false,
           cursor: 800,
@@ -26228,14 +20417,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     const ctx: CordisRouterContext = {
       hub,
       logger: { warn: () => {} },
-      on: (name: string, fn: (...args: any[]) => unknown) => {
-        if (name === 'session/event') {
-          sessionListeners.add(
-            fn as (session: { id?: string }, event: Record<string, unknown>) => void,
-          );
-        }
-        return () => {};
-      },
+      on: sessionBus.on,
       sessionController: controllerV1,
     };
 
@@ -26259,20 +20441,14 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         text: '测试中途切换升级 25 页预算',
         seq: 1,
       });
-      for (let i = 0; i < 40 && !reqId; i += 1) {
-        await delay(5);
-      }
+      await delayWhile(() => !reqId, 40, 5);
       emit({ type: 'turn/start', data: { turn: 610 } });
       emit({ type: 'user/message', data: { turn: 610, source: { kind: 'user', rpcId: reqId } } });
-      for (let i = 0; i < 40 && !v1ConfirmDone; i += 1) {
-        await delay(5);
-      }
+      await delayWhile(() => !v1ConfirmDone, 40, 5);
       await delay(15);
       v1Running = false;
 
-      for (let i = 0; i < 120 && sentWechat.length < 1; i += 1) {
-        await delay(10);
-      }
+      await delayWhile(() => sentWechat.length < 1, 120, 10);
       await delay(20);
 
       assert.equal(v1StopPages, 1);
@@ -26282,9 +20458,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         ['V2-PAGE-8-WX'],
       );
     } finally {
-      router.dispose();
-      db.close();
-      fs.rmSync(homeDir, { recursive: true, force: true });
+      cleanupRouterEnv(router, db, homeDir);
     }
   });
 
@@ -26297,30 +20471,13 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       let promptCalls1 = 0;
 
       hub1.checkMemoDeliveryEligibility = () => ({ eligible: true });
-      hub1.registerWechatTransport({
+      registerMockWechatTransport(hub1, {
         send: async (input: WechatSendInput): Promise<WechatSendResult> => {
           sent1.push(input);
           return { status: 'failed', detail: 'transient_gui_busy' };
         },
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
-        status: async () => ({
-          ok: true,
-          mode: 'cordis',
-          healthy: true,
-          controllerId: 'wxid_owner_p21_p01',
-          ownerRevision: 4,
-        }),
+        ownerId: 'wxid_owner_p21_p01',
+        ownerRevision: 4,
       });
 
       const sessionId = 'sess-p21-p01-restart';
@@ -26330,9 +20487,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         on: () => () => {},
         sessionController: {
           create: async () => ({ sessionId }),
-          resolveAgent: async (sid: string) => ({
-            agent: { id: sid, session: { id: sid }, inject: () => {} },
-          }),
+          resolveAgent: async (sid: string) => ({ agent: makeBasicAgent(sid) }),
           prompt: async () => {
             promptCalls1 += 1;
             return 'WEB-PRIVATE';
@@ -26376,30 +20531,10 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         let eventsCalls2 = 0;
         let reqId2 = '';
         hub2.checkMemoDeliveryEligibility = () => ({ eligible: true });
-        hub2.registerWechatTransport({
-          send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-            sent2.push(input);
-            return { status: 'sent', deliveryId: `del-${sent2.length}` };
-          },
-          recentMessages: async () => [],
-          getAtmosphere: async ({ chatId }) => ({
-            chatId,
-            healthy: true,
-            paused: false,
-            messageCount: 0,
-            lastMessageAt: null,
-            secondsSinceLastMessage: null,
-            ownSpokeSince: false,
-            quiet: true,
-            recentMessages: [],
-          }),
-          status: async () => ({
-            ok: true,
-            mode: 'cordis',
-            healthy: true,
-            controllerId: 'wxid_owner_p21_p01',
-            ownerRevision: 4,
-          }),
+        registerMockWechatTransport(hub2, {
+          sentTo: sent2,
+          ownerId: 'wxid_owner_p21_p01',
+          ownerRevision: 4,
         });
 
         const ctx2: CordisRouterContext = {
@@ -26408,9 +20543,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           on: () => () => {},
           sessionController: {
             create: async () => ({ sessionId }),
-            resolveAgent: async (sid: string) => ({
-              agent: { id: sid, session: { id: sid }, inject: () => {} },
-            }),
+            resolveAgent: async (sid: string) => ({ agent: makeBasicAgent(sid) }),
             prompt: async (input: { requestId?: string }) => {
               promptCalls2 += 1;
               reqId2 = String(input.requestId ?? '');
@@ -26421,25 +20554,12 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
               return {
                 records: [
                   { type: 'event' as const, event: { seq: 1, type: 'turn/start', data: { turn: 91 } } },
-                  {
-                    type: 'event' as const,
-                    event: { seq: 2, type: 'user/message', data: { turn: 91, source: { kind: 'user', rpcId: 'web-first' } } },
-                  },
-                  {
-                    type: 'event' as const,
-                    event: { seq: 3, type: 'user/message', data: { turn: 91, source: { kind: 'user', rpcId: reqId2 } } },
-                  },
-                  {
-                    type: 'event' as const,
-                    event: {
-                      seq: 4,
-                      type: 'assistant/message',
-                      data: {
-                        turn: 91,
-                        message: { role: 'assistant', content: [{ type: 'text', text: 'WEB-PRIVATE' }] },
-                      },
-                    },
-                  },
+                  makeEventRecord(2, 'user/message', { turn: 91, source: { kind: 'user', rpcId: 'web-first' } }),
+                  makeEventRecord(3, 'user/message', { turn: 91, source: { kind: 'user', rpcId: reqId2 } }),
+                  makeEventRecord(4, 'assistant/message', {
+                      turn: 91,
+                      message: { role: 'assistant', content: [{ type: 'text', text: 'WEB-PRIVATE' }] },
+                    }),
                   { type: 'event' as const, event: { seq: 5, type: 'turn/end', data: { turn: 91, reason: { kind: 'completed' } } } },
                 ],
                 hasMore: false,
@@ -26482,9 +20602,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     }
 
     {
-      const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-p21-p01-2fail-'));
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const db = openRouterDb({ inMemory: true });
+      const { homeDir, hub, db } = createTestEnv('dsh-router-p21-p01-2fail-');
       const sent: WechatSendInput[] = [];
       let failSendsRemaining = 2;
       let eventsEnabled = false;
@@ -26493,7 +20611,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       let reqId = '';
 
       hub.checkMemoDeliveryEligibility = () => ({ eligible: true });
-      hub.registerWechatTransport({
+      registerMockWechatTransport(hub, {
         send: async (input: WechatSendInput): Promise<WechatSendResult> => {
           sent.push(input);
           if (failSendsRemaining > 0) {
@@ -26502,25 +20620,8 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           }
           return { status: 'sent', deliveryId: `del-${sent.length}` };
         },
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
-        status: async () => ({
-          ok: true,
-          mode: 'cordis',
-          healthy: true,
-          controllerId: 'wxid_owner_p21_p01b',
-          ownerRevision: 4,
-        }),
+        ownerId: 'wxid_owner_p21_p01b',
+        ownerRevision: 4,
       });
 
       const sessionId = 'sess-p21-p01-2fail';
@@ -26529,25 +20630,12 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         return {
           records: [
             { type: 'event' as const, event: { seq: 1, type: 'turn/start', data: { turn: 92 } } },
-            {
-              type: 'event' as const,
-              event: { seq: 2, type: 'user/message', data: { turn: 92, source: { kind: 'user', rpcId: 'web-first' } } },
-            },
-            {
-              type: 'event' as const,
-              event: { seq: 3, type: 'user/message', data: { turn: 92, source: { kind: 'user', rpcId: reqId } } },
-            },
-            {
-              type: 'event' as const,
-              event: {
-                seq: 4,
-                type: 'assistant/message',
-                data: {
-                  turn: 92,
-                  message: { role: 'assistant', content: [{ type: 'text', text: 'WEB-PRIVATE' }] },
-                },
-              },
-            },
+            makeEventRecord(2, 'user/message', { turn: 92, source: { kind: 'user', rpcId: 'web-first' } }),
+            makeEventRecord(3, 'user/message', { turn: 92, source: { kind: 'user', rpcId: reqId } }),
+            makeEventRecord(4, 'assistant/message', {
+                turn: 92,
+                message: { role: 'assistant', content: [{ type: 'text', text: 'WEB-PRIVATE' }] },
+              }),
             { type: 'event' as const, event: { seq: 5, type: 'turn/end', data: { turn: 92, reason: { kind: 'completed' } } } },
           ],
           hasMore: false,
@@ -26561,9 +20649,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         on: () => () => {},
         sessionController: {
           create: async () => ({ sessionId }),
-          resolveAgent: async (sid: string) => ({
-            agent: { id: sid, session: { id: sid }, inject: () => {} },
-          }),
+          resolveAgent: async (sid: string) => ({ agent: makeBasicAgent(sid) }),
           prompt: async (input: { requestId?: string }) => {
             promptCalls += 1;
             reqId = String(input.requestId ?? '');
@@ -26614,17 +20700,13 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         assert.ok(eventsCalls >= 1);
         assert.equal(sent.length, sentBefore3);
       } finally {
-        router.dispose();
-        db.close();
-        fs.rmSync(homeDir, { recursive: true, force: true });
+        cleanupRouterEnv(router, db, homeDir);
       }
     }
 
     {
       for (const ignoreMode of ['owner_changed', 'owner_unavailable'] as const) {
-        const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), `dsh-router-p21-p01-ign-${ignoreMode}-`));
-        const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-        const db = openRouterDb({ inMemory: true });
+        const { homeDir, hub, db } = createTestEnv(`dsh-router-p21-p01-ign-${ignoreMode}-`);
         let settleSilenceCalls = 0;
         let statusCalls = 0;
         let statusCallsAtPrompt = 0;
@@ -26635,20 +20717,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         };
 
         hub.checkMemoDeliveryEligibility = () => ({ eligible: true });
-        hub.registerWechatTransport({
-          send: async (): Promise<WechatSendResult> => ({ status: 'sent', deliveryId: 'del-1' }),
-          recentMessages: async () => [],
-          getAtmosphere: async ({ chatId }) => ({
-            chatId,
-            healthy: true,
-            paused: false,
-            messageCount: 0,
-            lastMessageAt: null,
-            secondsSinceLastMessage: null,
-            ownSpokeSince: false,
-            quiet: true,
-            recentMessages: [],
-          }),
+        registerMockWechatTransport(hub, {
           status: async () => {
             statusCalls += 1;
             return {
@@ -26722,9 +20791,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
             assert.equal(db.getMeta(`owner_memo:memo-p21-ign-${ignoreMode}`), undefined, ignoreMode);
           }
         } finally {
-          router.dispose();
-          db.close();
-          fs.rmSync(homeDir, { recursive: true, force: true });
+          cleanupRouterEnv(router, db, homeDir);
         }
       }
     }
@@ -26741,9 +20808,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
 
     for (const tc of realtimeCases) {
       const label = `rt:${tc.kind}:webFirst=${tc.v2WebFirst}`;
-      const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-p21-p02-rt-'));
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const db = openRouterDb({ inMemory: true });
+      const { homeDir, hub, db } = createTestEnv('dsh-router-p21-p02-rt-');
       const sentWechat: WechatSendInput[] = [];
       let settleSilenceCalls = 0;
       let reqId = '';
@@ -26751,41 +20816,15 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       let v2EventsCalls = 0;
 
       hub.checkMemoDeliveryEligibility = () => ({ eligible: true });
-      hub.registerWechatTransport({
-        send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-          sentWechat.push(input);
-          return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-        },
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
-        status: async () => ({
-          ok: true,
-          mode: 'cordis',
-          healthy: true,
-          controllerId: 'wxid_owner_p21_p02',
-          ownerRevision: 1,
-        }),
+      registerMockWechatTransport(hub, {
+        sentTo: sentWechat,
+        ownerId: 'wxid_owner_p21_p02',
+        ownerRevision: 1,
       });
 
       const sessionId = 'sess-p21-p02-rt';
-      const sessionListeners = new Set<
-        (session: { id?: string }, event: Record<string, unknown>) => void
-      >();
-      const emit = (event: Record<string, unknown>): void => {
-        for (const listener of sessionListeners) {
-          listener({ id: sessionId }, event);
-        }
-      };
+      const sessionBus = createSessionEventBus();
+      const emit = (event: Record<string, unknown>): void => sessionBus.emit(event, sessionId);
 
       const makeAgent = (sid: string) => ({
         id: sid,
@@ -26808,10 +20847,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           return {
             records: [
               { type: 'event' as const, event: { seq: 1, type: 'turn/start', data: { turn: 310 } } },
-              {
-                type: 'event' as const,
-                event: { seq: 2, type: 'user/message', data: { turn: 310, source: { kind: 'user', rpcId: reqId } } },
-              },
+              makeEventRecord(2, 'user/message', { turn: 310, source: { kind: 'user', rpcId: reqId } }),
             ],
             hasMore: false,
             cursor: 2,
@@ -26829,44 +20865,21 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
             records: tc.v2WebFirst
               ? [
                   { type: 'event' as const, event: { seq: 1, type: 'turn/start', data: { turn: 410 } } },
-                  {
-                    type: 'event' as const,
-                    event: { seq: 2, type: 'user/message', data: { turn: 410, source: { kind: 'user', rpcId: 'web-first' } } },
-                  },
-                  {
-                    type: 'event' as const,
-                    event: { seq: 3, type: 'user/message', data: { turn: 410, source: { kind: 'user', rpcId: reqId } } },
-                  },
-                  {
-                    type: 'event' as const,
-                    event: {
-                      seq: 4,
-                      type: 'assistant/message',
-                      data: {
-                        turn: 410,
-                        message: { role: 'assistant', content: [{ type: 'text', text: 'WEB-PRIVATE' }] },
-                      },
-                    },
-                  },
+                  makeEventRecord(2, 'user/message', { turn: 410, source: { kind: 'user', rpcId: 'web-first' } }),
+                  makeEventRecord(3, 'user/message', { turn: 410, source: { kind: 'user', rpcId: reqId } }),
+                  makeEventRecord(4, 'assistant/message', {
+                      turn: 410,
+                      message: { role: 'assistant', content: [{ type: 'text', text: 'WEB-PRIVATE' }] },
+                    }),
                   { type: 'event' as const, event: { seq: 5, type: 'turn/end', data: { turn: 410, reason: { kind: 'completed' } } } },
                 ]
               : [
                   { type: 'event' as const, event: { seq: 1, type: 'turn/start', data: { turn: 410 } } },
-                  {
-                    type: 'event' as const,
-                    event: { seq: 2, type: 'user/message', data: { turn: 410, source: { kind: 'user', rpcId: reqId } } },
-                  },
-                  {
-                    type: 'event' as const,
-                    event: {
-                      seq: 3,
-                      type: 'assistant/message',
-                      data: {
-                        turn: 410,
-                        message: { role: 'assistant', content: [{ type: 'text', text: 'WX' }] },
-                      },
-                    },
-                  },
+                  makeEventRecord(2, 'user/message', { turn: 410, source: { kind: 'user', rpcId: reqId } }),
+                  makeEventRecord(3, 'assistant/message', {
+                      turn: 410,
+                      message: { role: 'assistant', content: [{ type: 'text', text: 'WX' }] },
+                    }),
                   { type: 'event' as const, event: { seq: 4, type: 'turn/end', data: { turn: 410, reason: { kind: 'completed' } } } },
                 ],
             hasMore: false,
@@ -26878,14 +20891,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       const ctx: CordisRouterContext = {
         hub,
         logger: { warn: () => {} },
-        on: (name: string, fn: (...args: any[]) => unknown) => {
-          if (name === 'session/event') {
-            sessionListeners.add(
-              fn as (session: { id?: string }, event: Record<string, unknown>) => void,
-            );
-          }
-          return () => {};
-        },
+        on: sessionBus.on,
         sessionController: controllerV1,
       };
 
@@ -26920,14 +20926,10 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
             'wxid_owner_p21_p02',
           );
         }
-        for (let i = 0; i < 40 && !reqId; i += 1) {
-          await delay(5);
-        }
+        await delayWhile(() => !reqId, 40, 5);
         emit({ type: 'turn/start', data: { turn: 310 } });
         emit({ type: 'user/message', data: { turn: 310, source: { kind: 'user', rpcId: reqId } } });
-        for (let i = 0; i < 40 && !v1Confirmed; i += 1) {
-          await delay(5);
-        }
+        await delayWhile(() => !v1Confirmed, 40, 5);
         await delay(10);
         emit({
           type: 'assistant/message',
@@ -26943,9 +20945,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           const res = await waitForWithTimeout(memoPromise, 3_000, label);
           assert.equal(res?.status, tc.v2WebFirst ? 'failed' : 'queued', label);
         } else {
-          for (let i = 0; i < 80 && router.ownerSession.getActiveRunId() !== null; i += 1) {
-            await delay(5);
-          }
+          await delayWhile(() => router.ownerSession.getActiveRunId() !== null, 80, 5);
           await delay(20);
         }
         assert.ok(v2EventsCalls >= 1, label);
@@ -26956,47 +20956,23 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           label,
         );
       } finally {
-        router.dispose();
-        db.close();
-        fs.rmSync(homeDir, { recursive: true, force: true });
+        cleanupRouterEnv(router, db, homeDir);
       }
     }
 
     for (const directKind of ['ordinary', 'memo', 'memo_ignore'] as const) {
       for (const swapDepth of [1, 8]) {
         const label = `direct-swap:${directKind}:depth=${swapDepth}`;
-        const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-p21-p02-d8-'));
-        const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-        const db = openRouterDb({ inMemory: true });
+        const { homeDir, hub, db } = createTestEnv('dsh-router-p21-p02-d8-');
         const sentWechat: WechatSendInput[] = [];
         let settleSilenceCalls = 0;
         let reqId = '';
 
         hub.checkMemoDeliveryEligibility = () => ({ eligible: true });
-        hub.registerWechatTransport({
-          send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-            sentWechat.push(input);
-            return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-          },
-          recentMessages: async () => [],
-          getAtmosphere: async ({ chatId }) => ({
-            chatId,
-            healthy: true,
-            paused: false,
-            messageCount: 0,
-            lastMessageAt: null,
-            secondsSinceLastMessage: null,
-            ownSpokeSince: false,
-            quiet: true,
-            recentMessages: [],
-          }),
-          status: async () => ({
-            ok: true,
-            mode: 'cordis',
-            healthy: true,
-            controllerId: 'wxid_owner_p21_d8',
-            ownerRevision: 1,
-          }),
+        registerMockWechatTransport(hub, {
+          sentTo: sentWechat,
+          ownerId: 'wxid_owner_p21_d8',
+          ownerRevision: 1,
         });
 
         const sessionId = 'sess-p21-p02-d8';
@@ -27016,21 +20992,11 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           events: async () => ({
             records: [
               { type: 'event' as const, event: { seq: 1, type: 'turn/start', data: { turn: 511 } } },
-              {
-                type: 'event' as const,
-                event: { seq: 2, type: 'user/message', data: { turn: 511, source: { kind: 'user', rpcId: reqId } } },
-              },
-              {
-                type: 'event' as const,
-                event: {
-                  seq: 3,
-                  type: 'assistant/message',
-                  data: {
-                    turn: 511,
-                    message: { role: 'assistant', content: [{ type: 'text', text: 'WX' }] },
-                  },
-                },
-              },
+              makeEventRecord(2, 'user/message', { turn: 511, source: { kind: 'user', rpcId: reqId } }),
+              makeEventRecord(3, 'assistant/message', {
+                  turn: 511,
+                  message: { role: 'assistant', content: [{ type: 'text', text: 'WX' }] },
+                }),
               { type: 'event' as const, event: { seq: 4, type: 'turn/end', data: { turn: 511, reason: { kind: 'completed' } } } },
             ],
             hasMore: false,
@@ -27055,24 +21021,14 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           events: async () => ({
             records: [
               { type: 'event' as const, event: { seq: 1, type: 'turn/start', data: { turn: 510 } } },
-              {
-                type: 'event' as const,
-                event: { seq: 2, type: 'user/message', data: { turn: 510, source: { kind: 'user', rpcId: reqId } } },
-              },
-              {
-                type: 'event' as const,
-                event: {
-                  seq: 3,
-                  type: 'assistant/message',
-                  data: {
-                    turn: 510,
-                    message: {
-                      role: 'assistant',
-                      content: [{ type: 'text', text: directKind === 'memo_ignore' ? 'ignore' : 'V1-STALE' }],
-                    },
+              makeEventRecord(2, 'user/message', { turn: 510, source: { kind: 'user', rpcId: reqId } }),
+              makeEventRecord(3, 'assistant/message', {
+                  turn: 510,
+                  message: {
+                    role: 'assistant',
+                    content: [{ type: 'text', text: directKind === 'memo_ignore' ? 'ignore' : 'V1-STALE' }],
                   },
-                },
-              },
+                }),
               { type: 'event' as const, event: { seq: 4, type: 'turn/end', data: { turn: 510, reason: { kind: 'completed' } } } },
             ],
             hasMore: false,
@@ -27106,9 +21062,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
               text: 'microtask 8 swap test',
               seq: 1,
             });
-            for (let i = 0; i < 80 && router.ownerSession.getActiveRunId() !== null; i += 1) {
-              await delay(5);
-            }
+            await delayWhile(() => router.ownerSession.getActiveRunId() !== null, 80, 5);
             await delay(20);
           } else {
             const memoRes = await router.ownerSession.enqueueMemo(
@@ -27129,53 +21083,27 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
             label,
           );
         } finally {
-          router.dispose();
-          db.close();
-          fs.rmSync(homeDir, { recursive: true, force: true });
+          cleanupRouterEnv(router, db, homeDir);
         }
       }
     }
 
     {
-      const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-p21-p02-disposed-'));
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const db = openRouterDb({ inMemory: true });
+      const { homeDir, hub, db } = createTestEnv('dsh-router-p21-p02-disposed-');
       const sentWechat: WechatSendInput[] = [];
       let reqId = '';
       let v2PromptCalls = 0;
 
-      hub.registerWechatTransport({
-        send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-          sentWechat.push(input);
-          return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-        },
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
-        status: async () => ({
-          ok: true,
-          mode: 'cordis',
-          healthy: true,
-          controllerId: 'wxid_owner_p21_disp',
-          ownerRevision: 1,
-        }),
+      registerMockWechatTransport(hub, {
+        sentTo: sentWechat,
+        ownerId: 'wxid_owner_p21_disp',
+        ownerRevision: 1,
       });
 
       const sessionId = 'sess-p21-p02-disp';
       const controllerV2 = {
         create: async () => ({ sessionId }),
-        resolveAgent: async (sid: string) => ({
-          agent: { id: sid, session: { id: sid }, inject: () => {} },
-        }),
+        resolveAgent: async (sid: string) => ({ agent: makeBasicAgent(sid) }),
         prompt: async () => {
           v2PromptCalls += 1;
           return { accepted: true };
@@ -27183,21 +21111,11 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         events: async () => ({
           records: [
             { type: 'event' as const, event: { seq: 1, type: 'turn/start', data: { turn: 512 } } },
-            {
-              type: 'event' as const,
-              event: { seq: 2, type: 'user/message', data: { turn: 512, source: { kind: 'user', rpcId: reqId } } },
-            },
-            {
-              type: 'event' as const,
-              event: {
-                seq: 3,
-                type: 'assistant/message',
-                data: {
-                  turn: 512,
-                  message: { role: 'assistant', content: [{ type: 'text', text: 'WX-ALREADY-DONE' }] },
-                },
-              },
-            },
+            makeEventRecord(2, 'user/message', { turn: 512, source: { kind: 'user', rpcId: reqId } }),
+            makeEventRecord(3, 'assistant/message', {
+                turn: 512,
+                message: { role: 'assistant', content: [{ type: 'text', text: 'WX-ALREADY-DONE' }] },
+              }),
             { type: 'event' as const, event: { seq: 4, type: 'turn/end', data: { turn: 512, reason: { kind: 'completed' } } } },
           ],
           hasMore: false,
@@ -27207,9 +21125,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
 
       const controllerV1 = {
         create: async () => ({ sessionId }),
-        resolveAgent: async (sid: string) => ({
-          agent: { id: sid, session: { id: sid }, inject: () => {} },
-        }),
+        resolveAgent: async (sid: string) => ({ agent: makeBasicAgent(sid) }),
         prompt: async (input: { requestId?: string }) => {
           reqId = String(input.requestId ?? '');
           ctx.sessionController = controllerV2;
@@ -27242,9 +21158,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           text: 'disposed scope dedupe',
           seq: 1,
         });
-        for (let i = 0; i < 80 && sentWechat.length < 1; i += 1) {
-          await delay(5);
-        }
+        await delayWhile(() => sentWechat.length < 1, 80, 5);
         await delay(20);
         assert.equal(v2PromptCalls, 0);
         assert.deepEqual(
@@ -27252,44 +21166,21 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           ['WX-ALREADY-DONE'],
         );
       } finally {
-        router.dispose();
-        db.close();
-        fs.rmSync(homeDir, { recursive: true, force: true });
+        cleanupRouterEnv(router, db, homeDir);
       }
     }
   });
 
   it('isolates contaminated session on sync/async mid-inject owner change and awaits async agent.inject() (Pass-21 P0-3)', async () => {
     for (const injectKind of ['sync', 'async'] as const) {
-      const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), `dsh-router-p21-p03-${injectKind}-`));
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const db = openRouterDb({ inMemory: true });
+      const { homeDir, hub, db } = createTestEnv(`dsh-router-p21-p03-${injectKind}-`);
       const createdSessions: string[] = [];
       const injectedBySession = new Map<string, string[]>();
       let currentOwner = { controllerId: 'wxid_owner_a4', ownerRevision: 4 };
       let asyncInjectResolved = false;
 
-      hub.registerWechatTransport({
-        send: async (): Promise<WechatSendResult> => ({ status: 'sent', deliveryId: 'del-1' }),
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
-        status: async () => ({
-          ok: true,
-          mode: 'cordis',
-          healthy: true,
-          controllerId: currentOwner.controllerId,
-          ownerRevision: currentOwner.ownerRevision,
-        }),
+      registerMockWechatTransport(hub, {
+        status: async () => makeOkStatus(currentOwner.controllerId, currentOwner.ownerRevision),
       });
 
       const originalVault = hub.vault;
@@ -27373,61 +21264,28 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         assert.ok(bInjects[0]!.includes('PRIVATE-5'), injectKind);
         assert.ok(!bInjects[0]!.includes('PRIVATE-4'), injectKind);
       } finally {
-        router.dispose();
-        db.close();
-        fs.rmSync(homeDir, { recursive: true, force: true });
+        cleanupRouterEnv(router, db, homeDir);
       }
     }
   });
 
   it('prevents both followup() and prompt() orphan memos from cancelling a no-state/no-events replacement V2 swapped before timeout (Pass-21 P1-1)', async () => {
     for (const submitMode of ['prompt', 'followup'] as const) {
-      const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), `dsh-router-p21-p11-${submitMode}-`));
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const db = openRouterDb({ inMemory: true });
+      const { homeDir, hub, db } = createTestEnv(`dsh-router-p21-p11-${submitMode}-`);
       let v1CancelCalls = 0;
       let v2CancelCalls = 0;
       let submitted = false;
 
       hub.checkMemoDeliveryEligibility = () => ({ eligible: true });
-      hub.registerWechatTransport({
-        send: async (): Promise<WechatSendResult> => ({ status: 'sent', deliveryId: 'del-1' }),
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
-        status: async () => ({
-          ok: true,
-          mode: 'cordis',
-          healthy: true,
-          controllerId: 'wxid_owner_p21_p11',
-          ownerRevision: 1,
-        }),
-      });
+      registerMockWechatTransport(hub, { ownerId: 'wxid_owner_p21_p11', ownerRevision: 1 });
 
       const sessionId = `sess-p21-p11-${submitMode}`;
-      const sessionListeners = new Set<
-        (session: { id?: string }, event: Record<string, unknown>) => void
-      >();
-      const emit = (event: Record<string, unknown>): void => {
-        for (const listener of sessionListeners) {
-          listener({ id: sessionId }, event);
-        }
-      };
+      const sessionBus = createSessionEventBus();
+      const emit = (event: Record<string, unknown>): void => sessionBus.emit(event, sessionId);
 
       const controllerV2 = {
         create: async () => ({ sessionId }),
-        resolveAgent: async (sid: string) => ({
-          agent: { id: sid, session: { id: sid }, inject: () => {} },
-        }),
+        resolveAgent: async (sid: string) => ({ agent: makeBasicAgent(sid) }),
         cancel: async () => {
           v2CancelCalls += 1;
         },
@@ -27437,9 +21295,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         submitMode === 'prompt'
           ? {
               create: async () => ({ sessionId }),
-              resolveAgent: async (sid: string) => ({
-                agent: { id: sid, session: { id: sid }, inject: () => {} },
-              }),
+              resolveAgent: async (sid: string) => ({ agent: makeBasicAgent(sid) }),
               prompt: async () => {
                 submitted = true;
                 return { turn: 620 };
@@ -27469,14 +21325,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       const ctx: CordisRouterContext = {
         hub,
         logger: { warn: () => {} },
-        on: (name: string, fn: (...args: any[]) => unknown) => {
-          if (name === 'session/event') {
-            sessionListeners.add(
-              fn as (session: { id?: string }, event: Record<string, unknown>) => void,
-            );
-          }
-          return () => {};
-        },
+        on: sessionBus.on,
         sessionController: controllerV1,
       };
 
@@ -27502,9 +21351,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           },
           'wxid_owner_p21_p11',
         );
-        for (let i = 0; i < 40 && !submitted; i += 1) {
-          await delay(5);
-        }
+        await delayWhile(() => !submitted, 40, 5);
         emit({ type: 'turn/start', data: { turn: 620 } });
         ctx.sessionController = controllerV2;
         const res = await waitForWithTimeout(memoPromise, 3_000, submitMode);
@@ -27514,9 +21361,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         assert.equal(v1CancelCalls, 0, submitMode);
         assert.equal(v2CancelCalls, 0, submitMode);
       } finally {
-        router.dispose();
-        db.close();
-        fs.rmSync(homeDir, { recursive: true, force: true });
+        cleanupRouterEnv(router, db, homeDir);
       }
     }
   });
@@ -27524,9 +21369,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
   it('never inherits V1 idle verdict across page-1 or page-2 controller swaps in reconcileStoppedTurn (Pass-21 P1-2)', async () => {
     for (const swapPage of [1, 2] as const) {
       const label = `swapPage=${swapPage}`;
-      const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), `dsh-router-p21-p12-p${swapPage}-`));
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const db = openRouterDb({ inMemory: true });
+      const { homeDir, hub, db } = createTestEnv(`dsh-router-p21-p12-p${swapPage}-`);
       const sentWechat: WechatSendInput[] = [];
       let reqId = '';
       let v1Running = true;
@@ -27535,47 +21378,19 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       let v2StateCalls = 0;
       let v2Completed = false;
 
-      hub.registerWechatTransport({
-        send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-          sentWechat.push(input);
-          return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-        },
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
-        status: async () => ({
-          ok: true,
-          mode: 'cordis',
-          healthy: true,
-          controllerId: 'wxid_owner_p21_p12',
-          ownerRevision: 1,
-        }),
+      registerMockWechatTransport(hub, {
+        sentTo: sentWechat,
+        ownerId: 'wxid_owner_p21_p12',
+        ownerRevision: 1,
       });
 
       const sessionId = `sess-p21-p12-p${swapPage}`;
-      const sessionListeners = new Set<
-        (session: { id?: string }, event: Record<string, unknown>) => void
-      >();
-      const emit = (event: Record<string, unknown>): void => {
-        for (const listener of sessionListeners) {
-          listener({ id: sessionId }, event);
-        }
-      };
+      const sessionBus = createSessionEventBus();
+      const emit = (event: Record<string, unknown>): void => sessionBus.emit(event, sessionId);
 
       const controllerV2 = {
         create: async () => ({ sessionId }),
-        resolveAgent: async (sid: string) => ({
-          agent: { id: sid, session: { id: sid }, inject: () => {} },
-        }),
+        resolveAgent: async (sid: string) => ({ agent: makeBasicAgent(sid) }),
         prompt: async () => ({ accepted: true }),
         state: async () => {
           v2StateCalls += 1;
@@ -27591,29 +21406,16 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           records: v2Completed
             ? [
                 { type: 'event' as const, event: { seq: 1, type: 'turn/start', data: { turn: 730 } } },
-                {
-                  type: 'event' as const,
-                  event: { seq: 2, type: 'user/message', data: { turn: 730, source: { kind: 'user', rpcId: reqId } } },
-                },
-                {
-                  type: 'event' as const,
-                  event: {
-                    seq: 3,
-                    type: 'assistant/message',
-                    data: {
-                      turn: 730,
-                      message: { role: 'assistant', content: [{ type: 'text', text: 'WX' }] },
-                    },
-                  },
-                },
+                makeEventRecord(2, 'user/message', { turn: 730, source: { kind: 'user', rpcId: reqId } }),
+                makeEventRecord(3, 'assistant/message', {
+                    turn: 730,
+                    message: { role: 'assistant', content: [{ type: 'text', text: 'WX' }] },
+                  }),
                 { type: 'event' as const, event: { seq: 4, type: 'turn/end', data: { turn: 730, reason: { kind: 'completed' } } } },
               ]
             : [
                 { type: 'event' as const, event: { seq: 1, type: 'turn/start', data: { turn: 730 } } },
-                {
-                  type: 'event' as const,
-                  event: { seq: 2, type: 'user/message', data: { turn: 730, source: { kind: 'user', rpcId: reqId } } },
-                },
+                makeEventRecord(2, 'user/message', { turn: 730, source: { kind: 'user', rpcId: reqId } }),
               ],
           hasMore: false,
           cursor: v2Completed ? 4 : 2,
@@ -27622,9 +21424,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
 
       const controllerV1 = {
         create: async () => ({ sessionId }),
-        resolveAgent: async (sid: string) => ({
-          agent: { id: sid, session: { id: sid }, inject: () => {} },
-        }),
+        resolveAgent: async (sid: string) => ({ agent: makeBasicAgent(sid) }),
         prompt: async (input: { requestId?: string }) => {
           reqId = String(input.requestId ?? '');
           return { accepted: true };
@@ -27642,10 +21442,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
             return {
               records: [
                 { type: 'event' as const, event: { seq: 1, type: 'turn/start', data: { turn: 730 } } },
-                {
-                  type: 'event' as const,
-                  event: { seq: 2, type: 'user/message', data: { turn: 730, source: { kind: 'user', rpcId: reqId } } },
-                },
+                makeEventRecord(2, 'user/message', { turn: 730, source: { kind: 'user', rpcId: reqId } }),
               ],
               hasMore: false,
               cursor: 2,
@@ -27658,10 +21455,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           }
           return {
             records: [
-              {
-                type: 'event' as const,
-                event: { seq: pageNo === 1 ? 20 : 10, type: 'step/end', data: { turn: 730, step: pageNo } },
-              },
+              makeEventRecord(pageNo === 1 ? 20 : 10, 'step/end', { turn: 730, step: pageNo }),
             ],
             hasMore: true,
             cursor: 20,
@@ -27672,14 +21466,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       const ctx: CordisRouterContext = {
         hub,
         logger: { warn: () => {} },
-        on: (name: string, fn: (...args: any[]) => unknown) => {
-          if (name === 'session/event') {
-            sessionListeners.add(
-              fn as (session: { id?: string }, event: Record<string, unknown>) => void,
-            );
-          }
-          return () => {};
-        },
+        on: sessionBus.on,
         sessionController: controllerV1,
       };
 
@@ -27703,27 +21490,19 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           text: 'mid-pagination swap',
           seq: 1,
         });
-        for (let i = 0; i < 40 && !reqId; i += 1) {
-          await delay(5);
-        }
+        await delayWhile(() => !reqId, 40, 5);
         emit({ type: 'turn/start', data: { turn: 730 } });
         emit({ type: 'user/message', data: { turn: 730, source: { kind: 'user', rpcId: reqId } } });
-        for (let i = 0; i < 40 && !v1Confirmed; i += 1) {
-          await delay(5);
-        }
+        await delayWhile(() => !v1Confirmed, 40, 5);
         v1Running = false;
-        for (let i = 0; i < 120 && v2StateCalls < 1; i += 1) {
-          await delay(10);
-        }
+        await delayWhile(() => v2StateCalls < 1, 120, 10);
         await delay(25);
         assert.ok(v1StopPages >= swapPage, label);
         assert.ok(v2StateCalls >= 1, label);
         assert.equal(sentWechat.length, 0, label);
 
         v2Completed = true;
-        for (let i = 0; i < 120 && sentWechat.length < 1; i += 1) {
-          await delay(10);
-        }
+        await delayWhile(() => sentWechat.length < 1, 120, 10);
         await delay(20);
         assert.deepEqual(
           sentWechat.map((s) => s.text),
@@ -27731,9 +21510,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           label,
         );
       } finally {
-        router.dispose();
-        db.close();
-        fs.rmSync(homeDir, { recursive: true, force: true });
+        cleanupRouterEnv(router, db, homeDir);
       }
     }
   });
@@ -27745,18 +21522,8 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         event: { seq: number; type: string; data: Record<string, unknown> };
       }> = [
         { type: 'event', event: { seq: 1, type: 'turn/start', data: { turn: 101 } } },
-        {
-          type: 'event',
-          event: { seq: 2, type: 'user/message', data: { turn: 101, source: { kind: 'user', rpcId: reqId } } },
-        },
-        {
-          type: 'event',
-          event: {
-            seq: 3,
-            type: 'assistant/message',
-            data: { turn: 101, message: { role: 'assistant', content: [{ type: 'text', text: 'OLDER-CONFLICT' }] } },
-          },
-        },
+        makeEventRecord(2, 'user/message', { turn: 101, source: { kind: 'user', rpcId: reqId } }),
+        makeEventRecord(3, 'assistant/message', { turn: 101, message: { role: 'assistant', content: [{ type: 'text', text: 'OLDER-CONFLICT' }] } }),
         { type: 'event', event: { seq: 4, type: 'turn/end', data: { turn: 101, reason: { kind: 'completed' } } } },
       ];
       for (let seq = 5; seq <= 800; seq += 1) {
@@ -27764,18 +21531,8 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       }
       log.push(
         { type: 'event', event: { seq: 801, type: 'turn/start', data: { turn: 202 } } },
-        {
-          type: 'event',
-          event: { seq: 802, type: 'user/message', data: { turn: 202, source: { kind: 'user', rpcId: reqId } } },
-        },
-        {
-          type: 'event',
-          event: {
-            seq: 803,
-            type: 'assistant/message',
-            data: { turn: 202, message: { role: 'assistant', content: [{ type: 'text', text: replyText }] } },
-          },
-        },
+        makeEventRecord(802, 'user/message', { turn: 202, source: { kind: 'user', rpcId: reqId } }),
+        makeEventRecord(803, 'assistant/message', { turn: 202, message: { role: 'assistant', content: [{ type: 'text', text: replyText }] } }),
         { type: 'event', event: { seq: 804, type: 'turn/end', data: { turn: 202, reason: { kind: 'completed' } } } },
       );
       return log;
@@ -27806,38 +21563,16 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     ] as const;
 
     for (const mode of truncatedModes) {
-      const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), `dsh-router-p21-p13-${mode}-`));
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const db = openRouterDb({ inMemory: true });
+      const { homeDir, hub, db } = createTestEnv(`dsh-router-p21-p13-${mode}-`);
       const sentWechat: WechatSendInput[] = [];
       let settleSilenceCalls = 0;
       let reqId = '';
 
       hub.checkMemoDeliveryEligibility = () => ({ eligible: true });
-      hub.registerWechatTransport({
-        send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-          sentWechat.push(input);
-          return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-        },
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
-        status: async () => ({
-          ok: true,
-          mode: 'cordis',
-          healthy: true,
-          controllerId: 'wxid_owner_p21_p13',
-          ownerRevision: 1,
-        }),
+      registerMockWechatTransport(hub, {
+        sentTo: sentWechat,
+        ownerId: 'wxid_owner_p21_p13',
+        ownerRevision: 1,
       });
 
       const sessionId = `sess-p21-p13-${mode}`;
@@ -27909,9 +21644,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
             text: `804 test ${mode}`,
             seq: 1,
           });
-          for (let i = 0; i < 120 && router.ownerSession.getActiveRunId() !== null; i += 1) {
-            await delay(10);
-          }
+          await delayWhile(() => router.ownerSession.getActiveRunId() !== null, 120, 10);
           await delay(30);
         } else {
           const res = await router.ownerSession.enqueueMemo(
@@ -27929,45 +21662,21 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         assert.equal(sentWechat.length, 0, mode);
         assert.equal(settleSilenceCalls, 0, mode);
       } finally {
-        router.dispose();
-        db.close();
-        fs.rmSync(homeDir, { recursive: true, force: true });
+        cleanupRouterEnv(router, db, homeDir);
       }
     }
 
     for (const emptyMode of ['ordinary', 'memo', 'memo_ignore'] as const) {
-      const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), `dsh-router-p21-empty-${emptyMode}-`));
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const db = openRouterDb({ inMemory: true });
+      const { homeDir, hub, db } = createTestEnv(`dsh-router-p21-empty-${emptyMode}-`);
       const sentWechat: WechatSendInput[] = [];
       let settleSilenceCalls = 0;
       let reqId = '';
 
       hub.checkMemoDeliveryEligibility = () => ({ eligible: true });
-      hub.registerWechatTransport({
-        send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-          sentWechat.push(input);
-          return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-        },
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
-        status: async () => ({
-          ok: true,
-          mode: 'cordis',
-          healthy: true,
-          controllerId: 'wxid_owner_p21_empty',
-          ownerRevision: 1,
-        }),
+      registerMockWechatTransport(hub, {
+        sentTo: sentWechat,
+        ownerId: 'wxid_owner_p21_empty',
+        ownerRevision: 1,
       });
 
       const sessionId = `sess-p21-empty-${emptyMode}`;
@@ -27997,21 +21706,11 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
               return {
                 records: [
                   { type: 'event' as const, event: { seq: 20, type: 'turn/start', data: { turn: 202 } } },
-                  {
-                    type: 'event' as const,
-                    event: { seq: 21, type: 'user/message', data: { turn: 202, source: { kind: 'user', rpcId: reqId } } },
-                  },
-                  {
-                    type: 'event' as const,
-                    event: {
-                      seq: 22,
-                      type: 'assistant/message',
-                      data: {
-                        turn: 202,
-                        message: { role: 'assistant', content: [{ type: 'text', text: replyText }] },
-                      },
-                    },
-                  },
+                  makeEventRecord(21, 'user/message', { turn: 202, source: { kind: 'user', rpcId: reqId } }),
+                  makeEventRecord(22, 'assistant/message', {
+                      turn: 202,
+                      message: { role: 'assistant', content: [{ type: 'text', text: replyText }] },
+                    }),
                   { type: 'event' as const, event: { seq: 23, type: 'turn/end', data: { turn: 202, reason: { kind: 'completed' } } } },
                 ],
                 hasMore: true,
@@ -28046,9 +21745,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
             text: 'empty page hasMore test',
             seq: 1,
           });
-          for (let i = 0; i < 80 && router.ownerSession.getActiveRunId() !== null; i += 1) {
-            await delay(5);
-          }
+          await delayWhile(() => router.ownerSession.getActiveRunId() !== null, 80, 5);
           await delay(20);
         } else {
           const res = await router.ownerSession.enqueueMemo(
@@ -28066,63 +21763,31 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         assert.equal(sentWechat.length, 0, emptyMode);
         assert.equal(settleSilenceCalls, 0, emptyMode);
       } finally {
-        router.dispose();
-        db.close();
-        fs.rmSync(homeDir, { recursive: true, force: true });
+        cleanupRouterEnv(router, db, homeDir);
       }
     }
 
     for (const swapCheck of ['page_25_success', 'page_2_partial_error_fail_closed'] as const) {
-      const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), `dsh-router-p21-swap-${swapCheck}-`));
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const db = openRouterDb({ inMemory: true });
+      const { homeDir, hub, db } = createTestEnv(`dsh-router-p21-swap-${swapCheck}-`);
       const sentWechat: WechatSendInput[] = [];
       let reqId = '';
       let v1Running = true;
       let v1Confirmed = false;
       let v2Pages = 0;
 
-      hub.registerWechatTransport({
-        send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-          sentWechat.push(input);
-          return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-        },
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
-        status: async () => ({
-          ok: true,
-          mode: 'cordis',
-          healthy: true,
-          controllerId: 'wxid_owner_p21_swap25',
-          ownerRevision: 1,
-        }),
+      registerMockWechatTransport(hub, {
+        sentTo: sentWechat,
+        ownerId: 'wxid_owner_p21_swap25',
+        ownerRevision: 1,
       });
 
       const sessionId = `sess-p21-swap-${swapCheck}`;
-      const sessionListeners = new Set<
-        (session: { id?: string }, event: Record<string, unknown>) => void
-      >();
-      const emit = (event: Record<string, unknown>): void => {
-        for (const listener of sessionListeners) {
-          listener({ id: sessionId }, event);
-        }
-      };
+      const sessionBus = createSessionEventBus();
+      const emit = (event: Record<string, unknown>): void => sessionBus.emit(event, sessionId);
 
       const controllerV2 = {
         create: async () => ({ sessionId }),
-        resolveAgent: async (sid: string) => ({
-          agent: { id: sid, session: { id: sid }, inject: () => {} },
-        }),
+        resolveAgent: async (sid: string) => ({ agent: makeBasicAgent(sid) }),
         prompt: async () => ({ accepted: true }),
         state: async () => ({ cursor: 3000, active: true, running: false, queue: [], pendingInput: [] }),
         events: async (req: { beforeSeq?: number }) => {
@@ -28132,17 +21797,10 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
             if (pageNum === 1) {
               return {
                 records: [
-                  {
-                    type: 'event' as const,
-                    event: {
-                      seq: 2900,
-                      type: 'assistant/message',
-                      data: {
-                        turn: 650,
-                        message: { role: 'assistant', content: [{ type: 'text', text: 'PARTIAL-LEAK' }] },
-                      },
-                    },
-                  },
+                  makeEventRecord(2900, 'assistant/message', {
+                      turn: 650,
+                      message: { role: 'assistant', content: [{ type: 'text', text: 'PARTIAL-LEAK' }] },
+                    }),
                   { type: 'event' as const, event: { seq: 2901, type: 'turn/end', data: { turn: 650, reason: { kind: 'completed' } } } },
                 ],
                 hasMore: true,
@@ -28154,17 +21812,10 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           if (pageNum === 1) {
             return {
               records: [
-                {
-                  type: 'event' as const,
-                  event: {
-                    seq: 2900,
-                    type: 'assistant/message',
-                    data: {
-                      turn: 650,
-                      message: { role: 'assistant', content: [{ type: 'text', text: 'V2-PAGE-25-WX' }] },
-                    },
-                  },
-                },
+                makeEventRecord(2900, 'assistant/message', {
+                    turn: 650,
+                    message: { role: 'assistant', content: [{ type: 'text', text: 'V2-PAGE-25-WX' }] },
+                  }),
                 { type: 'event' as const, event: { seq: 2901, type: 'turn/end', data: { turn: 650, reason: { kind: 'completed' } } } },
               ],
               hasMore: true,
@@ -28184,10 +21835,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           return {
             records: [
               { type: 'event' as const, event: { seq: 10, type: 'turn/start', data: { turn: 650 } } },
-              {
-                type: 'event' as const,
-                event: { seq: 11, type: 'user/message', data: { turn: 650, source: { kind: 'user', rpcId: reqId } } },
-              },
+              makeEventRecord(11, 'user/message', { turn: 650, source: { kind: 'user', rpcId: reqId } }),
             ],
             hasMore: false,
             cursor: 3000,
@@ -28197,9 +21845,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
 
       const controllerV1 = {
         create: async () => ({ sessionId }),
-        resolveAgent: async (sid: string) => ({
-          agent: { id: sid, session: { id: sid }, inject: () => {} },
-        }),
+        resolveAgent: async (sid: string) => ({ agent: makeBasicAgent(sid) }),
         prompt: async (input: { requestId?: string }) => {
           reqId = String(input.requestId ?? '');
           return { accepted: true };
@@ -28211,10 +21857,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
             return {
               records: [
                 { type: 'event' as const, event: { seq: 1, type: 'turn/start', data: { turn: 650 } } },
-                {
-                  type: 'event' as const,
-                  event: { seq: 2, type: 'user/message', data: { turn: 650, source: { kind: 'user', rpcId: reqId } } },
-                },
+                makeEventRecord(2, 'user/message', { turn: 650, source: { kind: 'user', rpcId: reqId } }),
               ],
               hasMore: false,
               cursor: 2,
@@ -28234,14 +21877,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       const ctx: CordisRouterContext = {
         hub,
         logger: { warn: () => {} },
-        on: (name: string, fn: (...args: any[]) => unknown) => {
-          if (name === 'session/event') {
-            sessionListeners.add(
-              fn as (session: { id?: string }, event: Record<string, unknown>) => void,
-            );
-          }
-          return () => {};
-        },
+        on: sessionBus.on,
         sessionController: controllerV1,
       };
 
@@ -28265,21 +21901,15 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           text: `swap check ${swapCheck}`,
           seq: 1,
         });
-        for (let i = 0; i < 40 && !reqId; i += 1) {
-          await delay(5);
-        }
+        await delayWhile(() => !reqId, 40, 5);
         emit({ type: 'turn/start', data: { turn: 650 } });
         emit({ type: 'user/message', data: { turn: 650, source: { kind: 'user', rpcId: reqId } } });
-        for (let i = 0; i < 40 && !v1Confirmed; i += 1) {
-          await delay(5);
-        }
+        await delayWhile(() => !v1Confirmed, 40, 5);
         await delay(15);
         v1Running = false;
 
         if (swapCheck === 'page_25_success') {
-          for (let i = 0; i < 160 && sentWechat.length < 1; i += 1) {
-            await delay(10);
-          }
+          await delayWhile(() => sentWechat.length < 1, 160, 10);
           await delay(20);
           assert.equal(v2Pages, 25, swapCheck);
           assert.deepEqual(
@@ -28288,45 +21918,26 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
             swapCheck,
           );
         } else {
-          for (let i = 0; i < 160 && router.ownerSession.getActiveRunId() !== null; i += 1) {
-            await delay(10);
-          }
+          await delayWhile(() => router.ownerSession.getActiveRunId() !== null, 160, 10);
           await delay(40);
           assert.ok(v2Pages >= 2, swapCheck);
           assert.equal(sentWechat.length, 0, swapCheck);
         }
       } finally {
-        router.dispose();
-        db.close();
-        fs.rmSync(homeDir, { recursive: true, force: true });
+        cleanupRouterEnv(router, db, homeDir);
       }
     }
   });
 
   it('closes Pass-22 P0-1: refreshes live owner after resolveAgent on memo ignore, blocks cleared owner, invalidates unverified restart cache on no-events controller, and reuses verified restart cache', async () => {
     for (const ignoreCase of ['owner_changed', 'stale_rev3', 'cleared_owner'] as const) {
-      const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), `dsh-router-p22-p01-${ignoreCase}-`));
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const db = openRouterDb({ inMemory: true });
+      const { homeDir, hub, db } = createTestEnv(`dsh-router-p22-p01-${ignoreCase}-`);
       let settleSilenceCalls = 0;
       let statusMode: 'a4' | 'b5' | 'stale_a3' | 'unavailable' = 'a4';
       let switchOnResolveAgent = false;
 
       hub.checkMemoDeliveryEligibility = () => ({ eligible: true });
-      hub.registerWechatTransport({
-        send: async (): Promise<WechatSendResult> => ({ status: 'sent', deliveryId: 'del-1' }),
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
+      registerMockWechatTransport(hub, {
         status: async () => {
           if (statusMode === 'unavailable') {
             return { ok: false, mode: 'unavailable', healthy: false };
@@ -28432,9 +22043,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           assert.equal(db.getMeta(`owner_memo:memo-p22-p01-${ignoreCase}`), undefined, ignoreCase);
         }
       } finally {
-        router.dispose();
-        db.close();
-        fs.rmSync(homeDir, { recursive: true, force: true });
+        cleanupRouterEnv(router, db, homeDir);
       }
     }
 
@@ -28443,27 +22052,10 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       const db = openRouterDb({ inMemory: true });
       const hub1 = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
       hub1.checkMemoDeliveryEligibility = () => ({ eligible: true });
-      hub1.registerWechatTransport({
+      registerMockWechatTransport(hub1, {
         send: async (): Promise<WechatSendResult> => ({ status: 'failed', detail: 'transient_busy' }),
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
-        status: async () => ({
-          ok: true,
-          mode: 'cordis',
-          healthy: true,
-          controllerId: 'wxid_owner_p22_cache',
-          ownerRevision: 4,
-        }),
+        ownerId: 'wxid_owner_p22_cache',
+        ownerRevision: 4,
       });
       const sessionId = 'sess-p22-cache-unverified';
       const router1 = createRouterRuntime({
@@ -28474,7 +22066,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           on: () => () => {},
           sessionController: {
             create: async () => ({ sessionId }),
-            resolveAgent: async (sid: string) => ({ agent: { id: sid, session: { id: sid }, inject: () => {} } }),
+            resolveAgent: async (sid: string) => ({ agent: makeBasicAgent(sid) }),
             prompt: async () => 'WEB-PRIVATE',
           },
         },
@@ -28503,30 +22095,13 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
 
         const hub2 = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
         hub2.checkMemoDeliveryEligibility = () => ({ eligible: true });
-        hub2.registerWechatTransport({
+        registerMockWechatTransport(hub2, {
           send: async (input: WechatSendInput): Promise<WechatSendResult> => {
             sent2.push(input);
             return { status: 'sent', deliveryId: 'del-2' };
           },
-          recentMessages: async () => [],
-          getAtmosphere: async ({ chatId }) => ({
-            chatId,
-            healthy: true,
-            paused: false,
-            messageCount: 0,
-            lastMessageAt: null,
-            secondsSinceLastMessage: null,
-            ownSpokeSince: false,
-            quiet: true,
-            recentMessages: [],
-          }),
-          status: async () => ({
-            ok: true,
-            mode: 'cordis',
-            healthy: true,
-            controllerId: 'wxid_owner_p22_cache',
-            ownerRevision: 4,
-          }),
+          ownerId: 'wxid_owner_p22_cache',
+          ownerRevision: 4,
         });
         router2 = createRouterRuntime({
           hub: hub2,
@@ -28536,7 +22111,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
             on: () => () => {},
             sessionController: {
               create: async () => ({ sessionId }),
-              resolveAgent: async (sid: string) => ({ agent: { id: sid, session: { id: sid }, inject: () => {} } }),
+              resolveAgent: async (sid: string) => ({ agent: makeBasicAgent(sid) }),
               prompt: async () => {
                 promptCalls2 += 1;
                 return 'FRESH-WX';
@@ -28576,27 +22151,10 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       const db = openRouterDb({ inMemory: true });
       const hub1 = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
       hub1.checkMemoDeliveryEligibility = () => ({ eligible: true });
-      hub1.registerWechatTransport({
+      registerMockWechatTransport(hub1, {
         send: async (): Promise<WechatSendResult> => ({ status: 'failed', detail: 'transient_busy' }),
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
-        status: async () => ({
-          ok: true,
-          mode: 'cordis',
-          healthy: true,
-          controllerId: 'wxid_owner_p22_vcache',
-          ownerRevision: 4,
-        }),
+        ownerId: 'wxid_owner_p22_vcache',
+        ownerRevision: 4,
       });
       const sessionId = 'sess-p22-cache-verified';
       let reqId1 = '';
@@ -28608,7 +22166,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           on: () => () => {},
           sessionController: {
             create: async () => ({ sessionId }),
-            resolveAgent: async (sid: string) => ({ agent: { id: sid, session: { id: sid }, inject: () => {} } }),
+            resolveAgent: async (sid: string) => ({ agent: makeBasicAgent(sid) }),
             prompt: async (input: { requestId?: string }) => {
               reqId1 = String(input.requestId ?? '');
               return 'VERIFIED-WX';
@@ -28616,18 +22174,8 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
             events: async () => ({
               records: [
                 { type: 'event' as const, event: { seq: 1, type: 'turn/start', data: { turn: 901 } } },
-                {
-                  type: 'event' as const,
-                  event: { seq: 2, type: 'user/message', data: { turn: 901, source: { kind: 'user', rpcId: reqId1 } } },
-                },
-                {
-                  type: 'event' as const,
-                  event: {
-                    seq: 3,
-                    type: 'assistant/message',
-                    data: { turn: 901, message: { role: 'assistant', content: [{ type: 'text', text: 'VERIFIED-WX' }] } },
-                  },
-                },
+                makeEventRecord(2, 'user/message', { turn: 901, source: { kind: 'user', rpcId: reqId1 } }),
+                makeEventRecord(3, 'assistant/message', { turn: 901, message: { role: 'assistant', content: [{ type: 'text', text: 'VERIFIED-WX' }] } }),
                 { type: 'event' as const, event: { seq: 4, type: 'turn/end', data: { turn: 901, reason: { kind: 'completed' } } } },
               ],
               hasMore: false,
@@ -28662,30 +22210,13 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
 
         const hub2 = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
         hub2.checkMemoDeliveryEligibility = () => ({ eligible: true });
-        hub2.registerWechatTransport({
+        registerMockWechatTransport(hub2, {
           send: async (input: WechatSendInput): Promise<WechatSendResult> => {
             sent2.push(input);
             return { status: 'sent', deliveryId: 'del-v2' };
           },
-          recentMessages: async () => [],
-          getAtmosphere: async ({ chatId }) => ({
-            chatId,
-            healthy: true,
-            paused: false,
-            messageCount: 0,
-            lastMessageAt: null,
-            secondsSinceLastMessage: null,
-            ownSpokeSince: false,
-            quiet: true,
-            recentMessages: [],
-          }),
-          status: async () => ({
-            ok: true,
-            mode: 'cordis',
-            healthy: true,
-            controllerId: 'wxid_owner_p22_vcache',
-            ownerRevision: 4,
-          }),
+          ownerId: 'wxid_owner_p22_vcache',
+          ownerRevision: 4,
         });
         router2 = createRouterRuntime({
           hub: hub2,
@@ -28695,7 +22226,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
             on: () => () => {},
             sessionController: {
               create: async () => ({ sessionId }),
-              resolveAgent: async (sid: string) => ({ agent: { id: sid, session: { id: sid }, inject: () => {} } }),
+              resolveAgent: async (sid: string) => ({ agent: makeBasicAgent(sid) }),
               prompt: async () => {
                 promptCalls2 += 1;
                 return 'SHOULD-NOT-REGENERATE';
@@ -28734,9 +22265,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
 
   it('closes Pass-22 P0-2 and P1-1: binds followup() agent to originating controller across resolveAgent/microtask-8/realtime swaps and enforces non-swapped orphan cancel controls', async () => {
     for (const mode of ['ordinary', 'memo_text', 'memo_ignore', 'no_events_timeout'] as const) {
-      const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), `dsh-router-p22-p02-resolve-${mode}-`));
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const db = openRouterDb({ inMemory: true });
+      const { homeDir, hub, db } = createTestEnv(`dsh-router-p22-p02-resolve-${mode}-`);
       const sentWechat: WechatSendInput[] = [];
       let v1FollowupCalls = 0;
       let v2FollowupCalls = 0;
@@ -28745,30 +22274,10 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       let capturedReqId = '';
 
       hub.checkMemoDeliveryEligibility = () => ({ eligible: true });
-      hub.registerWechatTransport({
-        send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-          sentWechat.push(input);
-          return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-        },
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
-        status: async () => ({
-          ok: true,
-          mode: 'cordis',
-          healthy: true,
-          controllerId: 'wxid_owner_p22_p02',
-          ownerRevision: 1,
-        }),
+      registerMockWechatTransport(hub, {
+        sentTo: sentWechat,
+        ownerId: 'wxid_owner_p22_p02',
+        ownerRevision: 1,
       });
 
       const sessionId = `sess-p22-p02-${mode}`;
@@ -28798,22 +22307,8 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
               events: async () => ({
                 records: [
                   { type: 'event' as const, event: { seq: 1, type: 'turn/start', data: { turn: 910 } } },
-                  {
-                    type: 'event' as const,
-                    event: {
-                      seq: 2,
-                      type: 'user/message',
-                      data: { turn: 910, source: { kind: 'user', rpcId: capturedReqId } },
-                    },
-                  },
-                  {
-                    type: 'event' as const,
-                    event: {
-                      seq: 3,
-                      type: 'assistant/message',
-                      data: { turn: 910, message: { role: 'assistant', content: [{ type: 'text', text: 'V2-WX' }] } },
-                    },
-                  },
+                  makeEventRecord(2, 'user/message', { turn: 910, source: { kind: 'user', rpcId: capturedReqId } }),
+                  makeEventRecord(3, 'assistant/message', { turn: 910, message: { role: 'assistant', content: [{ type: 'text', text: 'V2-WX' }] } }),
                   { type: 'event' as const, event: { seq: 4, type: 'turn/end', data: { turn: 910, reason: { kind: 'completed' } } } },
                 ],
                 hasMore: false,
@@ -28883,9 +22378,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
             text: 'resolve swap ordinary',
             seq: 1,
           });
-          for (let i = 0; i < 60 && sentWechat.length < 1; i += 1) {
-            await delay(10);
-          }
+          await delayWhile(() => sentWechat.length < 1, 60, 10);
           assert.equal(v1FollowupCalls, 0, mode);
           assert.equal(v2FollowupCalls, 1, mode);
           assert.deepEqual(
@@ -28928,17 +22421,13 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           );
         }
       } finally {
-        router.dispose();
-        db.close();
-        fs.rmSync(homeDir, { recursive: true, force: true });
+        cleanupRouterEnv(router, db, homeDir);
       }
     }
 
     for (const timing of ['followup_microtask8', 'between_msg_and_end', 'delayed_after_swap'] as const) {
       for (const kind of ['ordinary', 'memo_text', 'memo_ignore'] as const) {
-        const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), `dsh-router-p22-rt-${timing}-${kind}-`));
-        const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-        const db = openRouterDb({ inMemory: true });
+        const { homeDir, hub, db } = createTestEnv(`dsh-router-p22-rt-${timing}-${kind}-`);
         const sentWechat: WechatSendInput[] = [];
         let settleSilenceCalls = 0;
         let capturedReqId = '';
@@ -28951,30 +22440,10 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         };
 
         hub.checkMemoDeliveryEligibility = () => ({ eligible: true });
-        hub.registerWechatTransport({
-          send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-            sentWechat.push(input);
-            return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-          },
-          recentMessages: async () => [],
-          getAtmosphere: async ({ chatId }) => ({
-            chatId,
-            healthy: true,
-            paused: false,
-            messageCount: 0,
-            lastMessageAt: null,
-            secondsSinceLastMessage: null,
-            ownSpokeSince: false,
-            quiet: true,
-            recentMessages: [],
-          }),
-          status: async () => ({
-            ok: true,
-            mode: 'cordis',
-            healthy: true,
-            controllerId: 'wxid_owner_p22_rt',
-            ownerRevision: 1,
-          }),
+        registerMockWechatTransport(hub, {
+          sentTo: sentWechat,
+          ownerId: 'wxid_owner_p22_rt',
+          ownerRevision: 1,
         });
 
         const controllerV2 = {
@@ -28992,18 +22461,8 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           events: async () => ({
             records: [
               { type: 'event' as const, event: { seq: 1, type: 'turn/start', data: { turn: 920 } } },
-              {
-                type: 'event' as const,
-                event: { seq: 2, type: 'user/message', data: { turn: 920, source: { kind: 'user', rpcId: capturedReqId } } },
-              },
-              {
-                type: 'event' as const,
-                event: {
-                  seq: 3,
-                  type: 'assistant/message',
-                  data: { turn: 920, message: { role: 'assistant', content: [{ type: 'text', text: 'V2-WX' }] } },
-                },
-              },
+              makeEventRecord(2, 'user/message', { turn: 920, source: { kind: 'user', rpcId: capturedReqId } }),
+              makeEventRecord(3, 'assistant/message', { turn: 920, message: { role: 'assistant', content: [{ type: 'text', text: 'V2-WX' }] } }),
               { type: 'event' as const, event: { seq: 4, type: 'turn/end', data: { turn: 920, reason: { kind: 'completed' } } } },
             ],
             hasMore: false,
@@ -29046,21 +22505,11 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
                 events: async () => ({
                   records: [
                     { type: 'event' as const, event: { seq: 1, type: 'turn/start', data: { turn: 920 } } },
-                    {
-                      type: 'event' as const,
-                      event: { seq: 2, type: 'user/message', data: { turn: 920, source: { kind: 'user', rpcId: capturedReqId } } },
-                    },
-                    {
-                      type: 'event' as const,
-                      event: {
-                        seq: 3,
-                        type: 'assistant/message',
-                        data: {
-                          turn: 920,
-                          message: { role: 'assistant', content: [{ type: 'text', text: kind === 'memo_ignore' ? 'ignore' : 'V1-STALE' }] },
-                        },
-                      },
-                    },
+                    makeEventRecord(2, 'user/message', { turn: 920, source: { kind: 'user', rpcId: capturedReqId } }),
+                    makeEventRecord(3, 'assistant/message', {
+                        turn: 920,
+                        message: { role: 'assistant', content: [{ type: 'text', text: kind === 'memo_ignore' ? 'ignore' : 'V1-STALE' }] },
+                      }),
                     { type: 'event' as const, event: { seq: 4, type: 'turn/end', data: { turn: 920, reason: { kind: 'completed' } } } },
                   ],
                   hasMore: false,
@@ -29088,10 +22537,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
                   return {
                     records: [
                       { type: 'event' as const, event: { seq: 1, type: 'turn/start', data: { turn: 920 } } },
-                      {
-                        type: 'event' as const,
-                        event: { seq: 2, type: 'user/message', data: { turn: 920, source: { kind: 'user', rpcId: capturedReqId } } },
-                      },
+                      makeEventRecord(2, 'user/message', { turn: 920, source: { kind: 'user', rpcId: capturedReqId } }),
                     ],
                     hasMore: false,
                     cursor: 2,
@@ -29144,14 +22590,10 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           }
 
           if (timing !== 'followup_microtask8') {
-            for (let i = 0; i < 40 && !capturedReqId; i += 1) {
-              await delay(5);
-            }
+            await delayWhile(() => !capturedReqId, 40, 5);
             emit({ type: 'turn/start', data: { turn: 920 } });
             emit({ type: 'user/message', data: { turn: 920, source: { kind: 'user', rpcId: capturedReqId } } });
-            for (let i = 0; i < 40 && !v1Confirmed; i += 1) {
-              await delay(5);
-            }
+            await delayWhile(() => !v1Confirmed, 40, 5);
             await delay(10);
             if (timing === 'between_msg_and_end') {
               emit({
@@ -29180,9 +22622,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
             const res = (await waitForWithTimeout(memoPromise, 3_000, `${timing}-${kind}`)) as { status?: string } | undefined;
             assert.equal(res?.status, 'queued', `${timing}-${kind}`);
           } else {
-            for (let i = 0; i < 60 && sentWechat.length < 1; i += 1) {
-              await delay(10);
-            }
+            await delayWhile(() => sentWechat.length < 1, 60, 10);
           }
           assert.equal(settleSilenceCalls, 0, `${timing}-${kind}`);
           assert.deepEqual(
@@ -29191,17 +22631,13 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
             `${timing}-${kind}`,
           );
         } finally {
-          router.dispose();
-          db.close();
-          fs.rmSync(homeDir, { recursive: true, force: true });
+          cleanupRouterEnv(router, db, homeDir);
         }
       }
     }
 
     for (const submitMode of ['prompt', 'followup', 'agents_only_then_v2'] as const) {
-      const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), `dsh-router-p22-cancel-ctrl-${submitMode}-`));
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const db = openRouterDb({ inMemory: true });
+      const { homeDir, hub, db } = createTestEnv(`dsh-router-p22-cancel-ctrl-${submitMode}-`);
       let v1CancelCalls = 0;
       let v2CancelCalls = 0;
       const sessionId = `sess-p22-cancel-${submitMode}`;
@@ -29213,28 +22649,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       };
 
       hub.checkMemoDeliveryEligibility = () => ({ eligible: true });
-      hub.registerWechatTransport({
-        send: async (): Promise<WechatSendResult> => ({ status: 'sent', deliveryId: 'del-1' }),
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
-        status: async () => ({
-          ok: true,
-          mode: 'cordis',
-          healthy: true,
-          controllerId: 'wxid_owner_p22_cancel',
-          ownerRevision: 1,
-        }),
-      });
+      registerMockWechatTransport(hub, { ownerId: 'wxid_owner_p22_cancel', ownerRevision: 1 });
 
       const controllerV2 = {
         cancel: async () => {
@@ -29247,7 +22662,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         submitMode === 'prompt'
           ? {
               create: async () => ({ sessionId }),
-              resolveAgent: async (sid: string) => ({ agent: { id: sid, session: { id: sid }, inject: () => {} } }),
+              resolveAgent: async (sid: string) => ({ agent: makeBasicAgent(sid) }),
               prompt: async () => {
                 submitted = true;
                 return { turn: 930 };
@@ -29332,9 +22747,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           },
           'wxid_owner_p22_cancel',
         );
-        for (let i = 0; i < 40 && !submitted; i += 1) {
-          await delay(5);
-        }
+        await delayWhile(() => !submitted, 40, 5);
         emit({ type: 'turn/start', data: { turn: 930 } });
         if (submitMode === 'agents_only_then_v2') {
           ctx.sessionController = controllerV2;
@@ -29349,43 +22762,20 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           assert.equal(v2CancelCalls, 0, submitMode);
         }
       } finally {
-        router.dispose();
-        db.close();
-        fs.rmSync(homeDir, { recursive: true, force: true });
+        cleanupRouterEnv(router, db, homeDir);
       }
     }
   });
 
   it('closes Pass-22 P0-3 and P1-4B: isolates cross-owner sessions without create(), on seed retry, on legacy seeded DB, revokes Hub principal, and resets turn state for new owner Turn #1', async () => {
     {
-      const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-p22-p03-nocreate-'));
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const db = openRouterDb({ inMemory: true });
+      const { homeDir, hub, db } = createTestEnv('dsh-router-p22-p03-nocreate-');
       let currentOwner = { controllerId: 'wxid_a4', ownerRevision: 4 };
       let allowCreate = true;
       const createdSessions: string[] = [];
 
-      hub.registerWechatTransport({
-        send: async (): Promise<WechatSendResult> => ({ status: 'sent', deliveryId: 'del-1' }),
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
-        status: async () => ({
-          ok: true,
-          mode: 'cordis',
-          healthy: true,
-          controllerId: currentOwner.controllerId,
-          ownerRevision: currentOwner.ownerRevision,
-        }),
+      registerMockWechatTransport(hub, {
+        status: async () => makeOkStatus(currentOwner.controllerId, currentOwner.ownerRevision),
       });
 
       const controller = {
@@ -29398,7 +22788,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
               }
             : undefined;
         },
-        resolveAgent: async (sid: string) => ({ agent: { id: sid, session: { id: sid }, inject: () => {} } }),
+        resolveAgent: async (sid: string) => ({ agent: makeBasicAgent(sid) }),
         prompt: async () => ({ accepted: true }),
       };
 
@@ -29434,16 +22824,12 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         assert.equal(hub.getSessionPrincipal?.(s1), null);
         assert.equal(hub.getSessionPrincipal?.(s2)?.boundRoomKey, 'wechat:wxid_b5');
       } finally {
-        router.dispose();
-        db.close();
-        fs.rmSync(homeDir, { recursive: true, force: true });
+        cleanupRouterEnv(router, db, homeDir);
       }
     }
 
     {
-      const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-p22-p03-seedretry-'));
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const db = openRouterDb({ inMemory: true });
+      const { homeDir, hub, db } = createTestEnv('dsh-router-p22-p03-seedretry-');
       const createdSessions: string[] = [];
       const injectedBySession = new Map<string, string[]>();
       let currentOwner = { controllerId: 'wxid_a4', ownerRevision: 4 };
@@ -29451,20 +22837,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       let swapOnSecondResolve = false;
       let resolveCalls = 0;
 
-      hub.registerWechatTransport({
-        send: async (): Promise<WechatSendResult> => ({ status: 'sent', deliveryId: 'del-1' }),
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
+      registerMockWechatTransport(hub, {
         status: async () => {
           if (failNextStatus) {
             failNextStatus = false;
@@ -29561,42 +22934,17 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         assert.ok(injectedBySession.get(s2)![0]!.includes('PRIVATE-5'));
         assert.ok(!injectedBySession.get(s2)![0]!.includes('PRIVATE-4'));
       } finally {
-        router.dispose();
-        db.close();
-        fs.rmSync(homeDir, { recursive: true, force: true });
+        cleanupRouterEnv(router, db, homeDir);
       }
     }
 
     {
-      const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-p22-p03-legacy-'));
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const db = openRouterDb({ inMemory: true });
+      const { homeDir, hub, db } = createTestEnv('dsh-router-p22-p03-legacy-');
       db.setMeta('owner_session_id', 'legacy-sess-s1');
       db.setMeta('owner_session_history_seeded', 'legacy-sess-s1');
       const createdSessions: string[] = [];
 
-      hub.registerWechatTransport({
-        send: async (): Promise<WechatSendResult> => ({ status: 'sent', deliveryId: 'del-1' }),
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
-        status: async () => ({
-          ok: true,
-          mode: 'cordis',
-          healthy: true,
-          controllerId: 'wxid_b5_legacy',
-          ownerRevision: 5,
-        }),
-      });
+      registerMockWechatTransport(hub, { ownerId: 'wxid_b5_legacy', ownerRevision: 5 });
 
       const router = createRouterRuntime({
         hub,
@@ -29610,7 +22958,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
               createdSessions.push(sid);
               return { sessionId: sid };
             },
-            resolveAgent: async (sid: string) => ({ agent: { id: sid, session: { id: sid }, inject: () => {} } }),
+            resolveAgent: async (sid: string) => ({ agent: makeBasicAgent(sid) }),
           },
         },
         homeDir,
@@ -29627,16 +22975,12 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         assert.equal(hub.getSessionPrincipal?.('legacy-sess-s1'), null);
         assert.equal(hub.getSessionPrincipal?.(s2)?.boundRoomKey, 'wechat:wxid_b5_legacy');
       } finally {
-        router.dispose();
-        db.close();
-        fs.rmSync(homeDir, { recursive: true, force: true });
+        cleanupRouterEnv(router, db, homeDir);
       }
     }
 
     for (const replyMode of ['direct', 'realtime'] as const) {
-      const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), `dsh-router-p22-p14b-${replyMode}-`));
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const db = openRouterDb({ inMemory: true });
+      const { homeDir, hub, db } = createTestEnv(`dsh-router-p22-p14b-${replyMode}-`);
       const sentWechat: WechatSendInput[] = [];
       let currentOwner = { controllerId: 'wxid_a4_t1', ownerRevision: 4 };
       const promptedSessions: string[] = [];
@@ -29649,30 +22993,9 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         }
       };
 
-      hub.registerWechatTransport({
-        send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-          sentWechat.push(input);
-          return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-        },
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
-        status: async () => ({
-          ok: true,
-          mode: 'cordis',
-          healthy: true,
-          controllerId: currentOwner.controllerId,
-          ownerRevision: currentOwner.ownerRevision,
-        }),
+      registerMockWechatTransport(hub, {
+        sentTo: sentWechat,
+        status: async () => makeOkStatus(currentOwner.controllerId, currentOwner.ownerRevision),
       });
 
       const router = createRouterRuntime({
@@ -29690,7 +23013,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
             create: async (input?: { sessionId?: string }) => ({
               sessionId: input?.sessionId || `sess-p14b-${promptedSessions.length + 1}`,
             }),
-            resolveAgent: async (sid: string) => ({ agent: { id: sid, session: { id: sid }, inject: () => {} } }),
+            resolveAgent: async (sid: string) => ({ agent: makeBasicAgent(sid) }),
             prompt: async (input: { sessionId?: string; requestId?: string }) => {
               const sid = String(input.sessionId ?? '');
               promptedSessions.push(sid);
@@ -29709,21 +23032,11 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
                   events: async () => ({
                     records: [
                       { type: 'event' as const, event: { seq: 1, type: 'turn/start', data: { turn: 1 } } },
-                      {
-                        type: 'event' as const,
-                        event: { seq: 2, type: 'user/message', data: { turn: 1, source: { kind: 'user', rpcId: latestReqId } } },
-                      },
-                      {
-                        type: 'event' as const,
-                        event: {
-                          seq: 3,
-                          type: 'assistant/message',
-                          data: {
-                            turn: 1,
-                            message: { role: 'assistant', content: [{ type: 'text', text: `REPLY-${currentOwner.controllerId}` }] },
-                          },
-                        },
-                      },
+                      makeEventRecord(2, 'user/message', { turn: 1, source: { kind: 'user', rpcId: latestReqId } }),
+                      makeEventRecord(3, 'assistant/message', {
+                          turn: 1,
+                          message: { role: 'assistant', content: [{ type: 'text', text: `REPLY-${currentOwner.controllerId}` }] },
+                        }),
                       { type: 'event' as const, event: { seq: 4, type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } } },
                     ],
                     hasMore: false,
@@ -29747,9 +23060,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           text: 'A4 Turn 1',
           seq: 1,
         });
-        for (let i = 0; i < 40 && promptedSessions.length < 1; i += 1) {
-          await delay(5);
-        }
+        await delayWhile(() => promptedSessions.length < 1, 40, 5);
         if (replyMode === 'realtime') {
           emit(latestPromptSessionId, { type: 'turn/start', data: { turn: 1 } });
           emit(latestPromptSessionId, {
@@ -29762,9 +23073,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           });
           emit(latestPromptSessionId, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } });
         }
-        for (let i = 0; i < 60 && sentWechat.length < 1; i += 1) {
-          await delay(10);
-        }
+        await delayWhile(() => sentWechat.length < 1, 60, 10);
         assert.equal(sentWechat[0]?.text, 'REPLY-wxid_a4_t1', replyMode);
 
         currentOwner = { controllerId: 'wxid_b5_t1', ownerRevision: 5 };
@@ -29774,9 +23083,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           text: 'B5 Turn 1',
           seq: 2,
         });
-        for (let i = 0; i < 40 && promptedSessions.length < 2; i += 1) {
-          await delay(5);
-        }
+        await delayWhile(() => promptedSessions.length < 2, 40, 5);
         assert.notEqual(promptedSessions[1], s1, replyMode);
         assert.equal(hub.getSessionPrincipal?.(s1), null, replyMode);
         if (replyMode === 'realtime') {
@@ -29791,27 +23098,21 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           });
           emit(latestPromptSessionId, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } });
         }
-        for (let i = 0; i < 60 && sentWechat.length < 2; i += 1) {
-          await delay(10);
-        }
+        await delayWhile(() => sentWechat.length < 2, 60, 10);
         assert.deepEqual(
           sentWechat.map((s) => s.text),
           ['REPLY-wxid_a4_t1', 'REPLY-wxid_b5_t1'],
           replyMode,
         );
       } finally {
-        router.dispose();
-        db.close();
-        fs.rmSync(homeDir, { recursive: true, force: true });
+        cleanupRouterEnv(router, db, homeDir);
       }
     }
   });
 
   it('closes Pass-22 P1-2: enforces cross-page uniqueness and 25-page truncation on steer-timeout and orphaned-memo recovery', async () => {
     for (const steerCase of ['page2_conflict', 'page26_truncated'] as const) {
-      const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), `dsh-router-p22-p12-steer-${steerCase}-`));
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const db = openRouterDb({ inMemory: true });
+      const { homeDir, hub, db } = createTestEnv(`dsh-router-p22-p12-steer-${steerCase}-`);
       const sentWechat: WechatSendInput[] = [];
       let reqA = '';
       let reqB = '';
@@ -29824,30 +23125,10 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         }
       };
 
-      hub.registerWechatTransport({
-        send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-          sentWechat.push(input);
-          return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-        },
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
-        status: async () => ({
-          ok: true,
-          mode: 'cordis',
-          healthy: true,
-          controllerId: 'wxid_owner_p22_p12',
-          ownerRevision: 1,
-        }),
+      registerMockWechatTransport(hub, {
+        sentTo: sentWechat,
+        ownerId: 'wxid_owner_p22_p12',
+        ownerRevision: 1,
       });
 
       const router = createRouterRuntime({
@@ -29863,7 +23144,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           },
           sessionController: {
             create: async () => ({ sessionId }),
-            resolveAgent: async (sid: string) => ({ agent: { id: sid, session: { id: sid }, inject: () => {} } }),
+            resolveAgent: async (sid: string) => ({ agent: makeBasicAgent(sid) }),
             prompt: async (input: { requestId?: string; mode?: string }) => {
               if (input.mode === 'steer') {
                 reqB = String(input.requestId ?? '');
@@ -29884,10 +23165,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
                 return {
                   records: [
                     { type: 'event' as const, event: { seq: 1, type: 'turn/start', data: { turn: 940 } } },
-                    {
-                      type: 'event' as const,
-                      event: { seq: 2, type: 'user/message', data: { turn: 940, source: { kind: 'user', rpcId: reqA } } },
-                    },
+                    makeEventRecord(2, 'user/message', { turn: 940, source: { kind: 'user', rpcId: reqA } }),
                   ],
                   hasMore: false,
                   cursor: 2,
@@ -29899,18 +23177,8 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
                   return {
                     records: [
                       { type: 'event' as const, event: { seq: 800, type: 'turn/start', data: { turn: 942 } } },
-                      {
-                        type: 'event' as const,
-                        event: { seq: 801, type: 'user/message', data: { turn: 942, source: { kind: 'user', rpcId: reqB } } },
-                      },
-                      {
-                        type: 'event' as const,
-                        event: {
-                          seq: 802,
-                          type: 'assistant/message',
-                          data: { turn: 942, message: { role: 'assistant', content: [{ type: 'text', text: 'CONFLICT-STEER' }] } },
-                        },
-                      },
+                      makeEventRecord(801, 'user/message', { turn: 942, source: { kind: 'user', rpcId: reqB } }),
+                      makeEventRecord(802, 'assistant/message', { turn: 942, message: { role: 'assistant', content: [{ type: 'text', text: 'CONFLICT-STEER' }] } }),
                       { type: 'event' as const, event: { seq: 803, type: 'turn/end', data: { turn: 942, reason: { kind: 'completed' } } } },
                     ],
                     hasMore: true,
@@ -29920,10 +23188,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
                 return {
                   records: [
                     { type: 'event' as const, event: { seq: 700, type: 'turn/start', data: { turn: 941 } } },
-                    {
-                      type: 'event' as const,
-                      event: { seq: 701, type: 'user/message', data: { turn: 941, source: { kind: 'user', rpcId: reqB } } },
-                    },
+                    makeEventRecord(701, 'user/message', { turn: 941, source: { kind: 'user', rpcId: reqB } }),
                   ],
                   hasMore: false,
                   cursor: 803,
@@ -29933,18 +23198,8 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
                 return {
                   records: [
                     { type: 'event' as const, event: { seq: 773, type: 'turn/start', data: { turn: 942 } } },
-                    {
-                      type: 'event' as const,
-                      event: { seq: 774, type: 'user/message', data: { turn: 942, source: { kind: 'user', rpcId: reqB } } },
-                    },
-                    {
-                      type: 'event' as const,
-                      event: {
-                        seq: 775,
-                        type: 'assistant/message',
-                        data: { turn: 942, message: { role: 'assistant', content: [{ type: 'text', text: 'TRUNCATED-STEER' }] } },
-                      },
-                    },
+                    makeEventRecord(774, 'user/message', { turn: 942, source: { kind: 'user', rpcId: reqB } }),
+                    makeEventRecord(775, 'assistant/message', { turn: 942, message: { role: 'assistant', content: [{ type: 'text', text: 'TRUNCATED-STEER' }] } }),
                     { type: 'event' as const, event: { seq: 804, type: 'turn/end', data: { turn: 942, reason: { kind: 'completed' } } } },
                   ],
                   hasMore: true,
@@ -29977,9 +23232,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           text: 'Turn A',
           seq: 1,
         });
-        for (let i = 0; i < 40 && !reqA; i += 1) {
-          await delay(5);
-        }
+        await delayWhile(() => !reqA, 40, 5);
         emit({ type: 'turn/start', data: { turn: 940 } });
         emit({ type: 'user/message', data: { turn: 940, source: { kind: 'user', rpcId: reqA } } });
         await delay(20);
@@ -29989,9 +23242,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           text: 'Steer B',
           seq: 2,
         });
-        for (let i = 0; i < 40 && !reqB; i += 1) {
-          await delay(5);
-        }
+        await delayWhile(() => !reqB, 40, 5);
         emit({
           type: 'assistant/message',
           data: { turn: 940, message: { role: 'assistant', content: [{ type: 'text', text: 'A-OK' }] } },
@@ -30005,48 +23256,23 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           steerCase,
         );
       } finally {
-        router.dispose();
-        db.close();
-        fs.rmSync(homeDir, { recursive: true, force: true });
+        cleanupRouterEnv(router, db, homeDir);
       }
     }
 
     for (const orphanCase of ['page1_ended_page2_open', 'page1_open_page2_open'] as const) {
-      const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), `dsh-router-p22-p12-orphan-${orphanCase}-`));
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const db = openRouterDb({ inMemory: true });
+      const { homeDir, hub, db } = createTestEnv(`dsh-router-p22-p12-orphan-${orphanCase}-`);
       let orphanReqId = '';
       let cancelCalls = 0;
       let eventsPages = 0;
       const sessionId = `sess-p22-p12-orphan-${orphanCase}`;
 
       hub.checkMemoDeliveryEligibility = () => ({ eligible: true });
-      hub.registerWechatTransport({
-        send: async (): Promise<WechatSendResult> => ({ status: 'sent', deliveryId: 'del-1' }),
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
-        status: async () => ({
-          ok: true,
-          mode: 'cordis',
-          healthy: true,
-          controllerId: 'wxid_owner_p22_orphan',
-          ownerRevision: 1,
-        }),
-      });
+      registerMockWechatTransport(hub, { ownerId: 'wxid_owner_p22_orphan', ownerRevision: 1 });
 
       const controller = {
         create: async () => ({ sessionId }),
-        resolveAgent: async (sid: string) => ({ agent: { id: sid, session: { id: sid }, inject: () => {} } }),
+        resolveAgent: async (sid: string) => ({ agent: makeBasicAgent(sid) }),
         prompt: async (input: { requestId?: string }) => {
           orphanReqId = String(input.requestId ?? '');
           return new Promise(() => {});
@@ -30061,10 +23287,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
             return {
               records: [
                 { type: 'event' as const, event: { seq: 400, type: 'turn/start', data: { turn: 952 } } },
-                {
-                  type: 'event' as const,
-                  event: { seq: 401, type: 'user/message', data: { turn: 952, source: { kind: 'user', rpcId: orphanReqId } } },
-                },
+                makeEventRecord(401, 'user/message', { turn: 952, source: { kind: 'user', rpcId: orphanReqId } }),
                 ...(orphanCase === 'page1_ended_page2_open'
                   ? [{ type: 'event' as const, event: { seq: 402, type: 'turn/end', data: { turn: 952, reason: { kind: 'completed' } } } }]
                   : []),
@@ -30076,10 +23299,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           return {
             records: [
               { type: 'event' as const, event: { seq: 300, type: 'turn/start', data: { turn: 951 } } },
-              {
-                type: 'event' as const,
-                event: { seq: 301, type: 'user/message', data: { turn: 951, source: { kind: 'user', rpcId: orphanReqId } } },
-              },
+              makeEventRecord(301, 'user/message', { turn: 951, source: { kind: 'user', rpcId: orphanReqId } }),
             ],
             hasMore: false,
             cursor: 500,
@@ -30126,9 +23346,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           assert.equal(orphan.turnNumber, null, orphanCase);
         }
       } finally {
-        router.dispose();
-        db.close();
-        fs.rmSync(homeDir, { recursive: true, force: true });
+        cleanupRouterEnv(router, db, homeDir);
       }
     }
   });
@@ -30140,9 +23358,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       'followup_disposed_completed',
       'owner_swap_during_v2_events',
     ] as const) {
-      const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), `dsh-router-p22-p13-${disposedCase}-`));
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const db = openRouterDb({ inMemory: true });
+      const { homeDir, hub, db } = createTestEnv(`dsh-router-p22-p13-${disposedCase}-`);
       const sentWechat: WechatSendInput[] = [];
       let v2Submits = 0;
       let capturedReqId = '';
@@ -30150,30 +23366,9 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       let v2EventsAttempt = 0;
       const sessionId = `sess-p22-p13-${disposedCase}`;
 
-      hub.registerWechatTransport({
-        send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-          sentWechat.push(input);
-          return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-        },
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
-        status: async () => ({
-          ok: true,
-          mode: 'cordis',
-          healthy: true,
-          controllerId: currentOwner.controllerId,
-          ownerRevision: currentOwner.ownerRevision,
-        }),
+      registerMockWechatTransport(hub, {
+        sentTo: sentWechat,
+        status: async () => makeOkStatus(currentOwner.controllerId, currentOwner.ownerRevision),
       });
 
       const controllerV2 = {
@@ -30207,18 +23402,8 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
               return {
                 records: [
                   { type: 'event' as const, event: { seq: 10, type: 'turn/start', data: { turn: 960 } } },
-                  {
-                    type: 'event' as const,
-                    event: { seq: 11, type: 'user/message', data: { turn: 960, source: { kind: 'user', rpcId: capturedReqId } } },
-                  },
-                  {
-                    type: 'event' as const,
-                    event: {
-                      seq: 12,
-                      type: 'assistant/message',
-                      data: { turn: 960, message: { role: 'assistant', content: [{ type: 'text', text: 'WX-P1' }] } },
-                    },
-                  },
+                  makeEventRecord(11, 'user/message', { turn: 960, source: { kind: 'user', rpcId: capturedReqId } }),
+                  makeEventRecord(12, 'assistant/message', { turn: 960, message: { role: 'assistant', content: [{ type: 'text', text: 'WX-P1' }] } }),
                   { type: 'event' as const, event: { seq: 13, type: 'turn/end', data: { turn: 960, reason: { kind: 'completed' } } } },
                 ],
                 hasMore: true,
@@ -30235,18 +23420,8 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
             return {
               records: [
                 { type: 'event' as const, event: { seq: 10, type: 'turn/start', data: { turn: 961 } } },
-                {
-                  type: 'event' as const,
-                  event: { seq: 11, type: 'user/message', data: { turn: 961, source: { kind: 'user', rpcId: capturedReqId } } },
-                },
-                {
-                  type: 'event' as const,
-                  event: {
-                    seq: 12,
-                    type: 'assistant/message',
-                    data: { turn: 961, message: { role: 'assistant', content: [{ type: 'text', text: 'WX-RECOVERED' }] } },
-                  },
-                },
+                makeEventRecord(11, 'user/message', { turn: 961, source: { kind: 'user', rpcId: capturedReqId } }),
+                makeEventRecord(12, 'assistant/message', { turn: 961, message: { role: 'assistant', content: [{ type: 'text', text: 'WX-RECOVERED' }] } }),
                 { type: 'event' as const, event: { seq: 13, type: 'turn/end', data: { turn: 961, reason: { kind: 'completed' } } } },
               ],
               hasMore: false,
@@ -30257,18 +23432,8 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
             return {
               records: [
                 { type: 'event' as const, event: { seq: 10, type: 'turn/start', data: { turn: 962 } } },
-                {
-                  type: 'event' as const,
-                  event: { seq: 11, type: 'user/message', data: { turn: 962, source: { kind: 'user', rpcId: capturedReqId } } },
-                },
-                {
-                  type: 'event' as const,
-                  event: {
-                    seq: 12,
-                    type: 'assistant/message',
-                    data: { turn: 962, message: { role: 'assistant', content: [{ type: 'text', text: 'WX-FOLLOWUP' }] } },
-                  },
-                },
+                makeEventRecord(11, 'user/message', { turn: 962, source: { kind: 'user', rpcId: capturedReqId } }),
+                makeEventRecord(12, 'assistant/message', { turn: 962, message: { role: 'assistant', content: [{ type: 'text', text: 'WX-FOLLOWUP' }] } }),
                 { type: 'event' as const, event: { seq: 13, type: 'turn/end', data: { turn: 962, reason: { kind: 'completed' } } } },
               ],
               hasMore: false,
@@ -30300,7 +23465,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
             }
           : {
               create: async () => ({ sessionId }),
-              resolveAgent: async (sid: string) => ({ agent: { id: sid, session: { id: sid }, inject: () => {} } }),
+              resolveAgent: async (sid: string) => ({ agent: makeBasicAgent(sid) }),
               prompt: async (input: { requestId?: string }) => {
                 capturedReqId = String(input.requestId ?? '');
                 ctx.sessionController = controllerV2;
@@ -30333,9 +23498,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           text: `disposed ${disposedCase}`,
           seq: 1,
         });
-        for (let i = 0; i < 80 && router.ownerSession.getActiveRunId() !== null; i += 1) {
-          await delay(10);
-        }
+        await delayWhile(() => router.ownerSession.getActiveRunId() !== null, 80, 10);
         await delay(220);
         assert.equal(v2Submits, 0, disposedCase);
         const replySends = sentWechat.filter((s) => s.reason === 'owner_session_reply');
@@ -30355,16 +23518,12 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           assert.equal(replySends.length, 0, disposedCase);
         }
       } finally {
-        router.dispose();
-        db.close();
-        fs.rmSync(homeDir, { recursive: true, force: true });
+        cleanupRouterEnv(router, db, homeDir);
       }
     }
 
     for (const kind of ['ordinary', 'memo_text', 'memo_ignore'] as const) {
-      const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), `dsh-router-p22-p13-fin-${kind}-`));
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const db = openRouterDb({ inMemory: true });
+      const { homeDir, hub, db } = createTestEnv(`dsh-router-p22-p13-fin-${kind}-`);
       const sentWechat: WechatSendInput[] = [];
       let settleSilenceCalls = 0;
       let capturedReqId = '';
@@ -30379,30 +23538,10 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       };
 
       hub.checkMemoDeliveryEligibility = () => ({ eligible: true });
-      hub.registerWechatTransport({
-        send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-          sentWechat.push(input);
-          return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-        },
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
-        status: async () => ({
-          ok: true,
-          mode: 'cordis',
-          healthy: true,
-          controllerId: 'wxid_owner_p22_fin',
-          ownerRevision: 1,
-        }),
+      registerMockWechatTransport(hub, {
+        sentTo: sentWechat,
+        ownerId: 'wxid_owner_p22_fin',
+        ownerRevision: 1,
       });
 
       const controllerV2 = {
@@ -30425,18 +23564,8 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           return {
             records: [
               { type: 'event' as const, event: { seq: 1, type: 'turn/start', data: { turn: 965 } } },
-              {
-                type: 'event' as const,
-                event: { seq: 2, type: 'user/message', data: { turn: 965, source: { kind: 'user', rpcId: capturedReqId } } },
-              },
-              {
-                type: 'event' as const,
-                event: {
-                  seq: 3,
-                  type: 'assistant/message',
-                  data: { turn: 965, message: { role: 'assistant', content: [{ type: 'text', text: 'V2-RETRY-WX' }] } },
-                },
-              },
+              makeEventRecord(2, 'user/message', { turn: 965, source: { kind: 'user', rpcId: capturedReqId } }),
+              makeEventRecord(3, 'assistant/message', { turn: 965, message: { role: 'assistant', content: [{ type: 'text', text: 'V2-RETRY-WX' }] } }),
               { type: 'event' as const, event: { seq: 4, type: 'turn/end', data: { turn: 965, reason: { kind: 'completed' } } } },
             ],
             hasMore: false,
@@ -30466,10 +23595,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           return {
             records: [
               { type: 'event' as const, event: { seq: 1, type: 'turn/start', data: { turn: 965 } } },
-              {
-                type: 'event' as const,
-                event: { seq: 2, type: 'user/message', data: { turn: 965, source: { kind: 'user', rpcId: capturedReqId } } },
-              },
+              makeEventRecord(2, 'user/message', { turn: 965, source: { kind: 'user', rpcId: capturedReqId } }),
             ],
             hasMore: false,
             cursor: 2,
@@ -30520,14 +23646,10 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
             'wxid_owner_p22_fin',
           );
         }
-        for (let i = 0; i < 40 && !capturedReqId; i += 1) {
-          await delay(5);
-        }
+        await delayWhile(() => !capturedReqId, 40, 5);
         emit({ type: 'turn/start', data: { turn: 965 } });
         emit({ type: 'user/message', data: { turn: 965, source: { kind: 'user', rpcId: capturedReqId } } });
-        for (let i = 0; i < 40 && !v1Confirmed; i += 1) {
-          await delay(5);
-        }
+        await delayWhile(() => !v1Confirmed, 40, 5);
         emit({
           type: 'assistant/message',
           data: {
@@ -30542,9 +23664,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           const res = (await waitForWithTimeout(memoPromise, 3_000, kind)) as { status?: string } | undefined;
           assert.equal(res?.status, 'queued', kind);
         } else {
-          for (let i = 0; i < 80 && sentWechat.length < 1; i += 1) {
-            await delay(10);
-          }
+          await delayWhile(() => sentWechat.length < 1, 80, 10);
         }
         assert.equal(v2EventsCalls, 2, kind);
         assert.equal(settleSilenceCalls, 0, kind);
@@ -30554,17 +23674,13 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           kind,
         );
       } finally {
-        router.dispose();
-        db.close();
-        fs.rmSync(homeDir, { recursive: true, force: true });
+        cleanupRouterEnv(router, db, homeDir);
       }
     }
   });
 
   it('closes Pass-22 P1-4A: awaits async agent.inject() on deferred and outbound receipts without unhandled rejections or lost reminder context', async () => {
-    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-p22-p14a-'));
-    const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-    const db = openRouterDb({ inMemory: true });
+    const { homeDir, hub, db } = createTestEnv('dsh-router-p22-p14a-');
     const sentWechat: WechatSendInput[] = [];
     const promptTexts: string[] = [];
     const injectedTexts: string[] = [];
@@ -30588,30 +23704,10 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     };
 
     hub.checkMemoDeliveryEligibility = () => ({ eligible: true });
-    hub.registerWechatTransport({
-      send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-        sentWechat.push(input);
-        return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-      },
-      recentMessages: async () => [],
-      getAtmosphere: async ({ chatId }) => ({
-        chatId,
-        healthy: true,
-        paused: false,
-        messageCount: 0,
-        lastMessageAt: null,
-        secondsSinceLastMessage: null,
-        ownSpokeSince: false,
-        quiet: true,
-        recentMessages: [],
-      }),
-      status: async () => ({
-        ok: true,
-        mode: 'cordis',
-        healthy: true,
-        controllerId: 'wxid_owner_p22_p14a',
-        ownerRevision: 1,
-      }),
+    registerMockWechatTransport(hub, {
+      sentTo: sentWechat,
+      ownerId: 'wxid_owner_p22_p14a',
+      ownerRevision: 1,
     });
 
     let firstReqId = '';
@@ -30674,9 +23770,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         text: '先查个资料',
         seq: 1,
       });
-      for (let i = 0; i < 40 && !firstReqId; i += 1) {
-        await delay(5);
-      }
+      await delayWhile(() => !firstReqId, 40, 5);
       emit({ type: 'turn/start', data: { turn: 970 } });
       emit({ type: 'user/message', data: { turn: 970, source: { kind: 'user', rpcId: firstReqId } } });
 
@@ -30712,9 +23806,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         seq: 2,
       });
 
-      for (let i = 0; i < 80 && !secondReqId; i += 1) {
-        await delay(10);
-      }
+      await delayWhile(() => !secondReqId, 80, 10);
       assert.ok(secondReqId);
       assert.ok(promptTexts[1]?.includes('[系统刚发出的到点提醒（主人可能正在回复此条）]'));
       assert.ok(promptTexts[1]?.includes('喝水吃药'));
@@ -30730,9 +23822,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       });
       emit({ type: 'turn/end', data: { turn: 971, reason: { kind: 'completed' } } });
 
-      for (let i = 0; i < 80 && injectedTexts.length < 1; i += 1) {
-        await delay(10);
-      }
+      await delayWhile(() => injectedTexts.length < 1, 80, 10);
       assert.equal(injectedTexts.length, 1);
       assert.ok(injectedTexts[0]!.includes('喝水吃药'));
       assert.equal(db.getMeta('owner_deferred_memo_receipts'), '');
@@ -30753,16 +23843,12 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       assert.equal(retriedOutbound, true);
     } finally {
       process.off('unhandledRejection', onUnhandled);
-      router.dispose();
-      db.close();
-      fs.rmSync(homeDir, { recursive: true, force: true });
+      cleanupRouterEnv(router, db, homeDir);
     }
   });
 
   it('kills Pass-22 Mutation #5: enforces strict partial-page error handling after mid-pagination controller swap', async () => {
-    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-p22-mut5-'));
-    const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-    const db = openRouterDb({ inMemory: true });
+    const { homeDir, hub, db } = createTestEnv('dsh-router-p22-mut5-');
     const sentWechat: WechatSendInput[] = [];
     let reqId = '';
     let v1Running = true;
@@ -30776,35 +23862,15 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       }
     };
 
-    hub.registerWechatTransport({
-      send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-        sentWechat.push(input);
-        return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-      },
-      recentMessages: async () => [],
-      getAtmosphere: async ({ chatId }) => ({
-        chatId,
-        healthy: true,
-        paused: false,
-        messageCount: 0,
-        lastMessageAt: null,
-        secondsSinceLastMessage: null,
-        ownSpokeSince: false,
-        quiet: true,
-        recentMessages: [],
-      }),
-      status: async () => ({
-        ok: true,
-        mode: 'cordis',
-        healthy: true,
-        controllerId: 'wxid_owner_p22_mut5',
-        ownerRevision: 1,
-      }),
+    registerMockWechatTransport(hub, {
+      sentTo: sentWechat,
+      ownerId: 'wxid_owner_p22_mut5',
+      ownerRevision: 1,
     });
 
     const controllerV2 = {
       create: async () => ({ sessionId }),
-      resolveAgent: async (sid: string) => ({ agent: { id: sid, session: { id: sid }, inject: () => {} } }),
+      resolveAgent: async (sid: string) => ({ agent: makeBasicAgent(sid) }),
       state: async () => ({ cursor: 3000, active: true, running: false, queue: [], pendingInput: [] }),
       events: async (req?: { beforeSeq?: number }) => {
         if (!req?.beforeSeq) {
@@ -30812,17 +23878,10 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           if (v2Page1Calls === 1) {
             return {
               records: [
-                {
-                  type: 'event' as const,
-                  event: {
-                    seq: 2900,
-                    type: 'assistant/message',
-                    data: {
-                      turn: 980,
-                      message: { role: 'assistant', content: [{ type: 'text', text: 'V2-PARTIAL-OLD' }] },
-                    },
-                  },
-                },
+                makeEventRecord(2900, 'assistant/message', {
+                    turn: 980,
+                    message: { role: 'assistant', content: [{ type: 'text', text: 'V2-PARTIAL-OLD' }] },
+                  }),
                 { type: 'event' as const, event: { seq: 2901, type: 'turn/end', data: { turn: 980, reason: { kind: 'completed' } } } },
               ],
               hasMore: true,
@@ -30832,21 +23891,11 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           return {
             records: [
               { type: 'event' as const, event: { seq: 10, type: 'turn/start', data: { turn: 980 } } },
-              {
-                type: 'event' as const,
-                event: { seq: 11, type: 'user/message', data: { turn: 980, source: { kind: 'user', rpcId: reqId } } },
-              },
-              {
-                type: 'event' as const,
-                event: {
-                  seq: 2900,
-                  type: 'assistant/message',
-                  data: {
-                    turn: 980,
-                    message: { role: 'assistant', content: [{ type: 'text', text: 'V2-REAL-WX' }] },
-                  },
-                },
-              },
+              makeEventRecord(11, 'user/message', { turn: 980, source: { kind: 'user', rpcId: reqId } }),
+              makeEventRecord(2900, 'assistant/message', {
+                  turn: 980,
+                  message: { role: 'assistant', content: [{ type: 'text', text: 'V2-REAL-WX' }] },
+                }),
               { type: 'event' as const, event: { seq: 2901, type: 'turn/end', data: { turn: 980, reason: { kind: 'completed' } } } },
             ],
             hasMore: false,
@@ -30859,7 +23908,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
 
     const controllerV1 = {
       create: async () => ({ sessionId }),
-      resolveAgent: async (sid: string) => ({ agent: { id: sid, session: { id: sid }, inject: () => {} } }),
+      resolveAgent: async (sid: string) => ({ agent: makeBasicAgent(sid) }),
       prompt: async (input: { requestId?: string }) => {
         reqId = String(input.requestId ?? '');
         return { accepted: true };
@@ -30871,10 +23920,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           return {
             records: [
               { type: 'event' as const, event: { seq: 1, type: 'turn/start', data: { turn: 980 } } },
-              {
-                type: 'event' as const,
-                event: { seq: 2, type: 'user/message', data: { turn: 980, source: { kind: 'user', rpcId: reqId } } },
-              },
+              makeEventRecord(2, 'user/message', { turn: 980, source: { kind: 'user', rpcId: reqId } }),
             ],
             hasMore: false,
             cursor: 2,
@@ -30923,20 +23969,14 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         text: 'kill mutation 5',
         seq: 1,
       });
-      for (let i = 0; i < 40 && !reqId; i += 1) {
-        await delay(5);
-      }
+      await delayWhile(() => !reqId, 40, 5);
       emit({ type: 'turn/start', data: { turn: 980 } });
       emit({ type: 'user/message', data: { turn: 980, source: { kind: 'user', rpcId: reqId } } });
-      for (let i = 0; i < 40 && !v1Confirmed; i += 1) {
-        await delay(5);
-      }
+      await delayWhile(() => !v1Confirmed, 40, 5);
       await delay(15);
       v1Running = false;
 
-      for (let i = 0; i < 160 && sentWechat.length < 1; i += 1) {
-        await delay(10);
-      }
+      await delayWhile(() => sentWechat.length < 1, 160, 10);
       await delay(20);
       assert.ok(v2Page1Calls >= 2);
       assert.deepEqual(
@@ -30944,16 +23984,12 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         ['V2-REAL-WX'],
       );
     } finally {
-      router.dispose();
-      db.close();
-      fs.rmSync(homeDir, { recursive: true, force: true });
+      cleanupRouterEnv(router, db, homeDir);
     }
   });
 
   it('Pass-23 P0-1: treats ok:true empty ownerId as retryable failed across ignore/memo/busy-direct and kills inner settleSilence owner-check mutation', async () => {
-    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-p23-p01-'));
-    const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-    const db = openRouterDb({ inMemory: true });
+    const { homeDir, hub, db } = createTestEnv('dsh-router-p23-p01-');
     const sentWechat: WechatSendInput[] = [];
     let controllerId = 'wxid_owner_a_p23';
     let ownerRevision = 4;
@@ -30973,23 +24009,8 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     hub.registerMemoEngine({
       checkDeliveryEligibility: () => ({ eligible: true }),
     });
-    hub.registerWechatTransport({
-      send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-        sentWechat.push(input);
-        return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-      },
-      recentMessages: async () => [],
-      getAtmosphere: async ({ chatId }) => ({
-        chatId,
-        healthy: true,
-        paused: false,
-        messageCount: 0,
-        lastMessageAt: null,
-        secondsSinceLastMessage: null,
-        ownSpokeSince: false,
-        quiet: true,
-        recentMessages: [],
-      }),
+    registerMockWechatTransport(hub, {
+      sentTo: sentWechat,
       status: async () => ({
         ok: true,
         mode: 'cordis',
@@ -31106,9 +24127,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         text: '先帮我忙一会',
         seq: 1,
       });
-      for (let i = 0; i < 40 && !router.ownerSession.getActiveRunId(); i += 1) {
-        await delay(5);
-      }
+      await delayWhile(() => !router.ownerSession.getActiveRunId(), 40, 5);
       assert.ok(router.ownerSession.getActiveRunId());
 
       controllerId = '';
@@ -31137,9 +24156,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         data: { turn: 1, message: { role: 'assistant', content: [{ type: 'text', text: '好了' }] } },
       });
       emit({ type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } });
-      for (let i = 0; i < 60 && router.ownerSession.getActiveRunId() !== null; i += 1) {
-        await delay(5);
-      }
+      await delayWhile(() => router.ownerSession.getActiveRunId() !== null, 60, 5);
 
       await router.ownerSession.refreshOwnerChatId();
       ctx.sessionController!.prompt = async () => {
@@ -31160,9 +24177,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       assert.equal(settleSilenceCalls, 0);
       assert.equal(db.getMeta('owner_memo:memo-p23-p01-inner-clear'), undefined);
     } finally {
-      router.dispose();
-      db.close();
-      fs.rmSync(homeDir, { recursive: true, force: true });
+      cleanupRouterEnv(router, db, homeDir);
     }
   });
 
@@ -31171,9 +24186,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     const cases: CaseKind[] = ['prompt', 'followup', 'memo-text', 'memo-ignore'];
 
     for (const caseKind of cases) {
-      const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), `dsh-router-p23-p02-${caseKind}-`));
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const db = openRouterDb({ inMemory: true });
+      const { homeDir, hub, db } = createTestEnv(`dsh-router-p23-p02-${caseKind}-`);
       const sentWechat: WechatSendInput[] = [];
       let settleSilenceCalls = 0;
       let reqId = '';
@@ -31189,30 +24202,10 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       hub.registerMemoEngine({
         checkDeliveryEligibility: () => ({ eligible: true }),
       });
-      hub.registerWechatTransport({
-        send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-          sentWechat.push(input);
-          return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-        },
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
-        status: async () => ({
-          ok: true,
-          mode: 'cordis',
-          healthy: true,
-          controllerId: 'wxid_owner_p23_p02',
-          ownerRevision: 1,
-        }),
+      registerMockWechatTransport(hub, {
+        sentTo: sentWechat,
+        ownerId: 'wxid_owner_p23_p02',
+        ownerRevision: 1,
       });
 
       const v2Agent = {
@@ -31238,10 +24231,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
             return {
               records: [
                 { type: 'event' as const, event: { seq: 1, type: 'turn/start', data: { turn: 1 } } },
-                {
-                  type: 'event' as const,
-                  event: { seq: 2, type: 'user/message', data: { turn: 1, source: { kind: 'user', rpcId: reqId } } },
-                },
+                makeEventRecord(2, 'user/message', { turn: 1, source: { kind: 'user', rpcId: reqId } }),
               ],
               hasMore: false,
               cursor: 10,
@@ -31250,22 +24240,9 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           return {
             records: [
               { type: 'event' as const, event: { seq: 1, type: 'turn/start', data: { turn: 1 } } },
-              {
-                type: 'event' as const,
-                event: { seq: 2, type: 'user/message', data: { turn: 1, source: { kind: 'user', rpcId: reqId } } },
-              },
-              {
-                type: 'event' as const,
-                event: {
-                  seq: 3,
-                  type: 'assistant/message',
-                  data: { turn: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'WX' }] } },
-                },
-              },
-              {
-                type: 'event' as const,
-                event: { seq: 4, type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } },
-              },
+              makeEventRecord(2, 'user/message', { turn: 1, source: { kind: 'user', rpcId: reqId } }),
+              makeEventRecord(3, 'assistant/message', { turn: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'WX' }] } }),
+              makeEventRecord(4, 'turn/end', { turn: 1, reason: { kind: 'completed' } }),
             ],
             hasMore: false,
             cursor: 20,
@@ -31305,10 +24282,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         events: async () => ({
           records: [
             { type: 'event' as const, event: { seq: 1, type: 'turn/start', data: { turn: 1 } } },
-            {
-              type: 'event' as const,
-              event: { seq: 2, type: 'user/message', data: { turn: 1, source: { kind: 'user', rpcId: reqId } } },
-            },
+            makeEventRecord(2, 'user/message', { turn: 1, source: { kind: 'user', rpcId: reqId } }),
           ],
           hasMore: false,
           cursor: 5,
@@ -31374,13 +24348,9 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           });
         }
 
-        for (let i = 0; i < 60 && !reqId; i += 1) {
-          await delay(5);
-        }
+        await delayWhile(() => !reqId, 60, 5);
         assert.ok(reqId);
-        for (let i = 0; i < 60 && v2RunningProbes < 1; i += 1) {
-          await delay(5);
-        }
+        await delayWhile(() => v2RunningProbes < 1, 60, 5);
         assert.ok(v2RunningProbes >= 1, `case=${caseKind}`);
         await delay(20);
         assert.equal(sentWechat.length, 0);
@@ -31402,9 +24372,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         if (memoPromise) {
           await memoPromise;
         }
-        for (let i = 0; i < 80 && sentWechat.length < 1; i += 1) {
-          await delay(10);
-        }
+        await delayWhile(() => sentWechat.length < 1, 80, 10);
         assert.deepEqual(
           sentWechat.map((s) => s.text),
           ['WX'],
@@ -31412,17 +24380,13 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         );
         assert.equal(settleSilenceCalls, 0, `case=${caseKind}`);
       } finally {
-        router.dispose();
-        db.close();
-        fs.rmSync(homeDir, { recursive: true, force: true });
+        cleanupRouterEnv(router, db, homeDir);
       }
     }
   });
 
   it('Pass-23 P0-2/P1-1: tracks cached agent provenance to block stale V1 followup/cancel after V2 swap and kills promoted-steer outputSourceController mutation', async () => {
-    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-p23-p11-'));
-    const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-    const db = openRouterDb({ inMemory: true });
+    const { homeDir, hub, db } = createTestEnv('dsh-router-p23-p11-');
     const sentWechat: WechatSendInput[] = [];
     let v1FollowupCalls = 0;
     let v2FollowupCalls = 0;
@@ -31432,30 +24396,10 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     hub.registerMemoEngine({
       checkDeliveryEligibility: () => ({ eligible: true }),
     });
-    hub.registerWechatTransport({
-      send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-        sentWechat.push(input);
-        return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-      },
-      recentMessages: async () => [],
-      getAtmosphere: async ({ chatId }) => ({
-        chatId,
-        healthy: true,
-        paused: false,
-        messageCount: 0,
-        lastMessageAt: null,
-        secondsSinceLastMessage: null,
-        ownSpokeSince: false,
-        quiet: true,
-        recentMessages: [],
-      }),
-      status: async () => ({
-        ok: true,
-        mode: 'cordis',
-        healthy: true,
-        controllerId: 'wxid_owner_p23_p11',
-        ownerRevision: 1,
-      }),
+    registerMockWechatTransport(hub, {
+      sentTo: sentWechat,
+      ownerId: 'wxid_owner_p23_p11',
+      ownerRevision: 1,
     });
 
     const v1Agent = {
@@ -31527,9 +24471,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         text: '测试缓存代理来源',
         seq: 1,
       });
-      for (let i = 0; i < 60 && sentWechat.length < 1; i += 1) {
-        await delay(10);
-      }
+      await delayWhile(() => sentWechat.length < 1, 60, 10);
       assert.equal(v1FollowupCalls, 0);
       assert.equal(v2FollowupCalls, 1);
       assert.deepEqual(
@@ -31552,9 +24494,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       assert.equal(v1FollowupCalls, 0);
       assert.equal(v2CancelCalls, 0);
     } finally {
-      router.dispose();
-      db.close();
-      fs.rmSync(homeDir, { recursive: true, force: true });
+      cleanupRouterEnv(router, db, homeDir);
     }
 
     const homeDir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-p23-mut-outsrc-'));
@@ -31570,30 +24510,10 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     };
     const promptReqs2: string[] = [];
 
-    hub2.registerWechatTransport({
-      send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-        sentWechat2.push(input);
-        return { status: 'sent', deliveryId: `del-${sentWechat2.length}` };
-      },
-      recentMessages: async () => [],
-      getAtmosphere: async ({ chatId }) => ({
-        chatId,
-        healthy: true,
-        paused: false,
-        messageCount: 0,
-        lastMessageAt: null,
-        secondsSinceLastMessage: null,
-        ownSpokeSince: false,
-        quiet: true,
-        recentMessages: [],
-      }),
-      status: async () => ({
-        ok: true,
-        mode: 'cordis',
-        healthy: true,
-        controllerId: 'wxid_owner_p23_outsrc',
-        ownerRevision: 1,
-      }),
+    registerMockWechatTransport(hub2, {
+      sentTo: sentWechat2,
+      ownerId: 'wxid_owner_p23_outsrc',
+      ownerRevision: 1,
     });
 
     const controller2V2 = {
@@ -31670,9 +24590,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         text: 'msg A',
         seq: 1,
       });
-      for (let i = 0; i < 40 && promptReqs2.length < 1; i += 1) {
-        await delay(5);
-      }
+      await delayWhile(() => promptReqs2.length < 1, 40, 5);
       emit2({ type: 'turn/start', data: { turn: 1 } });
       emit2({ type: 'user/message', data: { turn: 1, source: { kind: 'user', rpcId: promptReqs2[0] } } });
       await delay(30);
@@ -31683,38 +24601,28 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         text: 'msg B steer',
         seq: 2,
       });
-      for (let i = 0; i < 40 && promptReqs2.length < 2; i += 1) {
-        await delay(5);
-      }
+      await delayWhile(() => promptReqs2.length < 2, 40, 5);
       emit2({ type: 'assistant/message', data: { turn: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'A-OK' }] } } });
       emit2({ type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } });
-      for (let i = 0; i < 40 && sentWechat2.length < 1; i += 1) {
-        await delay(5);
-      }
+      await delayWhile(() => sentWechat2.length < 1, 40, 5);
       emit2({ type: 'turn/start', data: { turn: 2 } });
       emit2({ type: 'user/message', data: { turn: 2, source: { kind: 'user', rpcId: promptReqs2[1] } } });
       emit2({ type: 'assistant/message', data: { turn: 2, message: { role: 'assistant', content: [{ type: 'text', text: 'V1-STALE' }] } } });
       ctx2.sessionController = controller2V2;
       emit2({ type: 'turn/end', data: { turn: 2, reason: { kind: 'completed' } } });
 
-      for (let i = 0; i < 80 && sentWechat2.length < 2; i += 1) {
-        await delay(10);
-      }
+      await delayWhile(() => sentWechat2.length < 2, 80, 10);
       assert.deepEqual(
         sentWechat2.map((s) => s.text),
         ['A-OK', 'V2-WX'],
       );
     } finally {
-      router2.dispose();
-      db2.close();
-      fs.rmSync(homeDir2, { recursive: true, force: true });
+      cleanupRouterEnv(router2, db2, homeDir2);
     }
   });
 
   it('Pass-23 P0-3A & P0-3B: blocks normal outbound receipt leak on A4->B5 swap during ensureSession and rejects reused isolated S1 from create()', async () => {
-    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-p23-p03-'));
-    const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-    const db = openRouterDb({ inMemory: true });
+    const { homeDir, hub, db } = createTestEnv('dsh-router-p23-p03-');
     let liveOwnerId = 'wxid_owner_a_p23';
     let liveOwnerRevision = 4;
     let statusCalls = 0;
@@ -31724,20 +24632,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     const injectedBySession = new Map<string, string[]>();
     const promptTargets: string[] = [];
 
-    hub.registerWechatTransport({
-      send: async (): Promise<WechatSendResult> => ({ status: 'sent', deliveryId: 'del-1' }),
-      recentMessages: async () => [],
-      getAtmosphere: async ({ chatId }) => ({
-        chatId,
-        healthy: true,
-        paused: false,
-        messageCount: 0,
-        lastMessageAt: null,
-        secondsSinceLastMessage: null,
-        ownSpokeSince: false,
-        quiet: true,
-        recentMessages: [],
-      }),
+    registerMockWechatTransport(hub, {
       status: async () => {
         statusCalls += 1;
         if (swapDuringEnsure && statusCalls >= 2) {
@@ -31826,17 +24721,13 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       await delay(40);
       assert.equal(promptTargets.includes('sess-p23-s1'), false);
     } finally {
-      router.dispose();
-      db.close();
-      fs.rmSync(homeDir, { recursive: true, force: true });
+      cleanupRouterEnv(router, db, homeDir);
     }
   });
 
   it('Pass-23 P1-2: guards orphan live-binding uniqueness across 36/804 events, retains conflicted/truncated steer-timeout entries, kills normal steer full-page scan mutation, and rechecks stranded idle steer', async () => {
     for (const totalEvents of [36, 804]) {
-      const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), `dsh-router-p23-p12-orphan-${totalEvents}-`));
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const db = openRouterDb({ inMemory: true });
+      const { homeDir, hub, db } = createTestEnv(`dsh-router-p23-p12-orphan-${totalEvents}-`);
       const sessionId = `sess-p23-p12-orphan-${totalEvents}`;
       const listeners = new Set<(session: { id?: string }, event: Record<string, unknown>) => void>();
       const emit = (event: Record<string, unknown>): void => {
@@ -31851,28 +24742,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       hub.registerMemoEngine({
         checkDeliveryEligibility: () => ({ eligible: true }),
       });
-      hub.registerWechatTransport({
-        send: async (): Promise<WechatSendResult> => ({ status: 'sent', deliveryId: 'del-1' }),
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
-        status: async () => ({
-          ok: true,
-          mode: 'cordis',
-          healthy: true,
-          controllerId: 'wxid_owner_p23_p12',
-          ownerRevision: 1,
-        }),
-      });
+      registerMockWechatTransport(hub, { ownerId: 'wxid_owner_p23_p12', ownerRevision: 1 });
 
       const buildEventRecords = (): Array<{ type: 'event'; event: Record<string, unknown> }> => {
         const all: Array<{ type: 'event'; event: Record<string, unknown> }> = [];
@@ -31954,9 +24824,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         assert.equal(cancelCalls, 0);
         assert.equal(router.ownerSession.isMemoTurn('unknown'), true);
       } finally {
-        router.dispose();
-        db.close();
-        fs.rmSync(homeDir, { recursive: true, force: true });
+        cleanupRouterEnv(router, db, homeDir);
       }
     }
 
@@ -31976,30 +24844,10 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     let steerBVisibleInHistory = false;
     let scenarioMode: 'timeout-conflict' | 'normal-conflict' | 'stranded-idle' = 'timeout-conflict';
 
-    hubSteer.registerWechatTransport({
-      send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-        sentSteer.push(input);
-        return { status: 'sent', deliveryId: `del-${sentSteer.length}` };
-      },
-      recentMessages: async () => [],
-      getAtmosphere: async ({ chatId }) => ({
-        chatId,
-        healthy: true,
-        paused: false,
-        messageCount: 0,
-        lastMessageAt: null,
-        secondsSinceLastMessage: null,
-        ownSpokeSince: false,
-        quiet: true,
-        recentMessages: [],
-      }),
-      status: async () => ({
-        ok: true,
-        mode: 'cordis',
-        healthy: true,
-        controllerId: 'wxid_owner_p23_steer',
-        ownerRevision: 1,
-      }),
+    registerMockWechatTransport(hubSteer, {
+      sentTo: sentSteer,
+      ownerId: 'wxid_owner_p23_steer',
+      ownerRevision: 1,
     });
 
     const ctxSteer: CordisRouterContext = {
@@ -32123,9 +24971,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         text: 'turn 1',
         seq: 1,
       });
-      for (let i = 0; i < 40 && steerReqs.length < 1; i += 1) {
-        await delay(5);
-      }
+      await delayWhile(() => steerReqs.length < 1, 40, 5);
       emitSteer({ type: 'turn/start', data: { turn: 1 } });
       emitSteer({ type: 'user/message', data: { turn: 1, source: { kind: 'user', rpcId: steerReqs[0] } } });
       await delay(30);
@@ -32136,18 +24982,14 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         text: 'steer timeout conflict',
         seq: 2,
       });
-      for (let i = 0; i < 40 && steerReqs.length < 2; i += 1) {
-        await delay(5);
-      }
+      await delayWhile(() => steerReqs.length < 2, 40, 5);
       await delay(60);
       assert.equal(steeredMap.get(steerReqs[1]!)?.state, 'conflicted');
       assert.equal(sentSteer.some((s) => s.text === 'CONFLICT-BAD'), false);
 
       emitSteer({ type: 'assistant/message', data: { turn: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'A1-OK' }] } } });
       emitSteer({ type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } });
-      for (let i = 0; i < 60 && sentSteer.length < 1; i += 1) {
-        await delay(10);
-      }
+      await delayWhile(() => sentSteer.length < 1, 60, 10);
       await delay(40);
       assert.equal(steeredMap.get(steerReqs[1]!)?.state, 'conflicted');
       assert.equal(sentSteer.some((s) => s.text === 'CONFLICT-BAD'), false);
@@ -32159,9 +25001,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         text: 'turn 2',
         seq: 3,
       });
-      for (let i = 0; i < 40 && steerReqs.length < 3; i += 1) {
-        await delay(5);
-      }
+      await delayWhile(() => steerReqs.length < 3, 40, 5);
       emitSteer({ type: 'turn/start', data: { turn: 2 } });
       emitSteer({ type: 'user/message', data: { turn: 2, source: { kind: 'user', rpcId: steerReqs[2] } } });
       await delay(30);
@@ -32171,14 +25011,10 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         text: 'normal steer conflict',
         seq: 4,
       });
-      for (let i = 0; i < 40 && steerReqs.length < 4; i += 1) {
-        await delay(5);
-      }
+      await delayWhile(() => steerReqs.length < 4, 40, 5);
       emitSteer({ type: 'assistant/message', data: { turn: 2, message: { role: 'assistant', content: [{ type: 'text', text: 'A2-OK' }] } } });
       emitSteer({ type: 'turn/end', data: { turn: 2, reason: { kind: 'completed' } } });
-      for (let i = 0; i < 60 && !sentSteer.some((s) => s.text === 'A2-OK'); i += 1) {
-        await delay(10);
-      }
+      await delayWhile(() => !sentSteer.some((s) => s.text === 'A2-OK'), 60, 10);
       await delay(40);
       assert.equal(steeredMap.get(steerReqs[3]!)?.state, 'conflicted');
       assert.equal(sentSteer.some((s) => s.text === 'NORMAL-CONFLICT-BAD'), false);
@@ -32190,9 +25026,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         text: 'turn 3',
         seq: 5,
       });
-      for (let i = 0; i < 40 && steerReqs.length < 5; i += 1) {
-        await delay(5);
-      }
+      await delayWhile(() => steerReqs.length < 5, 40, 5);
       emitSteer({ type: 'turn/start', data: { turn: 3 } });
       emitSteer({ type: 'user/message', data: { turn: 3, source: { kind: 'user', rpcId: steerReqs[4] } } });
       await delay(30);
@@ -32202,26 +25036,20 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         text: 'stranded steer B',
         seq: 6,
       });
-      for (let i = 0; i < 120 && !sentSteer.some((s) => s.text === 'B-OK'); i += 1) {
-        await delay(10);
-      }
+      await delayWhile(() => !sentSteer.some((s) => s.text === 'B-OK'), 120, 10);
       assert.equal(sentSteer.some((s) => s.text === 'A3-OK'), true);
       assert.equal(sentSteer.some((s) => s.text === 'B-OK'), true);
       assert.equal(steeredMap.has(steerReqs[5]!), false);
       assert.equal(steeredMap.get(steerReqs[1]!)?.state, 'conflicted');
       assert.equal(steeredMap.get(steerReqs[3]!)?.state, 'conflicted');
     } finally {
-      routerSteer.dispose();
-      dbSteer.close();
-      fs.rmSync(homeDirSteer, { recursive: true, force: true });
+      cleanupRouterEnv(routerSteer, dbSteer, homeDirSteer);
     }
   });
 
   it('Pass-23 P1-3: re-checks history when controller swaps V2->V3 during verifyOwnerBeforeRetry on both prompt and followup, and kills followup retry owner-reverify mutation', async () => {
     for (const mode of ['prompt', 'followup', 'followup-owner-swap'] as const) {
-      const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), `dsh-router-p23-p13-${mode}-`));
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const db = openRouterDb({ inMemory: true });
+      const { homeDir, hub, db } = createTestEnv(`dsh-router-p23-p13-${mode}-`);
       const sentWechat: WechatSendInput[] = [];
       const sessionId = `sess-p23-p13-${mode}`;
       let reqId = '';
@@ -32308,23 +25136,8 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         };
       }
 
-      hub.registerWechatTransport({
-        send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-          sentWechat.push(input);
-          return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-        },
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
+      registerMockWechatTransport(hub, {
+        sentTo: sentWechat,
         status: async () => {
           if (v2HistoryQueried) {
             v2HistoryQueried = false;
@@ -32375,9 +25188,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           assert.equal(v3SubmitCalls, 0);
           assert.equal(sentWechat.length, 0);
         } else {
-          for (let i = 0; i < 80 && sentWechat.length < 1; i += 1) {
-            await delay(10);
-          }
+          await delayWhile(() => sentWechat.length < 1, 80, 10);
           await delay(30);
           assert.equal(v3SubmitCalls, 0);
           assert.equal(v2FollowupRetryCalls, 0);
@@ -32387,17 +25198,13 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           );
         }
       } finally {
-        router.dispose();
-        db.close();
-        fs.rmSync(homeDir, { recursive: true, force: true });
+        cleanupRouterEnv(router, db, homeDir);
       }
     }
   });
 
   it('Pass-23 P1-4A: deduplicates in-flight deferred receipt inject with stable ID when attempt #1 resolves late at 60ms after 25ms timeout', async () => {
-    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-p23-p14a-'));
-    const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-    const db = openRouterDb({ inMemory: true });
+    const { homeDir, hub, db } = createTestEnv('dsh-router-p23-p14a-');
     const sessionId = 'sess-p23-p14a';
     const listeners = new Set<(session: { id?: string }, event: Record<string, unknown>) => void>();
     const emit = (event: Record<string, unknown>): void => {
@@ -32415,28 +25222,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     hub.registerMemoEngine({
       checkDeliveryEligibility: () => ({ eligible: true }),
     });
-    hub.registerWechatTransport({
-      send: async (): Promise<WechatSendResult> => ({ status: 'sent', deliveryId: 'del-1' }),
-      recentMessages: async () => [],
-      getAtmosphere: async ({ chatId }) => ({
-        chatId,
-        healthy: true,
-        paused: false,
-        messageCount: 0,
-        lastMessageAt: null,
-        secondsSinceLastMessage: null,
-        ownSpokeSince: false,
-        quiet: true,
-        recentMessages: [],
-      }),
-      status: async () => ({
-        ok: true,
-        mode: 'cordis',
-        healthy: true,
-        controllerId: 'wxid_owner_p23_p14a',
-        ownerRevision: 1,
-      }),
-    });
+    registerMockWechatTransport(hub, { ownerId: 'wxid_owner_p23_p14a', ownerRevision: 1 });
 
     const slowAgent = {
       id: sessionId,
@@ -32489,9 +25275,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         text: '先处理任务',
         seq: 1,
       });
-      for (let i = 0; i < 40 && !router.ownerSession.getActiveRunId(); i += 1) {
-        await delay(5);
-      }
+      await delayWhile(() => !router.ownerSession.getActiveRunId(), 40, 5);
       const memoRes = await router.ownerSession.enqueueMemo(
         {
           memoId: 'memo-p23-p14a',
@@ -32521,16 +25305,12 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       assert.equal(unhandledRejections.length, 0);
     } finally {
       process.off('unhandledRejection', onUnhandled);
-      router.dispose();
-      db.close();
-      fs.rmSync(homeDir, { recursive: true, force: true });
+      cleanupRouterEnv(router, db, homeDir);
     }
   });
 
   it('Pass-23 P1-4B: isolates retiring S1 watchdog timeout and late S1 turn/start & turn/end so S2 state and B5 Turn #1 stay clean', async () => {
-    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-p23-p14b-'));
-    const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-    const db = openRouterDb({ inMemory: true });
+    const { homeDir, hub, db } = createTestEnv('dsh-router-p23-p14b-');
     const sentWechat: WechatSendInput[] = [];
     let liveOwnerId = 'wxid_owner_a_p14b';
     let liveOwnerRevision = 4;
@@ -32546,30 +25326,9 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     hub.registerMemoEngine({
       checkDeliveryEligibility: () => ({ eligible: true }),
     });
-    hub.registerWechatTransport({
-      send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-        sentWechat.push(input);
-        return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-      },
-      recentMessages: async () => [],
-      getAtmosphere: async ({ chatId }) => ({
-        chatId,
-        healthy: true,
-        paused: false,
-        messageCount: 0,
-        lastMessageAt: null,
-        secondsSinceLastMessage: null,
-        ownSpokeSince: false,
-        quiet: true,
-        recentMessages: [],
-      }),
-      status: async () => ({
-        ok: true,
-        mode: 'cordis',
-        healthy: true,
-        controllerId: liveOwnerId,
-        ownerRevision: liveOwnerRevision,
-      }),
+    registerMockWechatTransport(hub, {
+      sentTo: sentWechat,
+      status: async () => makeOkStatus(liveOwnerId, liveOwnerRevision),
     });
 
     const ctx: CordisRouterContext = {
@@ -32586,9 +25345,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           createSeq += 1;
           return { sessionId: `sess-p23-p14b-s${createSeq}` };
         },
-        resolveAgent: async (sid: string) => ({
-          agent: { id: sid, session: { id: sid }, inject: () => {} },
-        }),
+        resolveAgent: async (sid: string) => ({ agent: makeBasicAgent(sid) }),
         prompt: async (input: { sessionId?: string; requestId?: string }) => {
           promptCalls.push({
             sessionId: String(input.sessionId ?? ''),
@@ -32622,9 +25379,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         },
         'wxid_owner_a_p14b',
       );
-      for (let i = 0; i < 40 && promptCalls.length < 1; i += 1) {
-        await delay(5);
-      }
+      await delayWhile(() => promptCalls.length < 1, 40, 5);
       emitFor('sess-p23-p14b-s1', { type: 'turn/start', data: { turn: 1 } });
       emitFor('sess-p23-p14b-s1', {
         type: 'user/message',
@@ -32667,9 +25422,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         text: '新主人第一条消息',
         seq: 1,
       });
-      for (let i = 0; i < 40 && promptCalls.length < 2; i += 1) {
-        await delay(5);
-      }
+      await delayWhile(() => promptCalls.length < 2, 40, 5);
       assert.equal(promptCalls[1]!.sessionId, 'sess-p23-p14b-s2');
       emitFor('sess-p23-p14b-s2', { type: 'turn/start', data: { turn: 1 } });
       emitFor('sess-p23-p14b-s2', {
@@ -32682,26 +25435,20 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       });
       emitFor('sess-p23-p14b-s2', { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } });
 
-      for (let i = 0; i < 60 && sentWechat.length < 1; i += 1) {
-        await delay(10);
-      }
+      await delayWhile(() => sentWechat.length < 1, 60, 10);
       assert.deepEqual(
         sentWechat.map((s) => s.text),
         ['B5-OK'],
       );
     } finally {
-      router.dispose();
-      db.close();
-      fs.rmSync(homeDir, { recursive: true, force: true });
+      cleanupRouterEnv(router, db, homeDir);
     }
   });
 
   it('Pass-24 P0-1: re-verifies live owner after final retry agent resolution on prompt and followup (empty owner -> failed, silent B5 -> 0 extra submits)', async () => {
     for (const entry of ['prompt', 'followup'] as const) {
       for (const mutationKind of ['empty_owner', 'silent_b5'] as const) {
-        const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), `dsh-router-p24-p01-${entry}-${mutationKind}-`));
-        const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-        const db = openRouterDb({ inMemory: true });
+        const { homeDir, hub, db } = createTestEnv(`dsh-router-p24-p01-${entry}-${mutationKind}-`);
         const sentWechat: WechatSendInput[] = [];
         const sessionId = `sess-p24-p01-${entry}-${mutationKind}`;
         let liveOwnerId = 'wxid_owner_a_p24';
@@ -32713,30 +25460,9 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         hub.registerMemoEngine({
           checkDeliveryEligibility: () => ({ eligible: true }),
         });
-        hub.registerWechatTransport({
-          send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-            sentWechat.push(input);
-            return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-          },
-          recentMessages: async () => [],
-          getAtmosphere: async ({ chatId }) => ({
-            chatId,
-            healthy: true,
-            paused: false,
-            messageCount: 0,
-            lastMessageAt: null,
-            secondsSinceLastMessage: null,
-            ownSpokeSince: false,
-            quiet: true,
-            recentMessages: [],
-          }),
-          status: async () => ({
-            ok: true,
-            mode: 'cordis',
-            healthy: true,
-            controllerId: liveOwnerId,
-            ownerRevision: liveOwnerRevision,
-          }),
+        registerMockWechatTransport(hub, {
+          sentTo: sentWechat,
+          status: async () => makeOkStatus(liveOwnerId, liveOwnerRevision),
         });
 
         const v3Agent = {
@@ -32847,9 +25573,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
             assert.equal(db.getMeta(`owner_memo:${memoId}`), 'skipped', `${entry}/${mutationKind}`);
           }
         } finally {
-          router.dispose();
-          db.close();
-          fs.rmSync(homeDir, { recursive: true, force: true });
+          cleanupRouterEnv(router, db, homeDir);
         }
       }
     }
@@ -32857,9 +25581,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
 
   it('Pass-24 P0-2 & P1-1: never attributes late first-seen ambient cached agent to swapped controller, kills controller-mismatch re-resolve and no-events direct-reply sourceController mutations', async () => {
     for (const v2Kind of ['resolveAgent', 'getAgent', 'none', 'v1_v2_v3'] as const) {
-      const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), `dsh-router-p24-p11-${v2Kind}-`));
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const db = openRouterDb({ inMemory: true });
+      const { homeDir, hub, db } = createTestEnv(`dsh-router-p24-p11-${v2Kind}-`);
       const sentWechat: WechatSendInput[] = [];
       const sessionId = `sess-p24-p11-${v2Kind}`;
       let v1FollowupCalls = 0;
@@ -32867,30 +25589,10 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       let v2CancelCalls = 0;
       let exposeAmbientV1 = false;
 
-      hub.registerWechatTransport({
-        send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-          sentWechat.push(input);
-          return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-        },
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
-        status: async () => ({
-          ok: true,
-          mode: 'cordis',
-          healthy: true,
-          controllerId: 'wxid_owner_p24_p11',
-          ownerRevision: 1,
-        }),
+      registerMockWechatTransport(hub, {
+        sentTo: sentWechat,
+        ownerId: 'wxid_owner_p24_p11',
+        ownerRevision: 1,
       });
 
       const lateV1Agent = {
@@ -32966,9 +25668,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           text: 'check ambient provenance',
           seq: 1,
         });
-        for (let i = 0; i < 60 && router.ownerSession.getActiveRunId() !== null; i += 1) {
-          await delay(5);
-        }
+        await delayWhile(() => router.ownerSession.getActiveRunId() !== null, 60, 5);
         await delay(30);
         assert.equal(v1FollowupCalls, 0, v2Kind);
         assert.equal(v2CancelCalls, 0, v2Kind);
@@ -32982,16 +25682,12 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           );
         }
       } finally {
-        router.dispose();
-        db.close();
-        fs.rmSync(homeDir, { recursive: true, force: true });
+        cleanupRouterEnv(router, db, homeDir);
       }
     }
 
     for (const directKind of ['prompt', 'followup'] as const) {
-      const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), `dsh-router-p24-noevents-${directKind}-`));
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const db = openRouterDb({ inMemory: true });
+      const { homeDir, hub, db } = createTestEnv(`dsh-router-p24-noevents-${directKind}-`);
       const sentWechat: WechatSendInput[] = [];
       const sessionId = `sess-p24-noevents-${directKind}`;
       let swapOnNextStatus = false;
@@ -33025,23 +25721,8 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         sessionController: controllerV1 as CordisRouterContext['sessionController'],
       };
 
-      hub.registerWechatTransport({
-        send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-          sentWechat.push(input);
-          return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-        },
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
+      registerMockWechatTransport(hub, {
+        sentTo: sentWechat,
         status: async () => {
           if (swapOnNextStatus) {
             swapOnNextStatus = false;
@@ -33074,15 +25755,11 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           text: 'no events direct swap',
           seq: 1,
         });
-        for (let i = 0; i < 60 && router.ownerSession.getActiveRunId() !== null; i += 1) {
-          await delay(5);
-        }
+        await delayWhile(() => router.ownerSession.getActiveRunId() !== null, 60, 5);
         await delay(30);
         assert.equal(sentWechat.length, 0, directKind);
       } finally {
-        router.dispose();
-        db.close();
-        fs.rmSync(homeDir, { recursive: true, force: true });
+        cleanupRouterEnv(router, db, homeDir);
       }
     }
 
@@ -33130,23 +25807,8 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       logger: { warn: () => {} },
       sessionController: controllerV1Reresolve as CordisRouterContext['sessionController'],
     };
-    hubReresolve.registerWechatTransport({
-      send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-        sentReresolve.push(input);
-        return { status: 'sent', deliveryId: `del-${sentReresolve.length}` };
-      },
-      recentMessages: async () => [],
-      getAtmosphere: async ({ chatId }) => ({
-        chatId,
-        healthy: true,
-        paused: false,
-        messageCount: 0,
-        lastMessageAt: null,
-        secondsSinceLastMessage: null,
-        ownSpokeSince: false,
-        quiet: true,
-        recentMessages: [],
-      }),
+    registerMockWechatTransport(hubReresolve, {
+      sentTo: sentReresolve,
       status: async () => {
         if (v1InitialResolveDone && !swappedDuringOwnerVerify) {
           swappedDuringOwnerVerify = true;
@@ -33180,9 +25842,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         text: 'trigger initial followup reresolve',
         seq: 1,
       });
-      for (let i = 0; i < 60 && sentReresolve.length < 1; i += 1) {
-        await delay(10);
-      }
+      await delayWhile(() => sentReresolve.length < 1, 60, 10);
       assert.equal(v1Called, 0);
       assert.equal(v2Called, 1);
       assert.deepEqual(
@@ -33190,16 +25850,12 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         ['WX'],
       );
     } finally {
-      routerReresolve.dispose();
-      dbReresolve.close();
-      fs.rmSync(homeDirReresolve, { recursive: true, force: true });
+      cleanupRouterEnv(routerReresolve, dbReresolve, homeDirReresolve);
     }
   });
 
   it('Pass-24 P0-2 promoted steer: preserves submittedController so delayed V1 text arriving after V1->V2 swap delivers V2-WX with 0 V1-STALE', async () => {
-    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-p24-steer-swap-'));
-    const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-    const db = openRouterDb({ inMemory: true });
+    const { homeDir, hub, db } = createTestEnv('dsh-router-p24-steer-swap-');
     const sentWechat: WechatSendInput[] = [];
     const sessionId = 'sess-p24-steer-swap';
     const listeners = new Set<(session: { id?: string }, event: Record<string, unknown>) => void>();
@@ -33210,30 +25866,10 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     };
     const promptReqs: string[] = [];
 
-    hub.registerWechatTransport({
-      send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-        sentWechat.push(input);
-        return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-      },
-      recentMessages: async () => [],
-      getAtmosphere: async ({ chatId }) => ({
-        chatId,
-        healthy: true,
-        paused: false,
-        messageCount: 0,
-        lastMessageAt: null,
-        secondsSinceLastMessage: null,
-        ownSpokeSince: false,
-        quiet: true,
-        recentMessages: [],
-      }),
-      status: async () => ({
-        ok: true,
-        mode: 'cordis',
-        healthy: true,
-        controllerId: 'wxid_owner_p24_steer',
-        ownerRevision: 1,
-      }),
+    registerMockWechatTransport(hub, {
+      sentTo: sentWechat,
+      ownerId: 'wxid_owner_p24_steer',
+      ownerRevision: 1,
     });
 
     const controllerV2: Record<string, unknown> = {
@@ -33242,32 +25878,12 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       events: async () => ({
         records: [
           { type: 'event' as const, event: { seq: 1, type: 'turn/start', data: { turn: 1 } } },
-          {
-            type: 'event' as const,
-            event: { seq: 2, type: 'user/message', data: { turn: 1, source: { kind: 'user', rpcId: promptReqs[0] } } },
-          },
-          {
-            type: 'event' as const,
-            event: {
-              seq: 3,
-              type: 'assistant/message',
-              data: { turn: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'A-OK' }] } },
-            },
-          },
+          makeEventRecord(2, 'user/message', { turn: 1, source: { kind: 'user', rpcId: promptReqs[0] } }),
+          makeEventRecord(3, 'assistant/message', { turn: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'A-OK' }] } }),
           { type: 'event' as const, event: { seq: 4, type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } } },
           { type: 'event' as const, event: { seq: 5, type: 'turn/start', data: { turn: 2 } } },
-          {
-            type: 'event' as const,
-            event: { seq: 6, type: 'user/message', data: { turn: 2, source: { kind: 'user', rpcId: promptReqs[1] } } },
-          },
-          {
-            type: 'event' as const,
-            event: {
-              seq: 7,
-              type: 'assistant/message',
-              data: { turn: 2, message: { role: 'assistant', content: [{ type: 'text', text: 'V2-WX' }] } },
-            },
-          },
+          makeEventRecord(6, 'user/message', { turn: 2, source: { kind: 'user', rpcId: promptReqs[1] } }),
+          makeEventRecord(7, 'assistant/message', { turn: 2, message: { role: 'assistant', content: [{ type: 'text', text: 'V2-WX' }] } }),
           { type: 'event' as const, event: { seq: 8, type: 'turn/end', data: { turn: 2, reason: { kind: 'completed' } } } },
         ],
         hasMore: false,
@@ -33285,15 +25901,9 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       events: async () => ({
         records: [
           { type: 'event' as const, event: { seq: 1, type: 'turn/start', data: { turn: 1 } } },
-          {
-            type: 'event' as const,
-            event: { seq: 2, type: 'user/message', data: { turn: 1, source: { kind: 'user', rpcId: promptReqs[0] } } },
-          },
+          makeEventRecord(2, 'user/message', { turn: 1, source: { kind: 'user', rpcId: promptReqs[0] } }),
           { type: 'event' as const, event: { seq: 5, type: 'turn/start', data: { turn: 2 } } },
-          {
-            type: 'event' as const,
-            event: { seq: 6, type: 'user/message', data: { turn: 2, source: { kind: 'user', rpcId: promptReqs[1] } } },
-          },
+          makeEventRecord(6, 'user/message', { turn: 2, source: { kind: 'user', rpcId: promptReqs[1] } }),
         ],
         hasMore: false,
         cursor: 10,
@@ -33330,9 +25940,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         text: 'first message A',
         seq: 1,
       });
-      for (let i = 0; i < 40 && promptReqs.length < 1; i += 1) {
-        await delay(5);
-      }
+      await delayWhile(() => promptReqs.length < 1, 40, 5);
       emit({ type: 'turn/start', data: { turn: 1 } });
       emit({ type: 'user/message', data: { turn: 1, source: { kind: 'user', rpcId: promptReqs[0] } } });
       await delay(30);
@@ -33343,17 +25951,13 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         text: 'steered message B',
         seq: 2,
       });
-      for (let i = 0; i < 40 && promptReqs.length < 2; i += 1) {
-        await delay(5);
-      }
+      await delayWhile(() => promptReqs.length < 2, 40, 5);
       emit({
         type: 'assistant/message',
         data: { turn: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'A-OK' }] } },
       });
       emit({ type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } });
-      for (let i = 0; i < 60 && sentWechat.length < 1; i += 1) {
-        await delay(10);
-      }
+      await delayWhile(() => sentWechat.length < 1, 60, 10);
 
       emit({ type: 'turn/start', data: { turn: 2 } });
       emit({ type: 'user/message', data: { turn: 2, source: { kind: 'user', rpcId: promptReqs[1] } } });
@@ -33367,17 +25971,13 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       });
       emit({ type: 'turn/end', data: { turn: 2, reason: { kind: 'completed' } } });
 
-      for (let i = 0; i < 80 && sentWechat.length < 2; i += 1) {
-        await delay(10);
-      }
+      await delayWhile(() => sentWechat.length < 2, 80, 10);
       assert.deepEqual(
         sentWechat.map((s) => s.text),
         ['A-OK', 'V2-WX'],
       );
     } finally {
-      router.dispose();
-      db.close();
-      fs.rmSync(homeDir, { recursive: true, force: true });
+      cleanupRouterEnv(router, db, homeDir);
     }
   });
 
@@ -33402,9 +26002,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       const isSameOwnerRotate = mode.endsWith('-same-owner-rotate');
       const isSingle = mode.includes('-single') || mode === 'fixed-non-owner';
       const isBatch = mode.includes('-batch');
-      const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), `dsh-router-p24-p03a-${mode}-`));
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const db = openRouterDb({ inMemory: true });
+      const { homeDir, hub, db } = createTestEnv(`dsh-router-p24-p03a-${mode}-`);
       const injectedS1: string[] = [];
       const injectedS2: string[] = [];
       let liveOwnerId = 'wxid_owner_a_p24';
@@ -33430,7 +26028,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         },
       };
 
-      hub.registerWechatTransport({
+      registerMockWechatTransport(hub, {
         send: async (): Promise<WechatSendResult> => {
           if (isSameOwnerRotate) {
             (
@@ -33446,25 +26044,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           }
           return { status: 'sent', deliveryId: 'del-p03a' };
         },
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
-        status: async () => ({
-          ok: true,
-          mode: 'cordis',
-          healthy: true,
-          controllerId: liveOwnerId,
-          ownerRevision: liveOwnerRevision,
-        }),
+        status: async () => makeOkStatus(liveOwnerId, liveOwnerRevision),
       });
 
       const ctx: CordisRouterContext = {
@@ -33575,9 +26155,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           assert.equal(injectedS2.length, 0, mode);
         }
       } finally {
-        router.dispose();
-        db.close();
-        fs.rmSync(homeDir, { recursive: true, force: true });
+        cleanupRouterEnv(router, db, homeDir);
       }
     }
 
@@ -33590,27 +26168,9 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
 
     const makeHub = () => {
       const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      hub.registerWechatTransport({
+      registerMockWechatTransport(hub, {
         send: async () => ({ status: 'sent', deliveryId: 'del-iso' }),
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
-        status: async () => ({
-          ok: true,
-          mode: 'cordis',
-          healthy: true,
-          controllerId: liveOwnerId,
-          ownerRevision: liveOwnerRevision,
-        }),
+        status: async () => makeOkStatus(liveOwnerId, liveOwnerRevision),
       });
       return hub;
     };
@@ -33700,9 +26260,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
 
   it('Pass-24 P1-2: binds orphan verification to { verifiedTurnNumber, verifiedController } across 36/804-event cursor advances, retains truncated steers, recovers 600ms lag, alerts on exhaustion, and kills post-resolve controller-check mutation', async () => {
     for (const totalEvents of [36, 804] as const) {
-      const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), `dsh-router-p24-orphan-${totalEvents}-`));
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const db = openRouterDb({ inMemory: true });
+      const { homeDir, hub, db } = createTestEnv(`dsh-router-p24-orphan-${totalEvents}-`);
       const sessionId = `sess-p24-orphan-${totalEvents}`;
       const listeners = new Set<(session: { id?: string }, event: Record<string, unknown>) => void>();
       const emit = (event: Record<string, unknown>): void => {
@@ -33716,45 +26274,22 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       let phase: 'initial' | 'conflict' = 'initial';
 
       hub.registerMemoEngine({ checkDeliveryEligibility: () => ({ eligible: true }) });
-      hub.registerWechatTransport({
+      registerMockWechatTransport(hub, {
         send: async () => ({ status: 'sent', deliveryId: 'del-orphan' }),
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
-        status: async () => ({
-          ok: true,
-          mode: 'cordis',
-          healthy: true,
-          controllerId: 'wxid_owner_orphan_p24',
-          ownerRevision: 1,
-        }),
+        ownerId: 'wxid_owner_orphan_p24',
+        ownerRevision: 1,
       });
 
       const buildConflictHistory = (): Array<{ type: 'event'; event: Record<string, unknown> }> => {
         const recs: Array<{ type: 'event'; event: Record<string, unknown> }> = [
           { type: 'event', event: { seq: 1, type: 'turn/start', data: { turn: 1 } } },
-          {
-            type: 'event',
-            event: { seq: 2, type: 'user/message', data: { turn: 1, source: { kind: 'user', rpcId: memoReqId } } },
-          },
+          makeEventRecord(2, 'user/message', { turn: 1, source: { kind: 'user', rpcId: memoReqId } }),
         ];
         for (let seq = 3; seq <= totalEvents - 2; seq += 1) {
           recs.push({ type: 'event', event: { seq, type: 'step/start', data: { turn: 1, step: seq } } });
         }
         recs.push({ type: 'event', event: { seq: totalEvents - 1, type: 'turn/start', data: { turn: 2 } } });
-        recs.push({
-          type: 'event',
-          event: { seq: totalEvents, type: 'user/message', data: { turn: 2, source: { kind: 'user', rpcId: memoReqId } } },
-        });
+        recs.push(makeEventRecord(totalEvents, 'user/message', { turn: 2, source: { kind: 'user', rpcId: memoReqId } }));
         return recs;
       };
 
@@ -33793,10 +26328,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
               phase === 'initial'
                 ? [
                     { type: 'event' as const, event: { seq: 1, type: 'turn/start', data: { turn: 1 } } },
-                    {
-                      type: 'event' as const,
-                      event: { seq: 2, type: 'user/message', data: { turn: 1, source: { kind: 'user', rpcId: memoReqId } } },
-                    },
+                    makeEventRecord(2, 'user/message', { turn: 1, source: { kind: 'user', rpcId: memoReqId } }),
                   ]
                 : buildConflictHistory();
             const limit = maxMessages ?? 32;
@@ -33877,16 +26409,12 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         assert.equal(orphan!.verifiedTurnNumber, null, `user/message bounce cleared verifiedTurnNumber totalEvents=${totalEvents}`);
         assert.equal(orphan!.verifiedController, null, `user/message bounce cleared verifiedController totalEvents=${totalEvents}`);
       } finally {
-        router.dispose();
-        db.close();
-        fs.rmSync(homeDir, { recursive: true, force: true });
+        cleanupRouterEnv(router, db, homeDir);
       }
     }
 
     for (const lagMode of ['600ms_recovers', 'exhaust_alerts'] as const) {
-      const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), `dsh-router-p24-lag-${lagMode}-`));
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const db = openRouterDb({ inMemory: true });
+      const { homeDir, hub, db } = createTestEnv(`dsh-router-p24-lag-${lagMode}-`);
       const sentWechat: WechatSendInput[] = [];
       const ownerAlerts: Array<{ code?: string; title: string }> = [];
       const sessionId = `sess-p24-lag-${lagMode}`;
@@ -33904,30 +26432,10 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         ownerAlerts.push({ code: alert.code, title: alert.title });
         return true;
       });
-      hub.registerWechatTransport({
-        send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-          sentWechat.push(input);
-          return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-        },
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
-        status: async () => ({
-          ok: true,
-          mode: 'cordis',
-          healthy: true,
-          controllerId: 'wxid_owner_lag_p24',
-          ownerRevision: 1,
-        }),
+      registerMockWechatTransport(hub, {
+        sentTo: sentWechat,
+        ownerId: 'wxid_owner_lag_p24',
+        ownerRevision: 1,
       });
 
       const ctx: CordisRouterContext = {
@@ -33961,39 +26469,19 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           events: async () => {
             const records: Array<{ type: 'event'; event: Record<string, unknown> }> = [
               { type: 'event', event: { seq: 1, type: 'turn/start', data: { turn: 1 } } },
-              {
-                type: 'event',
-                event: { seq: 2, type: 'user/message', data: { turn: 1, source: { kind: 'user', rpcId: reqs[0] } } },
-              },
+              makeEventRecord(2, 'user/message', { turn: 1, source: { kind: 'user', rpcId: reqs[0] } }),
             ];
             if (turn1Ended) {
               records.push(
-                {
-                  type: 'event',
-                  event: {
-                    seq: 3,
-                    type: 'assistant/message',
-                    data: { turn: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'A3-OK' }] } },
-                  },
-                },
+                makeEventRecord(3, 'assistant/message', { turn: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'A3-OK' }] } }),
                 { type: 'event', event: { seq: 4, type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } } },
               );
             }
             if (Date.now() >= bAvailableAt && reqs[1]) {
               records.push(
                 { type: 'event', event: { seq: 5, type: 'turn/start', data: { turn: 2 } } },
-                {
-                  type: 'event',
-                  event: { seq: 6, type: 'user/message', data: { turn: 2, source: { kind: 'user', rpcId: reqs[1] } } },
-                },
-                {
-                  type: 'event',
-                  event: {
-                    seq: 7,
-                    type: 'assistant/message',
-                    data: { turn: 2, message: { role: 'assistant', content: [{ type: 'text', text: 'B-OK' }] } },
-                  },
-                },
+                makeEventRecord(6, 'user/message', { turn: 2, source: { kind: 'user', rpcId: reqs[1] } }),
+                makeEventRecord(7, 'assistant/message', { turn: 2, message: { role: 'assistant', content: [{ type: 'text', text: 'B-OK' }] } }),
                 { type: 'event', event: { seq: 8, type: 'turn/end', data: { turn: 2, reason: { kind: 'completed' } } } },
               );
             }
@@ -34025,9 +26513,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           text: 'turn A3',
           seq: 1,
         });
-        for (let i = 0; i < 40 && reqs.length < 1; i += 1) {
-          await delay(5);
-        }
+        await delayWhile(() => reqs.length < 1, 40, 5);
         emit({ type: 'turn/start', data: { turn: 1 } });
         emit({ type: 'user/message', data: { turn: 1, source: { kind: 'user', rpcId: reqs[0] } } });
         await delay(20);
@@ -34040,9 +26526,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         });
 
         if (lagMode === '600ms_recovers') {
-          for (let i = 0; i < 120 && !sentWechat.some((s) => s.text === 'B-OK'); i += 1) {
-            await delay(15);
-          }
+          await delayWhile(() => !sentWechat.some((s) => s.text === 'B-OK'), 120, 15);
           assert.deepEqual(
             sentWechat.map((s) => s.text),
             ['A3-OK', 'B-OK'],
@@ -34050,9 +26534,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           assert.equal(steeredMap.size, 0);
           assert.equal(ownerAlerts.length, 0);
         } else {
-          for (let i = 0; i < 180 && ownerAlerts.length < 1; i += 1) {
-            await delay(15);
-          }
+          await delayWhile(() => ownerAlerts.length < 1, 180, 15);
           assert.equal(sentWechat.some((s) => s.text === 'A3-OK'), true);
           assert.equal(sentWechat.some((s) => s.text === 'B-OK'), false);
           assert.equal(steeredMap.get(reqs[1]!)?.state, 'unresolved');
@@ -34060,9 +26542,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           assert.equal(ownerAlerts.some((a) => a.code === 'owner_steer_unconfirmed'), true);
         }
       } finally {
-        router.dispose();
-        db.close();
-        fs.rmSync(homeDir, { recursive: true, force: true });
+        cleanupRouterEnv(router, db, homeDir);
       }
     }
 
@@ -34078,30 +26558,10 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       }
     };
     const truncReqs: string[] = [];
-    hubTrunc.registerWechatTransport({
-      send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-        sentTrunc.push(input);
-        return { status: 'sent', deliveryId: `del-${sentTrunc.length}` };
-      },
-      recentMessages: async () => [],
-      getAtmosphere: async ({ chatId }) => ({
-        chatId,
-        healthy: true,
-        paused: false,
-        messageCount: 0,
-        lastMessageAt: null,
-        secondsSinceLastMessage: null,
-        ownSpokeSince: false,
-        quiet: true,
-        recentMessages: [],
-      }),
-      status: async () => ({
-        ok: true,
-        mode: 'cordis',
-        healthy: true,
-        controllerId: 'wxid_owner_trunc_p24',
-        ownerRevision: 1,
-      }),
+    registerMockWechatTransport(hubTrunc, {
+      sentTo: sentTrunc,
+      ownerId: 'wxid_owner_trunc_p24',
+      ownerRevision: 1,
     });
     const routerTrunc = createRouterRuntime({
       hub: hubTrunc,
@@ -34129,10 +26589,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
               return {
                 records: [
                   { type: 'event' as const, event: { seq: 1, type: 'turn/start', data: { turn: 1 } } },
-                  {
-                    type: 'event' as const,
-                    event: { seq: 2, type: 'user/message', data: { turn: 1, source: { kind: 'user', rpcId: truncReqs[0] } } },
-                  },
+                  makeEventRecord(2, 'user/message', { turn: 1, source: { kind: 'user', rpcId: truncReqs[0] } }),
                 ],
                 hasMore: false,
                 cursor: 2,
@@ -34174,9 +26631,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         text: 'turn 1 trunc',
         seq: 1,
       });
-      for (let i = 0; i < 40 && truncReqs.length < 1; i += 1) {
-        await delay(5);
-      }
+      await delayWhile(() => truncReqs.length < 1, 40, 5);
       emitTrunc({ type: 'turn/start', data: { turn: 1 } });
       emitTrunc({ type: 'user/message', data: { turn: 1, source: { kind: 'user', rpcId: truncReqs[0] } } });
       await delay(20);
@@ -34186,9 +26641,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         text: 'steer trunc',
         seq: 2,
       });
-      for (let i = 0; i < 40 && truncReqs.length < 2; i += 1) {
-        await delay(5);
-      }
+      await delayWhile(() => truncReqs.length < 2, 40, 5);
       await delay(60);
       assert.equal(steeredMap.get(truncReqs[1]!)?.state, 'accepted');
       emitTrunc({
@@ -34200,9 +26653,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       assert.equal(steeredMap.get(truncReqs[1]!)?.state, 'unresolved');
       assert.equal(steeredMap.get(truncReqs[1]!)?.unresolvedReason, 'truncated');
     } finally {
-      routerTrunc.dispose();
-      dbTrunc.close();
-      fs.rmSync(homeDirTrunc, { recursive: true, force: true });
+      cleanupRouterEnv(routerTrunc, dbTrunc, homeDirTrunc);
     }
 
     const homeDirPostResolve = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-p24-postresolve-'));
@@ -34212,30 +26663,10 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     const sidPostResolve = 'sess-p24-postresolve';
     let postResolveReqId = '';
     let v3FollowupCalls = 0;
-    hubPostResolve.registerWechatTransport({
-      send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-        sentPostResolve.push(input);
-        return { status: 'sent', deliveryId: `del-${sentPostResolve.length}` };
-      },
-      recentMessages: async () => [],
-      getAtmosphere: async ({ chatId }) => ({
-        chatId,
-        healthy: true,
-        paused: false,
-        messageCount: 0,
-        lastMessageAt: null,
-        secondsSinceLastMessage: null,
-        ownSpokeSince: false,
-        quiet: true,
-        recentMessages: [],
-      }),
-      status: async () => ({
-        ok: true,
-        mode: 'cordis',
-        healthy: true,
-        controllerId: 'wxid_owner_postresolve',
-        ownerRevision: 1,
-      }),
+    registerMockWechatTransport(hubPostResolve, {
+      sentTo: sentPostResolve,
+      ownerId: 'wxid_owner_postresolve',
+      ownerRevision: 1,
     });
     const v3PostAgent = {
       id: sidPostResolve,
@@ -34252,18 +26683,8 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       events: async () => ({
         records: [
           { type: 'event' as const, event: { seq: 1, type: 'turn/start', data: { turn: 1 } } },
-          {
-            type: 'event' as const,
-            event: { seq: 2, type: 'user/message', data: { turn: 1, source: { kind: 'user', rpcId: postResolveReqId } } },
-          },
-          {
-            type: 'event' as const,
-            event: {
-              seq: 3,
-              type: 'assistant/message',
-              data: { turn: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'WX' }] } },
-            },
-          },
+          makeEventRecord(2, 'user/message', { turn: 1, source: { kind: 'user', rpcId: postResolveReqId } }),
+          makeEventRecord(3, 'assistant/message', { turn: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'WX' }] } }),
           { type: 'event' as const, event: { seq: 4, type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } } },
         ],
         hasMore: false,
@@ -34328,18 +26749,14 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         text: 'post resolve swap recovers WX',
         seq: 1,
       });
-      for (let i = 0; i < 60 && sentPostResolve.length < 1; i += 1) {
-        await delay(10);
-      }
+      await delayWhile(() => sentPostResolve.length < 1, 60, 10);
       assert.equal(v3FollowupCalls, 0);
       assert.deepEqual(
         sentPostResolve.map((s) => s.text),
         ['WX'],
       );
     } finally {
-      routerPostResolve.dispose();
-      dbPostResolve.close();
-      fs.rmSync(homeDirPostResolve, { recursive: true, force: true });
+      cleanupRouterEnv(routerPostResolve, dbPostResolve, homeDirPostResolve);
     }
   });
 
@@ -34352,20 +26769,8 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     let armClearAfterStatusCalls = 0;
     let routerAsyncRef: ReturnType<typeof createRouterRuntime> | null = null;
 
-    hubAsync.registerWechatTransport({
+    registerMockWechatTransport(hubAsync, {
       send: async () => ({ status: 'sent', deliveryId: 'del-p14a' }),
-      recentMessages: async () => [],
-      getAtmosphere: async ({ chatId }) => ({
-        chatId,
-        healthy: true,
-        paused: false,
-        messageCount: 0,
-        lastMessageAt: null,
-        secondsSinceLastMessage: null,
-        ownSpokeSince: false,
-        quiet: true,
-        recentMessages: [],
-      }),
       status: async () => {
         if (armClearAfterStatusCalls > 0) {
           armClearAfterStatusCalls -= 1;
@@ -34467,9 +26872,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       assert.equal(persistedAfter.length, 1);
       assert.equal(persistedAfter[0]!.idempotencyKey, 'key-p24-p14a-deferred');
     } finally {
-      routerAsync.dispose();
-      dbAsync.close();
-      fs.rmSync(homeDirAsync, { recursive: true, force: true });
+      cleanupRouterEnv(routerAsync, dbAsync, homeDirAsync);
     }
 
     const homeDirIso = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-p24-p14b-'));
@@ -34488,30 +26891,9 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     };
 
     hubIso.registerMemoEngine({ checkDeliveryEligibility: () => ({ eligible: true }) });
-    hubIso.registerWechatTransport({
-      send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-        sentIso.push(input);
-        return { status: 'sent', deliveryId: `del-${sentIso.length}` };
-      },
-      recentMessages: async () => [],
-      getAtmosphere: async ({ chatId }) => ({
-        chatId,
-        healthy: true,
-        paused: false,
-        messageCount: 0,
-        lastMessageAt: null,
-        secondsSinceLastMessage: null,
-        ownSpokeSince: false,
-        quiet: true,
-        recentMessages: [],
-      }),
-      status: async () => ({
-        ok: true,
-        mode: 'cordis',
-        healthy: true,
-        controllerId: liveOwnerId,
-        ownerRevision: liveOwnerRevision,
-      }),
+    registerMockWechatTransport(hubIso, {
+      sentTo: sentIso,
+      status: async () => makeOkStatus(liveOwnerId, liveOwnerRevision),
     });
 
     const routerIso = createRouterRuntime({
@@ -34545,10 +26927,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
               return {
                 records: [
                   { type: 'event' as const, event: { seq: 1, type: 'turn/start', data: { turn: 1 } } },
-                  {
-                    type: 'event' as const,
-                    event: { seq: 2, type: 'user/message', data: { turn: 1, source: { kind: 'user', rpcId: 'WEB' } } },
-                  },
+                  makeEventRecord(2, 'user/message', { turn: 1, source: { kind: 'user', rpcId: 'WEB' } }),
                 ],
                 hasMore: false,
                 cursor: 2,
@@ -34558,18 +26937,8 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
             return {
               records: [
                 { type: 'event' as const, event: { seq: 1, type: 'turn/start', data: { turn: 1 } } },
-                {
-                  type: 'event' as const,
-                  event: { seq: 2, type: 'user/message', data: { turn: 1, source: { kind: 'user', rpcId: bReq } } },
-                },
-                {
-                  type: 'event' as const,
-                  event: {
-                    seq: 3,
-                    type: 'assistant/message',
-                    data: { turn: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'B5-OK' }] } },
-                  },
-                },
+                makeEventRecord(2, 'user/message', { turn: 1, source: { kind: 'user', rpcId: bReq } }),
+                makeEventRecord(3, 'assistant/message', { turn: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'B5-OK' }] } }),
                 { type: 'event' as const, event: { seq: 4, type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } } },
               ],
               hasMore: false,
@@ -34598,9 +26967,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         },
         'wxid_owner_a_p14b24',
       );
-      for (let i = 0; i < 40 && promptCalls.length < 1; i += 1) {
-        await delay(5);
-      }
+      await delayWhile(() => promptCalls.length < 1, 40, 5);
       const s1MemoRunId = routerIso.ownerSession.getActiveRunId()!;
       assert.ok(s1MemoRunId);
       const orphanRes = await orphanMemo;
@@ -34613,9 +26980,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         text: 'A4 hangs normal message',
         seq: 1,
       });
-      for (let i = 0; i < 40 && promptCalls.length < 2; i += 1) {
-        await delay(5);
-      }
+      await delayWhile(() => promptCalls.length < 2, 40, 5);
       const retiringActive = (
         routerIso.ownerSession as unknown as {
           activeTurn: { sessionId: string; turnNumber: number | null; outputText: string; replied: boolean } | null;
@@ -34652,9 +27017,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         text: 'B5 first message',
         seq: 2,
       });
-      for (let i = 0; i < 40 && !promptCalls.some((p) => p.sessionId === 'sess-p24-p14b-s2'); i += 1) {
-        await delay(5);
-      }
+      await delayWhile(() => !promptCalls.some((p) => p.sessionId === 'sess-p24-p14b-s2'), 40, 5);
       const b5Req = promptCalls.find((p) => p.sessionId === 'sess-p24-p14b-s2')!;
       emitIso('sess-p24-p14b-s2', { type: 'turn/start', data: { turn: 1 } });
       emitIso('sess-p24-p14b-s2', {
@@ -34667,17 +27030,13 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       });
       emitIso('sess-p24-p14b-s2', { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } });
 
-      for (let i = 0; i < 60 && sentIso.length < 1; i += 1) {
-        await delay(10);
-      }
+      await delayWhile(() => sentIso.length < 1, 60, 10);
       assert.deepEqual(
         sentIso.map((s) => s.text),
         ['B5-OK'],
       );
     } finally {
-      routerIso.dispose();
-      dbIso.close();
-      fs.rmSync(homeDirIso, { recursive: true, force: true });
+      cleanupRouterEnv(routerIso, dbIso, homeDirIso);
     }
   });
 
@@ -34698,30 +27057,9 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         let routerRef: ReturnType<typeof createRouterRuntime> | null = null;
 
         hub.registerMemoEngine({ checkDeliveryEligibility: () => ({ eligible: true }) });
-        hub.registerWechatTransport({
-          send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-            sentWechat.push(input);
-            return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-          },
-          recentMessages: async () => [],
-          getAtmosphere: async ({ chatId }) => ({
-            chatId,
-            healthy: true,
-            paused: false,
-            messageCount: 0,
-            lastMessageAt: null,
-            secondsSinceLastMessage: null,
-            ownSpokeSince: false,
-            quiet: true,
-            recentMessages: [],
-          }),
-          status: async () => ({
-            ok: true,
-            mode: 'cordis',
-            healthy: true,
-            controllerId: liveOwnerId,
-            ownerRevision: liveOwnerRevision,
-          }),
+        registerMockWechatTransport(hub, {
+          sentTo: sentWechat,
+          status: async () => makeOkStatus(liveOwnerId, liveOwnerRevision),
         });
 
         const v2Agent = {
@@ -34833,9 +27171,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
             assert.equal(db.getMeta(`owner_memo:${memoId}`), 'skipped', `${entry}/${mutationKind}`);
           }
         } finally {
-          router.dispose();
-          db.close();
-          fs.rmSync(homeDir, { recursive: true, force: true });
+          cleanupRouterEnv(router, db, homeDir);
         }
       }
     }
@@ -34859,27 +27195,9 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       let steerPromptCalls = 0;
       let routerRef: ReturnType<typeof createRouterRuntime> | null = null;
 
-      hub.registerWechatTransport({
+      registerMockWechatTransport(hub, {
         send: async () => ({ status: 'sent', deliveryId: 'del-steer-p25' }),
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
-        status: async () => ({
-          ok: true,
-          mode: 'cordis',
-          healthy: true,
-          controllerId: liveOwnerId,
-          ownerRevision: liveOwnerRevision,
-        }),
+        status: async () => makeOkStatus(liveOwnerId, liveOwnerRevision),
       });
 
       let steerAsyncCallbackTriggered = false;
@@ -34922,10 +27240,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           events: async () => ({
             records: [
               { type: 'event' as const, event: { seq: 1, type: 'turn/start', data: { turn: 1 } } },
-              {
-                type: 'event' as const,
-                event: { seq: 2, type: 'user/message', data: { turn: 1, source: { kind: 'user', rpcId: reqA } } },
-              },
+              makeEventRecord(2, 'user/message', { turn: 1, source: { kind: 'user', rpcId: reqA } }),
             ],
             hasMore: false,
             cursor: 2,
@@ -34951,9 +27266,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           text: 'turn A',
           seq: 1,
         });
-        for (let i = 0; i < 40 && !reqA; i += 1) {
-          await delay(5);
-        }
+        await delayWhile(() => !reqA, 40, 5);
         emit({ type: 'turn/start', data: { turn: 1 } });
         emit({ type: 'user/message', data: { turn: 1, source: { kind: 'user', rpcId: reqA } } });
         await delay(30);
@@ -34973,46 +27286,22 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         ).steeredTurns;
         assert.equal(steeredMap.size, 0, steerMutation);
       } finally {
-        router.dispose();
-        db.close();
-        fs.rmSync(homeDir, { recursive: true, force: true });
+        cleanupRouterEnv(router, db, homeDir);
       }
     }
   });
 
   it('Pass-25 P0-2: forbids undefined===undefined origin match during controller disconnect and preserves agent provenance in resolveAgent() for receipt injection', async () => {
-    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-p25-p02-disconnect-'));
-    const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-    const db = openRouterDb({ inMemory: true });
+    const { homeDir, hub, db } = createTestEnv('dsh-router-p25-p02-disconnect-');
     const sentWechat: WechatSendInput[] = [];
     const sessionId = 'sess-p25-p02-disconnect';
     let v1FollowupCalls = 0;
     let ambientReturnV1 = false;
 
-    hub.registerWechatTransport({
-      send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-        sentWechat.push(input);
-        return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-      },
-      recentMessages: async () => [],
-      getAtmosphere: async ({ chatId }) => ({
-        chatId,
-        healthy: true,
-        paused: false,
-        messageCount: 0,
-        lastMessageAt: null,
-        secondsSinceLastMessage: null,
-        ownSpokeSince: false,
-        quiet: true,
-        recentMessages: [],
-      }),
-      status: async () => ({
-        ok: true,
-        mode: 'cordis',
-        healthy: true,
-        controllerId: 'wxid_owner_p25_p02',
-        ownerRevision: 1,
-      }),
+    registerMockWechatTransport(hub, {
+      sentTo: sentWechat,
+      ownerId: 'wxid_owner_p25_p02',
+      ownerRevision: 1,
     });
 
     const v1Agent = {
@@ -35071,9 +27360,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       assert.equal(v1FollowupCalls, 0);
       assert.equal(sentWechat.length, 0);
     } finally {
-      router.dispose();
-      db.close();
-      fs.rmSync(homeDir, { recursive: true, force: true });
+      cleanupRouterEnv(router, db, homeDir);
     }
 
     for (const v2Kind of ['resolveAgent', 'getAgent', 'v2_none', 'v3_none'] as const) {
@@ -35084,27 +27371,10 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       let v1Injects = 0;
       let v2Injects = 0;
 
-      hubR.registerWechatTransport({
+      registerMockWechatTransport(hubR, {
         send: async () => ({ status: 'sent', deliveryId: 'del-rcpt' }),
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
-        status: async () => ({
-          ok: true,
-          mode: 'cordis',
-          healthy: true,
-          controllerId: 'wxid_owner_p25_rcpt',
-          ownerRevision: 2,
-        }),
+        ownerId: 'wxid_owner_p25_rcpt',
+        ownerRevision: 2,
       });
 
       const v1AgentR = {
@@ -35168,9 +27438,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           assert.equal(v2Injects, 0, v2Kind);
         }
       } finally {
-        routerR.dispose();
-        dbR.close();
-        fs.rmSync(homeDirR, { recursive: true, force: true });
+        cleanupRouterEnv(routerR, dbR, homeDirR);
       }
     }
   });
@@ -35184,27 +27452,9 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     let liveOwnerRevision = 4;
     let b5SubmitCalls = 0;
 
-    hub.registerWechatTransport({
+    registerMockWechatTransport(hub, {
       send: async () => ({ status: 'sent', deliveryId: 'del-p25-iso' }),
-      recentMessages: async () => [],
-      getAtmosphere: async ({ chatId }) => ({
-        chatId,
-        healthy: true,
-        paused: false,
-        messageCount: 0,
-        lastMessageAt: null,
-        secondsSinceLastMessage: null,
-        ownSpokeSince: false,
-        quiet: true,
-        recentMessages: [],
-      }),
-      status: async () => ({
-        ok: true,
-        mode: 'cordis',
-        healthy: true,
-        controllerId: liveOwnerId,
-        ownerRevision: liveOwnerRevision,
-      }),
+      status: async () => makeOkStatus(liveOwnerId, liveOwnerRevision),
     });
 
     const controller = {
@@ -35330,27 +27580,10 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     let cancelAsyncCallbackTriggered = false;
 
     hubAsync.registerMemoEngine({ checkDeliveryEligibility: () => ({ eligible: true }) });
-    hubAsync.registerWechatTransport({
+    registerMockWechatTransport(hubAsync, {
       send: async () => ({ status: 'sent', deliveryId: 'del-cancel-async' }),
-      recentMessages: async () => [],
-      getAtmosphere: async ({ chatId }) => ({
-        chatId,
-        healthy: true,
-        paused: false,
-        messageCount: 0,
-        lastMessageAt: null,
-        secondsSinceLastMessage: null,
-        ownSpokeSince: false,
-        quiet: true,
-        recentMessages: [],
-      }),
-      status: async () => ({
-        ok: true,
-        mode: 'cordis',
-        healthy: true,
-        controllerId: 'wxid_owner_p25_cancel',
-        ownerRevision: 1,
-      }),
+      ownerId: 'wxid_owner_p25_cancel',
+      ownerRevision: 1,
     });
 
     const routerAsync = createRouterRuntime({
@@ -35391,10 +27624,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           events: async () => ({
             records: [
               { type: 'event' as const, event: { seq: 1, type: 'turn/start', data: { turn: 1 } } },
-              {
-                type: 'event' as const,
-                event: { seq: 2, type: 'user/message', data: { turn: 1, source: { kind: 'user', rpcId: memoReqAsync } } },
-              },
+              makeEventRecord(2, 'user/message', { turn: 1, source: { kind: 'user', rpcId: memoReqAsync } }),
             ],
             hasMore: false,
             cursor: 2,
@@ -35427,9 +27657,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       assert.equal(cancelAsyncCallbackTriggered, true);
       assert.equal(cancelCallsAsync, 0);
     } finally {
-      routerAsync.dispose();
-      dbAsync.close();
-      fs.rmSync(homeDirAsync, { recursive: true, force: true });
+      cleanupRouterEnv(routerAsync, dbAsync, homeDirAsync);
     }
 
     for (const totalEvents of [36, 804] as const) {
@@ -35450,27 +27678,10 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       let stateCalls = 0;
 
       hubNoStart.registerMemoEngine({ checkDeliveryEligibility: () => ({ eligible: true }) });
-      hubNoStart.registerWechatTransport({
+      registerMockWechatTransport(hubNoStart, {
         send: async () => ({ status: 'sent', deliveryId: 'del-nostart' }),
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
-        status: async () => ({
-          ok: true,
-          mode: 'cordis',
-          healthy: true,
-          controllerId: 'wxid_owner_p25_nostart',
-          ownerRevision: 1,
-        }),
+        ownerId: 'wxid_owner_p25_nostart',
+        ownerRevision: 1,
       });
 
       const router = createRouterRuntime({
@@ -35503,10 +27714,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
             events: async () => ({
               records: [
                 { type: 'event' as const, event: { seq: 1, type: 'turn/start', data: { turn: 1 } } },
-                {
-                  type: 'event' as const,
-                  event: { seq: 2, type: 'user/message', data: { turn: 1, source: { kind: 'user', rpcId: memoReq } } },
-                },
+                makeEventRecord(2, 'user/message', { turn: 1, source: { kind: 'user', rpcId: memoReq } }),
               ],
               hasMore: false,
               cursor: 2,
@@ -35538,18 +27746,14 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         await delay(60);
         assert.equal(cancelCalls, 0, `totalEvents=${totalEvents}`);
       } finally {
-        router.dispose();
-        dbNoStart.close();
-        fs.rmSync(homeDirNoStart, { recursive: true, force: true });
+        cleanupRouterEnv(router, dbNoStart, homeDirNoStart);
       }
     }
   });
 
   it('Pass-25 P1-2 Part 2: runs bounded missing-steer recheck even when steer is accepted BEFORE origin turn ends (600ms lag -> B-OK, always missing -> unresolved/missing, history error -> unresolved/history_error)', async () => {
     for (const mode of ['600ms_recovers', 'always_missing', 'history_error_exhausted'] as const) {
-      const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), `dsh-router-p25-steer-pre-${mode}-`));
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const db = openRouterDb({ inMemory: true });
+      const { homeDir, hub, db } = createTestEnv(`dsh-router-p25-steer-pre-${mode}-`);
       const sentWechat: WechatSendInput[] = [];
       const ownerAlerts: Array<{ code?: string; title: string }> = [];
       const sessionId = `sess-p25-steer-pre-${mode}`;
@@ -35567,30 +27771,10 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         ownerAlerts.push({ code: alert.code, title: alert.title });
         return true;
       });
-      hub.registerWechatTransport({
-        send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-          sentWechat.push(input);
-          return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-        },
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
-        status: async () => ({
-          ok: true,
-          mode: 'cordis',
-          healthy: true,
-          controllerId: 'wxid_owner_p25_pre_steer',
-          ownerRevision: 1,
-        }),
+      registerMockWechatTransport(hub, {
+        sentTo: sentWechat,
+        ownerId: 'wxid_owner_p25_pre_steer',
+        ownerRevision: 1,
       });
 
       const router = createRouterRuntime({
@@ -35623,39 +27807,19 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
               }
               const records: Array<{ type: 'event'; event: Record<string, unknown> }> = [
                 { type: 'event', event: { seq: 1, type: 'turn/start', data: { turn: 1 } } },
-                {
-                  type: 'event',
-                  event: { seq: 2, type: 'user/message', data: { turn: 1, source: { kind: 'user', rpcId: reqs[0] } } },
-                },
+                makeEventRecord(2, 'user/message', { turn: 1, source: { kind: 'user', rpcId: reqs[0] } }),
               ];
               if (turn1Ended) {
                 records.push(
-                  {
-                    type: 'event',
-                    event: {
-                      seq: 3,
-                      type: 'assistant/message',
-                      data: { turn: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'A3-OK' }] } },
-                    },
-                  },
+                  makeEventRecord(3, 'assistant/message', { turn: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'A3-OK' }] } }),
                   { type: 'event', event: { seq: 4, type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } } },
                 );
               }
               if (Date.now() >= bAvailableAt && reqs[1]) {
                 records.push(
                   { type: 'event', event: { seq: 5, type: 'turn/start', data: { turn: 2 } } },
-                  {
-                    type: 'event',
-                    event: { seq: 6, type: 'user/message', data: { turn: 2, source: { kind: 'user', rpcId: reqs[1] } } },
-                  },
-                  {
-                    type: 'event',
-                    event: {
-                      seq: 7,
-                      type: 'assistant/message',
-                      data: { turn: 2, message: { role: 'assistant', content: [{ type: 'text', text: 'B-OK' }] } },
-                    },
-                  },
+                  makeEventRecord(6, 'user/message', { turn: 2, source: { kind: 'user', rpcId: reqs[1] } }),
+                  makeEventRecord(7, 'assistant/message', { turn: 2, message: { role: 'assistant', content: [{ type: 'text', text: 'B-OK' }] } }),
                   { type: 'event', event: { seq: 8, type: 'turn/end', data: { turn: 2, reason: { kind: 'completed' } } } },
                 );
               }
@@ -35682,9 +27846,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           text: 'turn A3',
           seq: 1,
         });
-        for (let i = 0; i < 40 && reqs.length < 1; i += 1) {
-          await delay(5);
-        }
+        await delayWhile(() => reqs.length < 1, 40, 5);
         emit({ type: 'turn/start', data: { turn: 1 } });
         emit({ type: 'user/message', data: { turn: 1, source: { kind: 'user', rpcId: reqs[0] } } });
         await delay(25);
@@ -35695,9 +27857,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           text: 'steer B before origin end',
           seq: 2,
         });
-        for (let i = 0; i < 40 && reqs.length < 2; i += 1) {
-          await delay(5);
-        }
+        await delayWhile(() => reqs.length < 2, 40, 5);
         await delay(25);
         assert.equal(steeredMap.get(reqs[1]!)?.state, 'accepted', mode);
 
@@ -35712,9 +27872,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         emit({ type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } });
 
         if (mode === '600ms_recovers') {
-          for (let i = 0; i < 160 && !sentWechat.some((s) => s.text === 'B-OK'); i += 1) {
-            await delay(15);
-          }
+          await delayWhile(() => !sentWechat.some((s) => s.text === 'B-OK'), 160, 15);
           assert.deepEqual(
             sentWechat.map((s) => s.text),
             ['A3-OK', 'B-OK'],
@@ -35723,9 +27881,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           assert.equal(steeredMap.size, 0, mode);
           assert.equal(ownerAlerts.length, 0, mode);
         } else if (mode === 'always_missing') {
-          for (let i = 0; i < 160 && steeredMap.get(reqs[1]!)?.state !== 'unresolved'; i += 1) {
-            await delay(15);
-          }
+          await delayWhile(() => steeredMap.get(reqs[1]!)?.state !== 'unresolved', 160, 15);
           assert.deepEqual(
             sentWechat.map((s) => s.text),
             ['A3-OK'],
@@ -35735,9 +27891,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           assert.equal(steeredMap.get(reqs[1]!)?.unresolvedReason, 'missing', mode);
           assert.equal(ownerAlerts.some((a) => a.code === 'owner_steer_unconfirmed'), true, mode);
         } else {
-          for (let i = 0; i < 120 && steeredMap.get(reqs[1]!)?.state !== 'unresolved'; i += 1) {
-            await delay(15);
-          }
+          await delayWhile(() => steeredMap.get(reqs[1]!)?.state !== 'unresolved', 120, 15);
           assert.deepEqual(
             sentWechat.map((s) => s.text),
             ['A3-OK'],
@@ -35748,37 +27902,21 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           assert.equal(ownerAlerts.some((a) => a.code === 'owner_steer_unconfirmed'), true, mode);
         }
       } finally {
-        router.dispose();
-        db.close();
-        fs.rmSync(homeDir, { recursive: true, force: true });
+        cleanupRouterEnv(router, db, homeDir);
       }
     }
   });
 
   it('Pass-25 P1-4A: skips normal and deferred receipt injection when clearOwnerSessionBinding() runs during async withoutInitiator (0 injections, DB receipt retained, no dedupe key)', async () => {
-    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-p25-p14a-clear-session-'));
-    const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-    const db = openRouterDb({ inMemory: true });
+    const { homeDir, hub, db } = createTestEnv('dsh-router-p25-p14a-clear-session-');
     let injectCalls = 0;
     let clearSessionOnAsyncWithoutInitiator = false;
     let armClearAfterStatusCalls = 0;
     let routerRef: ReturnType<typeof createRouterRuntime> | null = null;
     let sessionSeq = 0;
 
-    hub.registerWechatTransport({
+    registerMockWechatTransport(hub, {
       send: async () => ({ status: 'sent', deliveryId: 'del-p25-p14a' }),
-      recentMessages: async () => [],
-      getAtmosphere: async ({ chatId }) => ({
-        chatId,
-        healthy: true,
-        paused: false,
-        messageCount: 0,
-        lastMessageAt: null,
-        secondsSinceLastMessage: null,
-        ownSpokeSince: false,
-        quiet: true,
-        recentMessages: [],
-      }),
       status: async () => {
         if (armClearAfterStatusCalls > 0) {
           armClearAfterStatusCalls -= 1;
@@ -35893,9 +28031,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       assert.equal(persistedAfter.length, 1);
       assert.equal(persistedAfter[0]!.idempotencyKey, 'key-p25-p14a-deferred');
     } finally {
-      router.dispose();
-      db.close();
-      fs.rmSync(homeDir, { recursive: true, force: true });
+      cleanupRouterEnv(router, db, homeDir);
     }
   });
 
@@ -35918,23 +28054,8 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         let statusCallsBetweenV3ResolveAndV4Events = 0;
 
         hub.registerMemoEngine({ checkDeliveryEligibility: () => ({ eligible: true }) });
-        hub.registerWechatTransport({
-          send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-            sentWechat.push(input);
-            return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-          },
-          recentMessages: async () => [],
-          getAtmosphere: async ({ chatId }) => ({
-            chatId,
-            healthy: true,
-            paused: false,
-            messageCount: 0,
-            lastMessageAt: null,
-            secondsSinceLastMessage: null,
-            ownSpokeSince: false,
-            quiet: true,
-            recentMessages: [],
-          }),
+        registerMockWechatTransport(hub, {
+          sentTo: sentWechat,
           status: async () => {
             if (v3Resolved && !v4EventsCalled) {
               statusCallsBetweenV3ResolveAndV4Events += 1;
@@ -35973,22 +28094,8 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
             return {
               records: [
                 { type: 'event' as const, event: { seq: 1, type: 'turn/start', data: { turn: 9 } } },
-                {
-                  type: 'event' as const,
-                  event: {
-                    seq: 2,
-                    type: 'user/message',
-                    data: { turn: 9, source: { kind: 'user', rpcId: capturedReqId } },
-                  },
-                },
-                {
-                  type: 'event' as const,
-                  event: {
-                    seq: 3,
-                    type: 'assistant/message',
-                    data: { turn: 9, message: { role: 'assistant', content: [{ type: 'text', text: 'WX' }] } },
-                  },
-                },
+                makeEventRecord(2, 'user/message', { turn: 9, source: { kind: 'user', rpcId: capturedReqId } }),
+                makeEventRecord(3, 'assistant/message', { turn: 9, message: { role: 'assistant', content: [{ type: 'text', text: 'WX' }] } }),
                 { type: 'event' as const, event: { seq: 4, type: 'turn/end', data: { turn: 9, reason: { kind: 'completed' } } } },
               ],
               hasMore: false,
@@ -36102,9 +28209,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
             );
           }
         } finally {
-          router.dispose();
-          db.close();
-          fs.rmSync(homeDir, { recursive: true, force: true });
+          cleanupRouterEnv(router, db, homeDir);
         }
       }
     }
@@ -36112,9 +28217,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
 
   it('Pass-26 P0-1: aborts duplicate prompt/followup submit when turn binds during async withoutInitiator and preserves owner_cleared retryable status when A4 restores before return', async () => {
     for (const entry of ['prompt', 'followup'] as const) {
-      const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), `dsh-router-p26-p01-bound-${entry}-`));
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const db = openRouterDb({ inMemory: true });
+      const { homeDir, hub, db } = createTestEnv(`dsh-router-p26-p01-bound-${entry}-`);
       const sentWechat: WechatSendInput[] = [];
       const listeners = new Set<(session: { id?: string }, event: Record<string, unknown>) => void>();
       const sessionId = `sess-p26-p01-bound-${entry}`;
@@ -36129,30 +28232,10 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       };
 
       hub.registerMemoEngine({ checkDeliveryEligibility: () => ({ eligible: true }) });
-      hub.registerWechatTransport({
-        send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-          sentWechat.push(input);
-          return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-        },
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
-        status: async () => ({
-          ok: true,
-          mode: 'cordis',
-          healthy: true,
-          controllerId: 'wxid_owner_a4',
-          ownerRevision: 4,
-        }),
+      registerMockWechatTransport(hub, {
+        sentTo: sentWechat,
+        ownerId: 'wxid_owner_a4',
+        ownerRevision: 4,
       });
 
       const v2Agent = {
@@ -36291,43 +28374,22 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           entry,
         );
       } finally {
-        router.dispose();
-        db.close();
-        fs.rmSync(homeDir, { recursive: true, force: true });
+        cleanupRouterEnv(router, db, homeDir);
       }
     }
 
     for (const entry of ['prompt', 'followup'] as const) {
-      const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), `dsh-router-p26-p01-cleared-${entry}-`));
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const db = openRouterDb({ inMemory: true });
+      const { homeDir, hub, db } = createTestEnv(`dsh-router-p26-p01-cleared-${entry}-`);
       const sessionId = `sess-p26-p01-cleared-${entry}`;
       let submitCalls = 0;
       let armClearAndRestore = false;
       let routerRef: ReturnType<typeof createRouterRuntime> | null = null;
 
       hub.registerMemoEngine({ checkDeliveryEligibility: () => ({ eligible: true }) });
-      hub.registerWechatTransport({
+      registerMockWechatTransport(hub, {
         send: async () => ({ status: 'sent', deliveryId: 'del-cleared' }),
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
-        status: async () => ({
-          ok: true,
-          mode: 'cordis',
-          healthy: true,
-          controllerId: 'wxid_owner_a4',
-          ownerRevision: 4,
-        }),
+        ownerId: 'wxid_owner_a4',
+        ownerRevision: 4,
       });
 
       const agent = {
@@ -36417,9 +28479,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         assert.equal(db.getMeta(`owner_memo:${memoId}`), undefined, entry);
         assert.ok(db.getMeta(`owner_memo_reply:${memoId}`)?.includes('CACHED'), entry);
       } finally {
-        router.dispose();
-        db.close();
-        fs.rmSync(homeDir, { recursive: true, force: true });
+        cleanupRouterEnv(router, db, homeDir);
       }
     }
   });
@@ -36427,37 +28487,15 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
   it('Pass-26 P0-2: persists controller-swap provenance across Router rebuild and blocks stale V1 ambient cache on followup and Hub receipt injection', async () => {
     const followupModes = ['undefined_controller', 'v2_no_resolver'] as const;
     for (const mode of followupModes) {
-      const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), `dsh-router-p26-p02-fw-${mode}-`));
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const db = openRouterDb({ inMemory: true });
+      const { homeDir, hub, db } = createTestEnv(`dsh-router-p26-p02-fw-${mode}-`);
       const sentWechat: WechatSendInput[] = [];
       const sessionId = `sess-p26-p02-fw-${mode}`;
       let v1FollowupCalls = 0;
 
-      hub.registerWechatTransport({
-        send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-          sentWechat.push(input);
-          return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-        },
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
-        status: async () => ({
-          ok: true,
-          mode: 'cordis',
-          healthy: true,
-          controllerId: 'wxid_owner_p26_p02',
-          ownerRevision: 4,
-        }),
+      registerMockWechatTransport(hub, {
+        sentTo: sentWechat,
+        ownerId: 'wxid_owner_p26_p02',
+        ownerRevision: 4,
       });
 
       const v1Agent = {
@@ -36523,43 +28561,18 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           mode,
         );
       } finally {
-        router2.dispose();
-        db.close();
-        fs.rmSync(homeDir, { recursive: true, force: true });
+        cleanupRouterEnv(router2, db, homeDir);
       }
     }
 
     const receiptModes = ['v2_resolveAgent', 'v2_getAgent', 'v2_none', 'v3_none'] as const;
     for (const mode of receiptModes) {
-      const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), `dsh-router-p26-p02-rcpt-${mode}-`));
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const db = openRouterDb({ inMemory: true });
+      const { homeDir, hub, db } = createTestEnv(`dsh-router-p26-p02-rcpt-${mode}-`);
       const sessionId = `sess-p26-p02-rcpt-${mode}`;
       let v1Injects = 0;
       let v2Injects = 0;
 
-      hub.registerWechatTransport({
-        send: async () => ({ status: 'sent', deliveryId: 'del-1' }),
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
-        status: async () => ({
-          ok: true,
-          mode: 'cordis',
-          healthy: true,
-          controllerId: 'wxid_owner_p26_rcpt',
-          ownerRevision: 4,
-        }),
-      });
+      registerMockWechatTransport(hub, { ownerId: 'wxid_owner_p26_rcpt', ownerRevision: 4 });
 
       const v1Agent = {
         id: sessionId,
@@ -36630,9 +28643,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           assert.equal(ok, false, mode);
         }
       } finally {
-        router2.dispose();
-        db.close();
-        fs.rmSync(homeDir, { recursive: true, force: true });
+        cleanupRouterEnv(router2, db, homeDir);
       }
     }
   });
@@ -36650,27 +28661,8 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
 
     const hub1 = applyHub({}, { stateDir: hubStateDir, tickIntervalMs: 0 });
     const db1 = openRouterDb({ stateDir: routerStateDir });
-    hub1.registerWechatTransport({
-      send: async () => ({ status: 'sent', deliveryId: 'del-1' }),
-      recentMessages: async () => [],
-      getAtmosphere: async ({ chatId }) => ({
-        chatId,
-        healthy: true,
-        paused: false,
-        messageCount: 0,
-        lastMessageAt: null,
-        secondsSinceLastMessage: null,
-        ownSpokeSince: false,
-        quiet: true,
-        recentMessages: [],
-      }),
-      status: async () => ({
-        ok: true,
-        mode: 'cordis',
-        healthy: true,
-        controllerId: liveOwnerId,
-        ownerRevision: liveOwnerRevision,
-      }),
+    registerMockWechatTransport(hub1, {
+      status: async () => makeOkStatus(liveOwnerId, liveOwnerRevision),
     });
 
     const router1 = createRouterRuntime({
@@ -36684,9 +28676,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
             createSeq += 1;
             return { sessionId: `sess-p26-iso-s${createSeq}` };
           },
-          resolveAgent: async (sid: string) => ({
-            agent: { id: sid, session: { id: sid }, inject: () => {} },
-          }),
+          resolveAgent: async (sid: string) => ({ agent: makeBasicAgent(sid) }),
         },
       },
       homeDir,
@@ -36728,27 +28718,9 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         },
       ],
     });
-    hub2.registerWechatTransport({
+    registerMockWechatTransport(hub2, {
       send: async () => ({ status: 'sent', deliveryId: 'del-2' }),
-      recentMessages: async () => [],
-      getAtmosphere: async ({ chatId }) => ({
-        chatId,
-        healthy: true,
-        paused: false,
-        messageCount: 0,
-        lastMessageAt: null,
-        secondsSinceLastMessage: null,
-        ownSpokeSince: false,
-        quiet: true,
-        recentMessages: [],
-      }),
-      status: async () => ({
-        ok: true,
-        mode: 'cordis',
-        healthy: true,
-        controllerId: liveOwnerId,
-        ownerRevision: liveOwnerRevision,
-      }),
+      status: async () => makeOkStatus(liveOwnerId, liveOwnerRevision),
     });
 
     const router2 = createRouterRuntime({
@@ -36792,9 +28764,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
 
   it('Pass-26 New P0: blocks final send, memo ignore settleSilence, prompt/followup submits, and normal/deferred receipts when S1 is cleared or directly Hub-revoked', async () => {
     for (const mode of ['text_cleared', 'ignore_cleared'] as const) {
-      const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), `dsh-router-p26-newp0-${mode}-`));
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const db = openRouterDb({ inMemory: true });
+      const { homeDir, hub, db } = createTestEnv(`dsh-router-p26-newp0-${mode}-`);
       const sentWechat: WechatSendInput[] = [];
       let settleSilenceCalls = 0;
       const sessionId = `sess-p26-newp0-${mode}`;
@@ -36802,30 +28772,10 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       let routerRef: ReturnType<typeof createRouterRuntime> | null = null;
 
       hub.registerMemoEngine({ checkDeliveryEligibility: () => ({ eligible: true }) });
-      hub.registerWechatTransport({
-        send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-          sentWechat.push(input);
-          return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-        },
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
-        status: async () => ({
-          ok: true,
-          mode: 'cordis',
-          healthy: true,
-          controllerId: 'wxid_owner_a4',
-          ownerRevision: 4,
-        }),
+      registerMockWechatTransport(hub, {
+        sentTo: sentWechat,
+        ownerId: 'wxid_owner_a4',
+        ownerRevision: 4,
       });
 
       const agent = {
@@ -36903,43 +28853,18 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         assert.equal(settleSilenceCalls, 0, mode);
         assert.equal(db.getMeta(`owner_memo:${memoId}`), undefined, mode);
       } finally {
-        router.dispose();
-        db.close();
-        fs.rmSync(homeDir, { recursive: true, force: true });
+        cleanupRouterEnv(router, db, homeDir);
       }
     }
 
     for (const entry of ['prompt', 'followup', 'normal_receipt', 'deferred_receipt'] as const) {
-      const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), `dsh-router-p26-hubrev-${entry}-`));
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const db = openRouterDb({ inMemory: true });
+      const { homeDir, hub, db } = createTestEnv(`dsh-router-p26-hubrev-${entry}-`);
       const sessionId = `sess-p26-hubrev-${entry}`;
       let opCalls = 0;
       let revokeInCallback = false;
 
       hub.registerMemoEngine({ checkDeliveryEligibility: () => ({ eligible: true }) });
-      hub.registerWechatTransport({
-        send: async () => ({ status: 'sent', deliveryId: 'del-1' }),
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
-        status: async () => ({
-          ok: true,
-          mode: 'cordis',
-          healthy: true,
-          controllerId: 'wxid_owner_a4',
-          ownerRevision: 4,
-        }),
-      });
+      registerMockWechatTransport(hub, { ownerId: 'wxid_owner_a4', ownerRevision: 4 });
 
       const agent = {
         id: sessionId,
@@ -37054,18 +28979,14 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           assert.equal(persisted[0]!.idempotencyKey, 'key-p26-hubrev-deferred', entry);
         }
       } finally {
-        router.dispose();
-        db.close();
-        fs.rmSync(homeDir, { recursive: true, force: true });
+        cleanupRouterEnv(router, db, homeDir);
       }
     }
   });
 
   it('Pass-26 P1-2: keeps currentOpenTurn monotonic on late turn/start, recovers 600ms delayed partial steer history via 5-attempt backoff, and aborts late steer submit callback after timeout', async () => {
     for (const withEvents of [true, false]) {
-      const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), `dsh-router-p26-p12-ooo-${withEvents}-`));
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const db = openRouterDb({ inMemory: true });
+      const { homeDir, hub, db } = createTestEnv(`dsh-router-p26-p12-ooo-${withEvents}-`);
       const sessionId = `sess-p26-p12-ooo-${withEvents}`;
       const listeners = new Set<(session: { id?: string }, event: Record<string, unknown>) => void>();
       const emit = (event: Record<string, unknown>): void => {
@@ -37078,28 +28999,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       let emitOutOfOrderInCancel = false;
 
       hub.registerMemoEngine({ checkDeliveryEligibility: () => ({ eligible: true }) });
-      hub.registerWechatTransport({
-        send: async () => ({ status: 'sent', deliveryId: 'del-1' }),
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
-        status: async () => ({
-          ok: true,
-          mode: 'cordis',
-          healthy: true,
-          controllerId: 'wxid_owner_a4',
-          ownerRevision: 4,
-        }),
-      });
+      registerMockWechatTransport(hub, { ownerId: 'wxid_owner_a4', ownerRevision: 4 });
 
       const controller: Record<string, unknown> = {
         create: async () => ({ sessionId }),
@@ -37122,10 +29022,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         controller.events = async () => ({
           records: [
             { type: 'event' as const, event: { seq: 1, type: 'turn/start', data: { turn: 1 } } },
-            {
-              type: 'event' as const,
-              event: { seq: 2, type: 'user/message', data: { turn: 1, source: { kind: 'user', rpcId: memoReqId } } },
-            },
+            makeEventRecord(2, 'user/message', { turn: 1, source: { kind: 'user', rpcId: memoReqId } }),
           ],
           hasMore: false,
           cursor: 2,
@@ -37190,16 +29087,12 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           String(withEvents),
         );
       } finally {
-        router.dispose();
-        db.close();
-        fs.rmSync(homeDir, { recursive: true, force: true });
+        cleanupRouterEnv(router, db, homeDir);
       }
     }
 
     for (const partialMode of ['start_and_user', 'with_assistant_no_end'] as const) {
-      const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), `dsh-router-p26-p12-part-${partialMode}-`));
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const db = openRouterDb({ inMemory: true });
+      const { homeDir, hub, db } = createTestEnv(`dsh-router-p26-p12-part-${partialMode}-`);
       const sentWechat: WechatSendInput[] = [];
       const ownerAlerts: Array<{ code: string }> = [];
       const sessionId = `sess-p26-p12-part-${partialMode}`;
@@ -37216,30 +29109,10 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         ownerAlerts.push({ code: alert.code ?? '' });
         return true;
       });
-      hub.registerWechatTransport({
-        send: async (input: WechatSendInput): Promise<WechatSendResult> => {
-          sentWechat.push(input);
-          return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
-        },
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
-        status: async () => ({
-          ok: true,
-          mode: 'cordis',
-          healthy: true,
-          controllerId: 'wxid_owner_a4',
-          ownerRevision: 4,
-        }),
+      registerMockWechatTransport(hub, {
+        sentTo: sentWechat,
+        ownerId: 'wxid_owner_a4',
+        ownerRevision: 4,
       });
 
       const router = createRouterRuntime({
@@ -37271,43 +29144,20 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
               const reqB = reqs[1] ?? '';
               const records: Array<{ type: 'event'; event: Record<string, unknown> }> = [
                 { type: 'event', event: { seq: 1, type: 'turn/start', data: { turn: 1 } } },
-                {
-                  type: 'event',
-                  event: { seq: 2, type: 'user/message', data: { turn: 1, source: { kind: 'user', rpcId: reqA } } },
-                },
+                makeEventRecord(2, 'user/message', { turn: 1, source: { kind: 'user', rpcId: reqA } }),
               ];
               if (originEndedAt > 0) {
                 records.push(
-                  {
-                    type: 'event',
-                    event: {
-                      seq: 3,
-                      type: 'assistant/message',
-                      data: { turn: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'A3-OK' }] } },
-                    },
-                  },
+                  makeEventRecord(3, 'assistant/message', { turn: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'A3-OK' }] } }),
                   { type: 'event', event: { seq: 4, type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } } },
                   { type: 'event', event: { seq: 5, type: 'turn/start', data: { turn: 2 } } },
-                  {
-                    type: 'event',
-                    event: { seq: 6, type: 'user/message', data: { turn: 2, source: { kind: 'user', rpcId: reqB } } },
-                  },
+                  makeEventRecord(6, 'user/message', { turn: 2, source: { kind: 'user', rpcId: reqB } }),
                 );
                 if (partialMode === 'with_assistant_no_end' || Date.now() - originEndedAt >= 600) {
-                  records.push({
-                    type: 'event',
-                    event: {
-                      seq: 7,
-                      type: 'assistant/message',
-                      data: { turn: 2, message: { role: 'assistant', content: [{ type: 'text', text: 'B-OK' }] } },
-                    },
-                  });
+                  records.push(makeEventRecord(7, 'assistant/message', { turn: 2, message: { role: 'assistant', content: [{ type: 'text', text: 'B-OK' }] } }));
                 }
                 if (Date.now() - originEndedAt >= 600) {
-                  records.push({
-                    type: 'event',
-                    event: { seq: 8, type: 'turn/end', data: { turn: 2, reason: { kind: 'completed' } } },
-                  });
+                  records.push(makeEventRecord(8, 'turn/end', { turn: 2, reason: { kind: 'completed' } }));
                 }
               }
               return { records, hasMore: false, cursor: records.length };
@@ -37328,9 +29178,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           text: 'Task A',
           seq: 1,
         });
-        for (let i = 0; i < 40 && reqs.length < 1; i += 1) {
-          await delay(5);
-        }
+        await delayWhile(() => reqs.length < 1, 40, 5);
         emit({ type: 'turn/start', data: { turn: 1 } });
         emit({ type: 'user/message', data: { turn: 1, source: { kind: 'user', rpcId: reqs[0] } } });
         await delay(15);
@@ -37340,9 +29188,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           text: 'Steer B',
           seq: 2,
         });
-        for (let i = 0; i < 40 && reqs.length < 2; i += 1) {
-          await delay(5);
-        }
+        await delayWhile(() => reqs.length < 2, 40, 5);
         await delay(10);
         originEndedAt = Date.now();
         emit({
@@ -37351,9 +29197,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         });
         emit({ type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } });
 
-        for (let i = 0; i < 160 && !sentWechat.some((s) => s.text === 'B-OK'); i += 1) {
-          await delay(10);
-        }
+        await delayWhile(() => !sentWechat.some((s) => s.text === 'B-OK'), 160, 10);
         assert.deepEqual(
           sentWechat.map((s) => s.text),
           ['A3-OK', 'B-OK'],
@@ -37366,16 +29210,12 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           partialMode,
         );
       } finally {
-        router.dispose();
-        db.close();
-        fs.rmSync(homeDir, { recursive: true, force: true });
+        cleanupRouterEnv(router, db, homeDir);
       }
     }
 
     {
-      const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-p26-p12-late-steer-'));
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const db = openRouterDb({ inMemory: true });
+      const { homeDir, hub, db } = createTestEnv('dsh-router-p26-p12-late-steer-');
       const sessionId = 'sess-p26-p12-late-steer';
       const listeners = new Set<(session: { id?: string }, event: Record<string, unknown>) => void>();
       const emit = (event: Record<string, unknown>): void => {
@@ -37387,28 +29227,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       let steerPromptCalls = 0;
       let delaySteerCallback = false;
 
-      hub.registerWechatTransport({
-        send: async () => ({ status: 'sent', deliveryId: 'del-1' }),
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
-        status: async () => ({
-          ok: true,
-          mode: 'cordis',
-          healthy: true,
-          controllerId: 'wxid_owner_a4',
-          ownerRevision: 4,
-        }),
-      });
+      registerMockWechatTransport(hub, { ownerId: 'wxid_owner_a4', ownerRevision: 4 });
 
       const router = createRouterRuntime({
         hub,
@@ -37444,10 +29263,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
             events: async () => ({
               records: [
                 { type: 'event' as const, event: { seq: 1, type: 'turn/start', data: { turn: 1 } } },
-                {
-                  type: 'event' as const,
-                  event: { seq: 2, type: 'user/message', data: { turn: 1, source: { kind: 'user', rpcId: reqA } } },
-                },
+                makeEventRecord(2, 'user/message', { turn: 1, source: { kind: 'user', rpcId: reqA } }),
               ],
               hasMore: false,
               cursor: 2,
@@ -37469,9 +29285,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           text: 'Task A',
           seq: 1,
         });
-        for (let i = 0; i < 40 && !reqA; i += 1) {
-          await delay(5);
-        }
+        await delayWhile(() => !reqA, 40, 5);
         emit({ type: 'turn/start', data: { turn: 1 } });
         emit({ type: 'user/message', data: { turn: 1, source: { kind: 'user', rpcId: reqA } } });
         await delay(10);
@@ -37492,36 +29306,19 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         assert.equal(internals.steeredTurns.size, 0);
         assert.equal(internals.pending.length, 1);
       } finally {
-        router.dispose();
-        db.close();
-        fs.rmSync(homeDir, { recursive: true, force: true });
+        cleanupRouterEnv(router, db, homeDir);
       }
     }
   });
 
   it('Pass-26 P1-4A: captures pre-lookup expectedSessionId before async owner lookup in hub.injectOwnerReceipt so clearing S1 mid-lookup creates 0 S2 and injects 0 receipts', async () => {
-    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-p26-p14a-'));
-    const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-    const db = openRouterDb({ inMemory: true });
+    const { homeDir, hub, db } = createTestEnv('dsh-router-p26-p14a-');
     let sessionSeq = 0;
     const injectedSessions: string[] = [];
     let clearOnNextStatus = false;
     let routerRef: ReturnType<typeof createRouterRuntime> | null = null;
 
-    hub.registerWechatTransport({
-      send: async () => ({ status: 'sent', deliveryId: 'del-1' }),
-      recentMessages: async () => [],
-      getAtmosphere: async ({ chatId }) => ({
-        chatId,
-        healthy: true,
-        paused: false,
-        messageCount: 0,
-        lastMessageAt: null,
-        secondsSinceLastMessage: null,
-        ownSpokeSince: false,
-        quiet: true,
-        recentMessages: [],
-      }),
+    registerMockWechatTransport(hub, {
       status: async () => {
         if (clearOnNextStatus && routerRef) {
           clearOnNextStatus = false;
@@ -37589,9 +29386,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       ).receiptKeys;
       assert.equal(receiptKeys.has('key-p26-p14a-prelookup'), false);
     } finally {
-      router.dispose();
-      db.close();
-      fs.rmSync(homeDir, { recursive: true, force: true });
+      cleanupRouterEnv(router, db, homeDir);
     }
   });
 
@@ -37611,9 +29406,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
 
     const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-p27-cordis-proxy-'));
     const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-    hub.registerMemoEngine?.({
-      checkDeliveryEligibility: () => ({ eligible: true }),
-    });
+    enableAlwaysEligibleMemos(hub);
     const db = openRouterDb({ inMemory: true });
     const sessionId = 'sess-p27-cordis-proxy';
     const sentWechat: Array<{ chatId: string; text: string; reason?: string }> = [];
@@ -37623,7 +29416,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       for (const fn of listeners) fn({ id: sessionId }, event);
     };
 
-    hub.registerWechatTransport({
+    registerMockWechatTransport(hub, {
       send: async (input) => {
         sentWechat.push({
           chatId: input.chatId,
@@ -37632,25 +29425,8 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         });
         return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
       },
-      recentMessages: async () => [],
-      getAtmosphere: async ({ chatId }) => ({
-        chatId,
-        healthy: true,
-        paused: false,
-        messageCount: 0,
-        lastMessageAt: null,
-        secondsSinceLastMessage: null,
-        ownSpokeSince: false,
-        quiet: true,
-        recentMessages: [],
-      }),
-      status: async () => ({
-        ok: true,
-        mode: 'cordis',
-        healthy: true,
-        controllerId: 'wxid_owner_a4',
-        ownerRevision: 4,
-      }),
+      ownerId: 'wxid_owner_a4',
+      ownerRevision: 4,
     });
 
     let v1PromptCalls = 0;
@@ -37971,9 +29747,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       assert.equal(v1StaleInjectCalls, 0);
       assert.equal(sentWechat.some((s) => s.text === 'V2-REAL-SWAP-OK'), true);
     } finally {
-      router.dispose();
-      db.close();
-      fs.rmSync(homeDir, { recursive: true, force: true });
+      cleanupRouterEnv(router, db, homeDir);
     }
   });
 
@@ -37998,7 +29772,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         let currentOwnerRev = 4;
         let routerRef: ReturnType<typeof createRouterRuntime> | null = null;
 
-        hub.registerWechatTransport({
+        registerMockWechatTransport(hub, {
           send: async (input) => {
             sentMessages.push({
               chatId: input.chatId,
@@ -38006,18 +29780,6 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
             });
             return { status: 'sent', deliveryId: `del-${sentMessages.length}` };
           },
-          recentMessages: async () => [],
-          getAtmosphere: async ({ chatId }) => ({
-            chatId,
-            healthy: true,
-            paused: false,
-            messageCount: 0,
-            lastMessageAt: null,
-            secondsSinceLastMessage: null,
-            ownSpokeSince: false,
-            quiet: true,
-            recentMessages: [],
-          }),
           status: async () => {
             await Promise.resolve();
             if (mutateOnNextStatus && routerRef) {
@@ -38198,44 +29960,19 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           assert.equal(sessionSeq, 1, `${mode}:${pathKind} must not create S2`);
           assert.deepEqual(injectedSessions, [], `${mode}:${pathKind} must not inject into S2`);
         } finally {
-          router.dispose();
-          db.close();
-          fs.rmSync(homeDir, { recursive: true, force: true });
+          cleanupRouterEnv(router, db, homeDir);
         }
       }
     }
   });
 
   it('Pass-27 consistency: direct Hub revocation aborts seedRecentOwnerHistory inject/persist and blocks handleSessionEvent turn/start mutations', async () => {
-    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-p27-direct-revoke-'));
-    const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-    const db = openRouterDb({ inMemory: true });
+    const { homeDir, hub, db } = createTestEnv('dsh-router-p27-direct-revoke-');
     const sessionId = 'sess-p27-direct-revoke';
     let injectCalls = 0;
     const listeners = new Set<(session: { id?: string }, event: Record<string, unknown>) => void>();
 
-    hub.registerWechatTransport({
-      send: async () => ({ status: 'sent', deliveryId: 'del-1' }),
-      recentMessages: async () => [],
-      getAtmosphere: async ({ chatId }) => ({
-        chatId,
-        healthy: true,
-        paused: false,
-        messageCount: 0,
-        lastMessageAt: null,
-        secondsSinceLastMessage: null,
-        ownSpokeSince: false,
-        quiet: true,
-        recentMessages: [],
-      }),
-      status: async () => ({
-        ok: true,
-        mode: 'cordis',
-        healthy: true,
-        controllerId: 'wxid_owner_a4',
-        ownerRevision: 4,
-      }),
-    });
+    registerMockWechatTransport(hub, { ownerId: 'wxid_owner_a4', ownerRevision: 4 });
 
     hub.vault.registerProvider({
       id: 'wechat',
@@ -38297,9 +30034,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       const internals = router.ownerSession as unknown as { currentOpenTurn: number | null };
       assert.equal(internals.currentOpenTurn, null);
     } finally {
-      router.dispose();
-      db.close();
-      fs.rmSync(homeDir, { recursive: true, force: true });
+      cleanupRouterEnv(router, db, homeDir);
     }
   });
 
@@ -38311,29 +30046,14 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     ] as const;
 
     for (const mode of modes) {
-      const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), `dsh-router-p28-n2-${mode}-`));
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const db = openRouterDb({ inMemory: true });
+      const { homeDir, hub, db } = createTestEnv(`dsh-router-p28-n2-${mode}-`);
       const sessionId = `sess-p28-n2-${mode}`;
       let vaultSearchCalls = 0;
       let vaultReturnedHits = false;
       let injectCalls = 0;
       let revoked = false;
 
-      hub.registerWechatTransport({
-        send: async () => ({ status: 'sent', deliveryId: 'del-1' }),
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
+      registerMockWechatTransport(hub, {
         status: async () => {
           if (mode === 'post_vault_before_inject' && vaultReturnedHits && !revoked) {
             revoked = true;
@@ -38422,9 +30142,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           `${mode} history_seeded must not persist after Hub revocation`,
         );
       } finally {
-        router.dispose();
-        db.close();
-        fs.rmSync(homeDir, { recursive: true, force: true });
+        cleanupRouterEnv(router, db, homeDir);
       }
     }
   });
@@ -38463,7 +30181,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         for (const fn of listeners) fn({ id: sessionId }, event);
       };
 
-      hub.registerWechatTransport({
+      registerMockWechatTransport(hub, {
         send: async (input) => {
           sentWechat.push({
             chatId: input.chatId,
@@ -38471,25 +30189,8 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           });
           return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
         },
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
-        status: async () => ({
-          ok: true,
-          mode: 'cordis',
-          healthy: true,
-          controllerId: 'wxid_owner_a4',
-          ownerRevision: 4,
-        }),
+        ownerId: 'wxid_owner_a4',
+        ownerRevision: 4,
       });
 
       const sharedLiveAgents = new Map<string, Record<string, unknown>>();
@@ -38726,9 +30427,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
             text: `第${turn}轮问题`,
             seq: turn,
           });
-          for (let i = 0; i < 60 && sentWechat.length < turn; i += 1) {
-            await delay(10);
-          }
+          await delayWhile(() => sentWechat.length < turn, 60, 10);
           assert.equal(sentWechat.length, turn, `${v2ResolverKind} V1 turn ${turn}`);
         }
         assert.equal(s1Turns.length, 3, v2ResolverKind);
@@ -38753,9 +30452,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
 
         holdV1Resolve = true;
         const staleV1EnsurePromise = router.ownerSession.ensureSession({ forceResolve: true });
-        for (let i = 0; i < 40 && !releaseV1Resolve; i += 1) {
-          await delay(5);
-        }
+        await delayWhile(() => !releaseV1Resolve, 40, 5);
         assert.ok(releaseV1Resolve, `${v2ResolverKind} V1 resolveAgent in flight`);
 
         activeControllerTarget = controllerV2Target;
@@ -38799,9 +30496,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         const staleV1DifferentAgentPromise = router.ownerSession.ensureSession({
           forceResolve: true,
         });
-        for (let i = 0; i < 40 && !releaseV1Resolve; i += 1) {
-          await delay(5);
-        }
+        await delayWhile(() => !releaseV1Resolve, 40, 5);
         assert.ok(releaseV1Resolve, `${v2ResolverKind} 2nd V1 resolveAgent in flight`);
         activeControllerTarget = controllerV2Target;
         const releaseFn2 = releaseV1Resolve as (agent: Record<string, unknown>) => void;
@@ -38836,9 +30531,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           text: '哪份？',
           seq: 4,
         });
-        for (let i = 0; i < 60 && sentWechat.length < 4; i += 1) {
-          await delay(10);
-        }
+        await delayWhile(() => sentWechat.length < 4, 60, 10);
         assert.equal(sentWechat.length, 4, `${v2ResolverKind} follow-up delivered`);
         assert.deepEqual(v2PromptSessions, [s1Id], `${v2ResolverKind} follow-up submits to S1`);
         assert.equal(
@@ -38874,9 +30567,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         assert.equal(errEnsure, s1Id, `${v2ResolverKind} structured non-not-found error preserves S1`);
         assert.equal(v4CreateCalls, 0, `${v2ResolverKind} structured error must not recreate S2`);
       } finally {
-        router.dispose();
-        db.close();
-        fs.rmSync(homeDir, { recursive: true, force: true });
+        cleanupRouterEnv(router, db, homeDir);
       }
     }
   });
@@ -38888,9 +30579,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       'single_create_delay',
       'timeout_direct_release_no_second_ensure',
     ] as const) {
-      const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), `dsh-router-p29-1-${mode}-`));
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const db = openRouterDb({ inMemory: true });
+      const { homeDir, hub, db } = createTestEnv(`dsh-router-p29-1-${mode}-`);
       const sentWechat: Array<{ chatId: string; text: string }> = [];
       const listeners = new Set<
         (session: { id?: string }, event: Record<string, unknown>) => void
@@ -38899,7 +30588,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         for (const fn of listeners) fn({ id: sessionId }, event);
       };
 
-      hub.registerWechatTransport({
+      registerMockWechatTransport(hub, {
         send: async (input) => {
           sentWechat.push({
             chatId: input.chatId,
@@ -38907,25 +30596,8 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           });
           return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
         },
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
-        status: async () => ({
-          ok: true,
-          mode: 'cordis',
-          healthy: true,
-          controllerId: 'wxid_owner_p29_1',
-          ownerRevision: 1,
-        }),
+        ownerId: 'wxid_owner_p29_1',
+        ownerRevision: 1,
       });
 
       const sessionHistories = new Map<string, string[]>();
@@ -39125,9 +30797,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
             text: `第${turn}轮私聊`,
             seq: turn,
           });
-          for (let i = 0; i < 60 && sentWechat.length < turn; i += 1) {
-            await delay(10);
-          }
+          await delayWhile(() => sentWechat.length < turn, 60, 10);
           assert.equal(sentWechat.length, turn, `${mode} turn ${turn}`);
         }
         assert.equal(sessionHistories.get(recoveredS1!)?.length, 3, mode);
@@ -39160,9 +30830,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           text: '哪份？',
           seq: 4,
         });
-        for (let i = 0; i < 60 && sentWechat.length < 4; i += 1) {
-          await delay(10);
-        }
+        await delayWhile(() => sentWechat.length < 4, 60, 10);
         assert.equal(sentWechat.length, 4, `${mode} follow-up delivered`);
         assert.equal(
           sentWechat[3]!.text,
@@ -39170,17 +30838,13 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           `${mode} follow-up stays in S1 with all 3 prior turns preserved`,
         );
       } finally {
-        router.dispose();
-        db.close();
-        fs.rmSync(homeDir, { recursive: true, force: true });
+        cleanupRouterEnv(router, db, homeDir);
       }
     }
   });
 
   it('Pass-29 P0-29-2: genuine same-ID recreation after session/not-found resets stale sentTurnKeys so turns 1-5 deliver 5/5 replies while live reuse preserves sentTurnKeys', async () => {
-    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-p29-2-'));
-    const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-    const db = openRouterDb({ inMemory: true });
+    const { homeDir, hub, db } = createTestEnv('dsh-router-p29-2-');
     const sentWechat: Array<{ chatId: string; text: string }> = [];
     const listeners = new Set<
       (session: { id?: string }, event: Record<string, unknown>) => void
@@ -39189,7 +30853,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       for (const fn of listeners) fn({ id: sessionId }, event);
     };
 
-    hub.registerWechatTransport({
+    registerMockWechatTransport(hub, {
       send: async (input) => {
         sentWechat.push({
           chatId: input.chatId,
@@ -39197,25 +30861,8 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         });
         return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
       },
-      recentMessages: async () => [],
-      getAtmosphere: async ({ chatId }) => ({
-        chatId,
-        healthy: true,
-        paused: false,
-        messageCount: 0,
-        lastMessageAt: null,
-        secondsSinceLastMessage: null,
-        ownSpokeSince: false,
-        quiet: true,
-        recentMessages: [],
-      }),
-      status: async () => ({
-        ok: true,
-        mode: 'cordis',
-        healthy: true,
-        controllerId: 'wxid_owner_p29_2',
-        ownerRevision: 1,
-      }),
+      ownerId: 'wxid_owner_p29_2',
+      ownerRevision: 1,
     });
 
     const fixedSessionId = 'sess-p29-same-id';
@@ -39372,17 +31019,13 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         );
       }
     } finally {
-      router.dispose();
-      db.close();
-      fs.rmSync(homeDir, { recursive: true, force: true });
+      cleanupRouterEnv(router, db, homeDir);
     }
   });
 
   it('Pass-30 P0-30-1: same-ID recreation finishing after timeout or V1->V2 swap resets stale turn state for 5/5 replies while live Agent reuse preserves sentTurnKeys', async () => {
     for (const mode of ['timeout_during_create', 'swap_during_create'] as const) {
-      const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), `dsh-router-p30-1-${mode}-`));
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const db = openRouterDb({ inMemory: true });
+      const { homeDir, hub, db } = createTestEnv(`dsh-router-p30-1-${mode}-`);
       const sentWechat: Array<{ chatId: string; text: string }> = [];
       const listeners = new Set<
         (session: { id?: string }, event: Record<string, unknown>) => void
@@ -39391,7 +31034,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         for (const fn of listeners) fn({ id: sessionId }, event);
       };
 
-      hub.registerWechatTransport({
+      registerMockWechatTransport(hub, {
         send: async (input) => {
           sentWechat.push({
             chatId: input.chatId,
@@ -39399,25 +31042,8 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           });
           return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
         },
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
-        status: async () => ({
-          ok: true,
-          mode: 'cordis',
-          healthy: true,
-          controllerId: 'wxid_owner_p30_1',
-          ownerRevision: 1,
-        }),
+        ownerId: 'wxid_owner_p30_1',
+        ownerRevision: 1,
       });
 
       const fixedSessionId = `sess-p30-same-id-${mode}`;
@@ -39572,9 +31198,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           await delay(30);
         } else {
           const v1RecreatePromise = router.ownerSession.ensureSession({ forceResolve: true });
-          for (let i = 0; i < 40 && !createGate.release; i += 1) {
-            await delay(5);
-          }
+          await delayWhile(() => !createGate.release, 40, 5);
           assert.ok(createGate.release, `${mode} V1 create() paused`);
           activeController = controllerV2;
           createGate.release!();
@@ -39618,17 +31242,13 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
           `${mode} live reuse after recreation preserves new sentTurnKeys`,
         );
       } finally {
-        router.dispose();
-        db.close();
-        fs.rmSync(homeDir, { recursive: true, force: true });
+        cleanupRouterEnv(router, db, homeDir);
       }
     }
   });
 
   it('Pass-30 P0-30-4: sendBusyExactMemoDirect retains pre-send S1 binding and never injects stale S1 reminder receipt into recovered S2 before follow-up', async () => {
-    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-p30-4-'));
-    const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-    const db = openRouterDb({ inMemory: true });
+    const { homeDir, hub, db } = createTestEnv('dsh-router-p30-4-');
     const ownerId = 'wxid_owner_p30_4';
     const listeners = new Set<
       (session: { id?: string }, event: Record<string, unknown>) => void
@@ -39641,7 +31261,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     const memoSendGate: { release?: () => void } = {};
     let holdMemoSend = false;
 
-    hub.registerWechatTransport({
+    registerMockWechatTransport(hub, {
       send: async (input) => {
         const text = Array.isArray(input.text) ? input.text.join('\n') : input.text;
         if (holdMemoSend && text.includes('核对清单')) {
@@ -39653,30 +31273,10 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         sentWechat.push({ chatId: input.chatId, text, idempotencyKey: input.idempotencyKey });
         return { status: 'sent', deliveryId: `del-${sentWechat.length}` };
       },
-      recentMessages: async () => [],
-      getAtmosphere: async ({ chatId }) => ({
-        chatId,
-        healthy: true,
-        paused: false,
-        messageCount: 0,
-        lastMessageAt: null,
-        secondsSinceLastMessage: null,
-        ownSpokeSince: false,
-        quiet: true,
-        recentMessages: [],
-      }),
-      status: async () => ({
-        ok: true,
-        mode: 'cordis',
-        healthy: true,
-        controllerId: ownerId,
-        ownerRevision: 1,
-      }),
+      status: async () => makeOkStatus(ownerId, 1),
     });
 
-    hub.registerMemoEngine?.({
-      checkDeliveryEligibility: () => ({ eligible: true }),
-    });
+    enableAlwaysEligibleMemos(hub);
 
     const injectedBySession = new Map<string, string[]>();
     const promptedBySession = new Map<string, string[]>();
@@ -39805,9 +31405,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         text: '正在处理一条长消息',
         seq: 1,
       });
-      for (let i = 0; i < 60 && !s1TurnGate.finish; i += 1) {
-        await delay(10);
-      }
+      await delayWhile(() => !s1TurnGate.finish, 60, 10);
       assert.ok(s1TurnGate.finish, 'S1 ordinary turn is active');
 
       holdMemoSend = true;
@@ -39824,9 +31422,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         ownerId,
       );
 
-      for (let i = 0; i < 60 && !memoSendGate.release; i += 1) {
-        await delay(10);
-      }
+      await delayWhile(() => !memoSendGate.release, 60, 10);
       assert.ok(memoSendGate.release, 'busy exact memo direct send is in flight');
 
       hub.revokeSessionPrincipal!('sess-p30-4-s1');
@@ -39847,9 +31443,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         text: '哪份？',
         seq: 2,
       });
-      for (let i = 0; i < 60 && (promptedBySession.get('sess-p30-4-s2')?.length ?? 0) < 1; i += 1) {
-        await delay(10);
-      }
+      await delayWhile(() => (promptedBySession.get('sess-p30-4-s2')?.length ?? 0) < 1, 60, 10);
 
       assert.equal(
         sentWechat.filter((m) => m.text.includes('核对清单')).length,
@@ -39870,41 +31464,16 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         'S2 follow-up prompt must not carry stale S1 deferred memo context',
       );
     } finally {
-      router.dispose();
-      db.close();
-      fs.rmSync(homeDir, { recursive: true, force: true });
+      cleanupRouterEnv(router, db, homeDir);
     }
   });
 
   it('Pass-30 hygiene: approval receipt injectId hashes confirmation code and rejectOutboundReceiptKey stays disjoint from receiptKeys', async () => {
-    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-p30-hygiene-'));
-    const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-    const db = openRouterDb({ inMemory: true });
+    const { homeDir, hub, db } = createTestEnv('dsh-router-p30-hygiene-');
     const ownerId = 'wxid_owner_p30_hyg';
     const injectedRecords: Array<{ id: string; text: string }> = [];
 
-    hub.registerWechatTransport({
-      send: async () => ({ status: 'sent', deliveryId: 'del-1' }),
-      recentMessages: async () => [],
-      getAtmosphere: async ({ chatId }) => ({
-        chatId,
-        healthy: true,
-        paused: false,
-        messageCount: 0,
-        lastMessageAt: null,
-        secondsSinceLastMessage: null,
-        ownSpokeSince: false,
-        quiet: true,
-        recentMessages: [],
-      }),
-      status: async () => ({
-        ok: true,
-        mode: 'cordis',
-        healthy: true,
-        controllerId: ownerId,
-        ownerRevision: 1,
-      }),
-    });
+    registerMockWechatTransport(hub, { status: async () => makeOkStatus(ownerId, 1) });
 
     const agent = {
       id: 'sess-p30-hyg-1',
@@ -39979,9 +31548,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         'rejecting a previously cached key removes it from receiptKeys',
       );
     } finally {
-      router.dispose();
-      db.close();
-      fs.rmSync(homeDir, { recursive: true, force: true });
+      cleanupRouterEnv(router, db, homeDir);
     }
   });
 
@@ -39993,9 +31560,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       'post_inject_forced_ensure_rev_1_to_3',
       'post_inject_real_owner_id_change',
     ] as const) {
-      const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), `dsh-router-p31-3-${mode}-`));
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const db = openRouterDb({ inMemory: true });
+      const { homeDir, hub, db } = createTestEnv(`dsh-router-p31-3-${mode}-`);
       let currentOwnerId = 'wxid_owner_p31_a';
       let currentOwnerRevision = 1;
       let statusCallCount = 0;
@@ -40024,20 +31589,8 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         ],
       });
 
-      hub.registerWechatTransport({
+      registerMockWechatTransport(hub, {
         send: async () => ({ status: 'sent', deliveryId: 'del-p31-3' }),
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
         status: async () => {
           statusCallCount += 1;
           if (holdPostInjectStatus && historyInjects.length === 1) {
@@ -40182,41 +31735,19 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         assert.ok(statusCallCount >= 2, mode);
       } finally {
         postInjectStatusGate.release?.();
-        router.dispose();
-        db.close();
-        fs.rmSync(homeDir, { recursive: true, force: true });
+        cleanupRouterEnv(router, db, homeDir);
       }
     }
   });
 
   it('Pass-31 P1-1 & P1-2: deferred memo receipts stay strictly disjoint from rejectedReceiptKeys and already-injected replays leave pinnedReceiptBindings clean', async () => {
-    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-p31-p1-'));
-    const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-    const db = openRouterDb({ inMemory: true });
+    const { homeDir, hub, db } = createTestEnv('dsh-router-p31-p1-');
     const ownerId = 'wxid_owner_p31_p1';
     const injectedRecords: Array<{ id: string; text: string }> = [];
 
-    hub.registerWechatTransport({
+    registerMockWechatTransport(hub, {
       send: async () => ({ status: 'sent', deliveryId: 'del-p31-p1' }),
-      recentMessages: async () => [],
-      getAtmosphere: async ({ chatId }) => ({
-        chatId,
-        healthy: true,
-        paused: false,
-        messageCount: 0,
-        lastMessageAt: null,
-        secondsSinceLastMessage: null,
-        ownSpokeSince: false,
-        quiet: true,
-        recentMessages: [],
-      }),
-      status: async () => ({
-        ok: true,
-        mode: 'cordis',
-        healthy: true,
-        controllerId: ownerId,
-        ownerRevision: 1,
-      }),
+      status: async () => makeOkStatus(ownerId, 1),
     });
 
     const agent = {
@@ -40331,17 +31862,13 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         'already-injected early return in injectOutboundReceipt must clean stale pinnedReceiptBindings',
       );
     } finally {
-      router.dispose();
-      db.close();
-      fs.rmSync(homeDir, { recursive: true, force: true });
+      cleanupRouterEnv(router, db, homeDir);
     }
   });
 
   it('Pass-31 mutation killers: kills removing pendingRecreateResetSessions.add(), removing pre-create immediate reset, disabling isStaleEnsure() inside seedRecentOwnerHistory(), and removing injectReceiptLines internal initial pin', async () => {
     {
-      const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-p31-mut12-'));
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const db = openRouterDb({ inMemory: true });
+      const { homeDir, hub, db } = createTestEnv('dsh-router-p31-mut12-');
       const ownerId = 'wxid_owner_p31_mut12';
       let agentAlive = true;
       let holdCreate = false;
@@ -40369,27 +31896,9 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         ],
       });
 
-      hub.registerWechatTransport({
+      registerMockWechatTransport(hub, {
         send: async () => ({ status: 'sent', deliveryId: 'del-mut12' }),
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
-        status: async () => ({
-          ok: true,
-          mode: 'cordis',
-          healthy: true,
-          controllerId: ownerId,
-          ownerRevision: 1,
-        }),
+        status: async () => makeOkStatus(ownerId, 1),
       });
 
       let currentAgent = {
@@ -40505,16 +32014,12 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         );
       } finally {
         createGate.release?.();
-        router.dispose();
-        db.close();
-        fs.rmSync(homeDir, { recursive: true, force: true });
+        cleanupRouterEnv(router, db, homeDir);
       }
     }
 
     {
-      const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-p31-mut3-'));
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const db = openRouterDb({ inMemory: true });
+      const { homeDir, hub, db } = createTestEnv('dsh-router-p31-mut3-');
       const ownerId = 'wxid_owner_p31_mut3';
       const vaultGate: { release: (() => void) | null } = { release: null };
       let vaultEnteredResolve: (() => void) | null = null;
@@ -40545,27 +32050,9 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         },
       });
 
-      hub.registerWechatTransport({
+      registerMockWechatTransport(hub, {
         send: async () => ({ status: 'sent', deliveryId: 'del-mut3' }),
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
-        status: async () => ({
-          ok: true,
-          mode: 'cordis',
-          healthy: true,
-          controllerId: ownerId,
-          ownerRevision: 1,
-        }),
+        status: async () => makeOkStatus(ownerId, 1),
       });
 
       const agent = {
@@ -40629,16 +32116,12 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         );
       } finally {
         vaultGate.release?.();
-        router.dispose();
-        db.close();
-        fs.rmSync(homeDir, { recursive: true, force: true });
+        cleanupRouterEnv(router, db, homeDir);
       }
     }
 
     {
-      const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-router-p31-mut4-'));
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const db = openRouterDb({ inMemory: true });
+      const { homeDir, hub, db } = createTestEnv('dsh-router-p31-mut4-');
       const ownerId = 'wxid_owner_p31_mut4';
       let failStatusOnce = false;
       let sessionSeq = 0;
@@ -40648,20 +32131,8 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       >();
       const injectedSessions: string[] = [];
 
-      hub.registerWechatTransport({
+      registerMockWechatTransport(hub, {
         send: async () => ({ status: 'sent', deliveryId: 'del-mut4' }),
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
         status: async () => {
           if (failStatusOnce) {
             failStatusOnce = false;
@@ -40746,9 +32217,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         assert.deepEqual(injectedSessions, [], 'mutation-4 killer: 0 S2 inject');
         assert.equal(router.ownerSession.isOutboundReceiptKeyRejected('direct-mut4-key:1'), true);
       } finally {
-        router.dispose();
-        db.close();
-        fs.rmSync(homeDir, { recursive: true, force: true });
+        cleanupRouterEnv(router, db, homeDir);
       }
     }
   });
@@ -40762,9 +32231,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
     ] as const;
 
     for (const mode of modes) {
-      const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), `dsh-router-p32-3-${mode}-`));
-      const hub = applyHub({}, { inMemory: true, tickIntervalMs: 0 });
-      const db = openRouterDb({ inMemory: true });
+      const { homeDir, hub, db } = createTestEnv(`dsh-router-p32-3-${mode}-`);
       const ownerId = 'wxid_owner_p32_3';
       const historyInjects: Array<{ agentTag: string; id: string; text: string }> = [];
       let statusCallCount = 0;
@@ -40772,20 +32239,8 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       let failPostInjectStatusOnce = false;
       const postInjectStatusGate: { release: (() => void) | null } = { release: null };
 
-      hub.registerWechatTransport({
+      registerMockWechatTransport(hub, {
         send: async () => ({ status: 'sent', deliveryId: 'del-p32-3' }),
-        recentMessages: async () => [],
-        getAtmosphere: async ({ chatId }) => ({
-          chatId,
-          healthy: true,
-          paused: false,
-          messageCount: 0,
-          lastMessageAt: null,
-          secondsSinceLastMessage: null,
-          ownSpokeSince: false,
-          quiet: true,
-          recentMessages: [],
-        }),
         status: async () => {
           statusCallCount += 1;
           if (historyInjects.length >= 1 && failPostInjectStatusOnce) {
@@ -40960,9 +32415,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       } finally {
         postInjectStatusGate.release?.();
         router2?.dispose();
-        router1.dispose();
-        db.close();
-        fs.rmSync(homeDir, { recursive: true, force: true });
+        cleanupRouterEnv(router1, db, homeDir);
       }
     }
   });
@@ -41005,27 +32458,9 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
         },
       ],
     });
-    hub.registerWechatTransport({
+    registerMockWechatTransport(hub, {
       send: async () => ({ status: 'sent', deliveryId: 'd-p34-polish' }),
-      recentMessages: async () => [],
-      getAtmosphere: async ({ chatId }) => ({
-        chatId,
-        healthy: true,
-        paused: false,
-        messageCount: 0,
-        lastMessageAt: null,
-        secondsSinceLastMessage: null,
-        ownSpokeSince: false,
-        quiet: true,
-        recentMessages: [],
-      }),
-      status: async () => ({
-        ok: true,
-        mode: 'cordis',
-        healthy: true,
-        controllerId: ownerA,
-        ownerRevision: 1,
-      }),
+      status: async () => makeOkStatus(ownerA, 1),
     });
 
     const makeAgent = (id: string) => ({
@@ -41170,9 +32605,7 @@ describe('Router P0/P1 owner session reliability, memo eligibility, and alerts',
       router.ownerSession.releaseReceiptCapture(capB.captureToken);
       assert.equal(router.ownerSession.getActiveReceiptCaptureCount(), 0);
     } finally {
-      router.dispose();
-      db.close();
-      fs.rmSync(homeDir, { recursive: true, force: true });
+      cleanupRouterEnv(router, db, homeDir);
     }
   });
 });

@@ -40,6 +40,21 @@ export function findLastNativeJsonRecord(stdout: string): Record<string, unknown
   return null;
 }
 
+export function parseNativeEnvelope(
+  stdout: string,
+): { parsed: Record<string, unknown>; ok: boolean; code: string } | null {
+  const parsed = findLastNativeJsonRecord(stdout);
+  if (!parsed) return null;
+  const ok = parsed.ok === true;
+  const code =
+    typeof parsed.code === 'string' && parsed.code.trim()
+      ? parsed.code.trim()
+      : ok
+        ? 'ok'
+        : 'helper_error';
+  return { parsed, ok, code };
+}
+
 export function classifyNativeHelperError(
   stderr: string,
   stdout: string,

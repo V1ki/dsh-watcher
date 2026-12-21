@@ -87,6 +87,7 @@ const ISO_DATETIME_PREFIX_PATTERN =
 const NAIVE_DATETIME_PATTERN =
   /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[T ](\d{1,2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?)?$/;
 const LOCAL_HM_PATTERN = /^(\d{1,2}):(\d{2})$/;
+const LOCAL_DATE_KEY_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/;
 
 function getDateTimeFormatter(timeZone: string): Intl.DateTimeFormat {
   let cached = formatterCache.get(timeZone);
@@ -269,29 +270,84 @@ export function localDateTimeToUtcMs(
   return candidate;
 }
 
+function localDayHmToUtcMs(
+  day: LocalDateParts,
+  hour: number,
+  minute: number,
+  timeZone: string,
+): number {
+  return localDateTimeToUtcMs({ ...day, hour, minute, second: 0 }, timeZone);
+}
+
 export function nextLocalMidnightUtcIso(now: Date, timeZone = DEFAULT_TIMEZONE): string {
-  const local = getLocalDateTimeParts(now, timeZone);
-  const tomorrow = addLocalDays(local, 1);
-  return new Date(
-    localDateTimeToUtcMs({ ...tomorrow, hour: 0, minute: 0, second: 0 }, timeZone),
-  ).toISOString();
+  const tomorrow = addLocalDays(getLocalDateTimeParts(now, timeZone), 1);
+  return new Date(localDayHmToUtcMs(tomorrow, 0, 0, timeZone)).toISOString();
+}
+
+export function parseLocalDateKey(localDate: string): LocalDateParts | null {
+  const match = LOCAL_DATE_KEY_PATTERN.exec(localDate.trim());
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (!isValidCalendarDate(year, month, day)) return null;
+  return { year, month, day };
+}
+
+export function isLocalDateKey(value: unknown): value is string {
+  return typeof value === 'string' && parseLocalDateKey(value) !== null;
+}
+
+export function resolveOccurrenceLocalDate(
+  memo: {
+    timeMode?: MemoTimeMode | null;
+    windowStart?: string | null;
+    targetAt?: string | null;
+    randomFireAt?: string | null;
+    createdAt?: string | null;
+    metadata?: Record<string, unknown> | null;
+  },
+  timeZone = DEFAULT_TIMEZONE,
+  fallbackNowIso?: string,
+): string {
+  const fromMeta = memo.metadata?.occurrenceLocalDate;
+  if (isLocalDateKey(fromMeta)) {
+    return fromMeta.trim();
+  }
+  const primaryIso =
+    memo.timeMode === 'exact'
+      ? (memo.targetAt ?? memo.windowStart ?? memo.randomFireAt ?? memo.createdAt ?? fallbackNowIso)
+      : (memo.windowStart ?? memo.targetAt ?? memo.randomFireAt ?? memo.createdAt ?? fallbackNowIso);
+  for (const iso of [primaryIso, fallbackNowIso]) {
+    if (typeof iso === 'string' && iso.trim()) {
+      const parsedMs = Date.parse(iso);
+      if (Number.isFinite(parsedMs)) {
+        return formatLocalDateKey(new Date(parsedMs), timeZone);
+      }
+    }
+  }
+  return formatLocalDateKey(new Date(), timeZone);
+}
+
+export function computeMinLocalDateAfter(
+  localDate: string,
+  now: Date,
+  timeZone = DEFAULT_TIMEZONE,
+): string {
+  const todayLocal = formatLocalDateKey(now, timeZone);
+  const nextDay = nextLocalDateKey(localDate);
+  return nextDay >= todayLocal ? nextDay : todayLocal;
 }
 
 export function localMidnightUtcIsoForNextDay(
   localDate: string,
   timeZone = DEFAULT_TIMEZONE,
 ): string {
-  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(localDate.trim());
-  if (!match) {
+  const parsed = parseLocalDateKey(localDate);
+  if (!parsed) {
     return nextLocalMidnightUtcIso(new Date(), timeZone);
   }
-  const next = addLocalDays(
-    { year: Number(match[1]), month: Number(match[2]), day: Number(match[3]) },
-    1,
-  );
-  return new Date(
-    localDateTimeToUtcMs({ ...next, hour: 0, minute: 0, second: 0 }, timeZone),
-  ).toISOString();
+  return new Date(localDayHmToUtcMs(addLocalDays(parsed, 1), 0, 0, timeZone)).toISOString();
 }
 
 export function parseLocalHm(raw: string): { hour: number; minute: number; formatted: string } {
@@ -310,6 +366,23 @@ export function parseLocalHm(raw: string): { hour: number; minute: number; forma
     minute,
     formatted: `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`,
   };
+}
+
+function parseValidatedDateTimeParts(
+  match: RegExpExecArray,
+  raw: string,
+  errorPrefix: string,
+): LocalDateParts & { hour: number; minute: number; second: number } {
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = match[4] !== undefined ? Number(match[4]) : 0;
+  const minute = match[5] !== undefined ? Number(match[5]) : 0;
+  const second = match[6] !== undefined ? Number(match[6]) : 0;
+  if (!isValidCalendarDate(year, month, day) || !isValidTimeParts(hour, minute, second)) {
+    throw new RangeError(`${errorPrefix}: ${raw}`);
+  }
+  return { year, month, day, hour, minute, second };
 }
 
 export function parseTimestampToUtcIso(
@@ -334,15 +407,7 @@ export function parseTimestampToUtcIso(
   if (EXPLICIT_TZ_PATTERN.test(trimmed)) {
     const isoPrefix = ISO_DATETIME_PREFIX_PATTERN.exec(trimmed);
     if (isoPrefix) {
-      const year = Number(isoPrefix[1]);
-      const month = Number(isoPrefix[2]);
-      const day = Number(isoPrefix[3]);
-      const hour = isoPrefix[4] !== undefined ? Number(isoPrefix[4]) : 0;
-      const minute = isoPrefix[5] !== undefined ? Number(isoPrefix[5]) : 0;
-      const second = isoPrefix[6] !== undefined ? Number(isoPrefix[6]) : 0;
-      if (!isValidCalendarDate(year, month, day) || !isValidTimeParts(hour, minute, second)) {
-        throw new RangeError(`Invalid calendar timestamp: ${raw}`);
-      }
+      parseValidatedDateTimeParts(isoPrefix, raw, 'Invalid calendar timestamp');
     }
     const normalized = trimmed
       .replace(' ', 'T')
@@ -357,21 +422,9 @@ export function parseTimestampToUtcIso(
 
   const naiveMatch = NAIVE_DATETIME_PATTERN.exec(trimmed);
   if (naiveMatch) {
-    const year = Number(naiveMatch[1]);
-    const month = Number(naiveMatch[2]);
-    const day = Number(naiveMatch[3]);
-    const hour = naiveMatch[4] !== undefined ? Number(naiveMatch[4]) : 0;
-    const minute = naiveMatch[5] !== undefined ? Number(naiveMatch[5]) : 0;
-    const second = naiveMatch[6] !== undefined ? Number(naiveMatch[6]) : 0;
-    const msRaw = naiveMatch[7] !== undefined ? naiveMatch[7].padEnd(3, '0') : '0';
-    const millisecond = Number(msRaw);
-    if (!isValidCalendarDate(year, month, day) || !isValidTimeParts(hour, minute, second)) {
-      throw new RangeError(`Invalid local calendar timestamp: ${raw}`);
-    }
-    const utcMs = localDateTimeToUtcMs(
-      { year, month, day, hour, minute, second, millisecond },
-      defaultTz,
-    );
+    const parts = parseValidatedDateTimeParts(naiveMatch, raw, 'Invalid local calendar timestamp');
+    const millisecond = Number(naiveMatch[7] !== undefined ? naiveMatch[7].padEnd(3, '0') : '0');
+    const utcMs = localDateTimeToUtcMs({ ...parts, millisecond }, defaultTz);
     return new Date(utcMs).toISOString();
   }
 
@@ -480,6 +533,12 @@ export function normalizePlanRule(
     maxOccurrences = maxOccRaw;
   }
 
+  const sharedBounds = {
+    graceMinutes,
+    ...(untilAt ? { untilAt } : {}),
+    ...(maxOccurrences !== null ? { maxOccurrences } : {}),
+  };
+
   if (scheduleKind === 'interval') {
     const everyRaw = Number(rawRule.everyMinutes ?? rawRule.intervalMinutes);
     if (!Number.isFinite(everyRaw) || everyRaw <= 0) {
@@ -519,9 +578,7 @@ export function normalizePlanRule(
       maxUnansweredStreak: maxUnanswered,
       backoffMaxMinutes,
       maxIntervalMinutes: backoffMaxMinutes,
-      graceMinutes,
-      ...(untilAt ? { untilAt } : {}),
-      ...(maxOccurrences !== null ? { maxOccurrences } : {}),
+      ...sharedBounds,
     };
   }
 
@@ -543,7 +600,11 @@ export function normalizePlanRule(
     weekdays = cleaned;
   }
 
-  const skipIfDone = rawRule.skipIfDone !== false;
+  const calendarBase = {
+    ...(weekdays ? { weekdays } : {}),
+    skipIfDone: rawRule.skipIfDone !== false,
+    ...sharedBounds,
+  };
 
   if (timeMode === 'exact') {
     const rawTarget = rawRule.targetLocal ?? rawRule.time;
@@ -554,11 +615,7 @@ export function normalizePlanRule(
     return {
       targetLocal,
       time: targetLocal,
-      ...(weekdays ? { weekdays } : {}),
-      skipIfDone,
-      graceMinutes,
-      ...(untilAt ? { untilAt } : {}),
-      ...(maxOccurrences !== null ? { maxOccurrences } : {}),
+      ...calendarBase,
     };
   }
 
@@ -574,11 +631,7 @@ export function normalizePlanRule(
     windowStartTime: windowStartLocal,
     windowEndLocal,
     windowEndTime: windowEndLocal,
-    ...(weekdays ? { weekdays } : {}),
-    skipIfDone,
-    graceMinutes,
-    ...(untilAt ? { untilAt } : {}),
-    ...(maxOccurrences !== null ? { maxOccurrences } : {}),
+    ...calendarBase,
   };
 }
 
@@ -672,10 +725,7 @@ function snapToIntervalActiveWindow(
 
   if (forceNextMorning) {
     const nextDay = localMin < startMin ? local : addLocalDays(local, 1);
-    return localDateTimeToUtcMs(
-      { ...nextDay, hour: startHm.hour, minute: startHm.minute, second: 0 },
-      timezone,
-    );
+    return localDayHmToUtcMs(nextDay, startHm.hour, startHm.minute, timezone);
   }
 
   if (startMin === endMin) {
@@ -684,26 +734,16 @@ function snapToIntervalActiveWindow(
 
   if (startMin < endMin) {
     if (localMin < startMin) {
-      return localDateTimeToUtcMs(
-        { ...local, hour: startHm.hour, minute: startHm.minute, second: 0 },
-        timezone,
-      );
+      return localDayHmToUtcMs(local, startHm.hour, startHm.minute, timezone);
     }
     if (localMin > endMin) {
-      const tomorrow = addLocalDays(local, 1);
-      return localDateTimeToUtcMs(
-        { ...tomorrow, hour: startHm.hour, minute: startHm.minute, second: 0 },
-        timezone,
-      );
+      return localDayHmToUtcMs(addLocalDays(local, 1), startHm.hour, startHm.minute, timezone);
     }
     return candidateMs;
   }
 
   if (localMin > endMin && localMin < startMin) {
-    return localDateTimeToUtcMs(
-      { ...local, hour: startHm.hour, minute: startHm.minute, second: 0 },
-      timezone,
-    );
+    return localDayHmToUtcMs(local, startHm.hour, startHm.minute, timezone);
   }
   return candidateMs;
 }
@@ -790,10 +830,7 @@ export function computeNextOccurrence(
           break;
         }
         const nextDay = addLocalDays(getLocalDateTimeParts(new Date(snappedMs), tz), 1);
-        snappedMs = localDateTimeToUtcMs(
-          { ...nextDay, hour: startHm.hour, minute: startHm.minute, second: 0 },
-          tz,
-        );
+        snappedMs = localDayHmToUtcMs(nextDay, startHm.hour, startHm.minute, tz);
         guard += 1;
       }
       if (guard >= 400) {
@@ -847,10 +884,7 @@ export function computeNextOccurrence(
 
     if (plan.timeMode === 'exact') {
       const hm = parseLocalHm(rule.targetLocal ?? rule.time ?? '09:00');
-      const targetMs = localDateTimeToUtcMs(
-        { ...day, hour: hm.hour, minute: hm.minute, second: 0 },
-        tz,
-      );
+      const targetMs = localDayHmToUtcMs(day, hm.hour, hm.minute, tz);
       if (options.isInitial ? targetMs < anchorMs : targetMs <= anchorMs) {
         continue;
       }
@@ -874,18 +908,12 @@ export function computeNextOccurrence(
 
     const startHm = parseLocalHm(rule.windowStartLocal ?? rule.windowStartTime ?? '09:00');
     const endHm = parseLocalHm(rule.windowEndLocal ?? rule.windowEndTime ?? '10:00');
-    const startMs = localDateTimeToUtcMs(
-      { ...day, hour: startHm.hour, minute: startHm.minute, second: 0 },
-      tz,
-    );
+    const startMs = localDayHmToUtcMs(day, startHm.hour, startHm.minute, tz);
     const endDay =
       endHm.hour * 60 + endHm.minute > startHm.hour * 60 + startHm.minute
         ? day
         : addLocalDays(day, 1);
-    const endMs = localDateTimeToUtcMs(
-      { ...endDay, hour: endHm.hour, minute: endHm.minute, second: 0 },
-      tz,
-    );
+    const endMs = localDayHmToUtcMs(endDay, endHm.hour, endHm.minute, tz);
 
     if (endMs <= anchorMs) {
       continue;
@@ -924,13 +952,9 @@ export function computeNextOccurrence(
 }
 
 export function nextLocalDateKey(localDate: string): string {
-  const parts = /^(\d{4})-(\d{2})-(\d{2})$/.exec(localDate);
-  if (!parts) return localDate;
-  const next = addLocalDays(
-    { year: Number(parts[1]), month: Number(parts[2]), day: Number(parts[3]) },
-    1,
-  );
-  return formatDatePartsKey(next);
+  const parsed = parseLocalDateKey(localDate);
+  if (!parsed) return localDate;
+  return formatDatePartsKey(addLocalDays(parsed, 1));
 }
 
 export function planOccurrenceIdempotencyKey(planId: string, occurrenceSeq: number): string {

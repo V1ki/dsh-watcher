@@ -2029,11 +2029,13 @@ test('Pass-3 P0-A: queryMemoJobStatus returns exact remote identity fields acros
 
   const hostDb = new DatabaseSync(':memory:');
   t.after(() => hostDb.close());
+  const hostNow = Date.parse('2026-04-15T07:00:00.000Z');
   const hostBridge = createWxarcHostBridge({
     db: hostDb,
     ownId: 'wxid_bot',
     controllerId: 'wxid_owner',
     ownerRevision: 11,
+    now: () => hostNow,
     memoEligibilityChecker: () => ({ eligible: true }),
     deliverParts: async (ctx) => {
       for (let i = 0; i < ctx.parts.length; i += 1) {
@@ -2066,6 +2068,15 @@ test('Pass-3 P0-A: queryMemoJobStatus returns exact remote identity fields acros
   assert.equal(hostStatus.planRevision, 3);
   assert.equal(hostStatus.deliveryKey, 'plan:plan_host_p0a:occ:9:rev:3');
   assert.equal(hostStatus.roomKey, 'wechat:wxid_owner');
+
+  h.store.db
+    .prepare('UPDATE proactive_deliveries SET updated_at=0 WHERE idempotency_key=?')
+    .run('plan:plan_owner_p0a:occ:2:rev:5');
+  assert.equal(h.auto.queryMemoJobStatus({ memoId: 'memo_p0a_owner' }).sentAt, '1970-01-01T00:00:00.000Z');
+  hostDb
+    .prepare('UPDATE proactive_deliveries SET updated_at=0 WHERE idempotency_key=?')
+    .run('plan:plan_host_p0a:occ:9:rev:3');
+  assert.equal(hostBridge.queryMemoJobStatus({ memoId: 'memo_host_p0a' }).sentAt, new Date(hostNow).toISOString());
 });
 
 test('Pass-3 P0-B: normal sendProactive with memoRef atomically writes sent status and memo_outcome_outbox and flushes asynchronously', async (t) => {

@@ -1,6 +1,7 @@
 import type {
   HubService,
   MemoFactRecord,
+  MemoIntent,
   MemoKind,
   MemoPlanRecord,
   MemoPlanRule,
@@ -354,15 +355,70 @@ function mapHubCandidates(
   }));
 }
 
+interface TargetLookupQuery {
+  roomKey: string | null;
+  targetChatId: string | null;
+  notifyWechatChatId: string | null;
+  targetSessionId: string | null;
+  targetName: string | null;
+}
+
+function assertTargetMatchesQuery(
+  query: TargetLookupQuery,
+  resolved: ResolvedAddTarget,
+): void {
+  if (query.roomKey && query.roomKey !== resolved.roomKey) {
+    throw new MemoTargetError(
+      'MEMO_TARGET_MISMATCH',
+      'Requested roomKey does not match resolved target.',
+    );
+  }
+  if (query.targetChatId && query.targetChatId !== resolved.targetChatId) {
+    throw new MemoTargetError(
+      'MEMO_TARGET_MISMATCH',
+      'Requested targetChatId does not match resolved target.',
+    );
+  }
+  if (query.notifyWechatChatId && query.notifyWechatChatId !== resolved.notifyWechatChatId) {
+    throw new MemoTargetError(
+      'MEMO_TARGET_MISMATCH',
+      'Requested notifyWechatChatId does not match resolved target.',
+    );
+  }
+  if (
+    query.targetSessionId &&
+    resolved.targetSessionId &&
+    query.targetSessionId !== resolved.targetSessionId
+  ) {
+    throw new MemoTargetError(
+      'MEMO_TARGET_MISMATCH',
+      'Requested targetSessionId does not match resolved target.',
+    );
+  }
+}
+
+function requireNonChatRoomKeyOnDirectoryMiss(
+  reqRoomKey: string | null,
+  reqTargetChatId: string | null,
+  reqTargetName: string | null,
+): string {
+  if (
+    reqTargetName !== null ||
+    reqTargetChatId !== null ||
+    isChatRoomKey(reqRoomKey) ||
+    !reqRoomKey
+  ) {
+    throw new MemoTargetError(
+      'MEMO_TARGET_NOT_FOUND',
+      'Target room not found in target directory.',
+    );
+  }
+  return reqRoomKey;
+}
+
 function validateHubTargetEntry(
   entry: TargetDirectoryEntry,
-  query: {
-    roomKey: string | null;
-    targetChatId: string | null;
-    notifyWechatChatId: string | null;
-    targetSessionId: string | null;
-    targetName: string | null;
-  },
+  query: TargetLookupQuery,
 ): ResolvedAddTarget {
   const roomKey = asOptionalString(entry.roomKey);
   if (!roomKey) {
@@ -396,48 +452,19 @@ function validateHubTargetEntry(
     }
   }
 
-  if (query.roomKey && query.roomKey !== roomKey) {
-    throw new MemoTargetError(
-      'MEMO_TARGET_MISMATCH',
-      'Requested roomKey does not match resolved target.',
-    );
-  }
-  if (query.targetChatId && query.targetChatId !== chatId) {
-    throw new MemoTargetError(
-      'MEMO_TARGET_MISMATCH',
-      'Requested targetChatId does not match resolved target.',
-    );
-  }
-  if (query.notifyWechatChatId && query.notifyWechatChatId !== notifyWechatChatId) {
-    throw new MemoTargetError(
-      'MEMO_TARGET_MISMATCH',
-      'Requested notifyWechatChatId does not match resolved target.',
-    );
-  }
-  if (query.targetSessionId && targetSessionId && query.targetSessionId !== targetSessionId) {
-    throw new MemoTargetError(
-      'MEMO_TARGET_MISMATCH',
-      'Requested targetSessionId does not match resolved target.',
-    );
-  }
-
-  return {
+  const resolved: ResolvedAddTarget = {
     roomKey,
     targetChatId: chatId,
     notifyWechatChatId,
     targetSessionId,
   };
+  assertTargetMatchesQuery(query, resolved);
+  return resolved;
 }
 
 function resolveVerifiedDirectoryTarget(
   resolver: MemoTargetResolver,
-  query: {
-    roomKey: string | null;
-    targetChatId: string | null;
-    notifyWechatChatId: string | null;
-    targetSessionId: string | null;
-    targetName: string | null;
-  },
+  query: TargetLookupQuery,
 ): MemoTargetBinding {
   const resolution = resolver(query);
   if (!resolution || resolution.status === 'not_found') {
@@ -477,30 +504,12 @@ function resolveVerifiedDirectoryTarget(
       'Resolved target binding is internally inconsistent.',
     );
   }
-  if (query.roomKey && query.roomKey !== roomKey) {
-    throw new MemoTargetError(
-      'MEMO_TARGET_MISMATCH',
-      'Requested roomKey does not match resolved target.',
-    );
-  }
-  if (query.targetChatId && query.targetChatId !== chatId) {
-    throw new MemoTargetError(
-      'MEMO_TARGET_MISMATCH',
-      'Requested targetChatId does not match resolved target.',
-    );
-  }
-  if (query.notifyWechatChatId && query.notifyWechatChatId !== notifyWechatChatId) {
-    throw new MemoTargetError(
-      'MEMO_TARGET_MISMATCH',
-      'Requested notifyWechatChatId does not match resolved target.',
-    );
-  }
-  if (query.targetSessionId && targetSessionId && query.targetSessionId !== targetSessionId) {
-    throw new MemoTargetError(
-      'MEMO_TARGET_MISMATCH',
-      'Requested targetSessionId does not match resolved target.',
-    );
-  }
+  assertTargetMatchesQuery(query, {
+    roomKey,
+    targetChatId: chatId,
+    notifyWechatChatId,
+    targetSessionId,
+  });
 
   return {
     chatId,
@@ -514,13 +523,7 @@ function resolveVerifiedDirectoryTarget(
 async function resolveDirectoryTarget(
   ctx: MemoToolsContext,
   hub: HubService,
-  query: {
-    roomKey: string | null;
-    targetChatId: string | null;
-    notifyWechatChatId: string | null;
-    targetSessionId: string | null;
-    targetName: string | null;
-  },
+  query: TargetLookupQuery,
 ): Promise<DirectoryLookupResult> {
   let hubHasDirectory = false;
 
@@ -731,17 +734,11 @@ async function resolveAddTarget(
   }
 
   if (lookup.hasDirectory) {
-    if (
-      reqTargetName !== null ||
-      reqTargetChatId !== null ||
-      isChatRoomKey(reqRoomKey) ||
-      !reqRoomKey
-    ) {
-      throw new MemoTargetError(
-        'MEMO_TARGET_NOT_FOUND',
-        'Target room not found in target directory.',
-      );
-    }
+    const fallbackRoomKey = requireNonChatRoomKeyOnDirectoryMiss(
+      reqRoomKey,
+      reqTargetChatId,
+      reqTargetName,
+    );
     if (reqTargetSessionId !== null && reqTargetSessionId === access.sessionId) {
       throw new MemoTargetError(
         'MEMO_TARGET_MISMATCH',
@@ -749,7 +746,7 @@ async function resolveAddTarget(
       );
     }
     return {
-      roomKey: reqRoomKey,
+      roomKey: fallbackRoomKey,
       targetChatId: null,
       notifyWechatChatId: reqNotifyChatId,
       targetSessionId: reqTargetSessionId ?? null,
@@ -1133,10 +1130,11 @@ export function registerMemoTools(
       if (!VALID_KINDS.has(rawKind)) {
         throw new TypeError(`Unsupported memo kind: ${String(args.kind)}`);
       }
-      const intent = args.intent;
-      if (intent !== undefined && intent !== 'ambient' && intent !== 'explicit') {
+      const rawIntent = args.intent;
+      if (rawIntent !== undefined && rawIntent !== 'ambient' && rawIntent !== 'explicit') {
         throw new TypeError('Unsupported memo intent');
       }
+      const intent: MemoIntent | undefined = rawIntent;
       const rawTimeMode = asOptionalString(args.timeMode) as MemoTimeMode | null;
       if (rawTimeMode && !VALID_TIME_MODES.has(rawTimeMode)) {
         throw new TypeError(`Unsupported memo timeMode: ${rawTimeMode}`);
@@ -1149,20 +1147,24 @@ export function registerMemoTools(
       const resolvedTarget = await resolveAddTarget(ctx, hub, engine, access, args);
       const idempotencyKey = asOptionalString(args.idempotencyKey);
       const recurrence = parseRecurrenceArg(args.recurrence);
+      const baseInput = {
+        idempotencyKey,
+        roomKey: resolvedTarget.roomKey,
+        targetSessionId: resolvedTarget.targetSessionId,
+        targetChatId: resolvedTarget.targetChatId,
+        source: 'tool' as const,
+        title: asOptionalString(args.title) ?? '',
+        basis,
+        intent,
+        notifyWechatChatId: resolvedTarget.notifyWechatChatId,
+      };
 
       if (recurrence) {
         if (rawKind !== 'time_nudge') {
           throw new TypeError('recurrence is only supported for kind="time_nudge"');
         }
         const created = engine.createPlan({
-          idempotencyKey,
-          roomKey: resolvedTarget.roomKey,
-          targetSessionId: resolvedTarget.targetSessionId,
-          targetChatId: resolvedTarget.targetChatId,
-          source: 'tool',
-          title: asOptionalString(args.title) ?? '',
-          basis,
-          intent,
+          ...baseInput,
           scheduleKind: recurrence.scheduleKind,
           timeMode: recurrence.timeMode ?? rawTimeMode ?? undefined,
           timezone: recurrence.timezone,
@@ -1172,7 +1174,6 @@ export function registerMemoTools(
               ? { graceMinutes: asOptionalNumber(args.graceMinutes) as number }
               : {}),
           },
-          notifyWechatChatId: resolvedTarget.notifyWechatChatId,
         });
         return {
           ok: true,
@@ -1187,18 +1188,11 @@ export function registerMemoTools(
       }
 
       const { memo, deduplicated, deferredByQuietHoursTo } = engine.createMemoWithIdempotency({
+        ...baseInput,
         kind: rawKind,
-        intent,
         timeMode: rawTimeMode ?? undefined,
         targetAt: asOptionalString(args.targetAt),
         graceMinutes: asOptionalNumber(args.graceMinutes),
-        idempotencyKey,
-        roomKey: resolvedTarget.roomKey,
-        targetSessionId: resolvedTarget.targetSessionId,
-        targetChatId: resolvedTarget.targetChatId,
-        source: 'tool',
-        title: asOptionalString(args.title) ?? '',
-        basis,
         windowStart: asOptionalString(args.windowStart),
         windowEnd: asOptionalString(args.windowEnd),
         intervalHours: asOptionalNumber(args.intervalHours),
@@ -1208,7 +1202,6 @@ export function registerMemoTools(
         knownFactsUpdatedAt: asOptionalString(args.knownFactsUpdatedAt),
         acceptCriteria: asOptionalString(args.acceptCriteria),
         officialDomains: asStringArray(args.officialDomains),
-        notifyWechatChatId: resolvedTarget.notifyWechatChatId,
       });
 
       return {
@@ -1377,18 +1370,11 @@ export function registerMemoTools(
         if (lookup.status === 'matched' && lookup.target) {
           targetRoomKey = lookup.target.roomKey;
         } else if (lookup.hasDirectory) {
-          if (
-            reqTargetName !== null ||
-            reqTargetChatId !== null ||
-            isChatRoomKey(reqRoomKey) ||
-            !reqRoomKey
-          ) {
-            throw new MemoTargetError(
-              'MEMO_TARGET_NOT_FOUND',
-              'Target room not found in target directory.',
-            );
-          }
-          targetRoomKey = reqRoomKey;
+          targetRoomKey = requireNonChatRoomKeyOnDirectoryMiss(
+            reqRoomKey,
+            reqTargetChatId,
+            reqTargetName,
+          );
         } else {
           if (reqTargetName !== null) {
             throw new MemoTargetError(

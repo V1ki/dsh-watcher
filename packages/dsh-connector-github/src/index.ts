@@ -17,52 +17,32 @@ import type {
   RoutingRule,
 } from '@local/dsh-hub/contracts';
 import {
-  buildDshRecordKeys,
-  createGitHubAppJwt,
   createGitHubAuth,
-  isMissingNotificationsScope,
-  MISSING_NOTIFICATIONS_SCOPE_HINT,
-  resolveDefaultCredentialsPath,
-  withFileLock,
-  writeFileAtomic,
   type AuthFetchLike,
   type GitHubAuthConfig,
   type GitHubCredentialStore,
   type GitHubLogger,
 } from './auth.js';
 import {
-  extractLinkedIssues,
   GitHubPoller,
-  MAX_RECENT_EVENTS,
   type GitHubPinnedItem,
   type GitHubRecentEvent,
 } from './poller.js';
-import { resolveSqlite } from './utils.js';
-import { GitHubGraphResolver, MAX_CONTEXT_CARD_CHARS } from './graph-resolver.js';
+import { normalizeRepoName, resolveSqlite } from './utils.js';
+import { GitHubGraphResolver } from './graph-resolver.js';
 import {
   createGitHubSink,
   registerGitHubStageTools,
-  shouldAutoSend,
-  appendSelfTriggerMarker,
-  hasSelfTriggerMarker,
   type DbHandle,
   type FetchLike,
   type GitHubRepoEntry,
   type ToolsRegistryLike,
 } from './sink.js';
 import {
-  checkLocalOwnerRequest,
-  createGitHubConnectorHttpHandler,
   mountGitHubConnectorHttpRoutes,
   type GitHubConnectorHttpContext,
 } from './http-routes.js';
-import {
-  createGitHubVaultProvider,
-  resolveGitHubOutboundTargetCircle,
-  resolveGitHubRepoVaultVisibility,
-  type GitHubVaultProviderOptions,
-  type GitHubVisibilityOptions,
-} from './vault-provider.js';
+import { createGitHubVaultProvider } from './vault-provider.js';
 
 export const name = 'connector-github';
 
@@ -198,19 +178,25 @@ function normalizeStringList(values: unknown, fallback: string[]): string[] {
   return out;
 }
 
-function normalizeRepoName(raw: unknown): string {
-  const trimmed = String(raw ?? '').trim();
-  const parts = trimmed.split('/');
-  if (parts.length !== 2 || !parts[0].trim() || !parts[1].trim()) {
-    throw new Error(`invalid_repo_format:${trimmed}`);
-  }
-  return `${parts[0].trim()}/${parts[1].trim()}`;
-}
-
 function normalizeOptionalPersonaId(raw: unknown): string | null {
   if (typeof raw !== 'string') return null;
   const trimmed = raw.trim();
   return trimmed ? trimmed : null;
+}
+
+function normalizeRepoMapRecord(
+  rawRepoMap: Record<string, GitHubRepoEntry>,
+): Record<string, GitHubRepoEntry> {
+  const map: Record<string, GitHubRepoEntry> = {};
+  for (const [repo, entry] of Object.entries(rawRepoMap)) {
+    const personaId = normalizeOptionalPersonaId(entry?.personaId);
+    map[repo] = {
+      ...entry,
+      ...(personaId ? { personaId } : { personaId: undefined }),
+      enabled: entry?.enabled !== false,
+    };
+  }
+  return map;
 }
 
 function normalizeRepoMapFromArray(items: GitHubRepoConfigItem[]): Record<string, GitHubRepoEntry> {
@@ -294,17 +280,8 @@ export function normalizeConfig(raw: RawGitHubAdapterConfig = {}): GitHubAdapter
       ? raw.enableNotifications !== false
       : raw.notificationsEnabled !== false;
 
-  const repoMap: Record<string, GitHubRepoEntry> = {};
-  if (raw.repoMap && typeof raw.repoMap === 'object') {
-    for (const [repo, entry] of Object.entries(raw.repoMap)) {
-      const personaId = normalizeOptionalPersonaId(entry?.personaId);
-      repoMap[repo] = {
-        ...entry,
-        ...(personaId ? { personaId } : { personaId: undefined }),
-        enabled: entry?.enabled !== false,
-      };
-    }
-  }
+  const repoMap =
+    raw.repoMap && typeof raw.repoMap === 'object' ? normalizeRepoMapRecord(raw.repoMap) : {};
 
   return {
     ownerLogins: Array.isArray(raw.ownerLogins) ? [...raw.ownerLogins] : [],
@@ -325,14 +302,7 @@ export function normalizeConfig(raw: RawGitHubAdapterConfig = {}): GitHubAdapter
       ghCliCacheTtlMs: raw.auth?.ghCliCacheTtlMs,
     },
     repoMap,
-    pinnedItems: Array.isArray(raw.pinnedItems)
-      ? raw.pinnedItems.map((p) => ({
-          repo: p.repo,
-          number: p.number,
-          linkedPrs: Array.isArray(p.linkedPrs) ? [...p.linkedPrs] : [],
-          watchReactions: p.watchReactions !== false,
-        }))
-      : [],
+    pinnedItems: Array.isArray(raw.pinnedItems) ? pinnedItemsToView(raw.pinnedItems) : [],
   };
 }
 
@@ -369,15 +339,7 @@ function mergePersistedConfig(base: GitHubAdapterConfig, db: DbHandle): GitHubAd
     if (Array.isArray(saved.repos)) {
       repoMap = normalizeRepoMapFromArray(saved.repos);
     } else if (saved.repoMap && typeof saved.repoMap === 'object' && !Array.isArray(saved.repoMap)) {
-      repoMap = {};
-      for (const [repo, entry] of Object.entries(saved.repoMap)) {
-        const personaId = normalizeOptionalPersonaId(entry?.personaId);
-        repoMap[repo] = {
-          ...entry,
-          ...(personaId ? { personaId } : { personaId: undefined }),
-          enabled: entry?.enabled !== false,
-        };
-      }
+      repoMap = normalizeRepoMapRecord(saved.repoMap);
     }
 
     const pinnedItems = Array.isArray(saved.pinnedItems)
@@ -402,8 +364,10 @@ function mergePersistedConfig(base: GitHubAdapterConfig, db: DbHandle): GitHubAd
   }
 }
 
-function persistConfigToDb(db: DbHandle, config: GitHubAdapterConfig): void {
-  const payload: PersistedGitHubConfig = {
+function buildConfigSnapshot(
+  config: GitHubAdapterConfig,
+): Omit<GitHubAdminConfigView, 'authStatus'> {
+  return {
     enableNotifications: config.enableNotifications,
     pollIntervalMs: config.pollIntervalMs,
     pinnedPollIntervalMs: config.pinnedPollIntervalMs,
@@ -414,6 +378,10 @@ function persistConfigToDb(db: DbHandle, config: GitHubAdapterConfig): void {
     repos: repoMapToArray(config.repoMap),
     pinnedItems: pinnedItemsToView(config.pinnedItems),
   };
+}
+
+function persistConfigToDb(db: DbHandle, config: GitHubAdapterConfig): void {
+  const payload: PersistedGitHubConfig = buildConfigSnapshot(config);
   writeRuntimeMeta(db, GITHUB_CONFIG_META_KEY, JSON.stringify(payload));
   const currentRev = Number(readRuntimeMeta(db, 'config_revision') ?? '1') || 1;
   writeRuntimeMeta(db, 'config_revision', String(currentRev + 1));
@@ -426,6 +394,105 @@ export function registerDefaultRules(
   const enabledEntries = Object.entries(config.repoMap || {}).filter(([, entry]) => entry?.enabled !== false);
   const mappedRepos = enabledEntries.map(([repo]) => repo);
   const defaultPersona = normalizeOptionalPersonaId(config.defaultPersonaId) ?? undefined;
+
+  const buildRepoRuleSet = (params: {
+    idPrefix: string;
+    names: { triage: string; review: string; autonomous: string };
+    priorities: { triage: number; review: number; autonomous: number };
+    repos: string[];
+    enabled: boolean;
+    persona?: string;
+  }): RoutingRule[] => {
+    const personaPatch = params.persona ? { persona: params.persona } : {};
+    return [
+      {
+        id: `${params.idPrefix}.mention-or-pinned-triage`,
+        name: params.names.triage,
+        enabled: params.enabled,
+        priority: params.priorities.triage,
+        match: {
+          source: 'github',
+          type: [
+            'github.issue.comment',
+            'github.pr.comment',
+            'github.pinned.activity',
+            'github.reaction.delta',
+            'github.notification.mention',
+          ],
+          repo: params.repos,
+          excludeBots: true,
+        },
+        handler: {
+          tier: 'triage',
+          resolver: 'github-graph',
+          sessionPolicy: 'reuse-or-spawn',
+          deliveryMode: 'followup',
+          skill: 'gh-issue-triage',
+          ...personaPatch,
+          allowedTools: [
+            'session_search',
+            'session_event_search',
+            'session_event_read',
+            'session_trace',
+            'gh_stage_reply',
+          ],
+          allowedSinks: ['github.draft'],
+          cooldownSeconds: 900,
+          maxWakeups: 3,
+        },
+      },
+      {
+        id: `${params.idPrefix}.pr-review-requested`,
+        name: params.names.review,
+        enabled: params.enabled,
+        priority: params.priorities.review,
+        match: {
+          source: 'github',
+          type: ['github.pr.review_requested', 'github.pr.ready_for_review'],
+          repo: params.repos,
+          excludeBots: true,
+        },
+        handler: {
+          tier: 'review',
+          resolver: 'github-graph',
+          sessionPolicy: 'ephemeral-review',
+          deliveryMode: 'followup',
+          skill: 'gh-pr-review',
+          ...personaPatch,
+          allowedTools: ['session_search', 'session_event_read', 'gh_stage_review', 'gh_stage_reply'],
+          allowedSinks: ['github.draft'],
+          cooldownSeconds: 900,
+          maxWakeups: 5,
+        },
+      },
+      {
+        id: `${params.idPrefix}.owner-implement-optin`,
+        name: params.names.autonomous,
+        enabled: params.enabled && config.ownerLogins.length > 0,
+        priority: params.priorities.autonomous,
+        match: {
+          source: 'github',
+          type: ['github.issue.labeled', 'github.pr.labeled'],
+          repo: params.repos,
+          trustLevel: 'owner',
+          excludeBots: true,
+        },
+        handler: {
+          tier: 'autonomous',
+          resolver: 'github-graph',
+          sessionPolicy: 'reuse-or-spawn',
+          deliveryMode: 'followup',
+          agentPreset: 'standard',
+          ...personaPatch,
+          allowedSinks: ['github.draft'],
+          ownerLogins: config.ownerLogins,
+          requiredLabel: 'dsh:implement',
+          cooldownSeconds: 300,
+          maxWakeups: 10,
+        },
+      },
+    ];
+  };
 
   const rules: RoutingRule[] = [
     {
@@ -440,184 +507,36 @@ export function registerDefaultRules(
         sessionPolicy: 'none',
       },
     },
-    {
-      id: 'github.mapped.mention-or-pinned-triage',
-      name: 'Mapped repo @mention, pinned activity, or 👍 reaction delta -> read-only triage',
+    ...buildRepoRuleSet({
+      idPrefix: 'github.mapped',
+      names: {
+        triage: 'Mapped repo @mention, pinned activity, or 👍 reaction delta -> read-only triage',
+        review: 'Mapped repo PR review requested -> read-only review + draft/auto-send',
+        autonomous: 'Verified owner dsh:implement label -> autonomous workstream',
+      },
+      priorities: { triage: 200, review: 150, autonomous: 100 },
+      repos: mappedRepos,
       enabled: mappedRepos.length > 0,
-      priority: 200,
-      match: {
-        source: 'github',
-        type: [
-          'github.issue.comment',
-          'github.pr.comment',
-          'github.pinned.activity',
-          'github.reaction.delta',
-          'github.notification.mention',
-        ],
-        repo: mappedRepos,
-        excludeBots: true,
-      },
-      handler: {
-        tier: 'triage',
-        resolver: 'github-graph',
-        sessionPolicy: 'reuse-or-spawn',
-        deliveryMode: 'followup',
-        skill: 'gh-issue-triage',
-        ...(defaultPersona ? { persona: defaultPersona } : {}),
-        allowedTools: [
-          'session_search',
-          'session_event_search',
-          'session_event_read',
-          'session_trace',
-          'gh_stage_reply',
-        ],
-        allowedSinks: ['github.draft'],
-        cooldownSeconds: 900,
-        maxWakeups: 3,
-      },
-    },
-    {
-      id: 'github.mapped.pr-review-requested',
-      name: 'Mapped repo PR review requested -> read-only review + draft/auto-send',
-      enabled: mappedRepos.length > 0,
-      priority: 150,
-      match: {
-        source: 'github',
-        type: ['github.pr.review_requested', 'github.pr.ready_for_review'],
-        repo: mappedRepos,
-        excludeBots: true,
-      },
-      handler: {
-        tier: 'review',
-        resolver: 'github-graph',
-        sessionPolicy: 'ephemeral-review',
-        deliveryMode: 'followup',
-        skill: 'gh-pr-review',
-        ...(defaultPersona ? { persona: defaultPersona } : {}),
-        allowedTools: ['session_search', 'session_event_read', 'gh_stage_review', 'gh_stage_reply'],
-        allowedSinks: ['github.draft'],
-        cooldownSeconds: 900,
-        maxWakeups: 5,
-      },
-    },
-    {
-      id: 'github.mapped.owner-implement-optin',
-      name: 'Verified owner dsh:implement label -> autonomous workstream',
-      enabled: mappedRepos.length > 0 && config.ownerLogins.length > 0,
-      priority: 100,
-      match: {
-        source: 'github',
-        type: ['github.issue.labeled', 'github.pr.labeled'],
-        repo: mappedRepos,
-        trustLevel: 'owner',
-        excludeBots: true,
-      },
-      handler: {
-        tier: 'autonomous',
-        resolver: 'github-graph',
-        sessionPolicy: 'reuse-or-spawn',
-        deliveryMode: 'followup',
-        agentPreset: 'standard',
-        ...(defaultPersona ? { persona: defaultPersona } : {}),
-        allowedSinks: ['github.draft'],
-        ownerLogins: config.ownerLogins,
-        requiredLabel: 'dsh:implement',
-        cooldownSeconds: 300,
-        maxWakeups: 10,
-      },
-    },
+      persona: defaultPersona,
+    }),
   ];
 
   for (const [repo, entry] of enabledEntries) {
     const repoPersona = normalizeOptionalPersonaId(entry?.personaId);
     if (!repoPersona) continue;
     rules.push(
-      {
-        id: `github.repo.${repo}.mention-or-pinned-triage`,
-        name: `Repo ${repo} persona override -> triage`,
+      ...buildRepoRuleSet({
+        idPrefix: `github.repo.${repo}`,
+        names: {
+          triage: `Repo ${repo} persona override -> triage`,
+          review: `Repo ${repo} persona override -> review`,
+          autonomous: `Repo ${repo} persona override -> autonomous`,
+        },
+        priorities: { triage: 190, review: 140, autonomous: 90 },
+        repos: [repo],
         enabled: true,
-        priority: 190,
-        match: {
-          source: 'github',
-          type: [
-            'github.issue.comment',
-            'github.pr.comment',
-            'github.pinned.activity',
-            'github.reaction.delta',
-            'github.notification.mention',
-          ],
-          repo: [repo],
-          excludeBots: true,
-        },
-        handler: {
-          tier: 'triage',
-          resolver: 'github-graph',
-          sessionPolicy: 'reuse-or-spawn',
-          deliveryMode: 'followup',
-          skill: 'gh-issue-triage',
-          persona: repoPersona,
-          allowedTools: [
-            'session_search',
-            'session_event_search',
-            'session_event_read',
-            'session_trace',
-            'gh_stage_reply',
-          ],
-          allowedSinks: ['github.draft'],
-          cooldownSeconds: 900,
-          maxWakeups: 3,
-        },
-      },
-      {
-        id: `github.repo.${repo}.pr-review-requested`,
-        name: `Repo ${repo} persona override -> review`,
-        enabled: true,
-        priority: 140,
-        match: {
-          source: 'github',
-          type: ['github.pr.review_requested', 'github.pr.ready_for_review'],
-          repo: [repo],
-          excludeBots: true,
-        },
-        handler: {
-          tier: 'review',
-          resolver: 'github-graph',
-          sessionPolicy: 'ephemeral-review',
-          deliveryMode: 'followup',
-          skill: 'gh-pr-review',
-          persona: repoPersona,
-          allowedTools: ['session_search', 'session_event_read', 'gh_stage_review', 'gh_stage_reply'],
-          allowedSinks: ['github.draft'],
-          cooldownSeconds: 900,
-          maxWakeups: 5,
-        },
-      },
-      {
-        id: `github.repo.${repo}.owner-implement-optin`,
-        name: `Repo ${repo} persona override -> autonomous`,
-        enabled: config.ownerLogins.length > 0,
-        priority: 90,
-        match: {
-          source: 'github',
-          type: ['github.issue.labeled', 'github.pr.labeled'],
-          repo: [repo],
-          trustLevel: 'owner',
-          excludeBots: true,
-        },
-        handler: {
-          tier: 'autonomous',
-          resolver: 'github-graph',
-          sessionPolicy: 'reuse-or-spawn',
-          deliveryMode: 'followup',
-          agentPreset: 'standard',
-          persona: repoPersona,
-          allowedSinks: ['github.draft'],
-          ownerLogins: config.ownerLogins,
-          requiredLabel: 'dsh:implement',
-          cooldownSeconds: 300,
-          maxWakeups: 10,
-        },
-      },
+        persona: repoPersona,
+      }),
     );
   }
 
@@ -846,15 +765,7 @@ export function apply(ctx: GitHubPluginContext, rawConfig: RawGitHubAdapterConfi
       const authStatus = await resolveAuthStatus(false);
       return {
         authStatus,
-        enableNotifications: config.enableNotifications,
-        pollIntervalMs: config.pollIntervalMs,
-        pinnedPollIntervalMs: config.pinnedPollIntervalMs,
-        autoSendOwners: [...config.autoSendOwners],
-        ownerLogins: [...config.ownerLogins],
-        botLogin: config.botLogin,
-        defaultPersonaId: config.defaultPersonaId,
-        repos: repoMapToArray(config.repoMap),
-        pinnedItems: pinnedItemsToView(config.pinnedItems),
+        ...buildConfigSnapshot(config),
       };
     },
 
@@ -1188,21 +1099,25 @@ export {
   resolveDefaultCredentialsPath,
   withFileLock,
   writeFileAtomic,
-  extractLinkedIssues,
-  GitHubPoller,
-  MAX_RECENT_EVENTS,
-  GitHubGraphResolver,
-  MAX_CONTEXT_CARD_CHARS,
+} from './auth.js';
+export { extractLinkedIssues, GitHubPoller, MAX_RECENT_EVENTS, type GitHubRecentEvent } from './poller.js';
+export { GitHubGraphResolver, MAX_CONTEXT_CARD_CHARS } from './graph-resolver.js';
+export {
   createGitHubSink,
   registerGitHubStageTools,
   shouldAutoSend,
   appendSelfTriggerMarker,
   hasSelfTriggerMarker,
+} from './sink.js';
+export {
   checkLocalOwnerRequest,
   createGitHubConnectorHttpHandler,
   mountGitHubConnectorHttpRoutes,
+} from './http-routes.js';
+export {
   createGitHubVaultProvider,
   resolveGitHubOutboundTargetCircle,
   resolveGitHubRepoVaultVisibility,
-};
-export type { GitHubRecentEvent, GitHubVaultProviderOptions, GitHubVisibilityOptions };
+  type GitHubVaultProviderOptions,
+  type GitHubVisibilityOptions,
+} from './vault-provider.js';

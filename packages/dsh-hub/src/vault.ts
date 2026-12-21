@@ -162,6 +162,25 @@ export class VaultRuntime implements VaultService {
     };
   }
 
+  private buildScope(
+    principal: ResolvedSessionPrincipal,
+    sessionId: string,
+    rootSessionId: string,
+    allowedCircles: VaultVisibility[],
+  ): VaultScope {
+    return {
+      allowedCircles: [...allowedCircles],
+      tier: principal.tier,
+      sessionId,
+      rootSessionId,
+      role: principal.role,
+      boundSource: principal.boundSource,
+      boundThreadKey: principal.boundThreadKey,
+      boundRepo: principal.boundRepo,
+      boundRoomKey: principal.boundRoomKey,
+    };
+  }
+
   private taintForPrivateRead(rootSessionId: string, sessionId: string, reason: string): void {
     this.deps.markSessionTainted(rootSessionId, reason);
     this.deps.markTurnPrivateRead(rootSessionId);
@@ -251,17 +270,7 @@ export class VaultRuntime implements VaultService {
       limit,
     };
 
-    const scope: VaultScope = {
-      allowedCircles: [...effectiveAllowedCircles],
-      tier: principal.tier,
-      sessionId,
-      rootSessionId,
-      role: principal.role,
-      boundSource: principal.boundSource,
-      boundThreadKey: principal.boundThreadKey,
-      boundRepo: principal.boundRepo,
-      boundRoomKey: principal.boundRoomKey,
-    };
+    const scope = this.buildScope(principal, sessionId, rootSessionId, effectiveAllowedCircles);
 
     const allowedSet = new Set<VaultVisibility>(effectiveAllowedCircles);
     const expectedRoomKey = roomKey ? normalizeRoomKeyForMatch(roomKey) : '';
@@ -357,17 +366,7 @@ export class VaultRuntime implements VaultService {
     const before = clampInteger(rawOpts?.before, VAULT_CONTEXT_DEFAULT_WINDOW, 0, VAULT_CONTEXT_MAX_WINDOW);
     const after = clampInteger(rawOpts?.after, VAULT_CONTEXT_DEFAULT_WINDOW, 0, VAULT_CONTEXT_MAX_WINDOW);
 
-    const scope: VaultScope = {
-      allowedCircles: [...principal.allowedCircles],
-      tier: principal.tier,
-      sessionId,
-      rootSessionId,
-      role: principal.role,
-      boundSource: principal.boundSource,
-      boundThreadKey: principal.boundThreadKey,
-      boundRepo: principal.boundRepo,
-      boundRoomKey: principal.boundRoomKey,
-    };
+    const scope = this.buildScope(principal, sessionId, rootSessionId, principal.allowedCircles);
 
     const rawResult = await provider.context(itemId, { before, after }, scope);
     const { principal: postPrincipal } = this.assertAuthorizedPrincipal(exec);
@@ -466,62 +465,49 @@ function adaptPersonaContextResult(
   if (!raw || typeof raw !== 'object') return null;
   const rec = raw as PersonaVaultContextLike;
   if (!rec.circle || !VALID_VAULT_CIRCLES.has(rec.circle)) return null;
+  const source = typeof rec.source === 'string' && rec.source.trim() ? rec.source.trim() : 'persona';
+  const resolvedItemId = typeof rec.itemId === 'string' && rec.itemId.trim() ? rec.itemId.trim() : itemId;
+  let items: VaultContextEntry[];
   if (Array.isArray(rec.items)) {
-    return {
-      source: typeof rec.source === 'string' && rec.source.trim() ? rec.source.trim() : 'persona',
-      itemId: typeof rec.itemId === 'string' && rec.itemId.trim() ? rec.itemId.trim() : itemId,
-      circle: rec.circle,
+    items = rec.items;
+  } else {
+    const mapNeighbor = (
+      entry: NonNullable<PersonaVaultContextLike['before']>[number],
+    ): VaultContextEntry => ({
+      itemId: entry.itemId,
+      circle: entry.circle,
       roomKey: rec.roomKey,
       roomName: rec.roomName,
-      items: rec.items,
-      metadata: rec.metadata,
-    };
-  }
-  const items: VaultContextEntry[] = [];
-  if (Array.isArray(rec.before)) {
-    for (const entry of rec.before) {
+      author: entry.author,
+      occurredAt: entry.occurredAt,
+      text: entry.text,
+    });
+    items = [];
+    if (Array.isArray(rec.before)) {
+      for (const entry of rec.before) items.push(mapNeighbor(entry));
+    }
+    const contentText = typeof rec.content === 'string' ? rec.content.trim() : '';
+    const quoteText = typeof rec.quote === 'string' ? rec.quote.trim() : '';
+    const targetText = quoteText ? `${contentText}\n"${quoteText}"`.trim() : contentText;
+    if (targetText) {
       items.push({
-        itemId: entry.itemId,
-        circle: entry.circle,
+        itemId: resolvedItemId,
+        circle: rec.circle,
         roomKey: rec.roomKey,
         roomName: rec.roomName,
-        author: entry.author,
-        occurredAt: entry.occurredAt,
-        text: entry.text,
+        author: rec.author,
+        occurredAt: typeof rec.occurredAt === 'string' ? rec.occurredAt : '',
+        text: targetText,
+        isTarget: true,
       });
     }
-  }
-  const contentText = typeof rec.content === 'string' ? rec.content.trim() : '';
-  const quoteText = typeof rec.quote === 'string' ? rec.quote.trim() : '';
-  const targetText = quoteText ? `${contentText}\n"${quoteText}"`.trim() : contentText;
-  if (targetText) {
-    items.push({
-      itemId: typeof rec.itemId === 'string' && rec.itemId.trim() ? rec.itemId.trim() : itemId,
-      circle: rec.circle,
-      roomKey: rec.roomKey,
-      roomName: rec.roomName,
-      author: rec.author,
-      occurredAt: typeof rec.occurredAt === 'string' ? rec.occurredAt : '',
-      text: targetText,
-      isTarget: true,
-    });
-  }
-  if (Array.isArray(rec.after)) {
-    for (const entry of rec.after) {
-      items.push({
-        itemId: entry.itemId,
-        circle: entry.circle,
-        roomKey: rec.roomKey,
-        roomName: rec.roomName,
-        author: entry.author,
-        occurredAt: entry.occurredAt,
-        text: entry.text,
-      });
+    if (Array.isArray(rec.after)) {
+      for (const entry of rec.after) items.push(mapNeighbor(entry));
     }
   }
   return {
-    source: typeof rec.source === 'string' && rec.source.trim() ? rec.source.trim() : 'persona',
-    itemId: typeof rec.itemId === 'string' && rec.itemId.trim() ? rec.itemId.trim() : itemId,
+    source,
+    itemId: resolvedItemId,
     circle: rec.circle,
     roomKey: rec.roomKey,
     roomName: rec.roomName,

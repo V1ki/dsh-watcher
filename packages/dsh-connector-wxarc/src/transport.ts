@@ -841,6 +841,18 @@ export class DualModeWechatTransport implements WechatTransport {
     }
   }
 
+  private validatedHttpBaseError(): { status: 'failed'; detail: string } | null {
+    try {
+      this.resolveValidatedHttpBase();
+      return null;
+    } catch (err) {
+      return {
+        status: 'failed',
+        detail: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
   private async sendToBridge(
     input: WechatSendInput & { expectedOwnId?: string },
     signal?: AbortSignal,
@@ -892,14 +904,8 @@ export class DualModeWechatTransport implements WechatTransport {
     }
 
     if (activeMode === 'http') {
-      try {
-        this.resolveValidatedHttpBase();
-      } catch (err) {
-        return {
-          status: 'failed',
-          detail: err instanceof Error ? err.message : String(err),
-        };
-      }
+      const baseError = this.validatedHttpBaseError();
+      if (baseError) return baseError;
 
       try {
         const data = await this.httpJsonRequest('POST', '/wxarc/bridge/send', payload, signal);
@@ -955,14 +961,8 @@ export class DualModeWechatTransport implements WechatTransport {
     }
 
     if (activeMode === 'http') {
-      try {
-        this.resolveValidatedHttpBase();
-      } catch (err) {
-        return {
-          status: 'failed',
-          detail: err instanceof Error ? err.message : String(err),
-        };
-      }
+      const baseError = this.validatedHttpBaseError();
+      if (baseError) return baseError;
 
       try {
         if (this.hub?.dispatchOwnerMemoNudge) {

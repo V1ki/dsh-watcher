@@ -237,28 +237,16 @@ export class RouterDb {
     this.inMemory = Boolean(options.inMemory);
     this.stateDir = this.inMemory ? ':memory:' : resolveRouterStateDir(options.stateDir, options.homeDir);
 
+    const statePath = this.inMemory ? null : path.join(this.stateDir, 'state.sqlite');
     if (this.inMemory) {
       this.db = new DatabaseSync(':memory:');
-      this.db.exec('PRAGMA foreign_keys = ON;');
-      this.db.exec(SCHEMA_SQL);
-      this.ensureDecisionColumns();
-      this.ensureApprovalColumns();
-      this.ensureNotificationSchema();
-      this.cleanupLegacyMeta();
-      this.cancelStalePendingApprovals();
-      if (options.legacyWxarcDbPath) {
-        this.migrateLegacyApprovals(options.legacyWxarcDbPath);
-      }
-      return;
+    } else {
+      fs.mkdirSync(this.stateDir, { recursive: true, mode: 0o700 });
+      chmodSafe(this.stateDir, 0o700);
+      this.db = new DatabaseSync(statePath!);
+      this.db.exec('PRAGMA journal_mode = WAL;');
+      this.db.exec('PRAGMA busy_timeout = 5000;');
     }
-
-    fs.mkdirSync(this.stateDir, { recursive: true, mode: 0o700 });
-    chmodSafe(this.stateDir, 0o700);
-
-    const statePath = path.join(this.stateDir, 'state.sqlite');
-    this.db = new DatabaseSync(statePath);
-    this.db.exec('PRAGMA journal_mode = WAL;');
-    this.db.exec('PRAGMA busy_timeout = 5000;');
     this.db.exec('PRAGMA foreign_keys = ON;');
     this.db.exec(SCHEMA_SQL);
     this.ensureDecisionColumns();
@@ -266,11 +254,17 @@ export class RouterDb {
     this.ensureNotificationSchema();
     this.cleanupLegacyMeta();
     this.cancelStalePendingApprovals();
+    if (this.inMemory) {
+      if (options.legacyWxarcDbPath) {
+        this.migrateLegacyApprovals(options.legacyWxarcDbPath);
+      }
+      return;
+    }
     const legacyPath =
       options.legacyWxarcDbPath ??
       path.join(options.homeDir ?? os.homedir(), '.dsh', 'wxarc-listener', 'events.sqlite');
     this.migrateLegacyApprovals(legacyPath);
-    chmodSafe(statePath, 0o600);
+    chmodSafe(statePath!, 0o600);
   }
 
   private ensureDecisionColumns(): void {

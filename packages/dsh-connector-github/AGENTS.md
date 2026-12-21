@@ -45,7 +45,7 @@ Follow the repository-root [`AGENTS.md`](../../AGENTS.md) plus these package-lev
 
 ## `/connector/github/*` Routes & Commands
 
-- Routes (`src/http-routes.ts`, mounted under `/connector/github/*` with `auth: 'required'`): `GET /connector/github`, `GET|POST /connector/github/config`, `POST /connector/github/token`, `POST|DELETE /connector/github/app`, `POST /connector/github/app/verify`, `POST /connector/github/poll`, `GET /connector/github/events`, `GET /connector/github/personas`. `checkLocalOwnerRequest` enforces loopback + Host/Origin/`Sec-Fetch-Site` fences and dual fail-closed auth (`0.3.0-rc.2` `peer` verification `!peer.signal?.aborted && peer.principal?.kind === 'owner'`, or legacy `0.2.x` `connection.requestRejection` / `connection.admit` with fail-closed `401`/`403` on missing/throwing auth).
+- Routes (`src/http-routes.ts`, mounted under `/connector/github/*` with `auth: 'required'`): `GET /connector/github`, `GET|POST /connector/github/config`, `POST /connector/github/token`, `POST|DELETE /connector/github/app`, `POST /connector/github/app/verify`, `POST /connector/github/poll`, `GET /connector/github/events`, `GET /connector/github/personas`. Reuses and re-exports `@local/dsh-hub`'s `checkLocalOwnerRequest` (loopback + Host/Origin/`Sec-Fetch-Site` fences and dual fail-closed auth: `0.3.0-rc.2` `peer` verification `!peer.signal?.aborted && peer.principal?.kind === 'owner'`, or legacy `0.2.x` `connection.requestRejection` / `connection.admit` with fail-closed `401`/`403` on missing/throwing auth).
 - Standards: 100% strict TypeScript, zero comments, zero third-party runtime dependencies (`@local/dsh-hub`, Cordis, Schemastery, `dsh-scope` in `peerDependencies`).
 
 ```bash

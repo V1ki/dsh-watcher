@@ -59,6 +59,56 @@ export function speakerLabel(event: {
   return `[${display}](${nickname || '未知昵称'}#${id})`;
 }
 
+function normalizeGroupMembers(
+  raw: GroupMemberIdentity[] | undefined,
+): GroupMemberIdentity[] {
+  return Array.isArray(raw)
+    ? raw
+        .filter(
+          (m) =>
+            Boolean(m) &&
+            typeof m.id === 'string' &&
+            m.id.length > 0 &&
+            m.id.length <= 200 &&
+            typeof m.uiName === 'string' &&
+            typeof m.uniqueUiName === 'boolean',
+        )
+        .map((m) => ({
+          ...m,
+          publicMentionName: resolvePublicMentionName(m),
+        }))
+    : [];
+}
+
+function runContactsHelper(
+  options: ContactOptions,
+  payload: Record<string, unknown>,
+  maxBuffer: number,
+  signal?: AbortSignal,
+): Promise<string> {
+  return new Promise<string>((resolve, reject) => {
+    const child = execFile(
+      options.python,
+      [fileURLToPath(new URL('./contacts.py', import.meta.url))],
+      {
+        timeout: 25000,
+        maxBuffer,
+        signal,
+        env: {
+          ...process.env,
+          PATH: `${dirname(options.python)}:/usr/local/bin:/opt/homebrew/bin:${process.env.PATH || '/usr/bin:/bin'}`,
+        },
+      },
+      (error, stdout) => {
+        if (error) return reject(error);
+        resolve(stdout);
+      },
+    );
+    child.stdin?.on('error', () => {});
+    child.stdin?.end(JSON.stringify(payload));
+  });
+}
+
 export function createSenderEnricher(
   options: ContactOptions,
   root: () => string | undefined,
@@ -80,60 +130,39 @@ export function createSenderEnricher(
     let entry = cache.get(key);
     if (!entry || entry.expires <= now()) {
       try {
-        const identity = await new Promise<SenderIdentity>((resolve, reject) => {
-          const child = execFile(
-            options.python,
-            [fileURLToPath(new URL('./contacts.py', import.meta.url))],
-            {
-              timeout: 25000,
-              maxBuffer: 512 * 1024,
-              signal,
-              env: {
-                ...process.env,
-                PATH: `${dirname(options.python)}:/usr/local/bin:/opt/homebrew/bin:${process.env.PATH || '/usr/bin:/bin'}`,
-              },
-            },
-            (error, stdout) => {
-              if (error) return reject(error);
-              try {
-                const value = JSON.parse(stdout) as SenderIdentity;
-                if (
-                  value.id !== event.senderId ||
-                  typeof value.nickname !== 'string' ||
-                  typeof value.groupNickname !== 'string'
-                ) {
-                  throw Error('invalid sender identity');
-                }
-                resolve(value);
-              } catch (e) {
-                reject(e);
-              }
-            },
-          );
-          child.stdin?.on('error', () => {});
-          child.stdin?.end(
-            JSON.stringify({
-              mode: 'sender',
-              root: account,
-              home: options.home,
-              project: options.project,
-              sourceId: event.session,
-              senderId: event.senderId,
-              includeMembers: true,
-              ...(isMemoTrigger
-                ? {}
-                : {
-                    event: {
-                      id: event.id,
-                      sourceKey: event.sourceKey,
-                      ts: event.ts,
-                      local_type: event.local_type,
-                      text: event.text,
-                    },
-                  }),
-            }),
-          );
-        });
+        const stdout = await runContactsHelper(
+          options,
+          {
+            mode: 'sender',
+            root: account,
+            home: options.home,
+            project: options.project,
+            sourceId: event.session,
+            senderId: event.senderId,
+            includeMembers: true,
+            ...(isMemoTrigger
+              ? {}
+              : {
+                  event: {
+                    id: event.id,
+                    sourceKey: event.sourceKey,
+                    ts: event.ts,
+                    local_type: event.local_type,
+                    text: event.text,
+                  },
+                }),
+          },
+          512 * 1024,
+          signal,
+        );
+        const identity = JSON.parse(stdout) as SenderIdentity;
+        if (
+          identity.id !== event.senderId ||
+          typeof identity.nickname !== 'string' ||
+          typeof identity.groupNickname !== 'string'
+        ) {
+          throw Error('invalid sender identity');
+        }
         entry = { identity, expires: now() + 60000 };
         if (cache.size >= 1000) {
           const oldest = cache.keys().next().value;
@@ -149,22 +178,7 @@ export function createSenderEnricher(
         };
       }
     }
-    const groupMembers = Array.isArray(entry.identity.groupMembers)
-      ? entry.identity.groupMembers
-          .filter(
-            (m) =>
-              Boolean(m) &&
-              typeof m.id === 'string' &&
-              m.id.length > 0 &&
-              m.id.length <= 200 &&
-              typeof m.uiName === 'string' &&
-              typeof m.uniqueUiName === 'boolean',
-          )
-          .map((m) => ({
-            ...m,
-            publicMentionName: resolvePublicMentionName(m),
-          }))
-      : [];
+    const groupMembers = normalizeGroupMembers(entry.identity.groupMembers);
     const senderIdentity: SenderIdentity = {
       ...entry.identity,
       publicMentionName: resolvePublicMentionName(entry.identity),
@@ -210,64 +224,30 @@ export function createGroupMembersResolver(
     if (cached && cached.expires > now()) {
       return cached.members;
     }
-    const rawMembers = await new Promise<GroupMemberIdentity[]>((resolve, reject) => {
-      const child = execFile(
-        options.python,
-        [fileURLToPath(new URL('./contacts.py', import.meta.url))],
-        {
-          timeout: 25000,
-          maxBuffer: 1024 * 1024,
-          signal,
-          env: {
-            ...process.env,
-            PATH: `${dirname(options.python)}:/usr/local/bin:/opt/homebrew/bin:${process.env.PATH || '/usr/bin:/bin'}`,
-          },
-        },
-        (error, stdout) => {
-          if (error) return reject(error);
-          try {
-            const parsed = JSON.parse(stdout) as {
-              sourceId?: string;
-              groupMembers?: GroupMemberIdentity[];
-              error?: string;
-            };
-            if (parsed.error) {
-              throw new Error(parsed.error);
-            }
-            if (parsed.sourceId !== cleanSession || !Array.isArray(parsed.groupMembers)) {
-              throw new Error('invalid chatroom members payload');
-            }
-            const normalized = parsed.groupMembers
-              .filter(
-                (m) =>
-                  Boolean(m) &&
-                  typeof m.id === 'string' &&
-                  m.id.length > 0 &&
-                  m.id.length <= 200 &&
-                  typeof m.uiName === 'string' &&
-                  typeof m.uniqueUiName === 'boolean',
-              )
-              .map((m) => ({
-                ...m,
-                publicMentionName: resolvePublicMentionName(m),
-              }));
-            resolve(normalized);
-          } catch (e) {
-            reject(e);
-          }
-        },
-      );
-      child.stdin?.on('error', () => {});
-      child.stdin?.end(
-        JSON.stringify({
-          mode: 'members',
-          root: account,
-          home: options.home,
-          project: options.project,
-          sourceId: cleanSession,
-        }),
-      );
-    });
+    const stdout = await runContactsHelper(
+      options,
+      {
+        mode: 'members',
+        root: account,
+        home: options.home,
+        project: options.project,
+        sourceId: cleanSession,
+      },
+      1024 * 1024,
+      signal,
+    );
+    const parsed = JSON.parse(stdout) as {
+      sourceId?: string;
+      groupMembers?: GroupMemberIdentity[];
+      error?: string;
+    };
+    if (parsed.error) {
+      throw new Error(parsed.error);
+    }
+    if (parsed.sourceId !== cleanSession || !Array.isArray(parsed.groupMembers)) {
+      throw new Error('invalid chatroom members payload');
+    }
+    const rawMembers = normalizeGroupMembers(parsed.groupMembers);
     if (cache.size >= 200) {
       const oldest = cache.keys().next().value;
       if (oldest !== undefined) cache.delete(oldest);

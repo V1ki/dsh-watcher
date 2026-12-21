@@ -2,6 +2,8 @@ import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import type {
   HubDb,
+  HubMemoCreateInput,
+  HubMemoPlanCreateInput,
   MemoDeliveryStatus,
   MemoFactKind,
   MemoFactRecord,
@@ -18,58 +20,37 @@ import type {
 } from '@local/dsh-hub/contracts';
 import {
   DEFAULT_TIMEZONE,
+  addLocalDays,
   assertValidTimeZone,
+  computeMinLocalDateAfter,
   computeNextOccurrence,
+  formatDatePartsKey,
   formatLocalDateKey,
   getActiveOverride,
+  getLocalDateTimeParts,
+  isLocalDateKey,
+  localDateTimeToUtcMs,
   localMidnightUtcIsoForNextDay,
-  nextLocalDateKey,
   nextLocalMidnightUtcIso,
   normalizeOptionalUtcIso,
   normalizePlanRule,
   parseTimestampToUtcIso,
   planOccurrenceDeliveryKey,
   planOccurrenceIdempotencyKey,
+  resolveOccurrenceLocalDate,
   type ComputedOccurrence,
 } from './plans.js';
 
 export type DbHandle = HubDb | DatabaseSync;
 
-export interface CreateMemoInput {
-  id?: string;
-  idempotencyKey?: string | null;
-  kind: MemoKind;
-  intent?: MemoIntent;
-  timeMode?: MemoTimeMode;
-  targetAt?: string | null;
-  planId?: string | null;
-  occurrenceSeq?: number | null;
-  planRevision?: number | null;
+export interface CreateMemoInput extends HubMemoCreateInput {
   attemptCount?: number;
   deliveryStatus?: MemoDeliveryStatus | null;
   wechatJobId?: number | null;
   reasonCode?: string | null;
-  roomKey: string;
-  targetSessionId?: string | null;
-  targetChatId?: string | null;
-  source?: string;
-  title?: string;
-  basis: string;
-  windowStart?: string | null;
-  windowEnd?: string | null;
-  randomFireAt?: string | null;
-  intervalHours?: number | null;
-  expiresAt?: string | null;
   graceMinutes?: number | null;
-  keywords?: string[];
-  knownFacts?: string[];
   knownFactsUpdatedAt?: string | null;
-  acceptCriteria?: string | null;
-  officialDomains?: string[];
   status?: MemoStatus;
-  nextCheckAt?: string | null;
-  notifyWechatChatId?: string | null;
-  metadata?: Record<string, unknown>;
 }
 
 export interface CreateMemoResult {
@@ -78,25 +59,7 @@ export interface CreateMemoResult {
   deferredByQuietHoursTo?: string;
 }
 
-export interface CreateMemoPlanInput {
-  id?: string;
-  idempotencyKey?: string | null;
-  roomKey: string;
-  targetSessionId?: string | null;
-  targetChatId?: string | null;
-  accountId?: string | null;
-  source?: string;
-  title?: string;
-  basis: string;
-  intent?: MemoIntent;
-  scheduleKind: MemoPlanScheduleKind;
-  timeMode?: MemoTimeMode;
-  timezone?: string;
-  rule: MemoPlanRule;
-  override?: MemoTemporaryOverride | null;
-  notifyWechatChatId?: string | null;
-  metadata?: Record<string, unknown>;
-}
+export interface CreateMemoPlanInput extends HubMemoPlanCreateInput {}
 
 export interface ListPlansFilter {
   roomKey?: string;
@@ -603,6 +566,118 @@ function safeParseRecord(raw: string): Record<string, unknown> {
   }
 }
 
+interface MemoIdentityFence {
+  onlyIfActive?: boolean;
+  expectedStatus?: MemoStatus;
+  expectedPlanId?: string | null;
+  expectedOccurrenceSeq?: number | null;
+  expectedPlanRevision?: number | null;
+  expectedWechatJobId?: number | null;
+}
+
+interface PlanUpdateColumns {
+  status?: MemoPlanStatus;
+  ruleJson?: string;
+  overrideJson?: string | null;
+  pausedUntil?: string | null;
+  occurrenceSeq?: number;
+  nextDueAt?: string | null;
+  lastTriggeredAt?: string | null;
+  lastCompletedAt?: string | null;
+  unansweredStreak?: number;
+  metadataJson?: string;
+  bumpRevision?: boolean;
+}
+
+function buildIdentityFenceWhere(
+  id: string,
+  fence: MemoIdentityFence = {},
+): { whereSql: string; params: Array<string | number> } {
+  const clauses = ['id = ?'];
+  const params: Array<string | number> = [id];
+  if (fence.onlyIfActive) {
+    clauses.push("status = 'active'");
+  }
+  if (fence.expectedStatus !== undefined) {
+    clauses.push('status = ?');
+    params.push(fence.expectedStatus);
+  }
+  if (fence.expectedPlanId !== undefined) {
+    if (fence.expectedPlanId === null) {
+      clauses.push('plan_id IS NULL');
+    } else {
+      clauses.push('plan_id = ?');
+      params.push(fence.expectedPlanId);
+    }
+  }
+  if (fence.expectedOccurrenceSeq !== undefined) {
+    if (fence.expectedOccurrenceSeq === null) {
+      clauses.push('occurrence_seq IS NULL');
+    } else {
+      clauses.push('occurrence_seq = ?');
+      params.push(fence.expectedOccurrenceSeq);
+    }
+  }
+  if (fence.expectedPlanRevision !== undefined) {
+    if (fence.expectedPlanRevision === null) {
+      clauses.push('plan_revision IS NULL');
+    } else {
+      clauses.push('plan_revision = ?');
+      params.push(fence.expectedPlanRevision);
+    }
+  }
+  if (fence.expectedWechatJobId !== undefined && fence.expectedWechatJobId !== null) {
+    clauses.push('(wechat_job_id IS NULL OR wechat_job_id = ?)');
+    params.push(fence.expectedWechatJobId);
+  }
+  return { whereSql: clauses.join(' AND '), params };
+}
+
+function sanitizeCreationMetadata(
+  raw: Record<string, unknown> | undefined,
+  allowReservedIdempotencyKey: boolean,
+): Record<string, unknown> {
+  const metadata: Record<string, unknown> = { ...(raw ?? {}) };
+  delete metadata.releasedWechatJobIds;
+  delete metadata.pendingDispatch;
+  if (!allowReservedIdempotencyKey) {
+    for (const metaField of ['idempotencyKey', 'idempotency_key'] as const) {
+      const rawMeta = metadata[metaField];
+      if (typeof rawMeta === 'string' && hasReservedIdempotencyPrefix(rawMeta)) {
+        delete metadata[metaField];
+      }
+    }
+  }
+  return metadata;
+}
+
+function clearPendingDispatchMetadata(metadata: Record<string, unknown>): Record<string, unknown> {
+  if (metadata.pendingDispatch === undefined || metadata.pendingDispatch === null) {
+    return metadata;
+  }
+  return { ...metadata, pendingDispatch: null };
+}
+
+function clearPendingDispatchJson(metadataJson: string): string {
+  const parsed = safeParseRecord(metadataJson);
+  if (parsed.pendingDispatch === undefined || parsed.pendingDispatch === null) {
+    return metadataJson;
+  }
+  return JSON.stringify({ ...parsed, pendingDispatch: null });
+}
+
+function isValidPlanOccurrenceIdempotencyKey(
+  key: string,
+  planId: string | null,
+  occurrenceSeq: number | null,
+): boolean {
+  return (
+    Boolean(planId) &&
+    typeof occurrenceSeq === 'number' &&
+    key === planOccurrenceIdempotencyKey(planId!, occurrenceSeq)
+  );
+}
+
 export function isBareWechatChatId(value: string): boolean {
   if (!value || value.includes(':') || /\s/.test(value)) return false;
   return value.endsWith('@chatroom') || value.startsWith('wxid_');
@@ -910,87 +985,48 @@ export class MemoStore {
              AND result_summary NOT LIKE 'fired_wechat%'`,
         )
         .run();
-      this.db
-        .prepare(
-          `UPDATE memos
-           SET target_chat_id = COALESCE(NULLIF(TRIM(target_chat_id), ''), room_key),
-               room_key = 'wechat:' || room_key
-           WHERE (room_key LIKE '%@chatroom' OR room_key LIKE 'wxid_%')
-             AND room_key NOT LIKE '%:%'`,
-        )
-        .run();
-      this.db
-        .prepare(
-          `UPDATE memos
-           SET target_chat_id = COALESCE(NULLIF(TRIM(target_chat_id), ''), TRIM(SUBSTR(room_key, 7))),
-               room_key = 'wechat:' || TRIM(SUBSTR(room_key, 7))
-           WHERE LOWER(room_key) LIKE 'wxarc:%'
-             AND TRIM(SUBSTR(room_key, 7)) != ''`,
-        )
-        .run();
-      this.backfillIdempotencyKeys();
-      this.db
-        .prepare(
-          `UPDATE memo_idempotency
-           SET room_key = 'wechat:' || room_key
-           WHERE (room_key LIKE '%@chatroom' OR room_key LIKE 'wxid_%')
-             AND room_key NOT LIKE '%:%'`,
-        )
-        .run();
-      this.db
-        .prepare(
-          `UPDATE memo_idempotency
-           SET room_key = 'wechat:' || TRIM(SUBSTR(room_key, 7))
-           WHERE LOWER(room_key) LIKE 'wxarc:%'
-             AND TRIM(SUBSTR(room_key, 7)) != ''`,
-        )
-        .run();
-      if (hasMemoPlans) {
+      const normalizeBareWechatRoom = (table: string, withTargetChatId: boolean): void => {
+        const setTarget = withTargetChatId
+          ? "target_chat_id = COALESCE(NULLIF(TRIM(target_chat_id), ''), room_key), "
+          : '';
         this.db
           .prepare(
-            `UPDATE memo_plans
-             SET target_chat_id = COALESCE(NULLIF(TRIM(target_chat_id), ''), TRIM(SUBSTR(room_key, 7))),
-                 room_key = 'wechat:' || TRIM(SUBSTR(room_key, 7))
-             WHERE LOWER(room_key) LIKE 'wxarc:%'
-               AND TRIM(SUBSTR(room_key, 7)) != ''`,
-          )
-          .run();
-        this.db
-          .prepare(
-            `UPDATE memo_plan_idempotency
-             SET room_key = 'wechat:' || TRIM(SUBSTR(room_key, 7))
-             WHERE LOWER(room_key) LIKE 'wxarc:%'
-               AND TRIM(SUBSTR(room_key, 7)) != ''`,
-          )
-          .run();
-      }
-      if (this.hasTable('memo_facts')) {
-        this.db
-          .prepare(
-            `UPDATE memo_facts
-             SET room_key = 'wechat:' || TRIM(SUBSTR(room_key, 7))
-             WHERE LOWER(room_key) LIKE 'wxarc:%'
-               AND TRIM(SUBSTR(room_key, 7)) != ''`,
-          )
-          .run();
-      }
-      if (hasProactiveBudget) {
-        this.db
-          .prepare(
-            `UPDATE proactive_budget
-             SET room_key = 'wechat:' || room_key
+            `UPDATE ${table}
+             SET ${setTarget}room_key = 'wechat:' || room_key
              WHERE (room_key LIKE '%@chatroom' OR room_key LIKE 'wxid_%')
                AND room_key NOT LIKE '%:%'`,
           )
           .run();
+      };
+      const normalizeWxarcRoom = (table: string, withTargetChatId: boolean): void => {
+        const setTarget = withTargetChatId
+          ? "target_chat_id = COALESCE(NULLIF(TRIM(target_chat_id), ''), TRIM(SUBSTR(room_key, 7))), "
+          : '';
         this.db
           .prepare(
-            `UPDATE proactive_budget
-             SET room_key = 'wechat:' || TRIM(SUBSTR(room_key, 7))
+            `UPDATE ${table}
+             SET ${setTarget}room_key = 'wechat:' || TRIM(SUBSTR(room_key, 7))
              WHERE LOWER(room_key) LIKE 'wxarc:%'
                AND TRIM(SUBSTR(room_key, 7)) != ''`,
           )
           .run();
+      };
+
+      normalizeBareWechatRoom('memos', true);
+      normalizeWxarcRoom('memos', true);
+      this.backfillIdempotencyKeys();
+      normalizeBareWechatRoom('memo_idempotency', false);
+      normalizeWxarcRoom('memo_idempotency', false);
+      if (hasMemoPlans) {
+        normalizeWxarcRoom('memo_plans', true);
+        normalizeWxarcRoom('memo_plan_idempotency', false);
+      }
+      if (this.hasTable('memo_facts')) {
+        normalizeWxarcRoom('memo_facts', false);
+      }
+      if (hasProactiveBudget) {
+        normalizeBareWechatRoom('proactive_budget', false);
+        normalizeWxarcRoom('proactive_budget', false);
       }
     });
   }
@@ -1012,11 +1048,7 @@ export class MemoStore {
     );
     for (const row of existingRows) {
       if (!hasReservedIdempotencyPrefix(row.idempotency_key)) continue;
-      const validPlanKey =
-        Boolean(row.plan_id) &&
-        typeof row.occurrence_seq === 'number' &&
-        row.idempotency_key === planOccurrenceIdempotencyKey(row.plan_id!, row.occurrence_seq);
-      if (!validPlanKey) {
+      if (!isValidPlanOccurrenceIdempotencyKey(row.idempotency_key, row.plan_id, row.occurrence_seq)) {
         deletePoisoned.run(row.idempotency_key);
       }
     }
@@ -1049,12 +1081,11 @@ export class MemoStore {
     for (const row of candidates) {
       const key = String(row.idemp_key || '').trim();
       if (!key) continue;
-      if (hasReservedIdempotencyPrefix(key)) {
-        const validPlanKey =
-          Boolean(row.plan_id) &&
-          typeof row.occurrence_seq === 'number' &&
-          key === planOccurrenceIdempotencyKey(row.plan_id!, row.occurrence_seq);
-        if (!validPlanKey) continue;
+      if (
+        hasReservedIdempotencyPrefix(key) &&
+        !isValidPlanOccurrenceIdempotencyKey(key, row.plan_id, row.occurrence_seq)
+      ) {
+        continue;
       }
       insertStmt.run(key, canonicalizeWechatRoomKey(row.room_key), row.id, row.created_at);
     }
@@ -1155,17 +1186,10 @@ export class MemoStore {
         : null;
     const nowIso = (options.now ?? new Date()).toISOString();
     const id = input.id?.trim() || `memo_${randomUUID()}`;
-    const metadata: Record<string, unknown> = { ...(input.metadata ?? {}) };
-    delete metadata.releasedWechatJobIds;
-    delete metadata.pendingDispatch;
-    if (!options.allowReservedIdempotencyKey) {
-      for (const metaField of ['idempotencyKey', 'idempotency_key'] as const) {
-        const rawMeta = metadata[metaField];
-        if (typeof rawMeta === 'string' && hasReservedIdempotencyPrefix(rawMeta)) {
-          delete metadata[metaField];
-        }
-      }
-    }
+    const metadata = sanitizeCreationMetadata(
+      input.metadata,
+      Boolean(options.allowReservedIdempotencyKey),
+    );
     if (input.intent) metadata.intent = input.intent;
     const resolvedIntent = resolveMemoIntent(input.kind, metadata);
     const cap = this.resolveCapForIntent(resolvedIntent, options);
@@ -1449,41 +1473,17 @@ export class MemoStore {
     },
   ): number {
     const nowIso = now.toISOString();
-    const whereClauses = ['id = ?'];
-    const whereParams: Array<string | number> = [id];
-    if (fence?.onlyIfActive) {
-      whereClauses.push("status = 'active'");
-    }
-    if (fence && fence.expectedPlanId !== undefined) {
-      if (fence.expectedPlanId === null) {
-        whereClauses.push('plan_id IS NULL');
-      } else {
-        whereClauses.push('plan_id = ?');
-        whereParams.push(fence.expectedPlanId);
-      }
-    }
-    if (fence && fence.expectedOccurrenceSeq !== undefined) {
-      if (fence.expectedOccurrenceSeq === null) {
-        whereClauses.push('occurrence_seq IS NULL');
-      } else {
-        whereClauses.push('occurrence_seq = ?');
-        whereParams.push(fence.expectedOccurrenceSeq);
-      }
-    }
-    if (fence && fence.expectedPlanRevision !== undefined) {
-      if (fence.expectedPlanRevision === null) {
-        whereClauses.push('plan_revision IS NULL');
-      } else {
-        whereClauses.push('plan_revision = ?');
-        whereParams.push(fence.expectedPlanRevision);
-      }
-    }
+    const { whereSql, params } = buildIdentityFenceWhere(id, fence);
+    const readCount = (): number => {
+      const row = this.db
+        .prepare('SELECT attempt_count FROM memos WHERE id = ?')
+        .get(id) as { attempt_count: number } | undefined;
+      return Number(row?.attempt_count ?? 0);
+    };
     if (fence && fence.pendingDispatch !== undefined) {
       return this.runInTransaction(() => {
         const existing = this.getMemo(id);
-        if (!existing) {
-          return 0;
-        }
+        if (!existing) return 0;
         const nextMetadata: Record<string, unknown> = {
           ...existing.metadata,
           pendingDispatch: fence.pendingDispatch,
@@ -1494,16 +1494,10 @@ export class MemoStore {
              SET attempt_count = COALESCE(attempt_count, 0) + 1,
                  metadata_json = ?,
                  updated_at = ?
-             WHERE ${whereClauses.join(' AND ')}`,
+             WHERE ${whereSql}`,
           )
-          .run(JSON.stringify(nextMetadata), nowIso, ...whereParams);
-        if (Number(res.changes) === 0) {
-          return 0;
-        }
-        const row = this.db
-          .prepare('SELECT attempt_count FROM memos WHERE id = ?')
-          .get(id) as { attempt_count: number } | undefined;
-        return Number(row?.attempt_count ?? 0);
+          .run(JSON.stringify(nextMetadata), nowIso, ...params);
+        return Number(res.changes) === 0 ? 0 : readCount();
       });
     }
     const res = this.db
@@ -1511,16 +1505,10 @@ export class MemoStore {
         `UPDATE memos
          SET attempt_count = COALESCE(attempt_count, 0) + 1,
              updated_at = ?
-         WHERE ${whereClauses.join(' AND ')}`,
+         WHERE ${whereSql}`,
       )
-      .run(nowIso, ...whereParams);
-    if (Number(res.changes) === 0) {
-      return 0;
-    }
-    const row = this.db
-      .prepare('SELECT attempt_count FROM memos WHERE id = ?')
-      .get(id) as { attempt_count: number } | undefined;
-    return Number(row?.attempt_count ?? 0);
+      .run(nowIso, ...params);
+    return Number(res.changes) === 0 ? 0 : readCount();
   }
 
   markMemoQueued(
@@ -1538,8 +1526,7 @@ export class MemoStore {
   ): MemoRecord | null {
     const existing = this.getMemo(id);
     if (!existing || existing.status !== 'active') return null;
-    const now = patch.now ?? new Date();
-    const nowIso = now.toISOString();
+    const nowIso = (patch.now ?? new Date()).toISOString();
     const nextCheckAt = parseTimestampToUtcIso(patch.nextCheckAt);
     const nextMetadata: Record<string, unknown> = {
       ...existing.metadata,
@@ -1548,32 +1535,12 @@ export class MemoStore {
       queuedAt: nowIso,
       ...(patch.sessionId ? { queuedSessionId: patch.sessionId } : {}),
     };
-    const whereClauses = ['id = ?', "status = 'active'"];
-    const whereParams: Array<string | number> = [id];
-    if (patch.expectedPlanId !== undefined) {
-      if (patch.expectedPlanId === null) {
-        whereClauses.push('plan_id IS NULL');
-      } else {
-        whereClauses.push('plan_id = ?');
-        whereParams.push(patch.expectedPlanId);
-      }
-    }
-    if (patch.expectedOccurrenceSeq !== undefined) {
-      if (patch.expectedOccurrenceSeq === null) {
-        whereClauses.push('occurrence_seq IS NULL');
-      } else {
-        whereClauses.push('occurrence_seq = ?');
-        whereParams.push(patch.expectedOccurrenceSeq);
-      }
-    }
-    if (patch.expectedPlanRevision !== undefined) {
-      if (patch.expectedPlanRevision === null) {
-        whereClauses.push('plan_revision IS NULL');
-      } else {
-        whereClauses.push('plan_revision = ?');
-        whereParams.push(patch.expectedPlanRevision);
-      }
-    }
+    const { whereSql, params } = buildIdentityFenceWhere(id, {
+      onlyIfActive: true,
+      expectedPlanId: patch.expectedPlanId,
+      expectedOccurrenceSeq: patch.expectedOccurrenceSeq,
+      expectedPlanRevision: patch.expectedPlanRevision,
+    });
     const res = this.db
       .prepare(
         `UPDATE memos
@@ -1584,7 +1551,7 @@ export class MemoStore {
              result_summary = ?,
              metadata_json = ?,
              updated_at = ?
-         WHERE ${whereClauses.join(' AND ')}`,
+         WHERE ${whereSql}`,
       )
       .run(
         Math.trunc(patch.jobId),
@@ -1593,12 +1560,9 @@ export class MemoStore {
         `queued_job:${Math.trunc(patch.jobId)}`,
         JSON.stringify(nextMetadata),
         nowIso,
-        ...whereParams,
+        ...params,
       );
-    if (Number(res.changes) === 0) {
-      return null;
-    }
-    return this.getMemo(id);
+    return Number(res.changes) === 0 ? null : this.getMemo(id);
   }
 
   updateMemoStatus(
@@ -1638,42 +1602,9 @@ export class MemoStore {
       ? { ...existing.metadata, ...patch.metadata }
       : existing.metadata;
     const nextMetadata =
-      status !== 'active' &&
-      baseMetadata.pendingDispatch !== undefined &&
-      baseMetadata.pendingDispatch !== null
-        ? { ...baseMetadata, pendingDispatch: null }
-        : baseMetadata;
+      status !== 'active' ? clearPendingDispatchMetadata(baseMetadata) : baseMetadata;
 
-    const whereClauses = ['id = ?'];
-    const whereParams: Array<string | number> = [id];
-    if (patch.expectedStatus !== undefined) {
-      whereClauses.push('status = ?');
-      whereParams.push(patch.expectedStatus);
-    }
-    if (patch.expectedPlanId !== undefined) {
-      if (patch.expectedPlanId === null) {
-        whereClauses.push('plan_id IS NULL');
-      } else {
-        whereClauses.push('plan_id = ?');
-        whereParams.push(patch.expectedPlanId);
-      }
-    }
-    if (patch.expectedOccurrenceSeq !== undefined) {
-      if (patch.expectedOccurrenceSeq === null) {
-        whereClauses.push('occurrence_seq IS NULL');
-      } else {
-        whereClauses.push('occurrence_seq = ?');
-        whereParams.push(patch.expectedOccurrenceSeq);
-      }
-    }
-    if (patch.expectedPlanRevision !== undefined) {
-      if (patch.expectedPlanRevision === null) {
-        whereClauses.push('plan_revision IS NULL');
-      } else {
-        whereClauses.push('plan_revision = ?');
-        whereParams.push(patch.expectedPlanRevision);
-      }
-    }
+    const { whereSql, params } = buildIdentityFenceWhere(id, patch);
 
     const res = this.db
       .prepare(
@@ -1687,7 +1618,7 @@ export class MemoStore {
              reason_code = ?,
              metadata_json = ?,
              updated_at = ?
-         WHERE ${whereClauses.join(' AND ')}`,
+         WHERE ${whereSql}`,
       )
       .run(
         status,
@@ -1699,14 +1630,10 @@ export class MemoStore {
         patch.reasonCode !== undefined ? patch.reasonCode : (existing.reasonCode ?? null),
         JSON.stringify(nextMetadata),
         nowIso,
-        ...whereParams,
+        ...params,
       );
 
-    if (Number(res.changes) === 0) {
-      return null;
-    }
-
-    return this.getMemo(id);
+    return Number(res.changes) === 0 ? null : this.getMemo(id);
   }
 
   updateMemoSchedule(
@@ -1736,9 +1663,7 @@ export class MemoStore {
   ): MemoRecord | null {
     const existing = this.getMemo(id);
     if (!existing) return null;
-    if (patch.onlyIfActive && existing.status !== 'active') {
-      return null;
-    }
+    if (patch.onlyIfActive && existing.status !== 'active') return null;
     if (patch.expectedPlanId !== undefined && (existing.planId ?? null) !== patch.expectedPlanId) {
       return null;
     }
@@ -1797,39 +1722,7 @@ export class MemoStore {
       ? { ...existing.metadata, ...patch.metadata }
       : existing.metadata;
 
-    const whereClauses = ['id = ?'];
-    const whereParams: Array<string | number> = [id];
-    if (patch.onlyIfActive) {
-      whereClauses.push("status = 'active'");
-    }
-    if (patch.expectedPlanId !== undefined) {
-      if (patch.expectedPlanId === null) {
-        whereClauses.push('plan_id IS NULL');
-      } else {
-        whereClauses.push('plan_id = ?');
-        whereParams.push(patch.expectedPlanId);
-      }
-    }
-    if (patch.expectedOccurrenceSeq !== undefined) {
-      if (patch.expectedOccurrenceSeq === null) {
-        whereClauses.push('occurrence_seq IS NULL');
-      } else {
-        whereClauses.push('occurrence_seq = ?');
-        whereParams.push(patch.expectedOccurrenceSeq);
-      }
-    }
-    if (patch.expectedPlanRevision !== undefined) {
-      if (patch.expectedPlanRevision === null) {
-        whereClauses.push('plan_revision IS NULL');
-      } else {
-        whereClauses.push('plan_revision = ?');
-        whereParams.push(patch.expectedPlanRevision);
-      }
-    }
-    if (patch.expectedWechatJobId !== undefined && patch.expectedWechatJobId !== null) {
-      whereClauses.push('(wechat_job_id IS NULL OR wechat_job_id = ?)');
-      whereParams.push(patch.expectedWechatJobId);
-    }
+    const { whereSql, params } = buildIdentityFenceWhere(id, patch);
 
     const res = this.db
       .prepare(
@@ -1849,7 +1742,7 @@ export class MemoStore {
              known_facts_json = ?,
              metadata_json = ?,
              updated_at = ?
-         WHERE ${whereClauses.join(' AND ')}`,
+         WHERE ${whereSql}`,
       )
       .run(
         lastCheckedAt,
@@ -1871,14 +1764,56 @@ export class MemoStore {
         ),
         JSON.stringify(nextMetadata),
         nowIso,
-        ...whereParams,
+        ...params,
       );
 
-    if (Number(res.changes) === 0) {
-      return null;
-    }
+    return Number(res.changes) === 0 ? null : this.getMemo(id);
+  }
 
-    return this.getMemo(id);
+  private findActiveMemoInScope(
+    memoId: string,
+    opts: { roomKey?: string | null; targetSessionId?: string | null; allowCrossRoom?: boolean },
+  ): RawMemoRow | undefined {
+    const allowCrossRoom = opts.allowCrossRoom === true;
+    const requiredRoomKey =
+      typeof opts.roomKey === 'string' && opts.roomKey.trim()
+        ? canonicalizeWechatRoomKey(opts.roomKey)
+        : null;
+    const requiredSessionId =
+      typeof opts.targetSessionId === 'string' && opts.targetSessionId.trim()
+        ? opts.targetSessionId.trim()
+        : null;
+    if (!allowCrossRoom && !requiredRoomKey && !requiredSessionId) {
+      return undefined;
+    }
+    if (allowCrossRoom) {
+      return requiredRoomKey
+        ? (this.db
+            .prepare("SELECT * FROM memos WHERE id = ? AND room_key = ? AND status = 'active'")
+            .get(memoId, requiredRoomKey) as RawMemoRow | undefined)
+        : (this.db
+            .prepare("SELECT * FROM memos WHERE id = ? AND status = 'active'")
+            .get(memoId) as RawMemoRow | undefined);
+    }
+    if (requiredRoomKey && requiredSessionId) {
+      return this.db
+        .prepare(
+          "SELECT * FROM memos WHERE id = ? AND room_key = ? AND (room_key = ? OR target_session_id = ?) AND status = 'active'",
+        )
+        .get(memoId, requiredRoomKey, `session:${requiredSessionId}`, requiredSessionId) as
+        | RawMemoRow
+        | undefined;
+    }
+    if (requiredRoomKey) {
+      return this.db
+        .prepare("SELECT * FROM memos WHERE id = ? AND room_key = ? AND status = 'active'")
+        .get(memoId, requiredRoomKey) as RawMemoRow | undefined;
+    }
+    return this.db
+      .prepare(
+        "SELECT * FROM memos WHERE id = ? AND (room_key = ? OR target_session_id = ?) AND status = 'active'",
+      )
+      .get(memoId, `session:${requiredSessionId!}`, requiredSessionId!) as RawMemoRow | undefined;
   }
 
   cancelMemo(
@@ -1895,67 +1830,15 @@ export class MemoStore {
         : nowOrOptions === undefined
           ? { allowCrossRoom: true }
           : nowOrOptions;
-
-    const allowCrossRoom = opts.allowCrossRoom === true;
-    const requiredRoomKey =
-      typeof opts.roomKey === 'string' && opts.roomKey.trim()
-        ? canonicalizeWechatRoomKey(opts.roomKey)
-        : null;
-    const requiredSessionId =
-      typeof opts.targetSessionId === 'string' && opts.targetSessionId.trim()
-        ? opts.targetSessionId.trim()
-        : null;
-
-    if (!allowCrossRoom && !requiredRoomKey && !requiredSessionId) {
-      return null;
-    }
-
     const nowIso = (opts.now ?? new Date()).toISOString();
 
     return this.runInTransaction(() => {
-      let existingRow: RawMemoRow | undefined;
-      if (allowCrossRoom) {
-        if (requiredRoomKey) {
-          existingRow = this.db
-            .prepare("SELECT * FROM memos WHERE id = ? AND room_key = ? AND status = 'active'")
-            .get(memoId, requiredRoomKey) as RawMemoRow | undefined;
-        } else {
-          existingRow = this.db
-            .prepare("SELECT * FROM memos WHERE id = ? AND status = 'active'")
-            .get(memoId) as RawMemoRow | undefined;
-        }
-      } else if (requiredRoomKey && requiredSessionId) {
-        existingRow = this.db
-          .prepare(
-            "SELECT * FROM memos WHERE id = ? AND room_key = ? AND (room_key = ? OR target_session_id = ?) AND status = 'active'",
-          )
-          .get(memoId, requiredRoomKey, `session:${requiredSessionId}`, requiredSessionId) as
-          | RawMemoRow
-          | undefined;
-      } else if (requiredRoomKey) {
-        existingRow = this.db
-          .prepare("SELECT * FROM memos WHERE id = ? AND room_key = ? AND status = 'active'")
-          .get(memoId, requiredRoomKey) as RawMemoRow | undefined;
-      } else if (requiredSessionId) {
-        existingRow = this.db
-          .prepare(
-            "SELECT * FROM memos WHERE id = ? AND (room_key = ? OR target_session_id = ?) AND status = 'active'",
-          )
-          .get(memoId, `session:${requiredSessionId}`, requiredSessionId) as
-          | RawMemoRow
-          | undefined;
-      }
-
+      const existingRow = this.findActiveMemoInScope(memoId, opts);
       if (!existingRow) {
         return null;
       }
 
-      const existingMeta = safeParseRecord(existingRow.metadata_json);
-      const nextMetadataJson =
-        existingMeta.pendingDispatch !== undefined && existingMeta.pendingDispatch !== null
-          ? JSON.stringify({ ...existingMeta, pendingDispatch: null })
-          : existingRow.metadata_json;
-
+      const nextMetadataJson = clearPendingDispatchJson(existingRow.metadata_json);
       const res = this.db
         .prepare(
           `UPDATE memos
@@ -2064,15 +1947,7 @@ export class MemoStore {
     const now = options.now ?? new Date();
     const nowIso = now.toISOString();
     const id = input.id?.trim() || `plan_${randomUUID()}`;
-    const metadata: Record<string, unknown> = { ...(input.metadata ?? {}) };
-    delete metadata.releasedWechatJobIds;
-    delete metadata.pendingDispatch;
-    for (const metaField of ['idempotencyKey', 'idempotency_key'] as const) {
-      const rawMeta = metadata[metaField];
-      if (typeof rawMeta === 'string' && hasReservedIdempotencyPrefix(rawMeta)) {
-        delete metadata[metaField];
-      }
-    }
+    const metadata = sanitizeCreationMetadata(input.metadata, false);
     if (idempotencyKey) {
       metadata.idempotencyKey = idempotencyKey;
     }
@@ -2417,45 +2292,143 @@ export class MemoStore {
     nowIso: string,
   ): MemoRecord | null {
     const existing = this.getMemo(memoId);
-    const hasPending =
-      existing !== null &&
-      existing.metadata.pendingDispatch !== undefined &&
-      existing.metadata.pendingDispatch !== null;
-    if (hasPending && existing) {
-      this.db
-        .prepare(
-          `UPDATE memos
-           SET status = 'torn',
-               delivery_status = 'cancelled',
-               reason_code = ?,
-               result_summary = ?,
-               next_check_at = NULL,
-               metadata_json = ?,
-               updated_at = ?
-           WHERE id = ? AND status = 'active'`,
-        )
-        .run(
-          reason,
-          reason,
-          JSON.stringify({ ...existing.metadata, pendingDispatch: null }),
-          nowIso,
-          memoId,
-        );
-    } else {
-      this.db
-        .prepare(
-          `UPDATE memos
-           SET status = 'torn',
-               delivery_status = 'cancelled',
-               reason_code = ?,
-               result_summary = ?,
-               next_check_at = NULL,
-               updated_at = ?
-           WHERE id = ? AND status = 'active'`,
-        )
-        .run(reason, reason, nowIso, memoId);
-    }
+    const nextMetadata = existing ? clearPendingDispatchMetadata(existing.metadata) : null;
+    const updateMetadata = Boolean(existing && nextMetadata !== existing.metadata);
+    const sql = `UPDATE memos
+       SET status = 'torn',
+           delivery_status = 'cancelled',
+           reason_code = ?,
+           result_summary = ?,
+           next_check_at = NULL,
+           ${updateMetadata ? 'metadata_json = ?,' : ''}
+           updated_at = ?
+       WHERE id = ? AND status = 'active'`;
+    const params = updateMetadata
+      ? [reason, reason, JSON.stringify(nextMetadata), nowIso, memoId]
+      : [reason, reason, nowIso, memoId];
+    this.db.prepare(sql).run(...params);
     return this.getMemo(memoId);
+  }
+
+  private closeActivePlanOccurrence(
+    planId: string,
+    active: MemoRecord | null,
+    nonStartedReason: string,
+    nowIso: string,
+  ): void {
+    if (active && isOccurrenceDeliveryStarted(active)) {
+      this.supersedeActiveOccurrence(active.id, 'superseded_by_update', nowIso);
+    } else {
+      this.tearActivePlanOccurrences(planId, nonStartedReason, nowIso);
+    }
+  }
+
+  private persistPlanState(
+    planId: string,
+    fields: PlanUpdateColumns,
+    nowIso: string,
+  ): MemoPlanRecord {
+    const sets: string[] = [];
+    const params: Array<string | number | null> = [];
+    if (fields.status !== undefined) {
+      sets.push('status = ?');
+      params.push(fields.status);
+    }
+    if (fields.ruleJson !== undefined) {
+      sets.push('rule_json = ?');
+      params.push(fields.ruleJson);
+    }
+    if (fields.overrideJson !== undefined) {
+      sets.push('override_json = ?');
+      params.push(fields.overrideJson);
+    }
+    if (fields.pausedUntil !== undefined) {
+      sets.push('paused_until = ?');
+      params.push(fields.pausedUntil);
+    }
+    if (fields.occurrenceSeq !== undefined) {
+      sets.push('occurrence_seq = ?');
+      params.push(fields.occurrenceSeq);
+    }
+    if (fields.nextDueAt !== undefined) {
+      sets.push('next_due_at = ?');
+      params.push(fields.nextDueAt);
+    }
+    if (fields.lastTriggeredAt !== undefined) {
+      sets.push('last_triggered_at = ?');
+      params.push(fields.lastTriggeredAt);
+    }
+    if (fields.lastCompletedAt !== undefined) {
+      sets.push('last_completed_at = ?');
+      params.push(fields.lastCompletedAt);
+    }
+    if (fields.unansweredStreak !== undefined) {
+      sets.push('unanswered_streak = ?');
+      params.push(fields.unansweredStreak);
+    }
+    if (fields.metadataJson !== undefined) {
+      sets.push('metadata_json = ?');
+      params.push(fields.metadataJson);
+    }
+    if (fields.bumpRevision) {
+      sets.push('revision = revision + 1');
+    }
+    sets.push('updated_at = ?');
+    params.push(nowIso, planId);
+    this.db.prepare(`UPDATE memo_plans SET ${sets.join(', ')} WHERE id = ?`).run(...params);
+    return this.getPlan(planId)!;
+  }
+
+  private commitPlanNextOccurrence(
+    planId: string,
+    computed: ComputedOccurrence | null,
+    now: Date,
+    fields: PlanUpdateColumns,
+  ): { plan: MemoPlanRecord; occurrence: MemoRecord | null } {
+    const nowIso = now.toISOString();
+    if (!computed) {
+      const endedPlan = this.persistPlanState(
+        planId,
+        { ...fields, status: 'ended', nextDueAt: null },
+        nowIso,
+      );
+      return { plan: endedPlan, occurrence: null };
+    }
+    const updatedPlan = this.persistPlanState(
+      planId,
+      {
+        ...fields,
+        occurrenceSeq: computed.occurrenceSeq,
+        nextDueAt: computed.nextCheckAt,
+      },
+      nowIso,
+    );
+    const occurrence = this.insertOccurrenceRow(updatedPlan, computed, now);
+    return { plan: updatedPlan, occurrence };
+  }
+
+  private syncOccurrenceSchedule(
+    memoId: string,
+    computed: ComputedOccurrence,
+    planRevision: number,
+    now: Date,
+    extra: { reasonCode?: string | null; resultSummary?: string | null } = {},
+  ): MemoRecord | null {
+    return this.updateMemoSchedule(memoId, {
+      targetAt: computed.targetAt,
+      windowStart: computed.windowStart,
+      windowEnd: computed.windowEnd,
+      randomFireAt: computed.randomFireAt,
+      expiresAt: computed.expiresAt,
+      nextCheckAt: computed.nextCheckAt,
+      planRevision,
+      deliveryStatus: null,
+      wechatJobId: null,
+      reasonCode: extra.reasonCode !== undefined ? extra.reasonCode : null,
+      ...(extra.resultSummary !== undefined ? { resultSummary: extra.resultSummary } : {}),
+      metadata: { occurrenceLocalDate: computed.localDate },
+      now,
+    });
   }
 
   private matchesExpectedOccurrenceIdentity(
@@ -2556,26 +2529,121 @@ export class MemoStore {
     return 0;
   }
 
-  private getBlockedLocalDates(plan: MemoPlanRecord, now: Date): Set<string> {
-    if (!this.hasTable('memo_facts')) {
+  private getSettledLocalDates(
+    plan: MemoPlanRecord,
+    now: Date,
+    anchorDate: Date = now,
+  ): Set<string> {
+    if (plan.scheduleKind !== 'daily' && plan.scheduleKind !== 'weekly') {
       return new Set<string>();
     }
-    const kinds: MemoFactKind[] =
-      (plan.scheduleKind === 'daily' || plan.scheduleKind === 'weekly') &&
-      plan.rule.skipIfDone !== false
-        ? ['skip', 'done']
-        : ['skip'];
-    const placeholders = kinds.map(() => '?').join(', ');
+    const earliestMs = Math.min(now.getTime(), anchorDate.getTime());
+    const minSearchParts = addLocalDays(
+      getLocalDateTimeParts(new Date(earliestMs), plan.timezone),
+      -1,
+    );
+    const minSearchDate = formatDatePartsKey(minSearchParts);
+    let cutoffMs = localDateTimeToUtcMs(
+      { ...minSearchParts, hour: 0, minute: 0, second: 0 },
+      plan.timezone,
+    );
+    while (formatLocalDateKey(new Date(cutoffMs - 1), plan.timezone) >= minSearchDate) {
+      cutoffMs -= 3_600_000;
+    }
+    const cutoffIso = new Date(cutoffMs).toISOString();
+    const fallbackNowIso = now.toISOString();
     const rows = this.db
       .prepare(
-        `SELECT DISTINCT fact_date
-         FROM memo_facts
+        `SELECT time_mode, window_start, target_at, random_fire_at, created_at, metadata_json
+         FROM memos
          WHERE plan_id = ?
-           AND fact_kind IN (${placeholders})
-           AND (expires_at IS NULL OR expires_at > ?)`,
+           AND status IN ('fired', 'completed', 'expired')
+           AND (
+             (
+               CASE
+                 WHEN time_mode = 'exact' THEN COALESCE(target_at, window_start, random_fire_at, created_at)
+                 ELSE COALESCE(window_start, target_at, random_fire_at, created_at)
+               END
+             ) >= ?
+             OR (
+               CASE
+                 WHEN json_valid(metadata_json)
+                   THEN CASE
+                     WHEN json_type(metadata_json) = 'object'
+                       AND json_type(metadata_json, '$.occurrenceLocalDate') = 'text'
+                       THEN trim(json_extract(metadata_json, '$.occurrenceLocalDate'))
+                   END
+               END
+             ) >= ?
+           )`,
       )
-      .all(plan.id, ...kinds, now.toISOString()) as unknown as Array<{ fact_date: string }>;
-    return new Set(rows.map((r) => r.fact_date));
+      .all(plan.id, cutoffIso, minSearchDate) as unknown as Array<{
+      time_mode: string | null;
+      window_start: string | null;
+      target_at: string | null;
+      random_fire_at: string | null;
+      created_at: string;
+      metadata_json: string;
+    }>;
+
+    const settledDates = new Set<string>();
+    for (const row of rows) {
+      const localDate = resolveOccurrenceLocalDate(
+        {
+          timeMode: resolveTimeMode(row.time_mode),
+          windowStart: row.window_start,
+          targetAt: row.target_at,
+          randomFireAt: row.random_fire_at,
+          createdAt: row.created_at,
+          metadata: safeParseRecord(row.metadata_json),
+        },
+        plan.timezone,
+        fallbackNowIso,
+      );
+      if (localDate >= minSearchDate) {
+        settledDates.add(localDate);
+      }
+    }
+    return settledDates;
+  }
+
+  private getBlockedLocalDates(
+    plan: MemoPlanRecord,
+    now: Date,
+    anchorDate: Date = now,
+  ): Set<string> {
+    const blocked = new Set<string>();
+    const isCalendarPlan = plan.scheduleKind === 'daily' || plan.scheduleKind === 'weekly';
+
+    if (this.hasTable('memo_facts')) {
+      const kinds: MemoFactKind[] =
+        isCalendarPlan && plan.rule.skipIfDone !== false
+          ? ['skip', 'done']
+          : ['skip'];
+      const placeholders = kinds.map(() => '?').join(', ');
+      const rows = this.db
+        .prepare(
+          `SELECT DISTINCT fact_date
+           FROM memo_facts
+           WHERE plan_id = ?
+             AND fact_kind IN (${placeholders})
+             AND (expires_at IS NULL OR expires_at > ?)`,
+        )
+        .all(plan.id, ...kinds, now.toISOString()) as unknown as Array<{ fact_date: string }>;
+      for (const row of rows) {
+        if (isLocalDateKey(row.fact_date)) {
+          blocked.add(row.fact_date.trim());
+        }
+      }
+    }
+
+    if (isCalendarPlan) {
+      for (const settledDate of this.getSettledLocalDates(plan, now, anchorDate)) {
+        blocked.add(settledDate);
+      }
+    }
+
+    return blocked;
   }
 
   private hasBudgetEntryForMemo(roomKey: string, channel: string, memoId: string): boolean {
@@ -2607,6 +2675,41 @@ export class MemoStore {
     return plan;
   }
 
+  private recordSettlementSideEffects(
+    memo: MemoRecord,
+    opts: Pick<
+      SettleOccurrenceOptions,
+      'recordBudget' | 'ambient' | 'channel' | 'budgetSummary' | 'candidate'
+    >,
+    nowIso: string,
+    allowBudget = true,
+  ): void {
+    const budgetChannel = opts.channel ?? 'wechat';
+    if (
+      allowBudget &&
+      opts.recordBudget &&
+      opts.ambient &&
+      !this.hasBudgetEntryForMemo(memo.roomKey, budgetChannel, memo.id)
+    ) {
+      this.recordProactiveSend({
+        roomKey: memo.roomKey,
+        channel: budgetChannel,
+        memoId: memo.id,
+        summary: opts.budgetSummary ?? memo.title ?? memo.basis,
+        sentAt: nowIso,
+      });
+    }
+    if (opts.candidate) {
+      this.recordSeenUrl(memo.id, {
+        url: opts.candidate.url,
+        title: opts.candidate.title,
+        publishedAt: opts.candidate.publishedAt,
+        verdict: 'accepted',
+        seenAt: nowIso,
+      });
+    }
+  }
+
   settleOccurrenceAndAdvancePlan(opts: SettleOccurrenceOptions): SettleOccurrenceResult {
     const nowIso = opts.current.toISOString();
 
@@ -2625,30 +2728,7 @@ export class MemoStore {
           return { settled: false, memo: currentMemo, plan: null, nextOccurrence: null };
         }
         const alreadyReconciled = currentMemo.metadata?.uncertainReconciledSent === true;
-        const budgetChannel = opts.channel ?? 'wechat';
-        if (
-          opts.recordBudget &&
-          opts.ambient &&
-          !alreadyReconciled &&
-          !this.hasBudgetEntryForMemo(currentMemo.roomKey, budgetChannel, currentMemo.id)
-        ) {
-          this.recordProactiveSend({
-            roomKey: currentMemo.roomKey,
-            channel: budgetChannel,
-            memoId: currentMemo.id,
-            summary: opts.budgetSummary ?? currentMemo.title ?? currentMemo.basis,
-            sentAt: nowIso,
-          });
-        }
-        if (opts.candidate) {
-          this.recordSeenUrl(currentMemo.id, {
-            url: opts.candidate.url,
-            title: opts.candidate.title,
-            publishedAt: opts.candidate.publishedAt,
-            verdict: 'accepted',
-            seenAt: nowIso,
-          });
-        }
+        this.recordSettlementSideEffects(currentMemo, opts, nowIso, !alreadyReconciled);
         const reconciledMemo = this.updateMemoStatus(currentMemo.id, opts.status, {
           deliveryStatus: 'sent',
           wechatJobId: opts.wechatJobId ?? currentMemo.wechatJobId ?? null,
@@ -2703,30 +2783,7 @@ export class MemoStore {
         return { settled: false, memo: this.getMemo(currentMemo.id), plan: null, nextOccurrence: null };
       }
 
-      const budgetChannel = opts.channel ?? 'wechat';
-      if (
-        opts.recordBudget &&
-        opts.ambient &&
-        !this.hasBudgetEntryForMemo(currentMemo.roomKey, budgetChannel, currentMemo.id)
-      ) {
-        this.recordProactiveSend({
-          roomKey: currentMemo.roomKey,
-          channel: budgetChannel,
-          memoId: currentMemo.id,
-          summary: opts.budgetSummary ?? currentMemo.title ?? currentMemo.basis,
-          sentAt: nowIso,
-        });
-      }
-
-      if (opts.candidate) {
-        this.recordSeenUrl(currentMemo.id, {
-          url: opts.candidate.url,
-          title: opts.candidate.title,
-          publishedAt: opts.candidate.publishedAt,
-          verdict: 'accepted',
-          seenAt: nowIso,
-        });
-      }
+      this.recordSettlementSideEffects(currentMemo, opts, nowIso);
 
       let updatedPlan: MemoPlanRecord | null = null;
       let nextOccurrence: MemoRecord | null = null;
@@ -2774,19 +2831,8 @@ export class MemoStore {
             const nextSeq = Math.max(plan.occurrenceSeq, currentMemo.occurrenceSeq ?? 0) + 1;
             let minLocalDate: string | undefined;
             if (plan.scheduleKind === 'daily' || plan.scheduleKind === 'weekly') {
-              const occDate =
-                typeof currentMemo.metadata?.occurrenceLocalDate === 'string' &&
-                currentMemo.metadata.occurrenceLocalDate
-                  ? currentMemo.metadata.occurrenceLocalDate
-                  : formatLocalDateKey(
-                      new Date(
-                        Date.parse(currentMemo.targetAt ?? currentMemo.windowStart ?? nowIso),
-                      ),
-                      plan.timezone,
-                    );
-              const todayLocal = formatLocalDateKey(opts.current, plan.timezone);
-              const dayAfterOcc = nextLocalDateKey(occDate);
-              minLocalDate = dayAfterOcc >= todayLocal ? dayAfterOcc : todayLocal;
+              const occDate = resolveOccurrenceLocalDate(currentMemo, plan.timezone, nowIso);
+              minLocalDate = computeMinLocalDateAfter(occDate, opts.current, plan.timezone);
             }
             const skipLocalDates = this.getBlockedLocalDates(effectivePlan, opts.current);
 
@@ -2798,60 +2844,15 @@ export class MemoStore {
               completedOccurrences: nextCompletedOccurrences,
             });
 
-            if (!computed) {
-              this.db
-                .prepare(
-                  `UPDATE memo_plans
-                   SET status = 'ended',
-                       override_json = ?,
-                       next_due_at = NULL,
-                       last_triggered_at = ?,
-                       last_completed_at = ?,
-                       unanswered_streak = ?,
-                       metadata_json = ?,
-                       updated_at = ?
-                   WHERE id = ?`,
-                )
-                .run(
-                  activeOverride ? JSON.stringify(activeOverride) : null,
-                  nextLastTriggeredAt,
-                  nextLastCompletedAt,
-                  nextStreak,
-                  JSON.stringify(nextPlanMetadata),
-                  nowIso,
-                  plan.id,
-                );
-              updatedPlan = this.getPlan(plan.id);
-            } else {
-              this.db
-                .prepare(
-                  `UPDATE memo_plans
-                   SET occurrence_seq = ?,
-                       override_json = ?,
-                       next_due_at = ?,
-                       last_triggered_at = ?,
-                       last_completed_at = ?,
-                       unanswered_streak = ?,
-                       metadata_json = ?,
-                       updated_at = ?
-                   WHERE id = ?`,
-                )
-                .run(
-                  computed.occurrenceSeq,
-                  activeOverride ? JSON.stringify(activeOverride) : null,
-                  computed.nextCheckAt,
-                  nextLastTriggeredAt,
-                  nextLastCompletedAt,
-                  nextStreak,
-                  JSON.stringify(nextPlanMetadata),
-                  nowIso,
-                  plan.id,
-                );
-              updatedPlan = this.getPlan(plan.id);
-              if (updatedPlan) {
-                nextOccurrence = this.insertOccurrenceRow(updatedPlan, computed, opts.current);
-              }
-            }
+            const committed = this.commitPlanNextOccurrence(plan.id, computed, opts.current, {
+              overrideJson: activeOverride ? JSON.stringify(activeOverride) : null,
+              lastTriggeredAt: nextLastTriggeredAt,
+              lastCompletedAt: nextLastCompletedAt,
+              unansweredStreak: nextStreak,
+              metadataJson: JSON.stringify(nextPlanMetadata),
+            });
+            updatedPlan = committed.plan;
+            nextOccurrence = committed.occurrence;
           }
         }
       }
@@ -2890,7 +2891,6 @@ export class MemoStore {
     } = {},
   ): { plan: MemoPlanRecord; occurrence: MemoRecord | null } | null {
     const now = opts.now ?? new Date();
-    const nowIso = now.toISOString();
 
     return this.runInTransaction(() => {
       const plan = this.getPlan(planId);
@@ -2919,39 +2919,9 @@ export class MemoStore {
         },
       );
 
-      if (!computed) {
-        this.db
-          .prepare(
-            `UPDATE memo_plans
-             SET status = 'ended',
-                 override_json = ?,
-                 next_due_at = NULL,
-                 updated_at = ?
-             WHERE id = ?`,
-          )
-          .run(activeOverride ? JSON.stringify(activeOverride) : null, nowIso, plan.id);
-        return { plan: this.getPlan(plan.id)!, occurrence: null };
-      }
-
-      this.db
-        .prepare(
-          `UPDATE memo_plans
-           SET occurrence_seq = ?,
-               override_json = ?,
-               next_due_at = ?,
-               updated_at = ?
-           WHERE id = ?`,
-        )
-        .run(
-          computed.occurrenceSeq,
-          activeOverride ? JSON.stringify(activeOverride) : null,
-          computed.nextCheckAt,
-          nowIso,
-          plan.id,
-        );
-      const updatedPlan = this.getPlan(plan.id)!;
-      const occurrence = this.insertOccurrenceRow(updatedPlan, computed, now);
-      return { plan: updatedPlan, occurrence };
+      return this.commitPlanNextOccurrence(plan.id, computed, now, {
+        overrideJson: activeOverride ? JSON.stringify(activeOverride) : null,
+      });
     });
   }
 
@@ -2970,78 +2940,20 @@ export class MemoStore {
     const trimmedId = String(memoId || '').trim();
     if (!trimmedId) return null;
 
-    const allowCrossRoom = opts.allowCrossRoom === true;
-    const requiredRoomKey =
-      typeof opts.roomKey === 'string' && opts.roomKey.trim()
-        ? canonicalizeWechatRoomKey(opts.roomKey)
-        : null;
-    const requiredSessionId =
-      typeof opts.targetSessionId === 'string' && opts.targetSessionId.trim()
-        ? opts.targetSessionId.trim()
-        : null;
-    if (!allowCrossRoom && !requiredRoomKey && !requiredSessionId) {
-      return null;
-    }
-
     const now = opts.now ?? new Date();
     const nowIso = now.toISOString();
     const reason = opts.reason || 'cancelled';
 
     return this.runInTransaction(() => {
-      let existingRow: RawMemoRow | undefined;
-      if (allowCrossRoom) {
-        if (requiredRoomKey) {
-          existingRow = this.db
-            .prepare("SELECT * FROM memos WHERE id = ? AND room_key = ? AND status = 'active'")
-            .get(trimmedId, requiredRoomKey) as RawMemoRow | undefined;
-        } else {
-          existingRow = this.db
-            .prepare("SELECT * FROM memos WHERE id = ? AND status = 'active'")
-            .get(trimmedId) as RawMemoRow | undefined;
-        }
-      } else if (requiredRoomKey && requiredSessionId) {
-        existingRow = this.db
-          .prepare(
-            "SELECT * FROM memos WHERE id = ? AND room_key = ? AND (room_key = ? OR target_session_id = ?) AND status = 'active'",
-          )
-          .get(trimmedId, requiredRoomKey, `session:${requiredSessionId}`, requiredSessionId) as
-          | RawMemoRow
-          | undefined;
-      } else if (requiredRoomKey) {
-        existingRow = this.db
-          .prepare("SELECT * FROM memos WHERE id = ? AND room_key = ? AND status = 'active'")
-          .get(trimmedId, requiredRoomKey) as RawMemoRow | undefined;
-      } else if (requiredSessionId) {
-        existingRow = this.db
-          .prepare(
-            "SELECT * FROM memos WHERE id = ? AND (room_key = ? OR target_session_id = ?) AND status = 'active'",
-          )
-          .get(trimmedId, `session:${requiredSessionId}`, requiredSessionId) as
-          | RawMemoRow
-          | undefined;
-      }
-
+      const existingRow = this.findActiveMemoInScope(trimmedId, opts);
       if (!existingRow) return null;
       const existingMemo = mapMemoRow(existingRow);
       const deliveryStarted = isOccurrenceDeliveryStarted(existingMemo);
       const plan = existingMemo.planId ? this.getPlan(existingMemo.planId) : null;
 
-      const occDate = plan
-        ? typeof existingMemo.metadata?.occurrenceLocalDate === 'string' &&
-          existingMemo.metadata.occurrenceLocalDate
-          ? existingMemo.metadata.occurrenceLocalDate
-          : formatLocalDateKey(
-              new Date(Date.parse(existingMemo.targetAt ?? existingMemo.windowStart ?? nowIso)),
-              plan.timezone,
-            )
-        : null;
+      const occDate = plan ? resolveOccurrenceLocalDate(existingMemo, plan.timezone, nowIso) : null;
       const occTargetMs = existingMemo.targetAt ? Date.parse(existingMemo.targetAt) : NaN;
-
-      const skipMetaJson =
-        existingMemo.metadata.pendingDispatch !== undefined &&
-        existingMemo.metadata.pendingDispatch !== null
-          ? JSON.stringify({ ...existingMemo.metadata, pendingDispatch: null })
-          : existingRow.metadata_json;
+      const skipMetaJson = clearPendingDispatchJson(existingRow.metadata_json);
 
       const res = this.db
         .prepare(
@@ -3084,10 +2996,8 @@ export class MemoStore {
       }
 
       if (plan.status !== 'active') {
-        this.db
-          .prepare('UPDATE memo_plans SET revision = revision + 1, updated_at = ? WHERE id = ?')
-          .run(nowIso, plan.id);
-        return { cancelledMemo, plan: this.getPlan(plan.id), nextOccurrence: null };
+        const updatedPlan = this.persistPlanState(plan.id, { bumpRevision: true }, nowIso);
+        return { cancelledMemo, plan: updatedPlan, nextOccurrence: null };
       }
 
       const activeOverride = getActiveOverride(plan.override, now);
@@ -3103,11 +3013,9 @@ export class MemoStore {
           : now;
       let minLocalDate: string | undefined;
       if ((plan.scheduleKind === 'daily' || plan.scheduleKind === 'weekly') && occDate) {
-        const todayLocal = formatLocalDateKey(now, plan.timezone);
-        const dayAfterOcc = nextLocalDateKey(occDate);
-        minLocalDate = dayAfterOcc >= todayLocal ? dayAfterOcc : todayLocal;
+        minLocalDate = computeMinLocalDateAfter(occDate, now, plan.timezone);
       }
-      const skipLocalDates = this.getBlockedLocalDates(plan, now);
+      const skipLocalDates = this.getBlockedLocalDates(plan, now, anchor);
 
       const computed = computeNextOccurrence(
         { ...plan, override: activeOverride, metadata: nextPlanMetadata },
@@ -3123,49 +3031,16 @@ export class MemoStore {
         },
       );
 
-      if (!computed) {
-        this.db
-          .prepare(
-            `UPDATE memo_plans
-             SET status = 'ended',
-                 override_json = ?,
-                 next_due_at = NULL,
-                 metadata_json = ?,
-                 revision = revision + 1,
-                 updated_at = ?
-             WHERE id = ?`,
-          )
-          .run(
-            activeOverride ? JSON.stringify(activeOverride) : null,
-            JSON.stringify(nextPlanMetadata),
-            nowIso,
-            plan.id,
-          );
-        return { cancelledMemo, plan: this.getPlan(plan.id), nextOccurrence: null };
-      }
-
-      this.db
-        .prepare(
-          `UPDATE memo_plans
-           SET occurrence_seq = ?,
-               override_json = ?,
-               next_due_at = ?,
-               metadata_json = ?,
-               revision = revision + 1,
-               updated_at = ?
-           WHERE id = ?`,
-        )
-        .run(
-          computed.occurrenceSeq,
-          activeOverride ? JSON.stringify(activeOverride) : null,
-          computed.nextCheckAt,
-          JSON.stringify(nextPlanMetadata),
-          nowIso,
-          plan.id,
-        );
-      const updatedPlan = this.getPlan(plan.id)!;
-      const nextOccurrence = this.insertOccurrenceRow(updatedPlan, computed, now);
-      return { cancelledMemo, plan: updatedPlan, nextOccurrence };
+      const committed = this.commitPlanNextOccurrence(plan.id, computed, now, {
+        overrideJson: activeOverride ? JSON.stringify(activeOverride) : null,
+        metadataJson: JSON.stringify(nextPlanMetadata),
+        bumpRevision: true,
+      });
+      return {
+        cancelledMemo,
+        plan: committed.plan,
+        nextOccurrence: committed.occurrence,
+      };
     });
   }
 
@@ -3188,18 +3063,11 @@ export class MemoStore {
       if (!plan || plan.status === 'cancelled' || plan.status === 'ended') return null;
 
       this.tearActivePlanOccurrences(plan.id, opts.reason || 'plan_paused', nowIso);
-      this.db
-        .prepare(
-          `UPDATE memo_plans
-           SET status = 'paused',
-               paused_until = ?,
-               next_due_at = NULL,
-               revision = revision + 1,
-               updated_at = ?
-           WHERE id = ?`,
-        )
-        .run(pausedUntil, nowIso, plan.id);
-      return this.getPlan(plan.id);
+      return this.persistPlanState(
+        plan.id,
+        { status: 'paused', pausedUntil, nextDueAt: null, bumpRevision: true },
+        nowIso,
+      );
     });
   }
 
@@ -3221,26 +3089,36 @@ export class MemoStore {
       if (!plan || plan.status === 'cancelled' || plan.status === 'ended') return null;
 
       const activeOverride = getActiveOverride(plan.override, now);
+      const overrideJson = activeOverride ? JSON.stringify(activeOverride) : null;
+      const completedOccurrences = this.getCompletedOccurrences(plan);
+      const skipLocalDates = this.getBlockedLocalDates(plan, now);
       const existingActive = this.getActiveOccurrenceForPlan(plan.id);
-      if (existingActive && !isOccurrenceDeliveryStarted(existingActive)) {
-        this.db
-          .prepare(
-            `UPDATE memo_plans
-             SET status = 'active',
-                 paused_until = NULL,
-                 override_json = ?,
-                 next_due_at = ?,
-                 revision = revision + 1,
-                 updated_at = ?
-             WHERE id = ?`,
-          )
-          .run(
-            activeOverride ? JSON.stringify(activeOverride) : null,
-            existingActive.nextCheckAt,
-            nowIso,
-            plan.id,
-          );
-        const updatedPlan = this.getPlan(plan.id)!;
+      const existingLocalDate = existingActive
+        ? resolveOccurrenceLocalDate(existingActive, plan.timezone, nowIso)
+        : null;
+      const reachedMaxOccurrences =
+        plan.rule.maxOccurrences !== null &&
+        plan.rule.maxOccurrences !== undefined &&
+        completedOccurrences >= plan.rule.maxOccurrences;
+      const existingBlocked = Boolean(existingLocalDate && skipLocalDates.has(existingLocalDate));
+
+      if (
+        existingActive &&
+        !isOccurrenceDeliveryStarted(existingActive) &&
+        !reachedMaxOccurrences &&
+        !existingBlocked
+      ) {
+        const updatedPlan = this.persistPlanState(
+          plan.id,
+          {
+            status: 'active',
+            pausedUntil: null,
+            overrideJson,
+            nextDueAt: existingActive.nextCheckAt,
+            bumpRevision: true,
+          },
+          nowIso,
+        );
         const synced = this.updateMemoSchedule(existingActive.id, {
           planRevision: updatedPlan.revision,
           now,
@@ -3249,12 +3127,10 @@ export class MemoStore {
       }
 
       if (existingActive) {
-        this.supersedeActiveOccurrence(existingActive.id, 'superseded_by_update', nowIso);
+        this.closeActivePlanOccurrence(plan.id, existingActive, 'superseded_by_update', nowIso);
       }
 
       const nextSeq = Math.max(plan.occurrenceSeq, existingActive?.occurrenceSeq ?? 0) + 1;
-      const completedOccurrences = this.getCompletedOccurrences(plan);
-      const skipLocalDates = this.getBlockedLocalDates(plan, now);
       const computed = computeNextOccurrence(
         { ...plan, override: activeOverride },
         now,
@@ -3268,44 +3144,12 @@ export class MemoStore {
         },
       );
 
-      if (!computed) {
-        this.db
-          .prepare(
-            `UPDATE memo_plans
-             SET status = 'ended',
-                 paused_until = NULL,
-                 override_json = ?,
-                 next_due_at = NULL,
-                 revision = revision + 1,
-                 updated_at = ?
-             WHERE id = ?`,
-          )
-          .run(activeOverride ? JSON.stringify(activeOverride) : null, nowIso, plan.id);
-        return { plan: this.getPlan(plan.id)!, occurrence: null };
-      }
-
-      this.db
-        .prepare(
-          `UPDATE memo_plans
-           SET status = 'active',
-               paused_until = NULL,
-               override_json = ?,
-               occurrence_seq = ?,
-               next_due_at = ?,
-               revision = revision + 1,
-               updated_at = ?
-           WHERE id = ?`,
-        )
-        .run(
-          activeOverride ? JSON.stringify(activeOverride) : null,
-          computed.occurrenceSeq,
-          computed.nextCheckAt,
-          nowIso,
-          plan.id,
-        );
-      const updatedPlan = this.getPlan(plan.id)!;
-      const occurrence = this.insertOccurrenceRow(updatedPlan, computed, now);
-      return { plan: updatedPlan, occurrence };
+      return this.commitPlanNextOccurrence(plan.id, computed, now, {
+        status: 'active',
+        pausedUntil: null,
+        overrideJson,
+        bumpRevision: true,
+      });
     });
   }
 
@@ -3330,13 +3174,7 @@ export class MemoStore {
 
       const active = this.getActiveOccurrenceForPlan(plan.id);
       const activeLocalDate = active
-        ? (typeof active.metadata?.occurrenceLocalDate === 'string' &&
-          active.metadata.occurrenceLocalDate
-            ? active.metadata.occurrenceLocalDate
-            : formatLocalDateKey(
-                new Date(Date.parse(active.targetAt ?? active.windowStart ?? nowIso)),
-                plan.timezone,
-              ))
+        ? resolveOccurrenceLocalDate(active, plan.timezone, nowIso)
         : null;
       const requestedDate = opts.date?.trim() || null;
       const todayLocal = formatLocalDateKey(now, plan.timezone);
@@ -3366,10 +3204,7 @@ export class MemoStore {
           isFutureDateRelativeToActive ||
           (requestedDate && active && activeLocalDate && requestedDate !== activeLocalDate)
         ) {
-          this.db
-            .prepare('UPDATE memo_plans SET updated_at = ? WHERE id = ?')
-            .run(nowIso, plan.id);
-          return { plan: this.getPlan(plan.id)!, occurrence: active };
+          return { plan: this.persistPlanState(plan.id, {}, nowIso), occurrence: active };
         }
       } else if (requestedDate && active && activeLocalDate && requestedDate < activeLocalDate) {
         this.recordFact({
@@ -3381,17 +3216,10 @@ export class MemoStore {
           expiresAt: localMidnightUtcIsoForNextDay(requestedDate, plan.timezone),
           now,
         });
-        this.db
-          .prepare('UPDATE memo_plans SET updated_at = ? WHERE id = ?')
-          .run(nowIso, plan.id);
-        return { plan: this.getPlan(plan.id)!, occurrence: active };
+        return { plan: this.persistPlanState(plan.id, {}, nowIso), occurrence: active };
       }
 
-      if (active && isOccurrenceDeliveryStarted(active)) {
-        this.supersedeActiveOccurrence(active.id, 'superseded_by_update', nowIso);
-      } else {
-        this.tearActivePlanOccurrences(plan.id, opts.reason || 'skipped_by_user', nowIso);
-      }
+      this.closeActivePlanOccurrence(plan.id, active, opts.reason || 'skipped_by_user', nowIso);
 
       const nextCompletedOccurrences =
         this.getCompletedOccurrences(plan) + (active ? 1 : 0);
@@ -3399,14 +3227,13 @@ export class MemoStore {
         ...plan.metadata,
         completedOccurrences: nextCompletedOccurrences,
       };
+      const metadataJson = JSON.stringify(nextPlanMetadata);
 
       if (plan.status !== 'active') {
-        this.db
-          .prepare(
-            'UPDATE memo_plans SET metadata_json = ?, revision = revision + 1, updated_at = ? WHERE id = ?',
-          )
-          .run(JSON.stringify(nextPlanMetadata), nowIso, plan.id);
-        return { plan: this.getPlan(plan.id)!, occurrence: null };
+        return {
+          plan: this.persistPlanState(plan.id, { metadataJson, bumpRevision: true }, nowIso),
+          occurrence: null,
+        };
       }
 
       const activeOverride = getActiveOverride(plan.override, now);
@@ -3417,11 +3244,9 @@ export class MemoStore {
           : now;
       let minLocalDate: string | undefined;
       if (plan.scheduleKind === 'daily' || plan.scheduleKind === 'weekly') {
-        const todayLocal = formatLocalDateKey(now, plan.timezone);
-        const dayAfterSkip = nextLocalDateKey(skipDate);
-        minLocalDate = dayAfterSkip >= todayLocal ? dayAfterSkip : todayLocal;
+        minLocalDate = computeMinLocalDateAfter(skipDate, now, plan.timezone);
       }
-      const skipLocalDates = this.getBlockedLocalDates(plan, now);
+      const skipLocalDates = this.getBlockedLocalDates(plan, now, anchor);
 
       const computed = computeNextOccurrence(
         { ...plan, override: activeOverride, metadata: nextPlanMetadata },
@@ -3437,43 +3262,13 @@ export class MemoStore {
         },
       );
 
-      if (!computed) {
-        this.db
-          .prepare(
-            `UPDATE memo_plans
-             SET status = 'ended',
-                 next_due_at = NULL,
-                 metadata_json = ?,
-                 revision = revision + 1,
-                 updated_at = ?
-             WHERE id = ?`,
-          )
-          .run(JSON.stringify(nextPlanMetadata), nowIso, plan.id);
-        return { plan: this.getPlan(plan.id)!, occurrence: null };
-      }
-
-      this.db
-        .prepare(
-          `UPDATE memo_plans
-           SET occurrence_seq = ?,
-               override_json = ?,
-               next_due_at = ?,
-               metadata_json = ?,
-               revision = revision + 1,
-               updated_at = ?
-           WHERE id = ?`,
-        )
-        .run(
-          computed.occurrenceSeq,
-          activeOverride ? JSON.stringify(activeOverride) : null,
-          computed.nextCheckAt,
-          JSON.stringify(nextPlanMetadata),
-          nowIso,
-          plan.id,
-        );
-      const updatedPlan = this.getPlan(plan.id)!;
-      const occurrence = this.insertOccurrenceRow(updatedPlan, computed, now);
-      return { plan: updatedPlan, occurrence };
+      return this.commitPlanNextOccurrence(plan.id, computed, now, {
+        ...(computed
+          ? { overrideJson: activeOverride ? JSON.stringify(activeOverride) : null }
+          : {}),
+        metadataJson,
+        bumpRevision: true,
+      });
     });
   }
 
@@ -3494,18 +3289,11 @@ export class MemoStore {
       if (!plan) return null;
 
       this.tearActivePlanOccurrences(plan.id, opts.reason || 'plan_cancelled', nowIso);
-      this.db
-        .prepare(
-          `UPDATE memo_plans
-           SET status = 'cancelled',
-               paused_until = NULL,
-               next_due_at = NULL,
-               revision = revision + 1,
-               updated_at = ?
-           WHERE id = ?`,
-        )
-        .run(nowIso, plan.id);
-      return this.getPlan(plan.id);
+      return this.persistPlanState(
+        plan.id,
+        { status: 'cancelled', pausedUntil: null, nextDueAt: null, bumpRevision: true },
+        nowIso,
+      );
     });
   }
 
@@ -3536,6 +3324,12 @@ export class MemoStore {
       const nextOverride =
         patch.override !== undefined ? patch.override : getActiveOverride(plan.override, now);
       const nextStreak = patch.resetStreak ? 0 : plan.unansweredStreak;
+      const sharedFields: PlanUpdateColumns = {
+        ruleJson: JSON.stringify(nextRule),
+        overrideJson: nextOverride ? JSON.stringify(nextOverride) : null,
+        unansweredStreak: nextStreak,
+        bumpRevision: true,
+      };
 
       const previewPlan: MemoPlanRecord = {
         ...plan,
@@ -3548,24 +3342,10 @@ export class MemoStore {
       const active = this.getActiveOccurrenceForPlan(plan.id);
 
       if (plan.status !== 'active') {
-        this.db
-          .prepare(
-            `UPDATE memo_plans
-             SET rule_json = ?,
-                 override_json = ?,
-                 unanswered_streak = ?,
-                 revision = revision + 1,
-                 updated_at = ?
-             WHERE id = ?`,
-          )
-          .run(
-            JSON.stringify(nextRule),
-            nextOverride ? JSON.stringify(nextOverride) : null,
-            nextStreak,
-            nowIso,
-            plan.id,
-          );
-        return { plan: this.getPlan(plan.id)!, occurrence: null };
+        return {
+          plan: this.persistPlanState(plan.id, sharedFields, nowIso),
+          occurrence: null,
+        };
       }
 
       const mustSupersede = Boolean(active && isOccurrenceDeliveryStarted(active));
@@ -3574,90 +3354,47 @@ export class MemoStore {
           ? (active.occurrenceSeq ?? plan.occurrenceSeq)
           : Math.max(plan.occurrenceSeq, active?.occurrenceSeq ?? 0) + 1;
       const completedOccurrences = this.getCompletedOccurrences(plan);
-      const skipLocalDates = this.getBlockedLocalDates(previewPlan, now);
+      const anchor = patch.reanchorFrom ?? now;
+      const skipLocalDates = this.getBlockedLocalDates(previewPlan, now, anchor);
       const computed = computeNextOccurrence(previewPlan, now, seq, {
         rng: patch.rng,
         tickIntervalMs: patch.tickIntervalMs,
-        anchorDate: patch.reanchorFrom ?? now,
+        anchorDate: anchor,
         skipLocalDates,
         isInitial: true,
         completedOccurrences,
       });
 
       if (!computed) {
-        if (mustSupersede && active) {
-          this.supersedeActiveOccurrence(active.id, 'superseded_by_update', nowIso);
-        } else {
-          this.tearActivePlanOccurrences(plan.id, 'plan_ended', nowIso);
-        }
-        this.db
-          .prepare(
-            `UPDATE memo_plans
-             SET status = 'ended',
-                 rule_json = ?,
-                 override_json = ?,
-                 unanswered_streak = ?,
-                 next_due_at = NULL,
-                 revision = revision + 1,
-                 updated_at = ?
-             WHERE id = ?`,
-          )
-          .run(
-            JSON.stringify(nextRule),
-            nextOverride ? JSON.stringify(nextOverride) : null,
-            nextStreak,
-            nowIso,
+        this.closeActivePlanOccurrence(plan.id, active, 'plan_ended', nowIso);
+        return {
+          plan: this.persistPlanState(
             plan.id,
-          );
-        return { plan: this.getPlan(plan.id)!, occurrence: null };
+            { ...sharedFields, status: 'ended', nextDueAt: null },
+            nowIso,
+          ),
+          occurrence: null,
+        };
       }
 
       if (mustSupersede && active) {
         this.supersedeActiveOccurrence(active.id, 'superseded_by_update', nowIso);
       }
 
-      this.db
-        .prepare(
-          `UPDATE memo_plans
-           SET rule_json = ?,
-               override_json = ?,
-               unanswered_streak = ?,
-               occurrence_seq = ?,
-               next_due_at = ?,
-               revision = revision + 1,
-               updated_at = ?
-           WHERE id = ?`,
-        )
-        .run(
-          JSON.stringify(nextRule),
-          nextOverride ? JSON.stringify(nextOverride) : null,
-          nextStreak,
-          computed.occurrenceSeq,
-          computed.nextCheckAt,
-          nowIso,
-          plan.id,
-        );
-      const updatedPlan = this.getPlan(plan.id)!;
+      const updatedPlan = this.persistPlanState(
+        plan.id,
+        {
+          ...sharedFields,
+          occurrenceSeq: computed.occurrenceSeq,
+          nextDueAt: computed.nextCheckAt,
+        },
+        nowIso,
+      );
 
-      let occurrence: MemoRecord | null;
-      if (active && !mustSupersede) {
-        occurrence = this.updateMemoSchedule(active.id, {
-          targetAt: computed.targetAt,
-          windowStart: computed.windowStart,
-          windowEnd: computed.windowEnd,
-          randomFireAt: computed.randomFireAt,
-          expiresAt: computed.expiresAt,
-          nextCheckAt: computed.nextCheckAt,
-          planRevision: updatedPlan.revision,
-          deliveryStatus: null,
-          wechatJobId: null,
-          reasonCode: null,
-          metadata: { occurrenceLocalDate: computed.localDate },
-          now,
-        });
-      } else {
-        occurrence = this.insertOccurrenceRow(updatedPlan, computed, now);
-      }
+      const occurrence =
+        active && !mustSupersede
+          ? this.syncOccurrenceSchedule(active.id, computed, updatedPlan.revision, now)
+          : this.insertOccurrenceRow(updatedPlan, computed, now);
 
       return { plan: updatedPlan, occurrence };
     });
@@ -3694,6 +3431,7 @@ export class MemoStore {
       });
 
       const activeOverride = getActiveOverride(plan.override, now);
+      const overrideJson = activeOverride ? JSON.stringify(activeOverride) : null;
       const active = this.getActiveOccurrenceForPlan(plan.id);
       let previousOccurrence: MemoRecord | null = null;
       let occurrence: MemoRecord | null = active;
@@ -3713,10 +3451,12 @@ export class MemoStore {
               ? (active.occurrenceSeq ?? plan.occurrenceSeq)
               : Math.max(plan.occurrenceSeq, active?.occurrenceSeq ?? 0) + 1;
           const completedOccurrences = this.getCompletedOccurrences(plan);
+          const skipLocalDates = this.getBlockedLocalDates(previewPlan, now);
           const computed = computeNextOccurrence(previewPlan, now, seq, {
             rng: opts.rng,
             tickIntervalMs: opts.tickIntervalMs,
             anchorDate: now,
+            skipLocalDates,
             completedOccurrences,
           });
           if (!computed) {
@@ -3730,102 +3470,58 @@ export class MemoStore {
                     now,
                   });
             }
-            this.db
-              .prepare(
-                `UPDATE memo_plans
-                 SET status = 'ended',
-                     override_json = ?,
-                     next_due_at = NULL,
-                     last_completed_at = ?,
-                     unanswered_streak = 0,
-                     revision = revision + 1,
-                     updated_at = ?
-                 WHERE id = ?`,
-              )
-              .run(
-                activeOverride ? JSON.stringify(activeOverride) : null,
-                nowIso,
-                nowIso,
-                plan.id,
-              );
-            occurrence = null;
-          } else {
-            if (mustSupersede && active) {
-              previousOccurrence = this.supersedeActiveOccurrence(
-                active.id,
-                'superseded_by_update',
-                nowIso,
-              );
-            }
-            this.db
-              .prepare(
-                `UPDATE memo_plans
-                 SET override_json = ?,
-                     occurrence_seq = ?,
-                     next_due_at = ?,
-                     last_completed_at = ?,
-                     unanswered_streak = 0,
-                     revision = revision + 1,
-                     updated_at = ?
-                 WHERE id = ?`,
-              )
-              .run(
-                activeOverride ? JSON.stringify(activeOverride) : null,
-                computed.occurrenceSeq,
-                computed.nextCheckAt,
-                nowIso,
-                nowIso,
-                plan.id,
-              );
-            const updatedPlan = this.getPlan(plan.id)!;
-            if (active && !mustSupersede) {
-              occurrence = this.updateMemoSchedule(active.id, {
-                targetAt: computed.targetAt,
-                windowStart: computed.windowStart,
-                windowEnd: computed.windowEnd,
-                randomFireAt: computed.randomFireAt,
-                expiresAt: computed.expiresAt,
-                nextCheckAt: computed.nextCheckAt,
-                planRevision: updatedPlan.revision,
-                deliveryStatus: null,
-                wechatJobId: null,
-                reasonCode: 'reanchored_on_done',
-                resultSummary: opts.note || 'reanchored_on_done',
-                metadata: { occurrenceLocalDate: computed.localDate },
-                now,
-              });
-            } else {
-              occurrence = this.insertOccurrenceRow(updatedPlan, computed, now);
-            }
+            const endedPlan = this.persistPlanState(
+              plan.id,
+              {
+                status: 'ended',
+                overrideJson,
+                nextDueAt: null,
+                lastCompletedAt: nowIso,
+                unansweredStreak: 0,
+                bumpRevision: true,
+              },
+              nowIso,
+            );
+            return { plan: endedPlan, fact, occurrence: null, previousOccurrence };
           }
-        } else {
-          this.db
-            .prepare(
-              `UPDATE memo_plans
-               SET last_completed_at = ?,
-                   unanswered_streak = 0,
-                   revision = revision + 1,
-                   updated_at = ?
-               WHERE id = ?`,
-            )
-            .run(nowIso, nowIso, plan.id);
+          if (mustSupersede && active) {
+            previousOccurrence = this.supersedeActiveOccurrence(
+              active.id,
+              'superseded_by_update',
+              nowIso,
+            );
+          }
+          const updatedPlan = this.persistPlanState(
+            plan.id,
+            {
+              overrideJson,
+              occurrenceSeq: computed.occurrenceSeq,
+              nextDueAt: computed.nextCheckAt,
+              lastCompletedAt: nowIso,
+              unansweredStreak: 0,
+              bumpRevision: true,
+            },
+            nowIso,
+          );
+          occurrence =
+            active && !mustSupersede
+              ? this.syncOccurrenceSchedule(active.id, computed, updatedPlan.revision, now, {
+                  reasonCode: 'reanchored_on_done',
+                  resultSummary: opts.note || 'reanchored_on_done',
+                })
+              : this.insertOccurrenceRow(updatedPlan, computed, now);
+          return { plan: updatedPlan, fact, occurrence, previousOccurrence };
         }
-        return {
-          plan: this.getPlan(plan.id)!,
-          fact,
-          occurrence,
-          previousOccurrence,
-        };
+        const updatedPlan = this.persistPlanState(
+          plan.id,
+          { lastCompletedAt: nowIso, unansweredStreak: 0, bumpRevision: true },
+          nowIso,
+        );
+        return { plan: updatedPlan, fact, occurrence, previousOccurrence };
       }
 
       const activeLocalDate = active
-        ? (typeof active.metadata?.occurrenceLocalDate === 'string' &&
-          active.metadata.occurrenceLocalDate
-            ? active.metadata.occurrenceLocalDate
-            : formatLocalDateKey(
-                new Date(Date.parse(active.targetAt ?? active.windowStart ?? nowIso)),
-                plan.timezone,
-              ))
+        ? resolveOccurrenceLocalDate(active, plan.timezone, nowIso)
         : null;
 
       const shouldSkipToday = plan.rule.skipIfDone !== false;
@@ -3846,6 +3542,7 @@ export class MemoStore {
           ...plan.metadata,
           completedOccurrences: nextCompletedOccurrences,
         };
+        const metadataJson = JSON.stringify(nextPlanMetadata);
         if (plan.status === 'active') {
           const nextSeq = Math.max(plan.occurrenceSeq, active.occurrenceSeq ?? 0) + 1;
           const skipLocalDates = this.getBlockedLocalDates(plan, now);
@@ -3856,81 +3553,41 @@ export class MemoStore {
             {
               rng: opts.rng,
               tickIntervalMs: opts.tickIntervalMs,
-              minLocalDate: nextLocalDateKey(localToday),
+              minLocalDate: computeMinLocalDateAfter(localToday, now, plan.timezone),
               skipLocalDates,
               completedOccurrences: nextCompletedOccurrences,
             },
           );
-          if (!computed) {
-            this.db
-              .prepare(
-                `UPDATE memo_plans
-                 SET status = 'ended',
-                     next_due_at = NULL,
-                     last_completed_at = ?,
-                     unanswered_streak = 0,
-                     metadata_json = ?,
-                     revision = revision + 1,
-                     updated_at = ?
-                 WHERE id = ?`,
-              )
-              .run(nowIso, JSON.stringify(nextPlanMetadata), nowIso, plan.id);
-            occurrence = null;
-          } else {
-            this.db
-              .prepare(
-                `UPDATE memo_plans
-                 SET occurrence_seq = ?,
-                     next_due_at = ?,
-                     last_completed_at = ?,
-                     unanswered_streak = 0,
-                     metadata_json = ?,
-                     revision = revision + 1,
-                     updated_at = ?
-                 WHERE id = ?`,
-              )
-              .run(
-                computed.occurrenceSeq,
-                computed.nextCheckAt,
-                nowIso,
-                JSON.stringify(nextPlanMetadata),
-                nowIso,
-                plan.id,
-              );
-            const updatedPlan = this.getPlan(plan.id)!;
-            occurrence = this.insertOccurrenceRow(updatedPlan, computed, now);
-          }
-        } else {
-          this.db
-            .prepare(
-              `UPDATE memo_plans
-               SET last_completed_at = ?,
-                   unanswered_streak = 0,
-                   metadata_json = ?,
-                   revision = revision + 1,
-                   updated_at = ?
-               WHERE id = ?`,
-            )
-            .run(nowIso, JSON.stringify(nextPlanMetadata), nowIso, plan.id);
-          occurrence = null;
+          const committed = this.commitPlanNextOccurrence(plan.id, computed, now, {
+            lastCompletedAt: nowIso,
+            unansweredStreak: 0,
+            metadataJson,
+            bumpRevision: true,
+          });
+          return {
+            plan: committed.plan,
+            fact,
+            occurrence: committed.occurrence,
+            previousOccurrence,
+          };
         }
-      } else {
-        this.db
-          .prepare(
-            `UPDATE memo_plans
-             SET last_completed_at = ?,
-                 unanswered_streak = 0,
-                 updated_at = ?
-             WHERE id = ?`,
-          )
-          .run(nowIso, nowIso, plan.id);
-        occurrence = active;
+        const updatedPlan = this.persistPlanState(
+          plan.id,
+          { lastCompletedAt: nowIso, unansweredStreak: 0, metadataJson, bumpRevision: true },
+          nowIso,
+        );
+        return { plan: updatedPlan, fact, occurrence: null, previousOccurrence };
       }
 
+      const updatedPlan = this.persistPlanState(
+        plan.id,
+        { lastCompletedAt: nowIso, unansweredStreak: 0 },
+        nowIso,
+      );
       return {
-        plan: this.getPlan(plan.id)!,
+        plan: updatedPlan,
         fact,
-        occurrence,
+        occurrence: active,
         previousOccurrence,
       };
     });
@@ -4001,6 +3658,31 @@ export class MemoStore {
     return new Date(now.getTime() - windowHours * 3_600_000);
   }
 
+  private resolveBudgetWindow(
+    roomKey: string,
+    options: {
+      mode?: ProactiveBudgetMode;
+      windowHours?: number;
+      maxPerRoom?: number;
+      now?: Date;
+    },
+  ): {
+    normalizedRoomKey: string;
+    mode: ProactiveBudgetMode;
+    windowHours: number;
+    limit: number;
+    now: Date;
+    sinceIso: string;
+  } {
+    const normalizedRoomKey = canonicalizeWechatRoomKey(roomKey);
+    const mode = options.mode ?? this.proactiveBudgetMode;
+    const windowHours = Math.max(1, Number(options.windowHours) || this.proactiveBudgetHours);
+    const limit = Math.max(1, Number(options.maxPerRoom) || this.proactiveBudgetMaxPerRoom);
+    const now = options.now ?? new Date();
+    const sinceIso = this.resolveBudgetWindowStart(now, mode, windowHours).toISOString();
+    return { normalizedRoomKey, mode, windowHours, limit, now, sinceIso };
+  }
+
   countProactiveInWindow(
     roomKey: string,
     options: {
@@ -4010,25 +3692,17 @@ export class MemoStore {
       channel?: string;
     } = {},
   ): number {
-    const normalizedRoomKey = canonicalizeWechatRoomKey(roomKey);
-    const mode = options.mode ?? this.proactiveBudgetMode;
-    const windowHours = Math.max(1, Number(options.windowHours) || this.proactiveBudgetHours);
-    const now = options.now ?? new Date();
-    const sinceIso = this.resolveBudgetWindowStart(now, mode, windowHours).toISOString();
-
-    if (options.channel) {
-      const row = this.db
-        .prepare(
-          `SELECT COUNT(*) AS cnt FROM proactive_budget
-           WHERE room_key = ? AND channel = ? AND sent_at >= ?`,
-        )
-        .get(normalizedRoomKey, options.channel, sinceIso) as { cnt: number } | undefined;
-      return Number(row?.cnt ?? 0);
-    }
-
-    const row = this.db
-      .prepare('SELECT COUNT(*) AS cnt FROM proactive_budget WHERE room_key = ? AND sent_at >= ?')
-      .get(normalizedRoomKey, sinceIso) as { cnt: number } | undefined;
+    const { normalizedRoomKey, sinceIso } = this.resolveBudgetWindow(roomKey, options);
+    const row = options.channel
+      ? (this.db
+          .prepare(
+            `SELECT COUNT(*) AS cnt FROM proactive_budget
+             WHERE room_key = ? AND channel = ? AND sent_at >= ?`,
+          )
+          .get(normalizedRoomKey, options.channel, sinceIso) as { cnt: number } | undefined)
+      : (this.db
+          .prepare('SELECT COUNT(*) AS cnt FROM proactive_budget WHERE room_key = ? AND sent_at >= ?')
+          .get(normalizedRoomKey, sinceIso) as { cnt: number } | undefined);
     return Number(row?.cnt ?? 0);
   }
 
@@ -4099,22 +3773,15 @@ export class MemoStore {
       includeInFlight?: boolean;
     } = {},
   ): boolean {
-    const mode = options.mode ?? this.proactiveBudgetMode;
-    const windowHours = Math.max(1, Number(options.windowHours) || this.proactiveBudgetHours);
-    const now = options.now ?? new Date();
-    const sinceIso = this.resolveBudgetWindowStart(now, mode, windowHours).toISOString();
-    const limit = Math.max(1, Number(options.maxPerRoom) || this.proactiveBudgetMaxPerRoom);
-    const uncertainCount =
-      options.includeInFlight !== false
-        ? this.listUncertainAmbientTimestampsInWindow(roomKey, sinceIso, options.excludeMemoId)
-            .length
-        : 0;
+    const { limit, sinceIso } = this.resolveBudgetWindow(roomKey, options);
+    const includeInFlight = options.includeInFlight !== false;
+    const uncertainCount = includeInFlight
+      ? this.listUncertainAmbientTimestampsInWindow(roomKey, sinceIso, options.excludeMemoId).length
+      : 0;
     const used =
       this.countProactiveInWindow(roomKey, options) +
       uncertainCount +
-      (options.includeInFlight !== false
-        ? this.countInFlightAmbientMemos(roomKey, options.excludeMemoId)
-        : 0);
+      (includeInFlight ? this.countInFlightAmbientMemos(roomKey, options.excludeMemoId) : 0);
     return used < limit;
   }
 
@@ -4130,12 +3797,8 @@ export class MemoStore {
       includeInFlight?: boolean;
     } = {},
   ): Date | null {
-    const normalizedRoomKey = canonicalizeWechatRoomKey(roomKey);
-    const mode = options.mode ?? this.proactiveBudgetMode;
-    const windowHours = Math.max(1, Number(options.windowHours) || this.proactiveBudgetHours);
-    const limit = Math.max(1, Number(options.maxPerRoom) || this.proactiveBudgetMaxPerRoom);
-    const now = options.now ?? new Date();
-    const sinceIso = this.resolveBudgetWindowStart(now, mode, windowHours).toISOString();
+    const { normalizedRoomKey, mode, windowHours, limit, now, sinceIso } =
+      this.resolveBudgetWindow(roomKey, options);
 
     const rows = options.channel
       ? (this.db

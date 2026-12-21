@@ -9,6 +9,7 @@ import { formatGifStoryboardPromptNote } from './gif-storyboard.js';
 import { speakerLabel } from './sender.js';
 import { validateAccount } from './source.js';
 import type { SourceMessage } from './source.js';
+import type { StickerReleaseScope } from './stickers.js';
 
 export interface BatchPolicy extends AdminPolicyLike {
   maxWaitMs?: number;
@@ -104,7 +105,10 @@ export interface BatchAutomationHost {
   now(): number;
   deliveryParts(jobId: number): Array<{ status: string; text?: string }>;
   state(jobId: number, status: string, detail: string): void;
-  stickers?: { release(signal: AbortSignal): Promise<unknown> };
+  stickers?: {
+    release(signal: AbortSignal, scope?: StickerReleaseScope): Promise<unknown>;
+    dropTickets?(scope?: StickerReleaseScope): number;
+  };
   assertCurrent(job: BatchJob, signal?: AbortSignal): void;
   resolveSource(home: string, event: WxarcEvent): SourceMessage;
   wxarcHome: string;
@@ -353,6 +357,20 @@ export class ChatBatches {
     });
   }
 
+  private async releaseJobStickers(job: BatchJob): Promise<void> {
+    const stickers = this.auto.stickers;
+    if (!stickers) return;
+    const scope: StickerReleaseScope = {
+      jobId: job.id,
+      ...(job.event.dshRunId ? { runId: job.event.dshRunId } : {}),
+    };
+    if (typeof stickers.dropTickets === 'function') {
+      stickers.dropTickets(scope);
+      return;
+    }
+    await stickers.release(AbortSignal.timeout(5000), scope);
+  }
+
   async cancelRequested(job: BatchJob): Promise<boolean> {
     if (!this.enabled(job.event)) return false;
     const ids = new Set(messagesOf(job.event).map((e) => e.senderId));
@@ -395,7 +413,7 @@ export class ChatBatches {
         pendingReplySenders: undefined,
       }),
     });
-    await this.auto.stickers?.release(AbortSignal.timeout(5000));
+    await this.releaseJobStickers(job);
     return true;
   }
 
@@ -434,7 +452,7 @@ export class ChatBatches {
           pendingReplySenders: undefined,
         }),
       });
-      await this.auto.stickers?.release(AbortSignal.timeout(5000));
+      await this.releaseJobStickers(job);
       return true;
     }
     const authors = Array.from(
@@ -458,7 +476,7 @@ export class ChatBatches {
         pendingReplySenders: authors,
       }),
     });
-    await this.auto.stickers?.release(AbortSignal.timeout(5000));
+    await this.releaseJobStickers(job);
     return true;
   }
 

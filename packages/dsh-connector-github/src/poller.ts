@@ -14,9 +14,17 @@ import {
   type FetchResponseLike,
   type GitHubRepoEntry,
 } from './sink.js';
-import { resolveSqlite, safeJsonParse } from './utils.js';
+import {
+  buildGitHubApiHeaders,
+  GITHUB_API,
+  parseIssueSnapshotState,
+  parseRepoIssueSnapshots,
+  readRepoIssueSnapshotsFromSqlite,
+  REPO_ISSUES_CURSOR_PREFIX,
+  resolveSqlite,
+  safeJsonParse,
+} from './utils.js';
 
-const GITHUB_API = 'https://api.github.com';
 const SOURCE_ID = 'github';
 const MAX_LEDGER_SIZE = 500;
 const MAX_SEEN_COMMENTS = 2000;
@@ -570,7 +578,7 @@ export class GitHubPoller {
   }
 
   private _loadRepoIssueSnapshots(repo: string): RepoIssueSnapshotStore {
-    const rec = this._readCursor(`state:repo_issues:${repo}`);
+    const rec = this._readCursor(`${REPO_ISSUES_CURSOR_PREFIX}${repo}`);
     const val = rec?.value;
     const rawItems =
       val?.items && typeof val.items === 'object' && !Array.isArray(val.items)
@@ -578,27 +586,8 @@ export class GitHubPoller {
         : {};
     const items: Record<string, IssueSnapshotState> = {};
     for (const [key, entry] of Object.entries(rawItems)) {
-      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
-      const e = entry as Record<string, unknown>;
-      items[key] = {
-        updatedAt: typeof e.updatedAt === 'string' ? e.updatedAt : null,
-        title: typeof e.title === 'string' ? e.title : '',
-        state: typeof e.state === 'string' ? e.state : '',
-        draft: Boolean(e.draft),
-        labels: Array.isArray(e.labels) ? e.labels.map(String) : [],
-        bodyHash: typeof e.bodyHash === 'string' ? e.bodyHash : '',
-        commentsCount:
-          typeof e.commentsCount === 'number' && Number.isFinite(e.commentsCount)
-            ? e.commentsCount
-            : 0,
-        lastCommentSyncAt: typeof e.lastCommentSyncAt === 'string' ? e.lastCommentSyncAt : undefined,
-        lastReviewSyncAt: typeof e.lastReviewSyncAt === 'string' ? e.lastReviewSyncAt : undefined,
-        ...(typeof e.isPr === 'boolean' ? { isPr: e.isPr } : {}),
-        ...(typeof e.author === 'string' && e.author ? { author: e.author } : {}),
-        ...(typeof e.url === 'string' && e.url ? { url: e.url } : {}),
-        ...(typeof e.bodySnippet === 'string' && e.bodySnippet ? { bodySnippet: e.bodySnippet } : {}),
-        ...(e.merged === true ? { merged: true } : {}),
-      };
+      const snapshot = parseIssueSnapshotState(entry);
+      if (snapshot) items[key] = snapshot;
     }
     return {
       lastMaxUpdatedAt: typeof val?.lastMaxUpdatedAt === 'string' ? val.lastMaxUpdatedAt : undefined,
@@ -618,7 +607,7 @@ export class GitHubPoller {
       });
       trimmed = Object.fromEntries(entries.slice(0, MAX_TRACKED_ISSUES_PER_REPO));
     }
-    this._writeCursor(`state:repo_issues:${repo}`, {
+    this._writeCursor(`${REPO_ISSUES_CURSOR_PREFIX}${repo}`, {
       value: {
         ...(store.lastMaxUpdatedAt ? { lastMaxUpdatedAt: store.lastMaxUpdatedAt } : {}),
         ...(typeof store.isPrivate === 'boolean' ? { isPrivate: store.isPrivate } : {}),
@@ -628,71 +617,16 @@ export class GitHubPoller {
   }
 
   listIssueSnapshots(): RepoIssueSnapshotEntry[] {
-    const results: RepoIssueSnapshotEntry[] = [];
-    const prefix = 'state:repo_issues:';
-    const parseStore = (repo: string, rawVal: Record<string, unknown>): void => {
-      const isPrivate = typeof rawVal.isPrivate === 'boolean' ? rawVal.isPrivate : undefined;
-      const rawItems =
-        rawVal.items && typeof rawVal.items === 'object' && !Array.isArray(rawVal.items)
-          ? (rawVal.items as Record<string, unknown>)
-          : {};
-      for (const [key, entry] of Object.entries(rawItems)) {
-        const number = Number(key);
-        if (!Number.isInteger(number) || number <= 0) continue;
-        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
-        const e = entry as Record<string, unknown>;
-        results.push({
-          repo,
-          number,
-          isPrivate,
-          snapshot: {
-            updatedAt: typeof e.updatedAt === 'string' ? e.updatedAt : null,
-            title: typeof e.title === 'string' ? e.title : '',
-            state: typeof e.state === 'string' ? e.state : '',
-            draft: Boolean(e.draft),
-            labels: Array.isArray(e.labels) ? e.labels.map(String) : [],
-            bodyHash: typeof e.bodyHash === 'string' ? e.bodyHash : '',
-            commentsCount:
-              typeof e.commentsCount === 'number' && Number.isFinite(e.commentsCount)
-                ? e.commentsCount
-                : 0,
-            lastCommentSyncAt: typeof e.lastCommentSyncAt === 'string' ? e.lastCommentSyncAt : undefined,
-            lastReviewSyncAt: typeof e.lastReviewSyncAt === 'string' ? e.lastReviewSyncAt : undefined,
-            ...(typeof e.isPr === 'boolean' ? { isPr: e.isPr } : {}),
-            ...(typeof e.author === 'string' && e.author ? { author: e.author } : {}),
-            ...(typeof e.url === 'string' && e.url ? { url: e.url } : {}),
-            ...(typeof e.bodySnippet === 'string' && e.bodySnippet ? { bodySnippet: e.bodySnippet } : {}),
-            ...(e.merged === true ? { merged: true } : {}),
-          },
-        });
-      }
-    };
-
     if (this.sqlite) {
-      try {
-        const rows = this.sqlite
-          .prepare(
-            `SELECT cursor_key, cursor_value
-             FROM source_cursors
-             WHERE source_id = ? AND cursor_key LIKE 'state:repo_issues:%'`,
-          )
-          .all(SOURCE_ID) as Array<{ cursor_key: string; cursor_value: string }>;
-        for (const row of rows) {
-          const repo = row.cursor_key.slice(prefix.length).trim();
-          if (!repo) continue;
-          const val = safeJsonParse<Record<string, unknown>>(row.cursor_value, {});
-          parseStore(repo, val);
-        }
-      } catch {
-      }
-      return results;
+      return readRepoIssueSnapshotsFromSqlite(this.sqlite, SOURCE_ID);
     }
 
+    const results: RepoIssueSnapshotEntry[] = [];
     for (const [key, rec] of this.memCursors.entries()) {
-      if (!key.startsWith(prefix)) continue;
-      const repo = key.slice(prefix.length).trim();
+      if (!key.startsWith(REPO_ISSUES_CURSOR_PREFIX)) continue;
+      const repo = key.slice(REPO_ISSUES_CURSOR_PREFIX.length).trim();
       if (!repo) continue;
-      parseStore(repo, rec.value);
+      results.push(...parseRepoIssueSnapshots(repo, rec.value));
     }
     return results;
   }
@@ -1188,12 +1122,7 @@ export class GitHubPoller {
   ): Promise<ConditionalGetResult> {
     const { useLastModified = false, allow403 = false, allow404 = false } = opts;
     const cached = this._readCursor(cursorKey) ?? { value: {} };
-    const headers: Record<string, string> = {
-      Accept: 'application/vnd.github+json',
-      Authorization: `Bearer ${token}`,
-      'X-GitHub-Api-Version': '2022-11-28',
-      'User-Agent': 'dsh-connector-github/0.1.0',
-    };
+    const headers = buildGitHubApiHeaders(token);
     if (useLastModified && cached.lastModified) {
       headers['If-Modified-Since'] = cached.lastModified;
     } else if (cached.etag) {

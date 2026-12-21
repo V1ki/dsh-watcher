@@ -293,7 +293,6 @@ interface SteeredTurnEntry {
   startOnlyCheckCount?: number;
   queuedRecheckCount?: number;
   missingRecheckCount?: number;
-  acceptedAfterOriginEnd?: boolean;
   unresolvedReason?: 'conflicted' | 'truncated' | 'missing' | 'incomplete' | 'history_error';
 }
 
@@ -335,6 +334,21 @@ interface PendingReceiptRecoveryEntry {
   queuedAt: number;
 }
 
+interface LiveOwnerState {
+  ownerId: string;
+  ownerRevision: number | null;
+  stale?: boolean;
+  unavailable?: boolean;
+  lookupError?: boolean;
+}
+
+interface TurnSettleOptions {
+  skipSteerCleanup?: boolean;
+  historyVerified?: boolean;
+  verifiedController?: SessionControllerLike;
+  sourceController?: SessionControllerLike;
+}
+
 type OwnerTurnOwnershipStatus = 'confirmed' | 'unverified' | 'revoked';
 type HistoryOwnershipVerdict = 'confirmed' | 'conflicted' | 'insufficient_evidence';
 
@@ -369,7 +383,6 @@ interface ActiveOwnerTurn {
   inFlightHistoryChecks: Set<Promise<void>>;
   liveFirstUserMatchedPrimary?: boolean;
   startOnlyRetryCount?: number;
-  awaitingTurnStart: boolean;
   promptCompleted: boolean;
   startedAt: number;
   approvalWaitStartedAt: number | null;
@@ -500,6 +513,20 @@ function markInjectedReceiptOnAgent(
     injectedReceiptAgents.set(key, set);
   }
   set.add(dedupeKey);
+}
+
+function buildSilentReceiptInjectMessage(id: string, text: string): {
+  id: string;
+  role: 'user';
+  content: Array<{ type: 'text'; text: string }>;
+  source: { kind: 'dsh-router:push-receipt'; silent: true };
+} {
+  return {
+    id,
+    role: 'user',
+    content: [{ type: 'text', text }],
+    source: { kind: 'dsh-router:push-receipt', silent: true },
+  };
 }
 
 function extractTextFromContentBlocks(content: unknown): string {
@@ -2025,13 +2052,7 @@ export class OwnerSessionBridge {
     return { ownerId, ownerRevision };
   }
 
-  private async refreshOwnerState(): Promise<{
-    ownerId: string;
-    ownerRevision: number | null;
-    stale?: boolean;
-    unavailable?: boolean;
-    lookupError?: boolean;
-  }> {
+  private async refreshOwnerState(): Promise<LiveOwnerState> {
     if (this.disposed) {
       return { ownerId: this.ownerChatId ?? '', ownerRevision: this.ownerRevision };
     }
@@ -2775,6 +2796,114 @@ export class OwnerSessionBridge {
     return true;
   }
 
+  private markTurnUnverified(turn: ActiveOwnerTurn): void {
+    turn.requiresHistoryOwnershipVerification = true;
+    if (turn.ownershipStatus !== 'revoked') {
+      turn.ownershipStatus = 'unverified';
+    }
+  }
+
+  private hasUnverifiedOwnershipConflict(
+    reconciled: ReconciledTurnResult,
+    turnMatchesBound: boolean,
+  ): boolean {
+    return Boolean(
+      (reconciled.turnNumber !== null && !turnMatchesBound) ||
+        (reconciled.ended && !reconciled.firstUserMatchedPrimary) ||
+        (!reconciled.sawTurnStart &&
+          reconciled.firstUserRequestIds !== null &&
+          !reconciled.firstUserMatchedPrimary) ||
+        (reconciled.sawTurnStart && reconciled.turnNumber === null),
+    );
+  }
+
+  private settlePreStartTurn(sessionId: string, turn: ActiveOwnerTurn): void {
+    turn.replied = true;
+    turn.state = 'settled';
+    this.clearTurnTimers(turn);
+    this.clearMemoRunTracking(turn);
+    if (this.activeTurn === turn) {
+      this.activeTurn = null;
+    }
+    this.hub.clearTurnPrivateRead?.(sessionId);
+    this.onTurnEnded?.({ sessionId, runId: turn.turnId });
+  }
+
+  private async completeTurnCleanupAndDrain(
+    sessionId: string,
+    turn: ActiveOwnerTurn,
+    skipSteerCleanup?: boolean,
+    onBeforeDrain?: () => void,
+  ): Promise<void> {
+    this.postTurnCleanupDepth += 1;
+    try {
+      turn.state = 'settled';
+      if (this.flushToken === turn.flushToken) {
+        this.flushing = false;
+      }
+      if (this.activeTurn === turn) {
+        this.activeTurn = null;
+      }
+      await this.flushDeferredMemoReceipts(sessionId, { resetBackoff: true });
+      await this.flushPendingPostIdleReceiptRecoveries(sessionId, { resetBackoff: true });
+      if (!skipSteerCleanup) {
+        await this.cleanupStaleSteeredTurns(sessionId);
+      }
+    } finally {
+      this.postTurnCleanupDepth = Math.max(0, this.postTurnCleanupDepth - 1);
+    }
+    onBeforeDrain?.();
+    if (this.postTurnCleanupDepth === 0 && this.pending.length > 0 && !this.disposed) {
+      void this.flushPendingMessages();
+    }
+  }
+
+  private async settleEndedTurnFromReconcile(
+    sessionId: string,
+    turn: ActiveOwnerTurn,
+    reconciled: ReconciledTurnResult,
+    verifiedController: SessionControllerLike,
+    historyVerified = reconciled.sawTurnStart && reconciled.firstUserMatchedPrimary,
+    skipSteerCleanup?: boolean,
+  ): Promise<void> {
+    const settleOptions = {
+      ...(skipSteerCleanup ? { skipSteerCleanup: true } : {}),
+      historyVerified,
+      verifiedController,
+      sourceController: verifiedController,
+    };
+    if (reconciled.endReasonKind === 'completed') {
+      await this.finalizeTurn(sessionId, turn, reconciled.finalText ?? '', settleOptions);
+    } else {
+      await this.settleAbnormalTurn(
+        sessionId,
+        turn,
+        reconciled.endReasonKind || 'interrupted',
+        settleOptions,
+      );
+    }
+  }
+
+  private resetTurnForStaleController(
+    turn: ActiveOwnerTurn,
+    replacement: SessionControllerLike | undefined,
+  ): void {
+    const alreadyVerifiedOnCurrent =
+      Boolean(replacement) &&
+      turn.historyOwnershipConfirmed === true &&
+      isSameServiceIdentity(turn.verifiedController, replacement);
+    if (!alreadyVerifiedOnCurrent) {
+      turn.verifiedController = null;
+      turn.historyOwnershipConfirmed = false;
+      this.markTurnUnverified(turn);
+      turn.turnNumber = null;
+    }
+    this.syncTurnEventsRequirement(turn);
+    if (turn.state === 'submitting') {
+      turn.state = turn.turnNumber !== null ? 'running' : 'queued';
+    }
+  }
+
   private isTurnTerminal(turn: ActiveOwnerTurn): boolean {
     return turn.replied || turn.state === 'finalizing' || turn.state === 'settled';
   }
@@ -2851,27 +2980,6 @@ export class OwnerSessionBridge {
       this.stateQueryTimeoutMs,
       'owner_state_query_timeout',
     );
-  }
-
-  private async fetchRecentSessionRecords(
-    controller: SessionControllerLike,
-    sessionId: string,
-    throughSeq?: number,
-    targetRequestIds?: ReadonlySet<string>,
-    boundTurnNumber?: number | null,
-    maxPages = MAX_RECONCILE_EVENT_PAGES,
-    failOnPartialError = false,
-  ): Promise<SessionEventRecordLike[] | null> {
-    const result = await this.fetchRecentSessionRecordsWithMeta(
-      controller,
-      sessionId,
-      throughSeq,
-      targetRequestIds,
-      boundTurnNumber,
-      maxPages,
-      failOnPartialError,
-    );
-    return result ? result.records : null;
   }
 
   private async fetchRecentSessionRecordsWithMeta(
@@ -3487,7 +3595,6 @@ export class OwnerSessionBridge {
       }
       turn.replied = true;
       turn.state = 'settled';
-      turn.awaitingTurnStart = false;
       this.warn(
         `[dsh-router] owner-session memo activeTurn timeout after ${Math.max(delayMs, Date.now() - turn.startedAt)}ms (memoLimit=${this.memoTurnTimeoutMs}ms, turnId=${turn.turnId})`,
       );
@@ -3557,7 +3664,6 @@ export class OwnerSessionBridge {
       }
       turn.replied = true;
       turn.state = 'settled';
-      turn.awaitingTurnStart = false;
       this.clearTurnTimers(turn);
       this.warn(
         `[dsh-router] owner-session activeTurn watchdog timeout after ${Math.max(delayMs, Date.now() - turn.startedAt)}ms (idleLimit=${this.turnWatchdogMs}ms, turnId=${turn.turnId})`,
@@ -3763,10 +3869,7 @@ export class OwnerSessionBridge {
       }
       if (fetched.kind === 'no_records') {
         if (!turn.memo && !turn.historyOwnershipConfirmed) {
-          turn.requiresHistoryOwnershipVerification = true;
-          if (turn.ownershipStatus !== 'revoked') {
-            turn.ownershipStatus = 'unverified';
-          }
+          this.markTurnUnverified(turn);
         }
         return { kind: 'no_records' };
       }
@@ -3790,12 +3893,7 @@ export class OwnerSessionBridge {
       const unverifiedOwnershipConflict =
         turn.ownershipStatus !== 'confirmed' &&
         reconciled.foundInLog &&
-        ((reconciled.turnNumber !== null && !turnMatchesBound) ||
-          (reconciled.ended && !reconciled.firstUserMatchedPrimary) ||
-          (!reconciled.sawTurnStart &&
-            reconciled.firstUserRequestIds !== null &&
-            !reconciled.firstUserMatchedPrimary) ||
-          (reconciled.sawTurnStart && reconciled.turnNumber === null));
+        this.hasUnverifiedOwnershipConflict(reconciled, turnMatchesBound);
       if (
         unboundTruncated ||
         ambiguousUnboundMatch ||
@@ -3838,10 +3936,7 @@ export class OwnerSessionBridge {
         ownershipVerdict === 'insufficient_evidence' &&
         !turn.historyOwnershipConfirmed
       ) {
-        turn.requiresHistoryOwnershipVerification = true;
-        if (turn.ownershipStatus !== 'revoked') {
-          turn.ownershipStatus = 'unverified';
-        }
+        this.markTurnUnverified(turn);
         if (turn.turnNumber !== null && !reconciled.ended) {
           startOwnershipVerify = true;
         }
@@ -3868,7 +3963,6 @@ export class OwnerSessionBridge {
             reconciled.matchedPrimaryTurnCount === 1
           ) {
             turn.turnNumber = reconciled.turnNumber;
-            turn.awaitingTurnStart = false;
             if (!turn.memo) {
               turn.ownershipStatus = 'unverified';
               startOwnershipVerify = true;
@@ -3880,7 +3974,6 @@ export class OwnerSessionBridge {
           } else if (ownershipVerdict === 'confirmed' && uniqueUnboundConfirmed) {
             this.deleteExternalTurn(sessionId, reconciled.turnNumber);
             turn.turnNumber = reconciled.turnNumber;
-            turn.awaitingTurnStart = false;
             if (turn.ownershipStatus === 'unverified') {
               if (
                 !this.confirmTurnOwnershipForController(
@@ -3919,7 +4012,7 @@ export class OwnerSessionBridge {
     if (outcome.kind === 'aborted') {
       return true;
     }
-    if (outcome.kind === 'controller_swapped') {
+    const retryOnSwappedController = async (): Promise<boolean | null> => {
       this.syncTurnEventsRequirement(turn);
       if (swapRetryCount < MAX_CONTROLLER_SWAPS_PER_FETCH) {
         const replacement = readService<SessionControllerLike>(this.ctx, 'sessionController');
@@ -3934,6 +4027,13 @@ export class OwnerSessionBridge {
             swapRetryCount + 1,
           );
         }
+      }
+      return null;
+    };
+    if (outcome.kind === 'controller_swapped') {
+      const retried = await retryOnSwappedController();
+      if (retried !== null) {
+        return retried;
       }
       if (!turn.memo && turn.ownershipStatus === 'unverified' && turn.turnNumber !== null) {
         void this.verifyPromotedTurnOwnership(sessionId, turn);
@@ -3958,22 +4058,7 @@ export class OwnerSessionBridge {
     }
     if (outcome.kind === 'verify_ended') {
       if (!this.isControllerCurrent(outcome.verifiedController)) {
-        this.syncTurnEventsRequirement(turn);
-        if (swapRetryCount < MAX_CONTROLLER_SWAPS_PER_FETCH) {
-          const replacement = readService<SessionControllerLike>(this.ctx, 'sessionController');
-          if (typeof replacement?.events === 'function') {
-            return this.reconcileTurnAgainstEvents(
-              replacement,
-              sessionId,
-              turn,
-              undefined,
-              stillRunning,
-              undefined,
-              swapRetryCount + 1,
-            );
-          }
-        }
-        return false;
+        return (await retryOnSwappedController()) ?? false;
       }
       const verified = await this.verifyPromotedTurnOwnership(sessionId, turn);
       if (this.disposed || turn.replied || this.activeTurn !== turn) {
@@ -3987,74 +4072,26 @@ export class OwnerSessionBridge {
         !this.isControllerCurrent(outcome.verifiedController) ||
         !this.isTurnOwnershipAuthorized(turn)
       ) {
-        this.syncTurnEventsRequirement(turn);
-        if (swapRetryCount < MAX_CONTROLLER_SWAPS_PER_FETCH) {
-          const replacement = readService<SessionControllerLike>(this.ctx, 'sessionController');
-          if (typeof replacement?.events === 'function') {
-            return this.reconcileTurnAgainstEvents(
-              replacement,
-              sessionId,
-              turn,
-              undefined,
-              stillRunning,
-              undefined,
-              swapRetryCount + 1,
-            );
-          }
-        }
-        return false;
+        return (await retryOnSwappedController()) ?? false;
       }
-      const { reconciled, verifiedController } = outcome;
-      const historyVerified = reconciled.sawTurnStart && reconciled.firstUserMatchedPrimary;
-      if (reconciled.endReasonKind === 'completed') {
-        await this.finalizeTurn(sessionId, turn, reconciled.finalText ?? '', {
-          historyVerified,
-          verifiedController,
-          sourceController: verifiedController,
-        });
-      } else {
-        await this.settleAbnormalTurn(sessionId, turn, reconciled.endReasonKind || 'interrupted', {
-          historyVerified,
-          verifiedController,
-          sourceController: verifiedController,
-        });
-      }
+      await this.settleEndedTurnFromReconcile(
+        sessionId,
+        turn,
+        outcome.reconciled,
+        outcome.verifiedController,
+      );
       return true;
     }
     if (outcome.kind === 'ended') {
       if (!this.isControllerCurrent(outcome.verifiedController)) {
-        this.syncTurnEventsRequirement(turn);
-        if (swapRetryCount < MAX_CONTROLLER_SWAPS_PER_FETCH) {
-          const replacement = readService<SessionControllerLike>(this.ctx, 'sessionController');
-          if (typeof replacement?.events === 'function') {
-            return this.reconcileTurnAgainstEvents(
-              replacement,
-              sessionId,
-              turn,
-              undefined,
-              stillRunning,
-              undefined,
-              swapRetryCount + 1,
-            );
-          }
-        }
-        return false;
+        return (await retryOnSwappedController()) ?? false;
       }
-      const { reconciled, verifiedController } = outcome;
-      const historyVerified = reconciled.sawTurnStart && reconciled.firstUserMatchedPrimary;
-      if (reconciled.endReasonKind === 'completed') {
-        await this.finalizeTurn(sessionId, turn, reconciled.finalText ?? '', {
-          historyVerified,
-          verifiedController,
-          sourceController: verifiedController,
-        });
-      } else {
-        await this.settleAbnormalTurn(sessionId, turn, reconciled.endReasonKind || 'interrupted', {
-          historyVerified,
-          verifiedController,
-          sourceController: verifiedController,
-        });
-      }
+      await this.settleEndedTurnFromReconcile(
+        sessionId,
+        turn,
+        outcome.reconciled,
+        outcome.verifiedController,
+      );
       return true;
     }
     if (outcome.startOwnershipVerify) {
@@ -4109,10 +4146,7 @@ export class OwnerSessionBridge {
       }
       if (typeof latestController?.events !== 'function') {
         if (!turn.memo && !turn.historyOwnershipConfirmed) {
-          turn.requiresHistoryOwnershipVerification = true;
-          if (turn.ownershipStatus !== 'revoked') {
-            turn.ownershipStatus = 'unverified';
-          }
+          this.markTurnUnverified(turn);
         }
         return { kind: 'fetch_failed' };
       }
@@ -4143,10 +4177,7 @@ export class OwnerSessionBridge {
           return { kind: 'controller_swapped' };
         }
         if (!turn.memo && !turn.historyOwnershipConfirmed) {
-          turn.requiresHistoryOwnershipVerification = true;
-          if (turn.ownershipStatus !== 'revoked') {
-            turn.ownershipStatus = 'unverified';
-          }
+          this.markTurnUnverified(turn);
         }
         return { kind: 'fetch_failed' };
       }
@@ -4172,12 +4203,7 @@ export class OwnerSessionBridge {
         !turn.memo &&
         turn.ownershipStatus !== 'confirmed' &&
         reconciled.foundInLog &&
-        ((reconciled.turnNumber !== null && !turnMatchesBound) ||
-          (reconciled.ended && !reconciled.firstUserMatchedPrimary) ||
-          (!reconciled.sawTurnStart &&
-            reconciled.firstUserRequestIds !== null &&
-            !reconciled.firstUserMatchedPrimary) ||
-          (reconciled.sawTurnStart && reconciled.turnNumber === null));
+        this.hasUnverifiedOwnershipConflict(reconciled, turnMatchesBound);
       if (ambiguousUnboundMatch || explicitFirstUserConflict || unverifiedOwnershipConflict) {
         turn.ownershipStatus = 'revoked';
         const extTurn = turn.turnNumber ?? reconciled.turnNumber;
@@ -4212,10 +4238,7 @@ export class OwnerSessionBridge {
         ownershipVerdict === 'insufficient_evidence' &&
         !turn.historyOwnershipConfirmed
       ) {
-        turn.requiresHistoryOwnershipVerification = true;
-        if (turn.ownershipStatus !== 'revoked') {
-          turn.ownershipStatus = 'unverified';
-        }
+        this.markTurnUnverified(turn);
       }
       if (turn.replied || this.activeTurn !== turn) {
         return { kind: 'aborted' };
@@ -4287,7 +4310,6 @@ export class OwnerSessionBridge {
           }
           this.deleteExternalTurn(sessionId, reconciled.turnNumber);
           turn.turnNumber = reconciled.turnNumber;
-          turn.awaitingTurnStart = false;
         }
       }
       if (reconciled.foundInLog && reconciled.ended) {
@@ -4367,20 +4389,7 @@ export class OwnerSessionBridge {
       }
       const { reconciled, verifiedController } = outcome;
       if (reconciled.foundInLog && reconciled.ended) {
-        const historyVerified = reconciled.sawTurnStart && reconciled.firstUserMatchedPrimary;
-        if (reconciled.endReasonKind === 'completed') {
-          await this.finalizeTurn(sessionId, turn, reconciled.finalText ?? '', {
-            historyVerified,
-            verifiedController,
-            sourceController: verifiedController,
-          });
-        } else {
-          await this.settleAbnormalTurn(sessionId, turn, reconciled.endReasonKind || 'interrupted', {
-            historyVerified,
-            verifiedController,
-            sourceController: verifiedController,
-          });
-        }
+        await this.settleEndedTurnFromReconcile(sessionId, turn, reconciled, verifiedController);
         return;
       }
       await this.settleAbnormalTurn(sessionId, turn, 'interrupted', {
@@ -4394,21 +4403,12 @@ export class OwnerSessionBridge {
         rescheduleForReplacementState();
         return;
       }
-      const { reconciled, verifiedController } = outcome;
-      const historyVerified = reconciled.sawTurnStart && reconciled.firstUserMatchedPrimary;
-      if (reconciled.endReasonKind === 'completed') {
-        await this.finalizeTurn(sessionId, turn, reconciled.finalText ?? '', {
-          historyVerified,
-          verifiedController,
-          sourceController: verifiedController,
-        });
-      } else {
-        await this.settleAbnormalTurn(sessionId, turn, reconciled.endReasonKind || 'interrupted', {
-          historyVerified,
-          verifiedController,
-          sourceController: verifiedController,
-        });
-      }
+      await this.settleEndedTurnFromReconcile(
+        sessionId,
+        turn,
+        outcome.reconciled,
+        outcome.verifiedController,
+      );
       return;
     }
     if (!this.isControllerCurrent(outcome.verifiedController)) {
@@ -4943,38 +4943,17 @@ export class OwnerSessionBridge {
     if (turn.replied) return;
     turn.replied = true;
     turn.state = 'finalizing';
-    turn.awaitingTurnStart = false;
     this.clearTurnTimers(turn);
     this.clearMemoRunTracking(turn);
     this.hub.clearTurnPrivateRead?.(sessionId);
     this.onTurnEnded?.({ sessionId, runId: turn.turnId });
     await this.awaitPendingProgressSend(turn);
 
-    this.postTurnCleanupDepth += 1;
-    try {
-      turn.state = 'settled';
-      if (this.flushToken === turn.flushToken) {
-        this.flushing = false;
+    await this.completeTurnCleanupAndDrain(sessionId, turn, options?.skipSteerCleanup, () => {
+      if (options?.memoResult) {
+        turn.memo?.finish(options.memoResult);
       }
-      if (this.activeTurn === turn) {
-        this.activeTurn = null;
-      }
-      await this.flushDeferredMemoReceipts(sessionId, { resetBackoff: true });
-      await this.flushPendingPostIdleReceiptRecoveries(sessionId, { resetBackoff: true });
-      if (!options?.skipSteerCleanup) {
-        await this.cleanupStaleSteeredTurns(sessionId);
-      }
-    } finally {
-      this.postTurnCleanupDepth = Math.max(0, this.postTurnCleanupDepth - 1);
-    }
-
-    if (options?.memoResult) {
-      turn.memo?.finish(options.memoResult);
-    }
-
-    if (this.postTurnCleanupDepth === 0 && this.pending.length > 0 && !this.disposed) {
-      void this.flushPendingMessages();
-    }
+    });
   }
 
   private async settleRevokedTurn(
@@ -5244,7 +5223,6 @@ export class OwnerSessionBridge {
             ) {
               if (turn.turnNumber === null) {
                 turn.turnNumber = candidateTurn;
-                turn.awaitingTurnStart = false;
               }
               return {
                 status: 'confirmed',
@@ -5345,7 +5323,6 @@ export class OwnerSessionBridge {
     if (turn.replied) return;
     turn.replied = true;
     turn.state = 'finalizing';
-    turn.awaitingTurnStart = false;
     this.clearTurnTimers(turn);
     this.clearMemoRunTracking(turn);
     this.hub.clearTurnPrivateRead?.(sessionId);
@@ -5465,34 +5442,15 @@ export class OwnerSessionBridge {
       this.warn('[dsh-router] owner-session interrupted notice failed', err);
     }
 
-    this.postTurnCleanupDepth += 1;
-    try {
-      turn.state = 'settled';
-      if (this.flushToken === turn.flushToken) {
-        this.flushing = false;
-      }
-      if (this.activeTurn === turn) {
-        this.activeTurn = null;
-      }
-      await this.flushDeferredMemoReceipts(sessionId, { resetBackoff: true });
-      await this.flushPendingPostIdleReceiptRecoveries(sessionId, { resetBackoff: true });
-      if (!options?.skipSteerCleanup) {
-        await this.cleanupStaleSteeredTurns(sessionId);
-      }
-    } finally {
-      this.postTurnCleanupDepth = Math.max(0, this.postTurnCleanupDepth - 1);
-    }
-    turn.memo?.finish({
-      status: 'failed',
-      sessionId,
-      detail: ownershipRevoked
-        ? 'owner_turn_ownership_revoked'
-        : reasonKind || 'owner_turn_interrupted',
+    await this.completeTurnCleanupAndDrain(sessionId, turn, options?.skipSteerCleanup, () => {
+      turn.memo?.finish({
+        status: 'failed',
+        sessionId,
+        detail: ownershipRevoked
+          ? 'owner_turn_ownership_revoked'
+          : reasonKind || 'owner_turn_interrupted',
+      });
     });
-
-    if (this.postTurnCleanupDepth === 0 && this.pending.length > 0 && !this.disposed) {
-      void this.flushPendingMessages();
-    }
   }
 
   private loadDeferredMemoReceipts(): void {
@@ -5608,37 +5566,55 @@ export class OwnerSessionBridge {
       }
       return alreadyOk ? 'injected' : 'failed';
     }
-    const existingInFlight = this.inFlightDeferredReceiptInjects.get(entry.idempotencyKey);
-    if (existingInFlight) {
+    const classifySkippedDeferredOutcome = (): 'dropped' | 'deferred' | 'failed' => {
+      if (this.disposed || this.activeTurn) {
+        return 'deferred';
+      }
+      if (
+        this.ownerChatId &&
+        (this.ownerChatId !== entry.ownerId || this.ownerRevision !== entry.ownerRevision)
+      ) {
+        return 'dropped';
+      }
+      const postSessionId = this.getSessionId();
+      if (!postSessionId || this.isSessionIsolatedOrRevoked(postSessionId)) {
+        return 'failed';
+      }
+      if (postSessionId !== entry.sessionId) {
+        return 'dropped';
+      }
+      return 'failed';
+    };
+    const awaitInFlightDeferredInject = async (
+      inFlight: Promise<'injected' | 'skipped' | 'failed'>,
+    ): Promise<'injected' | 'dropped' | 'deferred' | 'failed'> => {
       try {
         const inFlightOutcome = await this.raceOperationWithTimeout(
-          existingInFlight,
+          inFlight,
           this.sendTimeoutMs,
           'owner_receipt_inject_timeout',
         );
         if (inFlightOutcome === 'injected') {
           return 'injected';
         }
-        if (this.disposed || this.activeTurn) {
-          return 'deferred';
-        }
-        if (
-          this.ownerChatId &&
-          (this.ownerChatId !== entry.ownerId || this.ownerRevision !== entry.ownerRevision)
-        ) {
-          return 'dropped';
-        }
-        const currentSession = this.getSessionId();
-        if (!currentSession || this.isSessionIsolatedOrRevoked(currentSession)) {
-          return 'failed';
-        }
-        if (currentSession !== entry.sessionId) {
-          return 'dropped';
-        }
-        return 'failed';
+        return classifySkippedDeferredOutcome();
       } catch {
         return 'failed';
       }
+    };
+    const removeDeferredReceiptEntry = (): void => {
+      if (this.disposed) return;
+      const idx = this.deferredMemoReceipts.findIndex(
+        (item) => item.idempotencyKey === entry.idempotencyKey,
+      );
+      if (idx >= 0) {
+        this.deferredMemoReceipts.splice(idx, 1);
+        this.persistDeferredMemoReceipts();
+      }
+    };
+    const existingInFlight = this.inFlightDeferredReceiptInjects.get(entry.idempotencyKey);
+    if (existingInFlight) {
+      return awaitInFlightDeferredInject(existingInFlight);
     }
     const resolvedSessionId =
       knownSessionId.trim() ||
@@ -5707,65 +5683,29 @@ export class OwnerSessionBridge {
     }
     const againInFlight = this.inFlightDeferredReceiptInjects.get(entry.idempotencyKey);
     if (againInFlight) {
-      try {
-        const inFlightOutcome = await this.raceOperationWithTimeout(
-          againInFlight,
-          this.sendTimeoutMs,
-          'owner_receipt_inject_timeout',
-        );
-        if (inFlightOutcome === 'injected') {
-          return 'injected';
-        }
-        if (this.disposed || this.activeTurn) {
-          return 'deferred';
-        }
-        if (
-          this.ownerChatId &&
-          (this.ownerChatId !== entry.ownerId || this.ownerRevision !== entry.ownerRevision)
-        ) {
-          return 'dropped';
-        }
-        const sessionAfterWait = this.getSessionId();
-        if (!sessionAfterWait || this.isSessionIsolatedOrRevoked(sessionAfterWait)) {
-          return 'failed';
-        }
-        if (sessionAfterWait !== entry.sessionId) {
-          return 'dropped';
-        }
-        return 'failed';
-      } catch {
-        return 'failed';
-      }
+      return awaitInFlightDeferredInject(againInFlight);
     }
     const line =
       typeof entry.receiptLine === 'string' && entry.receiptLine.trim()
         ? entry.receiptLine.trim()
         : `[微信已发出] ${compactSummary(entry.text, 1500)}`;
     const stableInjectId = `owner-deferred-receipt:${entry.idempotencyKey}`;
-    const markDeferredAlreadyPresent = (): 'injected' => {
-      this.markInjectedReceiptKey(entry.idempotencyKey, {
-        binding: {
-          expectedOwnerId: entry.ownerId,
-          expectedOwnerRevision: entry.ownerRevision,
-          expectedSessionId: entry.sessionId,
-          requireExistingSession: true,
-        },
-        injectId: stableInjectId,
-        originalLines: [line],
+    const markDeferredInjected = (): 'injected' => {
+      this.markInjectedReceiptForSession(
+        entry.idempotencyKey,
+        entry.sessionId,
+        entry.ownerId,
+        entry.ownerRevision,
+        stableInjectId,
+        [line],
         agent,
-      });
+      );
       this.receiptKeys.set(entry.idempotencyKey, Promise.resolve(true));
       if (this.receiptKeys.size > MAX_RECEIPT_LEDGER_ENTRIES) {
         this.receiptKeys.delete(this.receiptKeys.keys().next().value!);
       }
       if (!this.disposed) {
-        const idx = this.deferredMemoReceipts.findIndex(
-          (item) => item.idempotencyKey === entry.idempotencyKey,
-        );
-        if (idx >= 0) {
-          this.deferredMemoReceipts.splice(idx, 1);
-          this.persistDeferredMemoReceipts();
-        }
+        removeDeferredReceiptEntry();
         if (this.deferredMemoReceipts.length === 0) {
           this.deferredReceiptFailureCount = 0;
           this.clearDeferredReceiptRetryTimer();
@@ -5774,7 +5714,7 @@ export class OwnerSessionBridge {
       return 'injected';
     };
     if (hasInjectedReceiptOnAgent(agent, entry.idempotencyKey)) {
-      return markDeferredAlreadyPresent();
+      return markDeferredInjected();
     }
     if (entry.idempotentReplay === true) {
       const presence = await this.inspectInjectedMessagePresence(
@@ -5791,7 +5731,7 @@ export class OwnerSessionBridge {
         return 'dropped';
       }
       if (presence.status === 'present') {
-        return markDeferredAlreadyPresent();
+        return markDeferredInjected();
       }
       if (presence.status === 'unknown') {
         if (presence.busy) {
@@ -5833,12 +5773,7 @@ export class OwnerSessionBridge {
         ) {
           return 'skipped';
         }
-        await agent.inject!({
-          id: stableInjectId,
-          role: 'user',
-          content: [{ type: 'text', text: line }],
-          source: { kind: 'dsh-router:push-receipt', silent: true },
-        });
+        await agent.inject!(buildSilentReceiptInjectMessage(stableInjectId, line));
         return 'injected';
       });
     } catch (syncErr) {
@@ -5854,46 +5789,10 @@ export class OwnerSessionBridge {
           return 'skipped' as const;
         }
         if (this.isOutboundReceiptKeyRejected(entry.idempotencyKey)) {
-          if (!this.disposed) {
-            const idx = this.deferredMemoReceipts.findIndex(
-              (item) => item.idempotencyKey === entry.idempotencyKey,
-            );
-            if (idx >= 0) {
-              this.deferredMemoReceipts.splice(idx, 1);
-              this.persistDeferredMemoReceipts();
-            }
-          }
+          removeDeferredReceiptEntry();
           return 'skipped' as const;
         }
-        this.markInjectedReceiptKey(entry.idempotencyKey, {
-          binding: {
-            expectedOwnerId: entry.ownerId,
-            expectedOwnerRevision: entry.ownerRevision,
-            expectedSessionId: entry.sessionId,
-            requireExistingSession: true,
-          },
-          injectId: stableInjectId,
-          originalLines: [line],
-          agent,
-        });
-        this.receiptKeys.set(entry.idempotencyKey, Promise.resolve(true));
-        if (this.receiptKeys.size > MAX_RECEIPT_LEDGER_ENTRIES) {
-          this.receiptKeys.delete(this.receiptKeys.keys().next().value!);
-        }
-        if (!this.disposed) {
-          const idx = this.deferredMemoReceipts.findIndex(
-            (item) => item.idempotencyKey === entry.idempotencyKey,
-          );
-          if (idx >= 0) {
-            this.deferredMemoReceipts.splice(idx, 1);
-            this.persistDeferredMemoReceipts();
-          }
-          if (this.deferredMemoReceipts.length === 0) {
-            this.deferredReceiptFailureCount = 0;
-            this.clearDeferredReceiptRetryTimer();
-          }
-        }
-        return 'injected' as const;
+        return markDeferredInjected();
       },
       (err) => {
         if (this.inFlightDeferredReceiptInjects.get(entry.idempotencyKey) === settledInjectPromise) {
@@ -5926,23 +5825,7 @@ export class OwnerSessionBridge {
       if (this.isOutboundReceiptKeyRejected(entry.idempotencyKey)) {
         return 'dropped';
       }
-      if (this.disposed || this.activeTurn) {
-        return 'deferred';
-      }
-      if (
-        this.ownerChatId &&
-        (this.ownerChatId !== entry.ownerId || this.ownerRevision !== entry.ownerRevision)
-      ) {
-        return 'dropped';
-      }
-      const postSessionId = this.getSessionId();
-      if (!postSessionId || this.isSessionIsolatedOrRevoked(postSessionId)) {
-        return 'failed';
-      }
-      if (postSessionId !== entry.sessionId) {
-        return 'dropped';
-      }
-      return 'failed';
+      return classifySkippedDeferredOutcome();
     } catch {
       if (this.disposed || this.activeTurn) {
         return 'deferred';
@@ -6070,15 +5953,12 @@ export class OwnerSessionBridge {
       .join('\n')}`;
   }
 
-  private async cleanupStaleSteeredTurns(
-    sessionId: string,
-    options?: { deleteIfMissing?: boolean },
-  ): Promise<void> {
+  private async cleanupStaleSteeredTurns(sessionId: string): Promise<void> {
     if (this.steerCleanupPromise) {
       await this.steerCleanupPromise;
     }
     if (this.disposed || this.steeredTurns.size === 0) return;
-    const run = this.doCleanupStaleSteeredTurns(sessionId, options).finally(() => {
+    const run = this.doCleanupStaleSteeredTurns(sessionId).finally(() => {
       if (this.steerCleanupPromise === run) {
         this.steerCleanupPromise = null;
       }
@@ -6180,10 +6060,7 @@ export class OwnerSessionBridge {
     }
   }
 
-  private async doCleanupStaleSteeredTurns(
-    sessionId: string,
-    _options?: { deleteIfMissing?: boolean },
-  ): Promise<void> {
+  private async doCleanupStaleSteeredTurns(sessionId: string): Promise<void> {
     if (this.disposed || this.steeredTurns.size === 0) return;
     const controller = readService<SessionControllerLike>(this.ctx, 'sessionController');
     if (typeof controller?.state !== 'function') {
@@ -6377,7 +6254,10 @@ export class OwnerSessionBridge {
               this.retryOrDropSteeredEntriesOnQueryFailure(sessionId, [liveEntry]);
               continue;
             }
-            if (reconciled.endReasonKind === 'completed' && reconciled.finalText) {
+            if (
+              (reconciled.endReasonKind === 'completed' && reconciled.finalText) ||
+              (reconciled.endReasonKind && reconciled.endReasonKind !== 'completed')
+            ) {
               if (this.activeTurn) {
                 continue;
               }
@@ -6392,32 +6272,14 @@ export class OwnerSessionBridge {
               if (!promoted) {
                 continue;
               }
-              await this.finalizeTurn(sessionId, promoted, reconciled.finalText, {
-                skipSteerCleanup: true,
-                historyVerified: true,
-                verifiedController: fetched.controller,
-                sourceController: fetched.controller,
-              });
-            } else if (reconciled.endReasonKind && reconciled.endReasonKind !== 'completed') {
-              if (this.activeTurn) {
-                continue;
-              }
-              const promoted = this.promoteSteeredTurn(
+              await this.settleEndedTurnFromReconcile(
                 sessionId,
-                liveEntry,
-                reconciled.turnNumber,
-                false,
-                true,
+                promoted,
+                reconciled,
                 fetched.controller,
+                true,
+                true,
               );
-              if (!promoted) {
-                continue;
-              }
-              await this.settleAbnormalTurn(sessionId, promoted, reconciled.endReasonKind, {
-                skipSteerCleanup: true,
-                historyVerified: true,
-                verifiedController: fetched.controller,
-              });
             } else {
               liveEntry.state = 'consumed';
               this.steeredTurns.delete(entry.requestId);
@@ -6549,7 +6411,6 @@ export class OwnerSessionBridge {
       verifiedController: effectiveVerifiedController,
       submittedController: entry.submittedController ?? null,
       inFlightHistoryChecks: new Set(),
-      awaitingTurnStart: turnNumber === null,
       promptCompleted: true,
       startedAt: now,
       approvalWaitStartedAt: null,
@@ -6780,6 +6641,20 @@ export class OwnerSessionBridge {
     }
   }
 
+  private clearPersistedOwnerBindingMeta(expectedPendingSeedSessionId?: string): void {
+    for (const metaKey of [
+      OWNER_SESSION_META_KEY,
+      OWNER_SESSION_OWNER_ID_META_KEY,
+      OWNER_SESSION_OWNER_REVISION_META_KEY,
+      OWNER_SESSION_HISTORY_SEEDED_META_KEY,
+    ]) {
+      if (this.db.getMeta(metaKey)) {
+        this.db.setMeta(metaKey, '');
+      }
+    }
+    this.clearPendingHistorySeed(expectedPendingSeedSessionId);
+  }
+
   private clearTransientCandidateBinding(
     candidateSessionId: string,
     principalCleanup?: (() => void) | undefined,
@@ -6794,19 +6669,7 @@ export class OwnerSessionBridge {
     const savedId = this.db.getMeta(OWNER_SESSION_META_KEY)?.trim() ?? '';
     if (savedId !== normalized) return;
     try {
-      if (this.db.getMeta(OWNER_SESSION_META_KEY)) {
-        this.db.setMeta(OWNER_SESSION_META_KEY, '');
-      }
-      if (this.db.getMeta(OWNER_SESSION_OWNER_ID_META_KEY)) {
-        this.db.setMeta(OWNER_SESSION_OWNER_ID_META_KEY, '');
-      }
-      if (this.db.getMeta(OWNER_SESSION_OWNER_REVISION_META_KEY)) {
-        this.db.setMeta(OWNER_SESSION_OWNER_REVISION_META_KEY, '');
-      }
-      if (this.db.getMeta(OWNER_SESSION_HISTORY_SEEDED_META_KEY)) {
-        this.db.setMeta(OWNER_SESSION_HISTORY_SEEDED_META_KEY, '');
-      }
-      this.clearPendingHistorySeed(normalized);
+      this.clearPersistedOwnerBindingMeta(normalized);
     } catch (err) {
       this.warn('[dsh-router] owner-session failed to clear transient candidate binding', err);
     }
@@ -6826,19 +6689,7 @@ export class OwnerSessionBridge {
       this.pendingRecreateResetSessions.delete(targetSessionId);
     }
     try {
-      if (this.db.getMeta(OWNER_SESSION_META_KEY)) {
-        this.db.setMeta(OWNER_SESSION_META_KEY, '');
-      }
-      if (this.db.getMeta(OWNER_SESSION_OWNER_ID_META_KEY)) {
-        this.db.setMeta(OWNER_SESSION_OWNER_ID_META_KEY, '');
-      }
-      if (this.db.getMeta(OWNER_SESSION_OWNER_REVISION_META_KEY)) {
-        this.db.setMeta(OWNER_SESSION_OWNER_REVISION_META_KEY, '');
-      }
-      if (this.db.getMeta(OWNER_SESSION_HISTORY_SEEDED_META_KEY)) {
-        this.db.setMeta(OWNER_SESSION_HISTORY_SEEDED_META_KEY, '');
-      }
-      this.clearPendingHistorySeed();
+      this.clearPersistedOwnerBindingMeta();
     } catch (err) {
       this.warn('[dsh-router] owner-session failed to clear persisted binding metadata', err);
     }
@@ -7155,13 +7006,7 @@ export class OwnerSessionBridge {
       }
     }
 
-    let liveOwner: {
-      ownerId: string;
-      ownerRevision: number | null;
-      stale?: boolean;
-      unavailable?: boolean;
-      lookupError?: boolean;
-    };
+    let liveOwner: LiveOwnerState;
     try {
       liveOwner = await this.refreshOwnerState();
     } catch {
@@ -7188,13 +7033,7 @@ export class OwnerSessionBridge {
       return;
     }
     this.recordOwnerSessionBinding(sessionId, ownerTarget, ownerRevisionAtSeed);
-    const isSeedOwnerStateMatching = (state: {
-      ownerId: string;
-      ownerRevision: number | null;
-      stale?: boolean;
-      unavailable?: boolean;
-      lookupError?: boolean;
-    }): boolean => {
+    const isSeedOwnerStateMatching = (state: LiveOwnerState): boolean => {
       if (
         this.disposed ||
         isStale() ||
@@ -7528,7 +7367,6 @@ export class OwnerSessionBridge {
 
   private async resolveAgentWithController(
     sessionId: string,
-    _options?: { forceResolve?: boolean },
   ): Promise<{
     agent: OwnerSessionAgentLike | null;
     controller: SessionControllerLike | undefined;
@@ -7621,9 +7459,8 @@ export class OwnerSessionBridge {
 
   private async resolveAgent(
     sessionId: string,
-    options?: { forceResolve?: boolean },
   ): Promise<OwnerSessionAgentLike | null> {
-    const resolved = await this.resolveAgentWithController(sessionId, options);
+    const resolved = await this.resolveAgentWithController(sessionId);
     if (!resolved.agent) {
       return null;
     }
@@ -7750,6 +7587,10 @@ export class OwnerSessionBridge {
         this.receiptLedger.set(key, { key, status: 'rejected' });
       }
     }
+    this.trimReceiptLedger();
+  }
+
+  private trimReceiptLedger(): void {
     while (this.receiptLedger.size > MAX_RECEIPT_LEDGER_ENTRIES) {
       const oldest = this.receiptLedger.keys().next().value;
       if (typeof oldest !== 'string') break;
@@ -7810,14 +7651,7 @@ export class OwnerSessionBridge {
       this.receiptLedger.delete(key);
     }
     this.receiptLedger.set(key, normalized);
-    while (this.receiptLedger.size > MAX_RECEIPT_LEDGER_ENTRIES) {
-      const oldest = this.receiptLedger.keys().next().value;
-      if (typeof oldest !== 'string') break;
-      this.receiptLedger.delete(oldest);
-      this.pinnedReceiptBindings.delete(oldest);
-      this.rejectedReceiptKeys.delete(oldest);
-      this.receiptKeys.delete(oldest);
-    }
+    this.trimReceiptLedger();
     this.persistReceiptLedger();
   }
 
@@ -8408,34 +8242,37 @@ export class OwnerSessionBridge {
       rawCapture && (!normalizedKey || rawCapture.dedupeKey === normalizedKey)
         ? rawCapture
         : undefined;
+    const mergeBinding = (
+      primary: PersistedReceiptLedgerBinding,
+      fallback: PersistedReceiptLedgerBinding,
+    ): PersistedReceiptLedgerBinding => ({
+      ...(primary.expectedOwnerId !== undefined
+        ? { expectedOwnerId: primary.expectedOwnerId }
+        : fallback.expectedOwnerId !== undefined
+          ? { expectedOwnerId: fallback.expectedOwnerId }
+          : {}),
+      ...(primary.expectedOwnerRevision !== undefined && primary.expectedOwnerRevision !== null
+        ? { expectedOwnerRevision: primary.expectedOwnerRevision }
+        : fallback.expectedOwnerRevision !== undefined
+          ? { expectedOwnerRevision: fallback.expectedOwnerRevision }
+          : primary.expectedOwnerRevision !== undefined
+            ? { expectedOwnerRevision: primary.expectedOwnerRevision }
+            : {}),
+      ...(primary.expectedSessionId !== undefined
+        ? { expectedSessionId: primary.expectedSessionId }
+        : fallback.expectedSessionId !== undefined
+          ? { expectedSessionId: fallback.expectedSessionId }
+          : {}),
+      ...(primary.requireExistingSession !== undefined
+        ? { requireExistingSession: primary.requireExistingSession }
+        : fallback.requireExistingSession !== undefined
+          ? { requireExistingSession: fallback.requireExistingSession }
+          : {}),
+    });
     const ownBinding: PersistedReceiptLedgerBinding = validOriginBinding
       ? validOriginBinding
       : capture
-        ? {
-            ...(capture.binding.expectedOwnerId !== undefined
-              ? { expectedOwnerId: capture.binding.expectedOwnerId }
-              : normalizedIncoming.expectedOwnerId !== undefined
-                ? { expectedOwnerId: normalizedIncoming.expectedOwnerId }
-                : {}),
-            ...(capture.binding.expectedOwnerRevision !== undefined &&
-            capture.binding.expectedOwnerRevision !== null
-              ? { expectedOwnerRevision: capture.binding.expectedOwnerRevision }
-              : normalizedIncoming.expectedOwnerRevision !== undefined
-                ? { expectedOwnerRevision: normalizedIncoming.expectedOwnerRevision }
-                : capture.binding.expectedOwnerRevision !== undefined
-                  ? { expectedOwnerRevision: capture.binding.expectedOwnerRevision }
-                  : {}),
-            ...(capture.binding.expectedSessionId !== undefined
-              ? { expectedSessionId: capture.binding.expectedSessionId }
-              : normalizedIncoming.expectedSessionId !== undefined
-                ? { expectedSessionId: normalizedIncoming.expectedSessionId }
-                : {}),
-            ...(capture.binding.requireExistingSession !== undefined
-              ? { requireExistingSession: capture.binding.requireExistingSession }
-              : normalizedIncoming.requireExistingSession !== undefined
-                ? { requireExistingSession: normalizedIncoming.requireExistingSession }
-                : {}),
-          }
+        ? mergeBinding(capture.binding, normalizedIncoming)
         : normalizedIncoming;
     if (!normalizedKey) {
       return ownBinding;
@@ -8491,31 +8328,7 @@ export class OwnerSessionBridge {
         return ownBinding;
       }
       this.pinnedReceiptBindings.delete(normalizedKey);
-      const merged: PersistedReceiptLedgerBinding = {
-        ...(existing.expectedOwnerId !== undefined
-          ? { expectedOwnerId: existing.expectedOwnerId }
-          : ownBinding.expectedOwnerId !== undefined
-            ? { expectedOwnerId: ownBinding.expectedOwnerId }
-            : {}),
-        ...(existing.expectedOwnerRevision !== undefined &&
-        existing.expectedOwnerRevision !== null
-          ? { expectedOwnerRevision: existing.expectedOwnerRevision }
-          : ownBinding.expectedOwnerRevision !== undefined
-            ? { expectedOwnerRevision: ownBinding.expectedOwnerRevision }
-            : existing.expectedOwnerRevision !== undefined
-              ? { expectedOwnerRevision: existing.expectedOwnerRevision }
-              : {}),
-        ...(existing.expectedSessionId !== undefined
-          ? { expectedSessionId: existing.expectedSessionId }
-          : ownBinding.expectedSessionId !== undefined
-            ? { expectedSessionId: ownBinding.expectedSessionId }
-            : {}),
-        ...(existing.requireExistingSession !== undefined
-          ? { requireExistingSession: existing.requireExistingSession }
-          : ownBinding.requireExistingSession !== undefined
-            ? { requireExistingSession: ownBinding.requireExistingSession }
-            : {}),
-      };
+      const merged = mergeBinding(existing, ownBinding);
       this.pinnedReceiptBindings.set(normalizedKey, merged);
       this.upsertReceiptLedgerEntry({
         key: normalizedKey,
@@ -8543,6 +8356,28 @@ export class OwnerSessionBridge {
       }
     }
     return ownBinding;
+  }
+
+  private markInjectedReceiptForSession(
+    dedupeKey: string,
+    sessionId: string,
+    expectedOwnerId: string | null | undefined,
+    expectedOwnerRevision: number | null,
+    injectId: string,
+    originalLines: string[],
+    agent: OwnerSessionAgentLike,
+  ): void {
+    this.markInjectedReceiptKey(dedupeKey, {
+      binding: {
+        ...(expectedOwnerId ? { expectedOwnerId } : {}),
+        ...(expectedOwnerRevision !== null ? { expectedOwnerRevision } : {}),
+        expectedSessionId: sessionId,
+        requireExistingSession: true,
+      },
+      injectId,
+      originalLines,
+      agent,
+    });
   }
 
   private markInjectedReceiptKey(
@@ -8863,6 +8698,17 @@ export class OwnerSessionBridge {
         this.removePendingPostIdleReceiptRecovery(entry.dedupeKey);
         continue;
       }
+      const markEntryInjected = (): void => {
+        this.markInjectedReceiptForSession(
+          entry.dedupeKey,
+          entry.sessionId,
+          entry.expectedOwnerId,
+          entry.expectedOwnerRevision,
+          entry.injectId,
+          entry.lines,
+          agent,
+        );
+      };
       const receiptText = entry.lines.join('\n');
       const presence = await this.inspectInjectedMessagePresence(
         resolvedAgent.controller,
@@ -8873,19 +8719,7 @@ export class OwnerSessionBridge {
       );
       if (this.disposed) break;
       if (presence.status === 'present') {
-        this.markInjectedReceiptKey(entry.dedupeKey, {
-          binding: {
-            ...(entry.expectedOwnerId ? { expectedOwnerId: entry.expectedOwnerId } : {}),
-            ...(entry.expectedOwnerRevision !== null
-              ? { expectedOwnerRevision: entry.expectedOwnerRevision }
-              : {}),
-            expectedSessionId: entry.sessionId,
-            requireExistingSession: true,
-          },
-          injectId: entry.injectId,
-          originalLines: entry.lines,
-          agent,
-        });
+        markEntryInjected();
         continue;
       }
       if (presence.status === 'unknown') {
@@ -8920,57 +8754,18 @@ export class OwnerSessionBridge {
         }
       }
       try {
-        const injectOutcome = await this.raceOperationWithTimeout(
-          runWithoutInitiator<'injected' | 'skipped'>(this.ctx, async () => {
-            if (this.disposed || this.isOutboundReceiptKeyRejected(entry.dedupeKey)) {
-              return 'skipped';
-            }
-            if (hasInjectedReceiptOnAgent(agent, entry.dedupeKey)) {
-              return 'skipped';
-            }
-            const liveSessionId = this.getSessionId();
-            if (
-              !liveSessionId ||
-              liveSessionId !== entry.sessionId ||
-              !this.isCanonicalSessionId(liveSessionId) ||
-              !this.isResolvedControllerCurrent(resolvedAgent.controller)
-            ) {
-              return 'skipped';
-            }
-            if (
-              entry.expectedOwnerId &&
-              (this.ownerChatId !== entry.expectedOwnerId ||
-                (entry.expectedOwnerRevision !== null &&
-                  this.ownerRevision !== entry.expectedOwnerRevision) ||
-                this.isSavedSessionOwnerMismatched(liveSessionId, entry.expectedOwnerId))
-            ) {
-              return 'skipped';
-            }
-            await agent.inject!({
-              id: entry.injectId,
-              role: 'user',
-              content: [{ type: 'text', text: receiptText }],
-              source: { kind: 'dsh-router:push-receipt', silent: true },
-            });
-            return 'injected';
-          }),
-          this.sendTimeoutMs,
-          'owner_receipt_inject_timeout',
-        );
+        const injectOutcome = await this.injectRecoveredReceiptMessage({
+          agent,
+          controller: resolvedAgent.controller,
+          dedupeKey: entry.dedupeKey,
+          sessionId: entry.sessionId,
+          expectedOwnerId: entry.expectedOwnerId,
+          expectedOwnerRevision: entry.expectedOwnerRevision,
+          injectId: entry.injectId,
+          receiptText,
+        });
         if (injectOutcome === 'injected') {
-          this.markInjectedReceiptKey(entry.dedupeKey, {
-            binding: {
-              ...(entry.expectedOwnerId ? { expectedOwnerId: entry.expectedOwnerId } : {}),
-              ...(entry.expectedOwnerRevision !== null
-                ? { expectedOwnerRevision: entry.expectedOwnerRevision }
-                : {}),
-              expectedSessionId: entry.sessionId,
-              requireExistingSession: true,
-            },
-            injectId: entry.injectId,
-            originalLines: entry.lines,
-            agent,
-          });
+          markEntryInjected();
         } else if (
           this.isOutboundReceiptKeyRejected(entry.dedupeKey) ||
           this.getSessionId() !== entry.sessionId
@@ -9037,7 +8832,7 @@ export class OwnerSessionBridge {
     const myGen = ++this.ensureGeneration;
     let promiseRef: Promise<string | null> | null = null;
     const promise = this.raceOperationWithTimeout(
-      this.doEnsureSession(Boolean(options?.forceResolve), myGen),
+      this.doEnsureSession(myGen),
       this.promptTimeoutMs,
       'owner_ensure_session_timeout',
       undefined,
@@ -9085,7 +8880,7 @@ export class OwnerSessionBridge {
     return promise;
   }
 
-  private async doEnsureSession(forceResolve = false, myGen = this.ensureGeneration): Promise<string | null> {
+  private async doEnsureSession(myGen = this.ensureGeneration): Promise<string | null> {
     const isStaleEnsure = (): boolean => this.disposed || myGen !== this.ensureGeneration;
     this.flushPendingIsolatedSessions();
     const liveOwner = await this.refreshOwnerState();
@@ -9126,7 +8921,7 @@ export class OwnerSessionBridge {
         if (!controller?.resolveAgent) {
           return existingId;
         }
-        const resolvedExisting = await this.resolveAgentWithController(existingId, { forceResolve });
+        const resolvedExisting = await this.resolveAgentWithController(existingId);
         if (isStaleEnsure()) return null;
         const existingAgent =
           resolvedExisting.agent &&
@@ -9228,34 +9023,22 @@ export class OwnerSessionBridge {
 
       let finalSessionId = desiredId;
       try {
-        if (wsController?.create) {
-          const created = await controller.create({
-            sessionId: desiredId,
-            cwd: this.workspacePath,
-            ...(resolvedOwnerPreset ? { agentPreset: resolvedOwnerPreset } : {}),
-          });
-          const createdSessionId =
-            typeof created?.sessionId === 'string' ? created.sessionId.trim() : '';
-          finalSessionId = createdSessionId || desiredId;
-        } else if (registryWorkspaceId) {
-          const created = await controller.create({
-            sessionId: desiredId,
-            workspaceId: registryWorkspaceId,
-            agentPreset: resolvedOwnerPreset ?? 'standard',
-          });
-          const createdSessionId =
-            typeof created?.sessionId === 'string' ? created.sessionId.trim() : '';
-          finalSessionId = createdSessionId || desiredId;
-        } else {
-          const created = await controller.create({
-            sessionId: desiredId,
-            cwd: this.workspacePath,
-            ...(resolvedOwnerPreset ? { agentPreset: resolvedOwnerPreset } : {}),
-          });
-          const createdSessionId =
-            typeof created?.sessionId === 'string' ? created.sessionId.trim() : '';
-          finalSessionId = createdSessionId || desiredId;
-        }
+        const createPayload =
+          !wsController?.create && registryWorkspaceId
+            ? {
+                sessionId: desiredId,
+                workspaceId: registryWorkspaceId,
+                agentPreset: resolvedOwnerPreset ?? 'standard',
+              }
+            : {
+                sessionId: desiredId,
+                cwd: this.workspacePath,
+                ...(resolvedOwnerPreset ? { agentPreset: resolvedOwnerPreset } : {}),
+              };
+        const created = await controller.create(createPayload);
+        const createdSessionId =
+          typeof created?.sessionId === 'string' ? created.sessionId.trim() : '';
+        finalSessionId = createdSessionId || desiredId;
       } catch (createErr) {
         if (isTransientCandidate) {
           this.clearTransientCandidateBinding(desiredId, candidatePrincipalCleanup);
@@ -9359,8 +9142,53 @@ export class OwnerSessionBridge {
     return randomUUID();
   }
 
+  private injectRecoveredReceiptMessage(params: {
+    agent: OwnerSessionAgentLike;
+    controller: SessionControllerLike | undefined;
+    dedupeKey: string;
+    sessionId: string;
+    expectedOwnerId: string | null;
+    expectedOwnerRevision: number | null;
+    injectId: string;
+    receiptText: string;
+  }): Promise<'injected' | 'skipped'> {
+    return this.raceOperationWithTimeout(
+      runWithoutInitiator<'injected' | 'skipped'>(this.ctx, async () => {
+        if (this.disposed || this.isOutboundReceiptKeyRejected(params.dedupeKey)) {
+          return 'skipped';
+        }
+        if (hasInjectedReceiptOnAgent(params.agent, params.dedupeKey)) {
+          return 'skipped';
+        }
+        const liveSessionId = this.getSessionId();
+        if (
+          !liveSessionId ||
+          liveSessionId !== params.sessionId ||
+          !this.isCanonicalSessionId(liveSessionId) ||
+          !this.isResolvedControllerCurrent(params.controller)
+        ) {
+          return 'skipped';
+        }
+        if (
+          params.expectedOwnerId &&
+          (this.ownerChatId !== params.expectedOwnerId ||
+            (params.expectedOwnerRevision !== null &&
+              this.ownerRevision !== params.expectedOwnerRevision) ||
+            this.isSavedSessionOwnerMismatched(liveSessionId, params.expectedOwnerId))
+        ) {
+          return 'skipped';
+        }
+        await params.agent.inject!(
+          buildSilentReceiptInjectMessage(params.injectId, params.receiptText),
+        );
+        return 'injected';
+      }),
+      this.sendTimeoutMs,
+      'owner_receipt_inject_timeout',
+    );
+  }
+
   private async verifyOrReinjectAlreadyInjectedReceipt(
-    clean: string[],
     dedupeKey: string,
     options?: OwnerReceiptBindingOptions,
   ): Promise<boolean> {
@@ -9502,54 +9330,26 @@ export class OwnerSessionBridge {
       }
     }
     try {
-      const injectOutcome = await this.raceOperationWithTimeout(
-        runWithoutInitiator<'injected' | 'skipped'>(this.ctx, async () => {
-          if (this.disposed || this.isOutboundReceiptKeyRejected(dedupeKey)) {
-            return 'skipped';
-          }
-          if (hasInjectedReceiptOnAgent(agent, dedupeKey)) {
-            return 'skipped';
-          }
-          const liveSessionId = this.getSessionId();
-          if (
-            !liveSessionId ||
-            liveSessionId !== sessionId ||
-            !this.isCanonicalSessionId(liveSessionId) ||
-            !this.isResolvedControllerCurrent(resolvedAgent.controller)
-          ) {
-            return 'skipped';
-          }
-          if (
-            expectedOwnerId &&
-            (this.ownerChatId !== expectedOwnerId ||
-              (expectedOwnerRevision !== null && this.ownerRevision !== expectedOwnerRevision) ||
-              this.isSavedSessionOwnerMismatched(liveSessionId, expectedOwnerId))
-          ) {
-            return 'skipped';
-          }
-          await agent.inject!({
-            id: stableInjectId,
-            role: 'user',
-            content: [{ type: 'text', text: receiptText }],
-            source: { kind: 'dsh-router:push-receipt', silent: true },
-          });
-          return 'injected';
-        }),
-        this.sendTimeoutMs,
-        'owner_receipt_inject_timeout',
-      );
+      const injectOutcome = await this.injectRecoveredReceiptMessage({
+        agent,
+        controller: resolvedAgent.controller,
+        dedupeKey,
+        sessionId,
+        expectedOwnerId,
+        expectedOwnerRevision,
+        injectId: stableInjectId,
+        receiptText,
+      });
       if (injectOutcome === 'injected') {
-        this.markInjectedReceiptKey(dedupeKey, {
-          binding: {
-            ...(expectedOwnerId ? { expectedOwnerId } : {}),
-            ...(expectedOwnerRevision !== null ? { expectedOwnerRevision } : {}),
-            expectedSessionId: sessionId,
-            requireExistingSession: true,
-          },
-          injectId: stableInjectId,
-          originalLines: effectiveLines,
+        this.markInjectedReceiptForSession(
+          dedupeKey,
+          sessionId,
+          expectedOwnerId,
+          expectedOwnerRevision,
+          stableInjectId,
+          effectiveLines,
           agent,
-        });
+        );
       }
     } catch (err) {
       this.warn('[dsh-router] owner-session receipt recovery inject failed', err);
@@ -9582,7 +9382,7 @@ export class OwnerSessionBridge {
           }
           return this.receiptKeys.get(dedupeKey) ?? Promise.resolve(true);
         }
-        const recovery = this.verifyOrReinjectAlreadyInjectedReceipt(clean, dedupeKey, options);
+        const recovery = this.verifyOrReinjectAlreadyInjectedReceipt(dedupeKey, options);
         const trackedRecovery = recovery.then(
           (ok) => {
             if (this.inFlightReceiptInjects.get(dedupeKey) === trackedRecovery) {
@@ -9795,13 +9595,7 @@ export class OwnerSessionBridge {
       }
     }
 
-    const verifyReceiptOwnerMatches = (liveOwner: {
-      ownerId: string;
-      ownerRevision: number | null;
-      stale?: boolean;
-      unavailable?: boolean;
-      lookupError?: boolean;
-    }): boolean => {
+    const verifyReceiptOwnerMatches = (liveOwner: LiveOwnerState): boolean => {
       if (!strictOwnerBinding || !expectedOwnerId) return true;
       if (
         this.disposed ||
@@ -9819,13 +9613,7 @@ export class OwnerSessionBridge {
       return true;
     };
 
-    const isConfirmedOwnerBindingMismatch = (liveOwner: {
-      ownerId: string;
-      ownerRevision: number | null;
-      stale?: boolean;
-      unavailable?: boolean;
-      lookupError?: boolean;
-    }): boolean =>
+    const isConfirmedOwnerBindingMismatch = (liveOwner: LiveOwnerState): boolean =>
       Boolean(
         !this.disposed &&
           !liveOwner.unavailable &&
@@ -9942,24 +9730,27 @@ export class OwnerSessionBridge {
     }
     const stableInjectId = this.resolveReceiptInjectId(dedupeKey, options?.injectId);
     const receiptText = effectiveLines.join('\n');
-    if (options?.idempotentReplay === true) {
-      if (dedupeKey && hasInjectedReceiptOnAgent(agent, dedupeKey)) {
+    const commitInjectedReceipt = (): boolean => {
+      if (dedupeKey) {
         if (this.isOutboundReceiptKeyRejected(dedupeKey)) {
           this.pinnedReceiptBindings.delete(dedupeKey);
           return false;
         }
-        this.markInjectedReceiptKey(dedupeKey, {
-          binding: {
-            ...(expectedOwnerId ? { expectedOwnerId } : {}),
-            ...(expectedOwnerRevision !== null ? { expectedOwnerRevision } : {}),
-            expectedSessionId: sessionId,
-            requireExistingSession: true,
-          },
-          injectId: stableInjectId,
-          originalLines: effectiveLines,
+        this.markInjectedReceiptForSession(
+          dedupeKey,
+          sessionId,
+          expectedOwnerId,
+          expectedOwnerRevision,
+          stableInjectId,
+          effectiveLines,
           agent,
-        });
-        return true;
+        );
+      }
+      return true;
+    };
+    if (options?.idempotentReplay === true) {
+      if (dedupeKey && hasInjectedReceiptOnAgent(agent, dedupeKey)) {
+        return commitInjectedReceipt();
       }
       const presence = await this.inspectInjectedMessagePresence(
         resolvedAgent.controller,
@@ -9975,17 +9766,15 @@ export class OwnerSessionBridge {
       }
       if (presence.status === 'present') {
         if (dedupeKey) {
-          this.markInjectedReceiptKey(dedupeKey, {
-            binding: {
-              ...(expectedOwnerId ? { expectedOwnerId } : {}),
-              ...(expectedOwnerRevision !== null ? { expectedOwnerRevision } : {}),
-              expectedSessionId: sessionId,
-              requireExistingSession: true,
-            },
-            injectId: stableInjectId,
-            originalLines: effectiveLines,
+          this.markInjectedReceiptForSession(
+            dedupeKey,
+            sessionId,
+            expectedOwnerId,
+            expectedOwnerRevision,
+            stableInjectId,
+            effectiveLines,
             agent,
-          });
+          );
         } else {
           markInjectedReceiptOnAgent(agent, stableInjectId);
         }
@@ -10036,12 +9825,7 @@ export class OwnerSessionBridge {
           if (!this.isResolvedControllerCurrent(resolvedAgent.controller)) {
             return 'skipped';
           }
-          await agent.inject!({
-            id: stableInjectId,
-            role: 'user',
-            content: [{ type: 'text', text: receiptText }],
-            source: { kind: 'dsh-router:push-receipt', silent: true },
-          });
+          await agent.inject!(buildSilentReceiptInjectMessage(stableInjectId, receiptText));
           return 'injected';
         }),
         this.sendTimeoutMs,
@@ -10051,24 +9835,7 @@ export class OwnerSessionBridge {
         return rejectBinding();
       }
       if (injectOutcome === 'injected') {
-        if (dedupeKey) {
-          if (this.isOutboundReceiptKeyRejected(dedupeKey)) {
-            this.pinnedReceiptBindings.delete(dedupeKey);
-            return false;
-          }
-          this.markInjectedReceiptKey(dedupeKey, {
-            binding: {
-              ...(expectedOwnerId ? { expectedOwnerId } : {}),
-              ...(expectedOwnerRevision !== null ? { expectedOwnerRevision } : {}),
-              expectedSessionId: sessionId,
-              requireExistingSession: true,
-            },
-            injectId: stableInjectId,
-            originalLines: effectiveLines,
-            agent,
-          });
-        }
-        return true;
+        return commitInjectedReceipt();
       }
       return false;
     } catch (err) {
@@ -10235,7 +10002,6 @@ export class OwnerSessionBridge {
       this.deleteExternalTurn(sessionId, returnedTurn);
     }
     turn.turnNumber = returnedTurn;
-    turn.awaitingTurnStart = false;
     if (
       (turn.promotedFromSteer || turn.requiresHistoryOwnershipVerification) &&
       turn.ownershipStatus === 'unverified' &&
@@ -10413,13 +10179,7 @@ export class OwnerSessionBridge {
       return { status: 'failed', sessionId, detail: 'memo_eval_aborted' };
     }
     const priorConfirmedRevision = this.activeTurn?.expectedOwnerRevision ?? this.ownerRevision;
-    let liveOwner: {
-      ownerId: string;
-      ownerRevision: number | null;
-      stale?: boolean;
-      unavailable?: boolean;
-      lookupError?: boolean;
-    };
+    let liveOwner: LiveOwnerState;
     try {
       liveOwner = await this.raceOperationWithTimeout(
         this.refreshOwnerState(),
@@ -10779,6 +10539,25 @@ export class OwnerSessionBridge {
     const existing = this.memoRuns.get(memoScopeKey);
     if (existing) return existing;
 
+    const trackMemoRun = async (
+      run: Promise<WechatMemoNudgeResult>,
+    ): Promise<WechatMemoNudgeResult> => {
+      this.memoRuns.set(memoScopeKey, run);
+      try {
+        const result = await run;
+        const isTransientSkip =
+          result.status === 'skipped' &&
+          typeof result.detail === 'string' &&
+          TRANSIENT_MEMO_ELIGIBILITY_REASONS.has(result.detail);
+        if (result.status !== 'failed' && !isTransientSkip && !this.disposed) {
+          this.db.setMeta(marker, result.status);
+        }
+        return result;
+      } finally {
+        this.memoRuns.delete(memoScopeKey);
+      }
+    };
+
     const hasMemoClassification =
       input.kind !== undefined || input.intent !== undefined || input.timeMode !== undefined;
     if (this.activeTurn && !this.activeTurn.memo && hasMemoClassification) {
@@ -10794,20 +10573,7 @@ export class OwnerSessionBridge {
         };
       }
       const directRun = this.sendBusyExactMemoDirect(input, controllerId, memoScopeKey, signal);
-      this.memoRuns.set(memoScopeKey, directRun);
-      try {
-        const result = await directRun;
-        const isTransientSkip =
-          result.status === 'skipped' &&
-          typeof result.detail === 'string' &&
-          TRANSIENT_MEMO_ELIGIBILITY_REASONS.has(result.detail);
-        if (result.status !== 'failed' && !isTransientSkip && !this.disposed) {
-          this.db.setMeta(marker, result.status);
-        }
-        return result;
-      } finally {
-        this.memoRuns.delete(memoScopeKey);
-      }
+      return trackMemoRun(directRun);
     }
 
     const priorConfirmedRevision =
@@ -10887,21 +10653,9 @@ export class OwnerSessionBridge {
       }
       this.pending.push(queuedEntry);
     });
-    this.memoRuns.set(memoScopeKey, completion);
+    const tracked = trackMemoRun(completion);
     void this.flushPendingMessages();
-    try {
-      const result = await completion;
-      const isTransientSkip =
-        result.status === 'skipped' &&
-        typeof result.detail === 'string' &&
-        TRANSIENT_MEMO_ELIGIBILITY_REASONS.has(result.detail);
-      if (result.status !== 'failed' && !isTransientSkip && !this.disposed) {
-        this.db.setMeta(marker, result.status);
-      }
-      return result;
-    } finally {
-      this.memoRuns.delete(memoScopeKey);
-    }
+    return tracked;
   }
 
   private canSteerActiveTurn(turn: ActiveOwnerTurn | null): turn is ActiveOwnerTurn {
@@ -11422,7 +11176,10 @@ export class OwnerSessionBridge {
                       sessionId,
                       OWNERSHIP_VERIFY_RETRY_DELAYS_MS[0]!,
                     );
-                  } else if (reconciled.endReasonKind === 'completed' && reconciled.finalText) {
+                  } else if (
+                    (reconciled.endReasonKind === 'completed' && reconciled.finalText) ||
+                    (reconciled.endReasonKind && reconciled.endReasonKind !== 'completed')
+                  ) {
                     if (this.activeTurn) {
                       if (liveEntry.state === 'submitting') {
                         liveEntry.state = 'accepted';
@@ -11437,35 +11194,13 @@ export class OwnerSessionBridge {
                         fetchedProbe.controller,
                       );
                       if (promoted) {
-                        await this.finalizeTurn(sessionId, promoted, reconciled.finalText, {
-                          historyVerified: true,
-                          verifiedController: fetchedProbe.controller,
-                          sourceController: fetchedProbe.controller,
-                        });
-                      } else if (liveEntry.state === 'submitting') {
-                        liveEntry.state = 'accepted';
-                      }
-                    }
-                  } else if (reconciled.endReasonKind && reconciled.endReasonKind !== 'completed') {
-                    if (this.activeTurn) {
-                      if (liveEntry.state === 'submitting') {
-                        liveEntry.state = 'accepted';
-                      }
-                    } else {
-                      const promoted = this.promoteSteeredTurn(
-                        sessionId,
-                        liveEntry,
-                        reconciled.turnNumber,
-                        false,
-                        true,
-                        fetchedProbe.controller,
-                      );
-                      if (promoted) {
-                        await this.settleAbnormalTurn(sessionId, promoted, reconciled.endReasonKind, {
-                          historyVerified: true,
-                          verifiedController: fetchedProbe.controller,
-                          sourceController: fetchedProbe.controller,
-                        });
+                        await this.settleEndedTurnFromReconcile(
+                          sessionId,
+                          promoted,
+                          reconciled,
+                          fetchedProbe.controller,
+                          true,
+                        );
                       } else if (liveEntry.state === 'submitting') {
                         liveEntry.state = 'accepted';
                       }
@@ -11536,13 +11271,10 @@ export class OwnerSessionBridge {
       if (steerEntry.state === 'submitting') {
         steerEntry.state = 'accepted';
       }
-      if (!this.disposed && (this.activeTurn !== turn || turn.replied)) {
-        steerEntry.acceptedAfterOriginEnd = true;
-      }
       if (!this.disposed && this.activeTurn !== turn && this.steeredTurns.has(steerRequestId)) {
         this.postTurnCleanupDepth += 1;
         try {
-          await this.cleanupStaleSteeredTurns(sessionId, { deleteIfMissing: false });
+          await this.cleanupStaleSteeredTurns(sessionId);
         } finally {
           this.postTurnCleanupDepth = Math.max(0, this.postTurnCleanupDepth - 1);
         }
@@ -11787,10 +11519,7 @@ export class OwnerSessionBridge {
         } else if (fetched.kind === 'no_records') {
           historyProbeInconclusive = true;
           if (!turn.memo && !turn.historyOwnershipConfirmed) {
-            turn.requiresHistoryOwnershipVerification = true;
-            if (turn.ownershipStatus !== 'revoked') {
-              turn.ownershipStatus = 'unverified';
-            }
+            this.markTurnUnverified(turn);
           }
         } else if (fetched.kind === 'ok') {
           if (!this.isControllerCurrent(fetched.controller)) {
@@ -11807,12 +11536,7 @@ export class OwnerSessionBridge {
             const explicitFirstUserConflict = ownershipVerdict === 'conflicted';
             const unverifiedOwnershipConflict =
               turn.ownershipStatus !== 'confirmed' &&
-              ((reconciled.turnNumber !== null && !turnMatchesBound) ||
-                (reconciled.ended && !reconciled.firstUserMatchedPrimary) ||
-                (!reconciled.sawTurnStart &&
-                  reconciled.firstUserRequestIds !== null &&
-                  !reconciled.firstUserMatchedPrimary) ||
-                (reconciled.sawTurnStart && reconciled.turnNumber === null));
+              this.hasUnverifiedOwnershipConflict(reconciled, turnMatchesBound);
             if (
               unboundTruncated ||
               ambiguousUnboundMatch ||
@@ -11873,7 +11597,6 @@ export class OwnerSessionBridge {
                 reconciled.matchedPrimaryTurnCount === 1
               ) {
                 turn.turnNumber = reconciled.turnNumber;
-                turn.awaitingTurnStart = false;
               }
               if (
                 reconciled.sawTurnStart &&
@@ -11905,7 +11628,6 @@ export class OwnerSessionBridge {
               ) {
                 this.deleteExternalTurn(sessionId, reconciled.turnNumber);
                 turn.turnNumber = reconciled.turnNumber;
-                turn.awaitingTurnStart = false;
               }
               if (ownershipVerdict === 'confirmed' && uniqueUnboundConfirmed) {
                 if (
@@ -11923,10 +11645,7 @@ export class OwnerSessionBridge {
                 !turn.historyOwnershipConfirmed
               ) {
                 historyProbeInconclusive = true;
-                turn.requiresHistoryOwnershipVerification = true;
-                if (turn.ownershipStatus !== 'revoked') {
-                  turn.ownershipStatus = 'unverified';
-                }
+                this.markTurnUnverified(turn);
               }
               if (reconciled.ended) {
                 probeOutcome =
@@ -11982,7 +11701,9 @@ export class OwnerSessionBridge {
     if (outcome.kind === 'aborted') {
       return true;
     }
-    if (outcome.kind === 'controller_swapped') {
+    const retryTimeoutProbeOnSwap = async (
+      boundReason: string,
+    ): Promise<boolean> => {
       this.syncTurnEventsRequirement(turn);
       if (swapRetryCount < MAX_CONTROLLER_SWAPS_PER_FETCH) {
         return this.handlePromptTimeout(sessionId, turn, swapRetryCount + 1);
@@ -11991,13 +11712,12 @@ export class OwnerSessionBridge {
         if (turn.ownershipStatus === 'unverified' && turn.requiresHistoryOwnershipVerification) {
           void this.verifyPromotedTurnOwnership(sessionId, turn);
         }
-        return this.handleBoundTurnOnTimeout(
-          sessionId,
-          turn,
-          'controller swapped during timeout probe',
-        );
+        return this.handleBoundTurnOnTimeout(sessionId, turn, boundReason);
       }
       return false;
+    };
+    if (outcome.kind === 'controller_swapped') {
+      return retryTimeoutProbeOnSwap('controller swapped during timeout probe');
     }
     if (outcome.kind === 'revoked') {
       await this.settleRevokedTurn(sessionId, turn);
@@ -12048,38 +11768,14 @@ export class OwnerSessionBridge {
     }
     if (outcome.kind === 'ended') {
       if (!this.isControllerCurrent(outcome.verifiedController)) {
-        this.syncTurnEventsRequirement(turn);
-        if (swapRetryCount < MAX_CONTROLLER_SWAPS_PER_FETCH) {
-          return this.handlePromptTimeout(sessionId, turn, swapRetryCount + 1);
-        }
-        if (turn.turnNumber !== null) {
-          if (turn.ownershipStatus === 'unverified' && turn.requiresHistoryOwnershipVerification) {
-            void this.verifyPromotedTurnOwnership(sessionId, turn);
-          }
-          return this.handleBoundTurnOnTimeout(
-            sessionId,
-            turn,
-            'controller swapped before timeout reply delivery',
-          );
-        }
-        return false;
+        return retryTimeoutProbeOnSwap('controller swapped before timeout reply delivery');
       }
-      const { reconciled, verifiedController } = outcome;
-      const historyVerified = reconciled.sawTurnStart && reconciled.firstUserMatchedPrimary;
-      if (reconciled.endReasonKind === 'completed') {
-        await this.finalizeTurn(sessionId, turn, reconciled.finalText ?? '', {
-          historyVerified,
-          verifiedController,
-          sourceController: verifiedController,
-        });
-      } else {
-        await this.settleAbnormalTurn(
-          sessionId,
-          turn,
-          reconciled.endReasonKind || 'interrupted',
-          { historyVerified, verifiedController, sourceController: verifiedController },
-        );
-      }
+      await this.settleEndedTurnFromReconcile(
+        sessionId,
+        turn,
+        outcome.reconciled,
+        outcome.verifiedController,
+      );
       return true;
     }
     if (outcome.kind === 'found_running') {
@@ -12465,7 +12161,6 @@ export class OwnerSessionBridge {
           ? { requiresHistoryOwnershipVerification: true }
           : {}),
         inFlightHistoryChecks: new Set(),
-        awaitingTurnStart: false,
         promptCompleted: false,
         startedAt: now,
         approvalWaitStartedAt: null,
@@ -12528,7 +12223,6 @@ export class OwnerSessionBridge {
           }
           turnState.replied = true;
           turnState.state = 'settled';
-          turnState.awaitingTurnStart = false;
           this.clearTurnTimers(turnState);
           this.clearMemoRunTracking(turnState);
           this.hub.clearTurnPrivateRead?.(sessionId);
@@ -12576,7 +12270,6 @@ export class OwnerSessionBridge {
         }
         activeTurn.replied = true;
         activeTurn.state = 'settled';
-        activeTurn.awaitingTurnStart = false;
         this.clearTurnTimers(activeTurn);
         this.warn(
           `[dsh-router] owner-session prompt timed out after ${this.promptTimeoutMs}ms (turnId=${activeTurn.turnId})`,
@@ -12613,6 +12306,58 @@ export class OwnerSessionBridge {
         }
       };
 
+      const resumeIfBound = (
+        targetSessionId: string,
+        activeTurn: ActiveOwnerTurn,
+      ): boolean => {
+        if (activeTurn.turnNumber === null) {
+          return false;
+        }
+        if (activeTurn.state === 'submitting') {
+          activeTurn.state = 'running';
+        }
+        this.armTurnWatchdog(targetSessionId, activeTurn);
+        return true;
+      };
+
+      const settleFailedSubmit = (
+        targetSessionId: string,
+        activeTurn: ActiveOwnerTurn,
+        detail: string,
+      ): void => {
+        this.settlePreStartTurn(targetSessionId, activeTurn);
+        if (memo) {
+          failMemo(detail);
+        } else {
+          retryScheduled = this.requeueOrAlertFailedMessage(
+            item as OwnerMessageQueueItem,
+            requestId,
+            detail,
+          );
+        }
+      };
+
+      const handleSubmitCatchError = async (
+        targetSessionId: string,
+        activeTurn: ActiveOwnerTurn,
+        err: unknown,
+      ): Promise<'handled' | 'retryable'> => {
+        if (activeTurn.replied) {
+          return 'handled';
+        }
+        if (isPromptTimeoutError(err)) {
+          const handled = await this.handlePromptTimeout(targetSessionId, activeTurn);
+          if (!handled) {
+            settlePromptTimeout(targetSessionId, activeTurn);
+          }
+          return 'handled';
+        }
+        if (resumeIfBound(targetSessionId, activeTurn)) {
+          return 'handled';
+        }
+        return 'retryable';
+      };
+
       const abortSubmitForInvalidOwner = (
         targetSessionId: string,
         activeTurn: ActiveOwnerTurn,
@@ -12633,16 +12378,7 @@ export class OwnerSessionBridge {
                 : 'owner or revision changed'
           } (turnId=${activeTurn.turnId})`,
         );
-        activeTurn.replied = true;
-        activeTurn.state = 'settled';
-        activeTurn.awaitingTurnStart = false;
-        this.clearTurnTimers(activeTurn);
-        this.clearMemoRunTracking(activeTurn);
-        if (this.activeTurn === activeTurn) {
-          this.activeTurn = null;
-        }
-        this.hub.clearTurnPrivateRead?.(targetSessionId);
-        this.onTurnEnded?.({ sessionId: targetSessionId, runId: activeTurn.turnId });
+        this.settlePreStartTurn(targetSessionId, activeTurn);
         if (activeTurn.memo) {
           if (!wasDisposed && !ownerMissingOrCleared) {
             const replyCacheKey = `owner_memo_reply:${resolveMemoCacheScope(activeTurn.memo.input)}`;
@@ -12817,16 +12553,7 @@ export class OwnerSessionBridge {
         if (activeTurn.replied) return;
         const errMessage = err.message || 'Owner submit history inconclusive';
         this.warn('[dsh-router] owner-session aborted disposed retry with inconclusive history', err);
-        activeTurn.replied = true;
-        activeTurn.state = 'settled';
-        activeTurn.awaitingTurnStart = false;
-        this.clearTurnTimers(activeTurn);
-        this.clearMemoRunTracking(activeTurn);
-        if (this.activeTurn === activeTurn) {
-          this.activeTurn = null;
-        }
-        this.hub.clearTurnPrivateRead?.(targetSessionId);
-        this.onTurnEnded?.({ sessionId: targetSessionId, runId: activeTurn.turnId });
+        this.settlePreStartTurn(targetSessionId, activeTurn);
         if (activeTurn.memo) {
           failMemo(errMessage);
         } else {
@@ -12976,27 +12703,15 @@ export class OwnerSessionBridge {
               };
             }
             activeTurn.turnNumber = reconciled.turnNumber;
-            activeTurn.awaitingTurnStart = false;
             activeTurn.promptCompleted = true;
             if (reconciled.ended) {
-              if (reconciled.endReasonKind === 'completed') {
-                await this.finalizeTurn(targetSessionId, activeTurn, reconciled.finalText ?? '', {
-                  historyVerified: true,
-                  verifiedController: preRetryFetched.controller,
-                  sourceController: preRetryFetched.controller,
-                });
-              } else {
-                await this.settleAbnormalTurn(
-                  targetSessionId,
-                  activeTurn,
-                  reconciled.endReasonKind || 'interrupted',
-                  {
-                    historyVerified: true,
-                    verifiedController: preRetryFetched.controller,
-                    sourceController: preRetryFetched.controller,
-                  },
-                );
-              }
+              await this.settleEndedTurnFromReconcile(
+                targetSessionId,
+                activeTurn,
+                reconciled,
+                preRetryFetched.controller,
+                true,
+              );
               return { status: 'settled' };
             }
             activeTurn.state = 'running';
@@ -13027,17 +12742,13 @@ export class OwnerSessionBridge {
 
       const resolveCurrentFollowupAgent = async (
         targetSessionId: string,
-        options?: { forceResolve?: boolean },
       ): Promise<{
         agent: OwnerSessionAgentLike | null;
         controller: SessionControllerLike | undefined;
         swappedExhausted?: boolean;
       }> => {
-        let force = Boolean(options?.forceResolve);
         for (let attempt = 0; attempt <= MAX_CONTROLLER_SWAPS_PER_FETCH; attempt += 1) {
-          const resolved = await this.resolveAgentWithController(targetSessionId, {
-            forceResolve: force,
-          });
+          const resolved = await this.resolveAgentWithController(targetSessionId);
           if (
             this.disposed ||
             this.abortController.signal.aborted ||
@@ -13049,9 +12760,74 @@ export class OwnerSessionBridge {
           if (this.isResolvedControllerCurrent(resolved.controller)) {
             return resolved;
           }
-          force = true;
         }
         return { agent: null, controller: undefined, swappedExhausted: true };
+      };
+
+      const checkRetryOwnerOrSettle = async (
+        targetSessionId: string,
+        activeTurn: ActiveOwnerTurn,
+      ): Promise<
+        | { status: 'settled' }
+        | {
+            status: 'ok';
+            liveOwner: { ownerId: string; ownerRevision: number | null; stale?: boolean };
+          }
+      > => {
+        const retryOwnerCheck = await verifyOwnerBeforeRetry(targetSessionId, activeTurn);
+        if (retryOwnerCheck.status === 'aborted') {
+          return { status: 'settled' };
+        }
+        if (retryOwnerCheck.status === 'already_bound') {
+          resumeIfBound(targetSessionId, activeTurn);
+          return { status: 'settled' };
+        }
+        if (activeTurn.replied || resumeIfBound(targetSessionId, activeTurn)) {
+          return { status: 'settled' };
+        }
+        return retryOwnerCheck;
+      };
+
+      const resolveFollowupAndVerifyOwner = async (
+        targetSessionId: string,
+        activeTurn: ActiveOwnerTurn,
+        initialFollowup: {
+          agent: OwnerSessionAgentLike | null;
+          controller: SessionControllerLike | undefined;
+          swappedExhausted?: boolean;
+        },
+      ): Promise<
+        | { status: 'settled' }
+        | {
+            status: 'ok';
+            resolvedFollowup: {
+              agent: OwnerSessionAgentLike | null;
+              controller: SessionControllerLike | undefined;
+              swappedExhausted?: boolean;
+            };
+            liveOwner: { ownerId: string; ownerRevision: number | null; stale?: boolean };
+          }
+      > => {
+        let resolvedFollowup = initialFollowup;
+        let ownerCheck = await checkRetryOwnerOrSettle(targetSessionId, activeTurn);
+        if (ownerCheck.status === 'settled') {
+          return { status: 'settled' };
+        }
+        if (!this.isResolvedControllerCurrent(resolvedFollowup.controller)) {
+          resolvedFollowup = await resolveCurrentFollowupAgent(targetSessionId);
+          if (activeTurn.replied || resumeIfBound(targetSessionId, activeTurn)) {
+            return { status: 'settled' };
+          }
+          ownerCheck = await checkRetryOwnerOrSettle(targetSessionId, activeTurn);
+          if (ownerCheck.status === 'settled') {
+            return { status: 'settled' };
+          }
+        }
+        return {
+          status: 'ok',
+          resolvedFollowup,
+          liveOwner: ownerCheck.liveOwner,
+        };
       };
 
       const prepareDisposedRetry = async (
@@ -13079,25 +12855,8 @@ export class OwnerSessionBridge {
       > => {
         let currentFollowup = initialFollowup ?? { agent: null, controller: undefined };
         for (let swapAttempt = 0; swapAttempt <= MAX_CONTROLLER_SWAPS_PER_FETCH; swapAttempt += 1) {
-          let retryOwnerCheck = await verifyOwnerBeforeRetry(targetSessionId, activeTurn);
-          if (retryOwnerCheck.status === 'aborted') {
-            return { status: 'settled' };
-          }
-          if (retryOwnerCheck.status === 'already_bound') {
-            if (activeTurn.state === 'submitting') {
-              activeTurn.state = 'running';
-            }
-            this.armTurnWatchdog(targetSessionId, activeTurn);
-            return { status: 'settled' };
-          }
-          if (activeTurn.replied) {
-            return { status: 'settled' };
-          }
-          if (activeTurn.turnNumber !== null) {
-            if (activeTurn.state === 'submitting') {
-              activeTurn.state = 'running';
-            }
-            this.armTurnWatchdog(targetSessionId, activeTurn);
+          let retryOwnerCheck = await checkRetryOwnerOrSettle(targetSessionId, activeTurn);
+          if (retryOwnerCheck.status === 'settled') {
             return { status: 'settled' };
           }
           const historyCheck = await checkDisposedRetryHistory(targetSessionId, activeTurn);
@@ -13108,25 +12867,8 @@ export class OwnerSessionBridge {
             return historyCheck;
           }
           if (historyCheck.ranAsyncCheck) {
-            retryOwnerCheck = await verifyOwnerBeforeRetry(targetSessionId, activeTurn);
-            if (retryOwnerCheck.status === 'aborted') {
-              return { status: 'settled' };
-            }
-            if (retryOwnerCheck.status === 'already_bound') {
-              if (activeTurn.state === 'submitting') {
-                activeTurn.state = 'running';
-              }
-              this.armTurnWatchdog(targetSessionId, activeTurn);
-              return { status: 'settled' };
-            }
-            if (activeTurn.replied) {
-              return { status: 'settled' };
-            }
-            if (activeTurn.turnNumber !== null) {
-              if (activeTurn.state === 'submitting') {
-                activeTurn.state = 'running';
-              }
-              this.armTurnWatchdog(targetSessionId, activeTurn);
+            retryOwnerCheck = await checkRetryOwnerOrSettle(targetSessionId, activeTurn);
+            if (retryOwnerCheck.status === 'settled') {
               return { status: 'settled' };
             }
           }
@@ -13152,17 +12894,8 @@ export class OwnerSessionBridge {
             (!this.isResolvedControllerCurrent(currentFollowup.controller) ||
               !isSameOptionalServiceIdentity(currentFollowup.controller, currentAfterOwner));
           if (needsFollowupResolution) {
-            currentFollowup = await resolveCurrentFollowupAgent(targetSessionId, {
-              forceResolve: true,
-            });
-            if (activeTurn.replied) {
-              return { status: 'settled' };
-            }
-            if (activeTurn.turnNumber !== null) {
-              if (activeTurn.state === 'submitting') {
-                activeTurn.state = 'running';
-              }
-              this.armTurnWatchdog(targetSessionId, activeTurn);
+            currentFollowup = await resolveCurrentFollowupAgent(targetSessionId);
+            if (activeTurn.replied || resumeIfBound(targetSessionId, activeTurn)) {
               return { status: 'settled' };
             }
             const currentAfterResolve = readService<SessionControllerLike>(
@@ -13178,25 +12911,8 @@ export class OwnerSessionBridge {
                 error: new Error('owner_disposed_controller_swapped'),
               };
             }
-            retryOwnerCheck = await verifyOwnerBeforeRetry(targetSessionId, activeTurn);
-            if (retryOwnerCheck.status === 'aborted') {
-              return { status: 'settled' };
-            }
-            if (retryOwnerCheck.status === 'already_bound') {
-              if (activeTurn.state === 'submitting') {
-                activeTurn.state = 'running';
-              }
-              this.armTurnWatchdog(targetSessionId, activeTurn);
-              return { status: 'settled' };
-            }
-            if (activeTurn.replied) {
-              return { status: 'settled' };
-            }
-            if (activeTurn.turnNumber !== null) {
-              if (activeTurn.state === 'submitting') {
-                activeTurn.state = 'running';
-              }
-              this.armTurnWatchdog(targetSessionId, activeTurn);
+            retryOwnerCheck = await checkRetryOwnerOrSettle(targetSessionId, activeTurn);
+            if (retryOwnerCheck.status === 'settled') {
               return { status: 'settled' };
             }
             const currentAfterPostResolveOwner = readService<SessionControllerLike>(
@@ -13255,11 +12971,78 @@ export class OwnerSessionBridge {
           }
           return false;
         }
-        turnState!.awaitingTurnStart = false;
         if (reason === 'controller_changed') {
           throw new Error('owner_controller_swapped');
         }
         throw new Error('owner_session_changed');
+      };
+
+      const reconcileAfterStaleController = async (
+        targetSessionId: string,
+        activeTurn: ActiveOwnerTurn,
+      ): Promise<boolean> => {
+        const replacement = readService<SessionControllerLike>(this.ctx, 'sessionController');
+        this.resetTurnForStaleController(activeTurn, replacement);
+        if (typeof replacement?.events === 'function') {
+          const settled = await this.reconcileTurnAgainstEvents(
+            replacement,
+            targetSessionId,
+            activeTurn,
+          );
+          if (settled) {
+            return true;
+          }
+        }
+        if (!activeTurn.replied && this.activeTurn === activeTurn) {
+          this.armTurnWatchdog(targetSessionId, activeTurn);
+        }
+        return true;
+      };
+
+      const finishSubmittedTurn = async (
+        targetSessionId: string,
+        activeTurn: ActiveOwnerTurn,
+        res: unknown,
+        targetController: SessionControllerLike | undefined,
+      ): Promise<boolean> => {
+        if (isOwnerSubmitAbortSentinel(res)) {
+          return handleSyncSubmitAbort(targetSessionId, res[OWNER_SUBMIT_ABORTED]);
+        }
+        activeTurn.promptCompleted = true;
+        if (activeTurn.replied) {
+          return true;
+        }
+        if (targetController && !this.isControllerCurrent(targetController)) {
+          return reconcileAfterStaleController(targetSessionId, activeTurn);
+        }
+        this.syncTurnEventsRequirement(activeTurn);
+        this.bindReturnedTurnNumber(targetSessionId, activeTurn, res, targetController);
+        if (activeTurn.state === 'submitting') {
+          activeTurn.state = activeTurn.turnNumber !== null ? 'running' : 'queued';
+        }
+        const directReply = extractPromptReturnText(res);
+        if (directReply && !activeTurn.replied) {
+          if (targetController && !this.isControllerCurrent(targetController)) {
+            return reconcileAfterStaleController(targetSessionId, activeTurn);
+          }
+          this.syncTurnEventsRequirement(activeTurn);
+          if (
+            !activeTurn.memo &&
+            !activeTurn.promotedFromSteer &&
+            !activeTurn.requiresHistoryOwnershipVerification &&
+            activeTurn.turnNumber === null
+          ) {
+            activeTurn.ownershipStatus = 'confirmed';
+          }
+          await this.finalizeTurn(targetSessionId, activeTurn, directReply, {
+            ...(targetController ? { sourceController: targetController } : {}),
+          });
+          return true;
+        }
+        if (!activeTurn.memo && !activeTurn.replied) {
+          this.armTurnWatchdog(targetSessionId, activeTurn);
+        }
+        return true;
       };
 
       const submitViaFollowup = async (
@@ -13283,7 +13066,6 @@ export class OwnerSessionBridge {
         this.syncTurnEventsRequirement(turnState!, targetController);
         const submitContent = buildLatestContent(targetSessionId);
         turnState!.submittedController = targetController ?? null;
-        turnState!.awaitingTurnStart = true;
         this.armTurnWatchdog(targetSessionId, turnState!);
         let followupPromise: Promise<unknown>;
         try {
@@ -13313,78 +13095,7 @@ export class OwnerSessionBridge {
           followupPromise = Promise.reject(syncErr);
         }
         const res = await this.racePromptWithTimeout(followupPromise, turnState!);
-        if (isOwnerSubmitAbortSentinel(res)) {
-          return handleSyncSubmitAbort(targetSessionId, res[OWNER_SUBMIT_ABORTED]);
-        }
-        turnState!.promptCompleted = true;
-        if (!turnState!.replied) {
-          if (targetController && !this.isControllerCurrent(targetController)) {
-            const replacement = readService<SessionControllerLike>(
-              this.ctx,
-              'sessionController',
-            );
-            const alreadyVerifiedOnCurrent =
-              Boolean(replacement) &&
-              turnState!.historyOwnershipConfirmed === true &&
-              isSameServiceIdentity(turnState!.verifiedController, replacement);
-            if (!alreadyVerifiedOnCurrent) {
-              turnState!.verifiedController = null;
-              turnState!.historyOwnershipConfirmed = false;
-              turnState!.requiresHistoryOwnershipVerification = true;
-              if (turnState!.ownershipStatus === 'confirmed') {
-                turnState!.ownershipStatus = 'unverified';
-              }
-              turnState!.turnNumber = null;
-              turnState!.awaitingTurnStart = true;
-            }
-            this.syncTurnEventsRequirement(turnState!);
-            if (turnState!.state === 'submitting') {
-              turnState!.state = turnState!.turnNumber !== null ? 'running' : 'queued';
-            }
-            if (typeof replacement?.events === 'function') {
-              const settled = await this.reconcileTurnAgainstEvents(
-                replacement,
-                targetSessionId,
-                turnState!,
-              );
-              if (settled) {
-                return true;
-              }
-            }
-            if (!turnState!.replied && this.activeTurn === turnState) {
-              this.armTurnWatchdog(targetSessionId, turnState!);
-            }
-            return true;
-          }
-          this.syncTurnEventsRequirement(turnState!);
-          this.bindReturnedTurnNumber(targetSessionId, turnState!, res, targetController);
-          if (turnState!.state === 'submitting') {
-            turnState!.state = turnState!.turnNumber !== null ? 'running' : 'queued';
-          }
-          const directReply = extractPromptReturnText(res);
-          if (directReply && !turnState!.replied) {
-            if (targetController && !this.isControllerCurrent(targetController)) {
-              return true;
-            }
-            this.syncTurnEventsRequirement(turnState!);
-            if (
-              !turnState!.memo &&
-              !turnState!.promotedFromSteer &&
-              !turnState!.requiresHistoryOwnershipVerification &&
-              turnState!.turnNumber === null
-            ) {
-              turnState!.ownershipStatus = 'confirmed';
-            }
-            await this.finalizeTurn(targetSessionId, turnState!, directReply, {
-              ...(targetController ? { sourceController: targetController } : {}),
-            });
-            return true;
-          }
-          if (!turnState!.memo) {
-            this.armTurnWatchdog(targetSessionId, turnState!);
-          }
-        }
-        return true;
+        return finishSubmittedTurn(targetSessionId, turnState!, res, targetController);
       };
 
       const submitViaPrompt = async (
@@ -13405,7 +13116,6 @@ export class OwnerSessionBridge {
         this.syncTurnEventsRequirement(turnState!, targetController);
         const submitContent = buildLatestContent(targetSessionId);
         turnState!.submittedController = targetController;
-        turnState!.awaitingTurnStart = true;
         this.armTurnWatchdog(targetSessionId, turnState!);
         let promptPromise: Promise<unknown>;
         try {
@@ -13439,79 +13149,7 @@ export class OwnerSessionBridge {
           promptPromise = Promise.reject(syncErr);
         }
         const res = await this.racePromptWithTimeout(promptPromise, turnState!);
-        if (isOwnerSubmitAbortSentinel(res)) {
-          return handleSyncSubmitAbort(targetSessionId, res[OWNER_SUBMIT_ABORTED]);
-        }
-        turnState!.promptCompleted = true;
-        if (turnState!.replied) {
-          return true;
-        }
-        const reconcileAfterStalePromptController = async (): Promise<boolean> => {
-          const replacement = readService<SessionControllerLike>(this.ctx, 'sessionController');
-          const alreadyVerifiedOnCurrent =
-            Boolean(replacement) &&
-            turnState!.historyOwnershipConfirmed === true &&
-            isSameServiceIdentity(turnState!.verifiedController, replacement);
-          if (!alreadyVerifiedOnCurrent) {
-            turnState!.verifiedController = null;
-            turnState!.historyOwnershipConfirmed = false;
-            turnState!.requiresHistoryOwnershipVerification = true;
-            if (turnState!.ownershipStatus === 'confirmed') {
-              turnState!.ownershipStatus = 'unverified';
-            }
-            turnState!.turnNumber = null;
-            turnState!.awaitingTurnStart = true;
-          }
-          this.syncTurnEventsRequirement(turnState!);
-          if (turnState!.state === 'submitting') {
-            turnState!.state = turnState!.turnNumber !== null ? 'running' : 'queued';
-          }
-          if (typeof replacement?.events === 'function') {
-            const settled = await this.reconcileTurnAgainstEvents(
-              replacement,
-              targetSessionId,
-              turnState!,
-            );
-            if (settled) {
-              return true;
-            }
-          }
-          if (!turnState!.replied && this.activeTurn === turnState) {
-            this.armTurnWatchdog(targetSessionId, turnState!);
-          }
-          return true;
-        };
-        if (!this.isControllerCurrent(targetController)) {
-          return reconcileAfterStalePromptController();
-        }
-        this.syncTurnEventsRequirement(turnState!);
-        this.bindReturnedTurnNumber(targetSessionId, turnState!, res, targetController);
-        if (turnState!.state === 'submitting') {
-          turnState!.state = turnState!.turnNumber !== null ? 'running' : 'queued';
-        }
-        const directReply = extractPromptReturnText(res);
-        if (directReply && !turnState!.replied) {
-          if (!this.isControllerCurrent(targetController)) {
-            return reconcileAfterStalePromptController();
-          }
-          this.syncTurnEventsRequirement(turnState!);
-          if (
-            !turnState!.memo &&
-            !turnState!.promotedFromSteer &&
-            !turnState!.requiresHistoryOwnershipVerification &&
-            turnState!.turnNumber === null
-          ) {
-            turnState!.ownershipStatus = 'confirmed';
-          }
-          await this.finalizeTurn(targetSessionId, turnState!, directReply, {
-            sourceController: targetController,
-          });
-          return true;
-        }
-        if (!turnState!.memo && !turnState!.replied) {
-          this.armTurnWatchdog(targetSessionId, turnState!);
-        }
-        return true;
+        return finishSubmittedTurn(targetSessionId, turnState!, res, targetController);
       };
 
       const submitController =
@@ -13543,7 +13181,6 @@ export class OwnerSessionBridge {
             this.armTurnWatchdog(sessionId, turnState);
             return;
           }
-          turnState.awaitingTurnStart = false;
 
           let activeErr: unknown = promptErr;
           let submitted = false;
@@ -13557,9 +13194,7 @@ export class OwnerSessionBridge {
               '[dsh-router] owner-session prompt hit disposed initiator scope, re-resolving once',
               activeErr,
             );
-            let recoveredResolved = await resolveCurrentFollowupAgent(sessionId, {
-              forceResolve: true,
-            });
+            let recoveredResolved = await resolveCurrentFollowupAgent(sessionId);
             if (!recoveredResolved.agent && !recoveredResolved.swappedExhausted) {
               const recoveredSessionId = await this.ensureSession({
                 forceResolve: true,
@@ -13568,9 +13203,7 @@ export class OwnerSessionBridge {
               if (recoveredSessionId) {
                 sessionId = recoveredSessionId;
                 turnState.sessionId = sessionId;
-                recoveredResolved = await resolveCurrentFollowupAgent(sessionId, {
-                  forceResolve: true,
-                });
+                recoveredResolved = await resolveCurrentFollowupAgent(sessionId);
               }
             }
             if (turnState.replied) {
@@ -13580,7 +13213,6 @@ export class OwnerSessionBridge {
               this.armTurnWatchdog(sessionId, turnState);
               return;
             }
-            turnState.awaitingTurnStart = false;
             const freshController = readService<SessionControllerLike>(
               this.ctx,
               'sessionController',
@@ -13644,24 +13276,9 @@ export class OwnerSessionBridge {
                   submitted = true;
                 } catch (retryErr) {
                   activeErr = retryErr;
-                  if (turnState.replied) {
+                  if ((await handleSubmitCatchError(sessionId, turnState, retryErr)) === 'handled') {
                     return;
                   }
-                  if (isPromptTimeoutError(retryErr)) {
-                    const handled = await this.handlePromptTimeout(sessionId, turnState);
-                    if (!handled) {
-                      settlePromptTimeout(sessionId, turnState);
-                    }
-                    return;
-                  }
-                  if (turnState.turnNumber !== null) {
-                    if (turnState.state === 'submitting') {
-                      turnState.state = 'running';
-                    }
-                    this.armTurnWatchdog(sessionId, turnState);
-                    return;
-                  }
-                  turnState.awaitingTurnStart = false;
                 }
               } else if (
                 !this.disposed &&
@@ -13693,24 +13310,11 @@ export class OwnerSessionBridge {
                     submitted = true;
                   } catch (retryErr) {
                     activeErr = retryErr;
-                    if (turnState.replied) {
+                    if (
+                      (await handleSubmitCatchError(sessionId, turnState, retryErr)) === 'handled'
+                    ) {
                       return;
                     }
-                    if (isPromptTimeoutError(retryErr)) {
-                      const handled = await this.handlePromptTimeout(sessionId, turnState);
-                      if (!handled) {
-                        settlePromptTimeout(sessionId, turnState);
-                      }
-                      return;
-                    }
-                    if (turnState.turnNumber !== null) {
-                      if (turnState.state === 'submitting') {
-                        turnState.state = 'running';
-                      }
-                      this.armTurnWatchdog(sessionId, turnState);
-                      return;
-                    }
-                    turnState.awaitingTurnStart = false;
                   }
                 }
               }
@@ -13721,68 +13325,20 @@ export class OwnerSessionBridge {
             const errMessage = activeErr instanceof Error ? activeErr.message : String(activeErr);
             this.warn('[dsh-router] owner-session prompt failed', activeErr);
             if (!this.disposed && !this.abortController.signal.aborted && /model/i.test(errMessage)) {
-              let resolvedModelAgent = await resolveCurrentFollowupAgent(sessionId);
+              const initialModelAgent = await resolveCurrentFollowupAgent(sessionId);
               if (
-                resolvedModelAgent.agent &&
-                typeof resolvedModelAgent.agent.followup === 'function'
+                initialModelAgent.agent &&
+                typeof initialModelAgent.agent.followup === 'function'
               ) {
-                let modelRetryOwnerCheck = await verifyOwnerBeforeRetry(sessionId, turnState);
-                if (modelRetryOwnerCheck.status === 'aborted') {
+                const verifiedModel = await resolveFollowupAndVerifyOwner(
+                  sessionId,
+                  turnState,
+                  initialModelAgent,
+                );
+                if (verifiedModel.status === 'settled') {
                   return;
                 }
-                if (modelRetryOwnerCheck.status === 'already_bound') {
-                  if (turnState.state === 'submitting') {
-                    turnState.state = 'running';
-                  }
-                  this.armTurnWatchdog(sessionId, turnState);
-                  return;
-                }
-                if (turnState.replied) {
-                  return;
-                }
-                if (turnState.turnNumber !== null) {
-                  if (turnState.state === 'submitting') {
-                    turnState.state = 'running';
-                  }
-                  this.armTurnWatchdog(sessionId, turnState);
-                  return;
-                }
-                if (!this.isResolvedControllerCurrent(resolvedModelAgent.controller)) {
-                  resolvedModelAgent = await resolveCurrentFollowupAgent(sessionId, {
-                    forceResolve: true,
-                  });
-                  if (turnState.replied) {
-                    return;
-                  }
-                  if (turnState.turnNumber !== null) {
-                    if (turnState.state === 'submitting') {
-                      turnState.state = 'running';
-                    }
-                    this.armTurnWatchdog(sessionId, turnState);
-                    return;
-                  }
-                  modelRetryOwnerCheck = await verifyOwnerBeforeRetry(sessionId, turnState);
-                  if (modelRetryOwnerCheck.status === 'aborted') {
-                    return;
-                  }
-                  if (modelRetryOwnerCheck.status === 'already_bound') {
-                    if (turnState.state === 'submitting') {
-                      turnState.state = 'running';
-                    }
-                    this.armTurnWatchdog(sessionId, turnState);
-                    return;
-                  }
-                  if (turnState.replied) {
-                    return;
-                  }
-                  if (turnState.turnNumber !== null) {
-                    if (turnState.state === 'submitting') {
-                      turnState.state = 'running';
-                    }
-                    this.armTurnWatchdog(sessionId, turnState);
-                    return;
-                  }
-                }
+                const resolvedModelAgent = verifiedModel.resolvedFollowup;
                 if (
                   resolvedModelAgent.agent &&
                   typeof resolvedModelAgent.agent.followup === 'function'
@@ -13804,7 +13360,7 @@ export class OwnerSessionBridge {
                           resolvedSessionId,
                           turnState!.expectedOwnerId,
                           turnState!.expectedOwnerRevision,
-                          modelRetryOwnerCheck.liveOwner,
+                          verifiedModel.liveOwner,
                         ),
                     );
                     if (!ok) {
@@ -13813,59 +13369,24 @@ export class OwnerSessionBridge {
                     submitted = true;
                   } catch (modelFollowupErr) {
                     activeErr = modelFollowupErr;
-                    if (turnState.replied) {
+                    if (
+                      (await handleSubmitCatchError(sessionId, turnState, modelFollowupErr)) ===
+                      'handled'
+                    ) {
                       return;
                     }
-                    if (isPromptTimeoutError(modelFollowupErr)) {
-                      const handled = await this.handlePromptTimeout(sessionId, turnState);
-                      if (!handled) {
-                        settlePromptTimeout(sessionId, turnState);
-                      }
-                      return;
-                    }
-                    if (turnState.turnNumber !== null) {
-                      if (turnState.state === 'submitting') {
-                        turnState.state = 'running';
-                      }
-                      this.armTurnWatchdog(sessionId, turnState);
-                      return;
-                    }
-                    turnState.awaitingTurnStart = false;
                   }
                 }
               }
             }
             if (!submitted && !turnState.replied && turnState.turnNumber === null) {
-              turnState.replied = true;
-              turnState.state = 'settled';
-              turnState.awaitingTurnStart = false;
-              this.clearTurnTimers(turnState);
-              this.clearMemoRunTracking(turnState);
-              if (this.activeTurn === turnState) this.activeTurn = null;
-              this.hub.clearTurnPrivateRead?.(sessionId);
-              this.onTurnEnded?.({ sessionId, runId: turnState.turnId });
-              if (memo) {
-                failMemo(errMessage || 'Owner prompt failed');
-              } else {
-                retryScheduled = this.requeueOrAlertFailedMessage(
-                  item as OwnerMessageQueueItem,
-                  requestId,
-                  errMessage || 'Owner prompt failed',
-                );
-              }
+              settleFailedSubmit(sessionId, turnState, errMessage || 'Owner prompt failed');
             }
           }
         }
       } else {
         let resolvedFollowup = await resolveCurrentFollowupAgent(sessionId);
-        if (turnState.replied) {
-          return;
-        }
-        if (turnState.turnNumber !== null) {
-          if (turnState.state === 'submitting') {
-            turnState.state = 'running';
-          }
-          this.armTurnWatchdog(sessionId, turnState);
+        if (turnState.replied || resumeIfBound(sessionId, turnState)) {
           return;
         }
         const postResolveController = readService<SessionControllerLike>(
@@ -13876,63 +13397,16 @@ export class OwnerSessionBridge {
           resolvedFollowup.agent &&
           typeof resolvedFollowup.agent.followup === 'function'
         ) {
-          let initialOwnerCheck = await verifyOwnerBeforeRetry(sessionId, turnState);
-          if (initialOwnerCheck.status === 'aborted') {
+          const verifiedInitial = await resolveFollowupAndVerifyOwner(
+            sessionId,
+            turnState,
+            resolvedFollowup,
+          );
+          if (verifiedInitial.status === 'settled') {
             return;
           }
-          if (initialOwnerCheck.status === 'already_bound') {
-            if (turnState.state === 'submitting') {
-              turnState.state = 'running';
-            }
-            this.armTurnWatchdog(sessionId, turnState);
-            return;
-          }
-          if (turnState.replied) {
-            return;
-          }
-          if (turnState.turnNumber !== null) {
-            if (turnState.state === 'submitting') {
-              turnState.state = 'running';
-            }
-            this.armTurnWatchdog(sessionId, turnState);
-            return;
-          }
-          if (!this.isResolvedControllerCurrent(resolvedFollowup.controller)) {
-            resolvedFollowup = await resolveCurrentFollowupAgent(sessionId, {
-              forceResolve: true,
-            });
-            if (turnState.replied) {
-              return;
-            }
-            if (turnState.turnNumber !== null) {
-              if (turnState.state === 'submitting') {
-                turnState.state = 'running';
-              }
-              this.armTurnWatchdog(sessionId, turnState);
-              return;
-            }
-            initialOwnerCheck = await verifyOwnerBeforeRetry(sessionId, turnState);
-            if (initialOwnerCheck.status === 'aborted') {
-              return;
-            }
-            if (initialOwnerCheck.status === 'already_bound') {
-              if (turnState.state === 'submitting') {
-                turnState.state = 'running';
-              }
-              this.armTurnWatchdog(sessionId, turnState);
-              return;
-            }
-            if (turnState.replied) {
-              return;
-            }
-            if (turnState.turnNumber !== null) {
-              if (turnState.state === 'submitting') {
-                turnState.state = 'running';
-              }
-              this.armTurnWatchdog(sessionId, turnState);
-              return;
-            }
-          }
+          resolvedFollowup = verifiedInitial.resolvedFollowup;
+          const initialOwnerCheck = verifiedInitial;
           if (!this.isOwnerStillSynchronouslyValid(sessionId, turnState)) {
             if (this.activeTurn === turnState && !turnState.replied) {
               abortSubmitForInvalidOwner(sessionId, turnState);
@@ -13949,7 +13423,7 @@ export class OwnerSessionBridge {
             );
             if (typeof latestFollowupController?.prompt === 'function') {
               try {
-                const ok = await submitViaPrompt(
+                await submitViaPrompt(
                   sessionId,
                   latestFollowupController,
                   (resolvedSessionId) =>
@@ -13960,67 +13434,24 @@ export class OwnerSessionBridge {
                       initialOwnerCheck.liveOwner,
                     ),
                 );
-                if (!ok) {
-                  return;
-                }
                 return;
               } catch (promptSwapErr) {
-                if (turnState.replied) {
+                if (
+                  (await handleSubmitCatchError(sessionId, turnState, promptSwapErr)) === 'handled'
+                ) {
                   return;
                 }
-                if (isPromptTimeoutError(promptSwapErr)) {
-                  const handled = await this.handlePromptTimeout(sessionId, turnState);
-                  if (!handled) {
-                    settlePromptTimeout(sessionId, turnState);
-                  }
-                  return;
-                }
-                if (turnState.turnNumber !== null) {
-                  if (turnState.state === 'submitting') {
-                    turnState.state = 'running';
-                  }
-                  this.armTurnWatchdog(sessionId, turnState);
-                  return;
-                }
-                turnState.replied = true;
-                turnState.state = 'settled';
-                turnState.awaitingTurnStart = false;
-                this.clearTurnTimers(turnState);
-                this.clearMemoRunTracking(turnState);
-                if (this.activeTurn === turnState) this.activeTurn = null;
-                this.hub.clearTurnPrivateRead?.(sessionId);
-                this.onTurnEnded?.({ sessionId, runId: turnState.turnId });
                 const errMessage =
                   promptSwapErr instanceof Error ? promptSwapErr.message : String(promptSwapErr);
-                if (memo) {
-                  failMemo(errMessage || 'Owner prompt failed');
-                } else {
-                  retryScheduled = this.requeueOrAlertFailedMessage(
-                    item as OwnerMessageQueueItem,
-                    requestId,
-                    errMessage || 'Owner prompt failed',
-                  );
-                }
+                settleFailedSubmit(sessionId, turnState, errMessage || 'Owner prompt failed');
                 return;
               }
             }
-            turnState.replied = true;
-            turnState.state = 'settled';
-            turnState.awaitingTurnStart = false;
-            this.clearTurnTimers(turnState);
-            this.clearMemoRunTracking(turnState);
-            if (this.activeTurn === turnState) this.activeTurn = null;
-            this.hub.clearTurnPrivateRead?.(sessionId);
-            this.onTurnEnded?.({ sessionId, runId: turnState.turnId });
-            if (memo) {
-              failMemo('Owner session controller swapped before submit');
-            } else {
-              retryScheduled = this.requeueOrAlertFailedMessage(
-                item as OwnerMessageQueueItem,
-                requestId,
-                'Owner session controller swapped before submit',
-              );
-            }
+            settleFailedSubmit(
+              sessionId,
+              turnState,
+              'Owner session controller swapped before submit',
+            );
             return;
           }
           this.ensureDefaultModel(resolvedFollowup.agent);
@@ -14041,24 +13472,9 @@ export class OwnerSessionBridge {
               return;
             }
           } catch (followupErr) {
-            if (turnState.replied) {
+            if ((await handleSubmitCatchError(sessionId, turnState, followupErr)) === 'handled') {
               return;
             }
-            if (isPromptTimeoutError(followupErr)) {
-              const handled = await this.handlePromptTimeout(sessionId, turnState);
-              if (!handled) {
-                settlePromptTimeout(sessionId, turnState);
-              }
-              return;
-            }
-            if (turnState.turnNumber !== null) {
-              if (turnState.state === 'submitting') {
-                turnState.state = 'running';
-              }
-              this.armTurnWatchdog(sessionId, turnState);
-              return;
-            }
-            turnState.awaitingTurnStart = false;
             let activeErr: unknown = followupErr;
             let recovered = false;
             if (
@@ -14066,17 +13482,8 @@ export class OwnerSessionBridge {
               !this.abortController.signal.aborted &&
               isInitiatorScopeDisposedError(activeErr)
             ) {
-              resolvedFollowup = await resolveCurrentFollowupAgent(sessionId, {
-                forceResolve: true,
-              });
-              if (turnState.replied) {
-                return;
-              }
-              if (turnState.turnNumber !== null) {
-                if (turnState.state === 'submitting') {
-                  turnState.state = 'running';
-                }
-                this.armTurnWatchdog(sessionId, turnState);
+              resolvedFollowup = await resolveCurrentFollowupAgent(sessionId);
+              if (turnState.replied || resumeIfBound(sessionId, turnState)) {
                 return;
               }
               const latestFollowupController = readService<SessionControllerLike>(
@@ -14150,24 +13557,11 @@ export class OwnerSessionBridge {
                     recovered = true;
                   } catch (retryErr) {
                     activeErr = retryErr;
-                    if (turnState.replied) {
+                    if (
+                      (await handleSubmitCatchError(sessionId, turnState, retryErr)) === 'handled'
+                    ) {
                       return;
                     }
-                    if (isPromptTimeoutError(retryErr)) {
-                      const handled = await this.handlePromptTimeout(sessionId, turnState);
-                      if (!handled) {
-                        settlePromptTimeout(sessionId, turnState);
-                      }
-                      return;
-                    }
-                    if (turnState.turnNumber !== null) {
-                      if (turnState.state === 'submitting') {
-                        turnState.state = 'running';
-                      }
-                      this.armTurnWatchdog(sessionId, turnState);
-                      return;
-                    }
-                    turnState.awaitingTurnStart = false;
                   }
                 } else if (typeof finalRetryController?.prompt === 'function') {
                   try {
@@ -14182,24 +13576,11 @@ export class OwnerSessionBridge {
                     recovered = true;
                   } catch (retryErr) {
                     activeErr = retryErr;
-                    if (turnState.replied) {
+                    if (
+                      (await handleSubmitCatchError(sessionId, turnState, retryErr)) === 'handled'
+                    ) {
                       return;
                     }
-                    if (isPromptTimeoutError(retryErr)) {
-                      const handled = await this.handlePromptTimeout(sessionId, turnState);
-                      if (!handled) {
-                        settlePromptTimeout(sessionId, turnState);
-                      }
-                      return;
-                    }
-                    if (turnState.turnNumber !== null) {
-                      if (turnState.state === 'submitting') {
-                        turnState.state = 'running';
-                      }
-                      this.armTurnWatchdog(sessionId, turnState);
-                      return;
-                    }
-                    turnState.awaitingTurnStart = false;
                   }
                 }
               }
@@ -14207,45 +13588,12 @@ export class OwnerSessionBridge {
             if (!recovered && !turnState.replied && turnState.turnNumber === null) {
               const errMessage = activeErr instanceof Error ? activeErr.message : String(activeErr);
               this.warn('[dsh-router] owner-session followup failed', activeErr);
-              turnState.replied = true;
-              turnState.state = 'settled';
-              turnState.awaitingTurnStart = false;
-              this.clearTurnTimers(turnState);
-              this.clearMemoRunTracking(turnState);
-              if (this.activeTurn === turnState) this.activeTurn = null;
-              this.hub.clearTurnPrivateRead?.(sessionId);
-              this.onTurnEnded?.({ sessionId, runId: turnState.turnId });
-              if (memo) {
-                failMemo(errMessage || 'Owner followup failed');
-              } else {
-                retryScheduled = this.requeueOrAlertFailedMessage(
-                  item as OwnerMessageQueueItem,
-                  requestId,
-                  errMessage || 'Owner followup failed',
-                );
-              }
+              settleFailedSubmit(sessionId, turnState, errMessage || 'Owner followup failed');
             }
           }
         } else if (typeof postResolveController?.prompt === 'function') {
-          const initialOwnerCheck = await verifyOwnerBeforeRetry(sessionId, turnState);
-          if (initialOwnerCheck.status === 'aborted') {
-            return;
-          }
-          if (initialOwnerCheck.status === 'already_bound') {
-            if (turnState.state === 'submitting') {
-              turnState.state = 'running';
-            }
-            this.armTurnWatchdog(sessionId, turnState);
-            return;
-          }
-          if (turnState.replied) {
-            return;
-          }
-          if (turnState.turnNumber !== null) {
-            if (turnState.state === 'submitting') {
-              turnState.state = 'running';
-            }
-            this.armTurnWatchdog(sessionId, turnState);
+          const initialOwnerCheck = await checkRetryOwnerOrSettle(sessionId, turnState);
+          if (initialOwnerCheck.status === 'settled') {
             return;
           }
           const latestSwapController = readService<SessionControllerLike>(
@@ -14269,61 +13617,17 @@ export class OwnerSessionBridge {
                 return;
               }
             } catch (swapPromptErr) {
-              if (turnState.replied) {
-                return;
-              }
-              if (isPromptTimeoutError(swapPromptErr)) {
-                const handled = await this.handlePromptTimeout(sessionId, turnState);
-                if (!handled) {
-                  settlePromptTimeout(sessionId, turnState);
-                }
-                return;
-              }
-              if (turnState.turnNumber !== null) {
-                if (turnState.state === 'submitting') {
-                  turnState.state = 'running';
-                }
-                this.armTurnWatchdog(sessionId, turnState);
+              if (
+                (await handleSubmitCatchError(sessionId, turnState, swapPromptErr)) === 'handled'
+              ) {
                 return;
               }
               const errMessage =
                 swapPromptErr instanceof Error ? swapPromptErr.message : String(swapPromptErr);
-              turnState.replied = true;
-              turnState.state = 'settled';
-              turnState.awaitingTurnStart = false;
-              this.clearTurnTimers(turnState);
-              this.clearMemoRunTracking(turnState);
-              if (this.activeTurn === turnState) this.activeTurn = null;
-              this.hub.clearTurnPrivateRead?.(sessionId);
-              this.onTurnEnded?.({ sessionId, runId: turnState.turnId });
-              if (memo) {
-                failMemo(errMessage || 'Owner prompt failed');
-              } else {
-                retryScheduled = this.requeueOrAlertFailedMessage(
-                  item as OwnerMessageQueueItem,
-                  requestId,
-                  errMessage || 'Owner prompt failed',
-                );
-              }
+              settleFailedSubmit(sessionId, turnState, errMessage || 'Owner prompt failed');
             }
           } else {
-            turnState.replied = true;
-            turnState.state = 'settled';
-            turnState.awaitingTurnStart = false;
-            this.clearTurnTimers(turnState);
-            this.clearMemoRunTracking(turnState);
-            if (this.activeTurn === turnState) this.activeTurn = null;
-            this.hub.clearTurnPrivateRead?.(sessionId);
-            this.onTurnEnded?.({ sessionId, runId: turnState.turnId });
-            if (memo) {
-              failMemo('Owner session controller unavailable');
-            } else {
-              retryScheduled = this.requeueOrAlertFailedMessage(
-                item as OwnerMessageQueueItem,
-                requestId,
-                'Owner session controller unavailable',
-              );
-            }
+            settleFailedSubmit(sessionId, turnState, 'Owner session controller unavailable');
           }
         } else {
           if (!this.isOwnerStillSynchronouslyValid(sessionId, turnState)) {
@@ -14332,14 +13636,7 @@ export class OwnerSessionBridge {
             }
             return;
           }
-          turnState.replied = true;
-          turnState.state = 'settled';
-          turnState.awaitingTurnStart = false;
-          this.clearTurnTimers(turnState);
-          this.clearMemoRunTracking(turnState);
-          if (this.activeTurn === turnState) this.activeTurn = null;
-          this.hub.clearTurnPrivateRead?.(sessionId);
-          this.onTurnEnded?.({ sessionId, runId: turnState.turnId });
+          this.settlePreStartTurn(sessionId, turnState);
           if (memo) {
             failMemo();
           } else {
@@ -14370,7 +13667,6 @@ export class OwnerSessionBridge {
         this.clearTurnTimers(ownedTurn);
         ownedTurn.replied = true;
         ownedTurn.state = 'settled';
-        ownedTurn.awaitingTurnStart = false;
         this.clearMemoRunTracking(ownedTurn);
         this.activeTurn = null;
         if (sessionId) {
@@ -14486,24 +13782,28 @@ export class OwnerSessionBridge {
     const eventRequestId = extractEventRequestId(event.data);
     const eventSeq = typeof event.seq === 'number' && Number.isFinite(event.seq) ? event.seq : null;
 
+    const invalidateOrphansBeforeTurn = (turnNumber: number): void => {
+      for (const orphan of this.timedOutMemoRuns.values()) {
+        if (orphan.sessionId && orphan.sessionId !== sessionId) {
+          continue;
+        }
+        if (
+          orphan.verifiedTurnNumber !== null &&
+          orphan.verifiedTurnNumber !== undefined &&
+          orphan.verifiedTurnNumber < turnNumber
+        ) {
+          orphan.verifiedTurnNumber = null;
+          orphan.verifiedController = null;
+        }
+      }
+    };
+
     if (event.type === 'turn/start' && eventTurn !== null) {
       if (isCanonicalSession) {
         if (this.currentOpenTurn === null || eventTurn >= this.currentOpenTurn) {
           this.currentOpenTurn = eventTurn;
         }
-        for (const orphan of this.timedOutMemoRuns.values()) {
-          if (orphan.sessionId && orphan.sessionId !== sessionId) {
-            continue;
-          }
-          if (
-            orphan.verifiedTurnNumber !== null &&
-            orphan.verifiedTurnNumber !== undefined &&
-            orphan.verifiedTurnNumber < eventTurn
-          ) {
-            orphan.verifiedTurnNumber = null;
-            orphan.verifiedController = null;
-          }
-        }
+        invalidateOrphansBeforeTurn(eventTurn);
       }
       if (
         !activeForSession ||
@@ -14532,19 +13832,7 @@ export class OwnerSessionBridge {
         if (this.currentOpenTurn === null || eventTurn > this.currentOpenTurn) {
           this.currentOpenTurn = eventTurn;
         }
-        for (const orphan of this.timedOutMemoRuns.values()) {
-          if (orphan.sessionId && orphan.sessionId !== sessionId) {
-            continue;
-          }
-          if (
-            orphan.verifiedTurnNumber !== null &&
-            orphan.verifiedTurnNumber !== undefined &&
-            orphan.verifiedTurnNumber < eventTurn
-          ) {
-            orphan.verifiedTurnNumber = null;
-            orphan.verifiedController = null;
-          }
-        }
+        invalidateOrphansBeforeTurn(eventTurn);
       }
       const candidateTurn = eventTurn ?? this.currentOpenTurn;
       if (!silent && candidateTurn !== null) {
@@ -14618,7 +13906,6 @@ export class OwnerSessionBridge {
               this.deleteExternalTurn(sessionId, candidateTurn);
             }
             active.turnNumber = candidateTurn;
-            active.awaitingTurnStart = false;
             if (active.state === 'submitting' || active.state === 'queued') {
               active.state = 'running';
             }
@@ -14766,9 +14053,9 @@ export class OwnerSessionBridge {
 
     const turn = activeForSession;
 
-    if (!turn) {
+    if (!turn || turn.replied) {
       if (!isCanonicalSession) {
-        if (event.type === 'turn/end') {
+        if (!turn && event.type === 'turn/end') {
           this.hub.clearTurnPrivateRead?.(sessionId);
         }
         return;
@@ -14811,51 +14098,9 @@ export class OwnerSessionBridge {
         if (eventTurn !== null) {
           this.deleteExternalTurn(sessionId, eventTurn);
         }
-        this.hub.clearTurnPrivateRead?.(sessionId);
-      }
-      return;
-    }
-
-    if (turn.replied) {
-      if (!isCanonicalSession) {
-        return;
-      }
-      if (event.type === 'turn/start') {
-        if (eventRequestId) {
-          const steeredEntry = this.steeredTurns.get(eventRequestId);
-          if (
-            steeredEntry &&
-            steeredEntry.state !== 'conflicted' &&
-            steeredEntry.state !== 'unresolved'
-          ) {
-            if (
-              eventTurn !== null &&
-              (eventTurn === steeredEntry.originTurnNumber ||
-                this.isTurnAlreadySent(sessionId, eventTurn))
-            ) {
-              steeredEntry.state = 'consumed';
-              this.steeredTurns.delete(eventRequestId);
-              return;
-            }
-            const firstRequestIds =
-              eventTurn !== null ? this.turnFirstUserRequestIds.get(eventTurn) : undefined;
-            if (firstRequestIds && !firstRequestIds.includes(eventRequestId)) {
-              steeredEntry.state = 'consumed';
-              this.steeredTurns.delete(eventRequestId);
-              if (eventTurn !== null) {
-                this.recordExternalTurn(sessionId, eventTurn);
-              }
-              return;
-            }
-            this.promoteSteeredTurn(sessionId, steeredEntry, eventTurn, true, false);
-            return;
-          }
+        if (!turn) {
+          this.hub.clearTurnPrivateRead?.(sessionId);
         }
-        if (eventTurn !== null) {
-          this.recordExternalTurn(sessionId, eventTurn);
-        }
-      } else if (event.type === 'turn/end' && eventTurn !== null) {
-        this.deleteExternalTurn(sessionId, eventTurn);
       }
       return;
     }
@@ -14884,7 +14129,6 @@ export class OwnerSessionBridge {
             }
             this.syncTurnEventsRequirement(turn);
             turn.turnNumber = eventTurn;
-            turn.awaitingTurnStart = false;
             if (!turn.memo) {
               if (firstRequestIds && firstRequestIds.includes(turn.requestId)) {
                 if (!turn.promotedFromSteer) {
@@ -14935,7 +14179,6 @@ export class OwnerSessionBridge {
       }
       if (eventTurn !== null && turn.turnNumber !== null) {
         if (eventTurn === turn.turnNumber) {
-          turn.awaitingTurnStart = false;
           if (turn.state === 'submitting' || turn.state === 'queued') {
             turn.state = 'running';
           }
@@ -15249,7 +14492,6 @@ export class OwnerSessionBridge {
         return { kind: 'revoked' };
       }
       turn.turnNumber = reconciled.turnNumber;
-      turn.awaitingTurnStart = false;
       if (reconciled.ended) {
         if (reconciled.endReasonKind === 'completed') {
           return {
@@ -15277,12 +14519,7 @@ export class OwnerSessionBridge {
     sessionId: string,
     turn: ActiveOwnerTurn,
     replyText: string,
-    options?: {
-      skipSteerCleanup?: boolean;
-      historyVerified?: boolean;
-      verifiedController?: SessionControllerLike;
-      sourceController?: SessionControllerLike;
-    },
+    options?: TurnSettleOptions,
   ): Promise<void> {
     if (turn.replied) return;
     if (!turn.memo && turn.turnNumber !== null && this.isTurnAlreadySent(sessionId, turn.turnNumber)) {
@@ -15291,7 +14528,6 @@ export class OwnerSessionBridge {
     }
     turn.replied = true;
     turn.state = 'finalizing';
-    turn.awaitingTurnStart = false;
     this.clearTurnTimers(turn);
     await this.awaitPendingProgressSend(turn);
 
@@ -15380,24 +14616,32 @@ export class OwnerSessionBridge {
         hasControllerMismatch());
     if (needsOwnershipCheck) {
       await this.drainInFlightHistoryChecks(turn);
+      const handleMismatchInVerifyPass = async (
+        verifyPass: number,
+      ): Promise<'break' | 'continue' | 'return'> => {
+        const outcome = await handleControllerRecovery();
+        if (outcome === 'returned') {
+          return 'return';
+        }
+        if (outcome === 'revoked') {
+          ownershipRevoked = true;
+          return 'break';
+        }
+        if (this.isTurnOwnershipAuthorized(turn) && !hasControllerMismatch()) {
+          ownershipRevoked = false;
+          return 'break';
+        }
+        if (verifyPass === MAX_CONTROLLER_SWAPS_PER_FETCH) {
+          ownershipRevoked = true;
+        }
+        return 'continue';
+      };
       for (let verifyPass = 0; verifyPass <= MAX_CONTROLLER_SWAPS_PER_FETCH; verifyPass += 1) {
         this.syncTurnEventsRequirement(turn);
         if (hasControllerMismatch()) {
-          const outcome = await handleControllerRecovery();
-          if (outcome === 'returned') {
-            return;
-          }
-          if (outcome === 'revoked') {
-            ownershipRevoked = true;
-            break;
-          }
-          if (this.isTurnOwnershipAuthorized(turn) && !hasControllerMismatch()) {
-            ownershipRevoked = false;
-            break;
-          }
-          if (verifyPass === MAX_CONTROLLER_SWAPS_PER_FETCH) {
-            ownershipRevoked = true;
-          }
+          const action = await handleMismatchInVerifyPass(verifyPass);
+          if (action === 'return') return;
+          if (action === 'break') break;
           continue;
         }
         if (turn.ownershipStatus === 'revoked') {
@@ -15424,21 +14668,9 @@ export class OwnerSessionBridge {
         const verified = await this.verifyPromotedTurnOwnership(sessionId, turn);
         this.syncTurnEventsRequirement(turn);
         if (hasControllerMismatch()) {
-          const outcome = await handleControllerRecovery();
-          if (outcome === 'returned') {
-            return;
-          }
-          if (outcome === 'revoked') {
-            ownershipRevoked = true;
-            break;
-          }
-          if (this.isTurnOwnershipAuthorized(turn) && !hasControllerMismatch()) {
-            ownershipRevoked = false;
-            break;
-          }
-          if (verifyPass === MAX_CONTROLLER_SWAPS_PER_FETCH) {
-            ownershipRevoked = true;
-          }
+          const action = await handleMismatchInVerifyPass(verifyPass);
+          if (action === 'return') return;
+          if (action === 'break') break;
           continue;
         }
         if (verified !== 'confirmed') {
@@ -15482,28 +14714,85 @@ export class OwnerSessionBridge {
     let result: WechatMemoNudgeResult = ownershipRevoked
       ? { status: 'failed', sessionId, detail: 'owner_turn_ownership_revoked' }
       : { status: 'failed', sessionId, detail: 'Owner reminder was not sent' };
+    const isLiveOwnerUnusable = (liveOwner: {
+      ownerId: string;
+      unavailable?: boolean;
+      lookupError?: boolean;
+      stale?: boolean;
+    }): boolean =>
+      Boolean(
+        liveOwner.unavailable ||
+          liveOwner.lookupError ||
+          liveOwner.stale ||
+          !this.isValidOwnerChatId(liveOwner.ownerId),
+      );
+    const ownerUnavailableDetail = (liveOwner: {
+      lookupError?: boolean;
+      stale?: boolean;
+    }): string =>
+      liveOwner.lookupError
+        ? 'owner_status_lookup_failed'
+        : liveOwner.stale
+          ? 'owner_status_stale'
+          : 'owner_status_unavailable';
+    const isMemoOwnerMismatch = (liveOwner: {
+      ownerId: string;
+      ownerRevision: number | null;
+      stale?: boolean;
+    }): boolean =>
+      !this.isOwnerStateMatching(
+        {
+          ownerId: turn.expectedOwnerId,
+          ownerRevision: turn.expectedOwnerRevision,
+          mismatchAtEnqueue: turn.memo!.ownerMismatchAtEnqueue,
+        },
+        liveOwner,
+      ) || liveOwner.ownerId !== turn.chatId;
+    const clearMemoCache = (): void => {
+      if (memoReplyCacheKey) {
+        this.clearMemoReplyCache(memoReplyCacheKey);
+      }
+    };
+    const cacheMemoReply = (): void => {
+      if (!memoReplyCacheKey) return;
+      const cacheController = readService<SessionControllerLike>(this.ctx, 'sessionController');
+      this.writeMemoReplyCache(
+        memoReplyCacheKey,
+        {
+          text: effectiveReplyText,
+          ownerId: turn.expectedOwnerId,
+          ownerRevision: turn.expectedOwnerRevision,
+        },
+        cacheController,
+        turn.historyOwnershipConfirmed === true,
+      );
+    };
     try {
       for (
         let deliveryAttempt = 0;
         deliveryAttempt <= MAX_CONTROLLER_SWAPS_PER_FETCH;
         deliveryAttempt += 1
       ) {
-        const tryRecoverSwapDuringDelivery = async (): Promise<
-          'retry' | 'revoked' | 'returned'
-        > => {
-          if (
+        const recoverOrRevokeDelivery = async (): Promise<'retry' | 'revoked' | 'returned'> => {
+          const swapOutcome =
             this.disposed ||
             turn.cachedMemoLocallyConfirmed ||
             deliveryAttempt >= MAX_CONTROLLER_SWAPS_PER_FETCH ||
             !hasControllerMismatch()
-          ) {
-            return 'revoked';
+              ? 'revoked'
+              : await handleControllerRecovery();
+          if (swapOutcome === 'returned') {
+            return 'returned';
           }
-          const outcome = await handleControllerRecovery();
-          if (outcome === 'recovered') {
+          if (swapOutcome === 'recovered') {
             return 'retry';
           }
-          return outcome;
+          if (turn.cachedMemoLocallyConfirmed) {
+            clearMemoCache();
+          }
+          ownershipRevoked = true;
+          result = { status: 'failed', sessionId, detail: 'owner_turn_ownership_revoked' };
+          return 'revoked';
         };
 
         if (ownershipRevoked) {
@@ -15520,18 +14809,9 @@ export class OwnerSessionBridge {
             ignoreAgentSwapped ||
             !this.isFinalSendOwnershipAuthorized(turn, effectiveOptions, memoReplyCacheKey)
           ) {
-            const swapOutcome = await tryRecoverSwapDuringDelivery();
-            if (swapOutcome === 'returned') {
-              return;
-            }
-            if (swapOutcome === 'retry') {
-              continue;
-            }
-            if (turn.cachedMemoLocallyConfirmed && memoReplyCacheKey) {
-              this.clearMemoReplyCache(memoReplyCacheKey);
-            }
-            ownershipRevoked = true;
-            result = { status: 'failed', sessionId, detail: 'owner_turn_ownership_revoked' };
+            const swapOutcome = await recoverOrRevokeDelivery();
+            if (swapOutcome === 'returned') return;
+            if (swapOutcome === 'retry') continue;
             break;
           }
           const liveOwner = await this.raceOperationWithTimeout(
@@ -15539,24 +14819,9 @@ export class OwnerSessionBridge {
             this.sendTimeoutMs,
             'owner_send_timeout',
           );
-          if (
-            !liveOwner.unavailable &&
-            !liveOwner.lookupError &&
-            !liveOwner.stale &&
-            this.isValidOwnerChatId(liveOwner.ownerId) &&
-            (!this.isOwnerStateMatching(
-              {
-                ownerId: turn.expectedOwnerId,
-                ownerRevision: turn.expectedOwnerRevision,
-                mismatchAtEnqueue: turn.memo.ownerMismatchAtEnqueue,
-              },
-              liveOwner,
-            ) ||
-              liveOwner.ownerId !== turn.chatId)
-          ) {
-            if (memoReplyCacheKey) {
-              this.clearMemoReplyCache(memoReplyCacheKey);
-            }
+          const liveOwnerUnusable = isLiveOwnerUnusable(liveOwner);
+          if (!liveOwnerUnusable && isMemoOwnerMismatch(liveOwner)) {
+            clearMemoCache();
             result = {
               status: 'skipped',
               sessionId,
@@ -15572,55 +14837,16 @@ export class OwnerSessionBridge {
             ignoreAgentSwappedAfterOwner ||
             !this.isFinalSendOwnershipAuthorized(turn, effectiveOptions, memoReplyCacheKey)
           ) {
-            const swapOutcome = await tryRecoverSwapDuringDelivery();
-            if (swapOutcome === 'returned') {
-              return;
-            }
-            if (swapOutcome === 'retry') {
-              continue;
-            }
-            if (turn.cachedMemoLocallyConfirmed && memoReplyCacheKey) {
-              this.clearMemoReplyCache(memoReplyCacheKey);
-            }
-            ownershipRevoked = true;
-            result = { status: 'failed', sessionId, detail: 'owner_turn_ownership_revoked' };
+            const swapOutcome = await recoverOrRevokeDelivery();
+            if (swapOutcome === 'returned') return;
+            if (swapOutcome === 'retry') continue;
             break;
           }
-          if (
-            liveOwner.unavailable ||
-            liveOwner.lookupError ||
-            liveOwner.stale ||
-            !this.isValidOwnerChatId(liveOwner.ownerId)
-          ) {
+          if (liveOwnerUnusable) {
             result = {
               status: 'failed',
               sessionId,
-              detail: liveOwner.lookupError
-                ? 'owner_status_lookup_failed'
-                : liveOwner.stale
-                  ? 'owner_status_stale'
-                  : 'owner_status_unavailable',
-            };
-            break;
-          }
-          if (
-            !this.isOwnerStateMatching(
-              {
-                ownerId: turn.expectedOwnerId,
-                ownerRevision: turn.expectedOwnerRevision,
-                mismatchAtEnqueue: turn.memo.ownerMismatchAtEnqueue,
-              },
-              liveOwner,
-            ) ||
-            liveOwner.ownerId !== turn.chatId
-          ) {
-            if (memoReplyCacheKey) {
-              this.clearMemoReplyCache(memoReplyCacheKey);
-            }
-            result = {
-              status: 'skipped',
-              sessionId,
-              detail: 'owner_changed',
+              detail: ownerUnavailableDetail(liveOwner),
             };
             break;
           }
@@ -15639,9 +14865,7 @@ export class OwnerSessionBridge {
                 detail: 'owner_status_unavailable',
               };
             } else {
-              if (memoReplyCacheKey) {
-                this.clearMemoReplyCache(memoReplyCacheKey);
-              }
+              clearMemoCache();
               result = {
                 status: 'skipped',
                 sessionId,
@@ -15654,42 +14878,50 @@ export class OwnerSessionBridge {
           if (agent && typeof agent.settleSilence === 'function') {
             let silenceRevoked = false;
             let silenceOwnerBlocked: 'changed' | 'unavailable' | null = null;
-            let silencePromise: Promise<void>;
-            try {
+            const checkSilenceGuard = (): boolean => {
               if (
                 !this.isFinalSendOwnershipAuthorized(turn, effectiveOptions, memoReplyCacheKey) ||
                 !this.isResolvedControllerCurrent(resolvedIgnoreAgent.controller)
               ) {
                 silenceRevoked = true;
-                silencePromise = Promise.resolve();
-              } else if (!isIgnoreOwnerSynchronouslyValid()) {
+                return false;
+              }
+              if (!isIgnoreOwnerSynchronouslyValid()) {
                 silenceOwnerBlocked = this.isValidOwnerChatId(this.ownerChatId)
                   ? 'changed'
                   : 'unavailable';
+                return false;
+              }
+              return true;
+            };
+            const applySilenceBlockResult = (): boolean => {
+              if (silenceRevoked) {
+                ownershipRevoked = true;
+                result = { status: 'failed', sessionId, detail: 'owner_turn_ownership_revoked' };
+                return true;
+              }
+              if (silenceOwnerBlocked === 'unavailable') {
+                result = { status: 'failed', sessionId, detail: 'owner_status_unavailable' };
+                return true;
+              }
+              if (silenceOwnerBlocked === 'changed') {
+                clearMemoCache();
+                result = { status: 'skipped', sessionId, detail: 'owner_changed' };
+                return true;
+              }
+              return false;
+            };
+            let silencePromise: Promise<void>;
+            try {
+              if (!checkSilenceGuard()) {
                 silencePromise = Promise.resolve();
               } else {
                 silencePromise = Promise.resolve(
                   runWithoutInitiator(this.ctx, () => {
-                    if (
-                      !this.isFinalSendOwnershipAuthorized(
-                        turn,
-                        effectiveOptions,
-                        memoReplyCacheKey,
-                      ) ||
-                      !this.isResolvedControllerCurrent(resolvedIgnoreAgent.controller)
-                    ) {
-                      silenceRevoked = true;
+                    if (!checkSilenceGuard()) {
                       return;
                     }
-                    if (!isIgnoreOwnerSynchronouslyValid()) {
-                      silenceOwnerBlocked = this.isValidOwnerChatId(this.ownerChatId)
-                        ? 'changed'
-                        : 'unavailable';
-                      return;
-                    }
-                    if (memoReplyCacheKey) {
-                      this.clearMemoReplyCache(memoReplyCacheKey);
-                    }
+                    clearMemoCache();
                     return agent.settleSilence!();
                   }),
                 );
@@ -15697,17 +14929,7 @@ export class OwnerSessionBridge {
             } catch (syncErr) {
               silencePromise = Promise.reject(syncErr);
             }
-            if (silenceRevoked) {
-              ownershipRevoked = true;
-              result = { status: 'failed', sessionId, detail: 'owner_turn_ownership_revoked' };
-            } else if (silenceOwnerBlocked === 'unavailable') {
-              result = { status: 'failed', sessionId, detail: 'owner_status_unavailable' };
-            } else if (silenceOwnerBlocked === 'changed') {
-              if (memoReplyCacheKey) {
-                this.clearMemoReplyCache(memoReplyCacheKey);
-              }
-              result = { status: 'skipped', sessionId, detail: 'owner_changed' };
-            } else {
+            if (!applySilenceBlockResult()) {
               await this.raceOperationWithTimeout(
                 silencePromise,
                 this.sendTimeoutMs,
@@ -15715,17 +14937,7 @@ export class OwnerSessionBridge {
               ).catch((err) => {
                 this.warn('[dsh-router] owner-session settleSilence failed', err);
               });
-              if (silenceRevoked) {
-                ownershipRevoked = true;
-                result = { status: 'failed', sessionId, detail: 'owner_turn_ownership_revoked' };
-              } else if (silenceOwnerBlocked === 'unavailable') {
-                result = { status: 'failed', sessionId, detail: 'owner_status_unavailable' };
-              } else if (silenceOwnerBlocked === 'changed') {
-                if (memoReplyCacheKey) {
-                  this.clearMemoReplyCache(memoReplyCacheKey);
-                }
-                result = { status: 'skipped', sessionId, detail: 'owner_changed' };
-              } else {
+              if (!applySilenceBlockResult()) {
                 result = { status: 'skipped', sessionId, detail: 'already_addressed' };
               }
             }
@@ -15735,9 +14947,7 @@ export class OwnerSessionBridge {
             ownershipRevoked = true;
             result = { status: 'failed', sessionId, detail: 'owner_turn_ownership_revoked' };
           } else {
-            if (memoReplyCacheKey) {
-              this.clearMemoReplyCache(memoReplyCacheKey);
-            }
+            clearMemoCache();
             result = { status: 'skipped', sessionId, detail: 'already_addressed' };
           }
           break;
@@ -15752,25 +14962,9 @@ export class OwnerSessionBridge {
             this.sendTimeoutMs,
             'owner_send_timeout',
           );
-          if (
-            turn.memo &&
-            !liveOwner.unavailable &&
-            !liveOwner.lookupError &&
-            !liveOwner.stale &&
-            this.isValidOwnerChatId(liveOwner.ownerId) &&
-            (!this.isOwnerStateMatching(
-              {
-                ownerId: turn.expectedOwnerId,
-                ownerRevision: turn.expectedOwnerRevision,
-                mismatchAtEnqueue: turn.memo.ownerMismatchAtEnqueue,
-              },
-              liveOwner,
-            ) ||
-              liveOwner.ownerId !== turn.chatId)
-          ) {
-            if (memoReplyCacheKey) {
-              this.clearMemoReplyCache(memoReplyCacheKey);
-            }
+          const liveOwnerUnusable = isLiveOwnerUnusable(liveOwner);
+          if (turn.memo && !liveOwnerUnusable && isMemoOwnerMismatch(liveOwner)) {
+            clearMemoCache();
             result = {
               status: 'skipped',
               sessionId,
@@ -15779,127 +14973,43 @@ export class OwnerSessionBridge {
             break;
           }
           if (!this.isFinalSendOwnershipAuthorized(turn, effectiveOptions, memoReplyCacheKey)) {
-            const swapOutcome = await tryRecoverSwapDuringDelivery();
-            if (swapOutcome === 'returned') {
-              return;
-            }
-            if (swapOutcome === 'retry') {
-              continue;
-            }
-            if (turn.cachedMemoLocallyConfirmed && memoReplyCacheKey) {
-              this.clearMemoReplyCache(memoReplyCacheKey);
-            }
-            ownershipRevoked = true;
-            result = { status: 'failed', sessionId, detail: 'owner_turn_ownership_revoked' };
+            const swapOutcome = await recoverOrRevokeDelivery();
+            if (swapOutcome === 'returned') return;
+            if (swapOutcome === 'retry') continue;
             break;
           }
           const transport = this.hub.getWechatTransport?.();
           if (turn.memo) {
+            const failMemoWithCache = (detail: string): void => {
+              if (this.isFinalSendOwnershipAuthorized(turn, effectiveOptions, memoReplyCacheKey)) {
+                cacheMemoReply();
+              }
+              result = {
+                status: 'failed',
+                sessionId,
+                detail,
+              };
+            };
             const eligibility = this.checkMemoEligibility(turn.memo.input);
             if (!eligibility.eligible) {
               if (eligibility.transient) {
-                if (
-                  memoReplyCacheKey &&
-                  this.isFinalSendOwnershipAuthorized(turn, effectiveOptions, memoReplyCacheKey)
-                ) {
-                  const cacheController = readService<SessionControllerLike>(
-                    this.ctx,
-                    'sessionController',
-                  );
-                  this.writeMemoReplyCache(
-                    memoReplyCacheKey,
-                    {
-                      text: effectiveReplyText,
-                      ownerId: turn.expectedOwnerId,
-                      ownerRevision: turn.expectedOwnerRevision,
-                    },
-                    cacheController,
-                    turn.historyOwnershipConfirmed === true,
-                  );
-                }
-                result = {
-                  status: 'failed',
-                  sessionId,
-                  detail: eligibility.detail,
-                };
+                failMemoWithCache(eligibility.detail);
               } else {
-                if (memoReplyCacheKey) {
-                  this.clearMemoReplyCache(memoReplyCacheKey);
-                }
+                clearMemoCache();
                 result = {
                   status: 'skipped',
                   sessionId,
                   detail: eligibility.detail,
                 };
               }
-            } else if (
-              liveOwner.unavailable ||
-              liveOwner.lookupError ||
-              liveOwner.stale ||
-              !this.isValidOwnerChatId(liveOwner.ownerId)
-            ) {
-              if (
-                memoReplyCacheKey &&
-                this.isFinalSendOwnershipAuthorized(turn, effectiveOptions, memoReplyCacheKey)
-              ) {
-                const cacheController = readService<SessionControllerLike>(
-                  this.ctx,
-                  'sessionController',
-                );
-                this.writeMemoReplyCache(
-                  memoReplyCacheKey,
-                  {
-                    text: effectiveReplyText,
-                    ownerId: turn.expectedOwnerId,
-                    ownerRevision: turn.expectedOwnerRevision,
-                  },
-                  cacheController,
-                  turn.historyOwnershipConfirmed === true,
-                );
-              }
-              result = {
-                status: 'failed',
-                sessionId,
-                detail: liveOwner.lookupError
-                  ? 'owner_status_lookup_failed'
-                  : liveOwner.stale
-                    ? 'owner_status_stale'
-                    : 'owner_status_unavailable',
-              };
-            } else if (
-              !this.isOwnerStateMatching(
-                {
-                  ownerId: turn.expectedOwnerId,
-                  ownerRevision: turn.expectedOwnerRevision,
-                  mismatchAtEnqueue: turn.memo.ownerMismatchAtEnqueue,
-                },
-                liveOwner,
-              ) ||
-              liveOwner.ownerId !== turn.chatId
-            ) {
-              if (memoReplyCacheKey) {
-                this.clearMemoReplyCache(memoReplyCacheKey);
-              }
-              result = {
-                status: 'skipped',
-                sessionId,
-                detail: 'owner_changed',
-              };
+            } else if (liveOwnerUnusable) {
+              failMemoWithCache(ownerUnavailableDetail(liveOwner));
             } else if (
               !this.isFinalSendOwnershipAuthorized(turn, effectiveOptions, memoReplyCacheKey)
             ) {
-              const swapOutcome = await tryRecoverSwapDuringDelivery();
-              if (swapOutcome === 'returned') {
-                return;
-              }
-              if (swapOutcome === 'retry') {
-                continue;
-              }
-              if (turn.cachedMemoLocallyConfirmed && memoReplyCacheKey) {
-                this.clearMemoReplyCache(memoReplyCacheKey);
-              }
-              ownershipRevoked = true;
-              result = { status: 'failed', sessionId, detail: 'owner_turn_ownership_revoked' };
+              const swapOutcome = await recoverOrRevokeDelivery();
+              if (swapOutcome === 'returned') return;
+              if (swapOutcome === 'retry') continue;
             } else {
               const sendIdempotencyKey = resolveMemoSendIdempotencyKey(turn.memo.input);
               const memoRef: WechatSendMemoRef = {
@@ -15910,22 +15020,7 @@ export class OwnerSessionBridge {
                 expiresAt: turn.memo.input.expiresAt ?? null,
                 ownerRevision: turn.expectedOwnerRevision,
               };
-              const cacheController = readService<SessionControllerLike>(
-                this.ctx,
-                'sessionController',
-              );
-              if (memoReplyCacheKey) {
-                this.writeMemoReplyCache(
-                  memoReplyCacheKey,
-                  {
-                    text: effectiveReplyText,
-                    ownerId: turn.expectedOwnerId,
-                    ownerRevision: turn.expectedOwnerRevision,
-                  },
-                  cacheController,
-                  turn.historyOwnershipConfirmed === true,
-                );
-              }
+              cacheMemoReply();
               const sent =
                 transport &&
                 this.isFinalSendOwnershipAuthorized(turn, effectiveOptions, memoReplyCacheKey)
@@ -15941,31 +15036,25 @@ export class OwnerSessionBridge {
                     })
                   : undefined;
               if (sent?.status === 'sent') {
-                if (memoReplyCacheKey) {
-                  this.clearMemoReplyCache(memoReplyCacheKey);
-                }
+                clearMemoCache();
                 result = { status: 'queued', sessionId };
               } else if (sent?.status === 'uncertain') {
-                if (memoReplyCacheKey) {
-                  this.clearMemoReplyCache(memoReplyCacheKey);
-                }
+                clearMemoCache();
                 result = {
                   status: 'uncertain',
                   sessionId,
                   detail: sent.detail || 'wechat_send_uncertain',
                 };
               } else if (sent?.status === 'skipped' && isConfirmedOwnerChangeDetail(sent.detail)) {
-                if (memoReplyCacheKey) {
-                  this.clearMemoReplyCache(memoReplyCacheKey);
-                }
+                clearMemoCache();
                 result = {
                   status: 'skipped',
                   sessionId,
                   detail: sent.detail!,
                 };
               } else if (sent?.detail) {
-                if (memoReplyCacheKey && isConfirmedOwnerChangeDetail(sent.detail)) {
-                  this.clearMemoReplyCache(memoReplyCacheKey);
+                if (isConfirmedOwnerChangeDetail(sent.detail)) {
+                  clearMemoCache();
                 }
                 result.detail = sent.detail;
               }
@@ -15985,14 +15074,9 @@ export class OwnerSessionBridge {
                 `[dsh-router] owner-session reply aborted because owner changed (turnId=${turn.turnId})`,
               );
             } else if (!this.isFinalSendOwnershipAuthorized(turn, effectiveOptions)) {
-              const swapOutcome = await tryRecoverSwapDuringDelivery();
-              if (swapOutcome === 'returned') {
-                return;
-              }
-              if (swapOutcome === 'retry') {
-                continue;
-              }
-              ownershipRevoked = true;
+              const swapOutcome = await recoverOrRevokeDelivery();
+              if (swapOutcome === 'returned') return;
+              if (swapOutcome === 'retry') continue;
             } else {
               const targetOwnerId = turn.expectedOwnerId || turn.chatId;
               if (turn.turnNumber !== null && this.isTurnAlreadySent(sessionId, turn.turnNumber)) {
@@ -16025,14 +15109,9 @@ export class OwnerSessionBridge {
                   );
                 }
               } else {
-                const swapOutcome = await tryRecoverSwapDuringDelivery();
-                if (swapOutcome === 'returned') {
-                  return;
-                }
-                if (swapOutcome === 'retry') {
-                  continue;
-                }
-                ownershipRevoked = true;
+                const swapOutcome = await recoverOrRevokeDelivery();
+                if (swapOutcome === 'returned') return;
+                if (swapOutcome === 'retry') continue;
               }
             }
           }
@@ -16058,28 +15137,9 @@ export class OwnerSessionBridge {
     this.clearMemoRunTracking(turn);
     this.hub.clearTurnPrivateRead?.(sessionId);
     this.onTurnEnded?.({ sessionId, runId: turn.turnId });
-    this.postTurnCleanupDepth += 1;
-    try {
-      turn.state = 'settled';
-      if (this.flushToken === turn.flushToken) {
-        this.flushing = false;
-      }
-      if (this.activeTurn === turn) {
-        this.activeTurn = null;
-      }
-      await this.flushDeferredMemoReceipts(sessionId, { resetBackoff: true });
-      await this.flushPendingPostIdleReceiptRecoveries(sessionId, { resetBackoff: true });
-      if (!options?.skipSteerCleanup) {
-        await this.cleanupStaleSteeredTurns(sessionId);
-      }
-    } finally {
-      this.postTurnCleanupDepth = Math.max(0, this.postTurnCleanupDepth - 1);
-    }
-    turn.memo?.finish(result);
-
-    if (this.postTurnCleanupDepth === 0 && this.pending.length > 0 && !this.disposed) {
-      void this.flushPendingMessages();
-    }
+    await this.completeTurnCleanupAndDrain(sessionId, turn, options?.skipSteerCleanup, () => {
+      turn.memo?.finish(result);
+    });
   }
 
   dispose(): void {

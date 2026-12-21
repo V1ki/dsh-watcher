@@ -11,6 +11,9 @@ import { Automation, validatePolicy } from '../src/automation.js';
 import { Store } from '../src/core.js';
 import { archiveHistory } from '../src/resend.js';
 import { openReadOnly, sourceMessage } from '../src/source.js';
+import { Stickers } from '../src/stickers.js';
+import type { CuaAppState, CuaNode } from '../src/cua.js';
+import { hasLiveStickerTicket } from './sticker-ticket-helper.js';
 
 const policy = (extra: Record<string, any> = {}) => ({
   enabled: true,
@@ -1465,4 +1468,1129 @@ test('per-chat quiet mode gates indirect questions before model use even with de
   assert.equal(f.auto.job(2).status, 'draft');
   assert.equal(f.calls.length, 1);
   assert.match(JSON.stringify(f.calls[0]), /请使用口语/);
+});
+
+function createNativeConcurrencyFixture(
+  t: TestContext,
+  extraOptions: Record<string, any> = {},
+) {
+  const dir = mkdtempSync(join(tmpdir(), 'wxarc-native-conc-'));
+  const store = new Store(dir);
+  const deliveries: Array<{ jobId: number; session: string; text: string; action: string }> = [];
+  const llm = {
+    async prepareCall(config: Record<string, any>) {
+      return {
+        config,
+        async *stream() {
+          yield {
+            type: 'text-delta',
+            text: '{"staleRisk":false,"identityRisk":false,"reason":"ok"}',
+          };
+          yield { type: 'finish', reason: { kind: 'stop' } };
+        },
+      };
+    },
+  };
+  const cua: Record<string, any> = {
+    async prepare(job: Record<string, any>, signal?: AbortSignal) {
+      signal?.throwIfAborted();
+      return async (commitSignal?: AbortSignal) => {
+        commitSignal?.throwIfAborted();
+        deliveries.push({
+          jobId: job.id,
+          session: job.event.session,
+          text: String(job.decision?.text ?? ''),
+          action: String(job.decision?.action ?? ''),
+        });
+        return { confirmed: true };
+      };
+    },
+  };
+  const listener = { status: () => ({ healthy: true }), wechatRoot: '/data/wxid_me_abcd' };
+  const resolveSource = (_home: string, event: Record<string, any>) => ({
+    ...event,
+    sourceKey: event.sourceKey || `key-${event.id}`,
+    senderId: event.senderId || event.sender || 'wxid_peer',
+    account: '/data/wxid_me_abcd/db_storage',
+  });
+  const auto = new Automation({
+    store,
+    llm,
+    cua,
+    listener,
+    wxarcHome: dir,
+    resolveSource,
+    now: () => 1000000,
+    ...extraOptions,
+  });
+  store.db.exec(`CREATE TABLE IF NOT EXISTS dsh_conversations(
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL UNIQUE,
+    title TEXT NOT NULL,
+    cwd TEXT NOT NULL,
+    workspace_id TEXT,
+    context TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS dsh_runs (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL DEFAULT '',
+    job_id INTEGER,
+    status TEXT NOT NULL,
+    preview INTEGER NOT NULL DEFAULT 0,
+    manual INTEGER NOT NULL DEFAULT 0,
+    detail TEXT NOT NULL DEFAULT '',
+    event TEXT NOT NULL DEFAULT '{}'
+  )`);
+  t.after(async () => {
+    await auto.close();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const ruleFor = (session: string, title: string, instructions = '') => ({
+    kind: 'text' as const,
+    sourceId: session,
+    title,
+    search: title,
+    wechatId: session,
+    ...(instructions ? { instructions } : {}),
+  });
+  const saveRules = (
+    rules: Array<{ session: string; title: string; instructions?: string }>,
+    revision?: number,
+  ) => {
+    const current = auto.settings();
+    auto.save(
+      policy({
+        mode: 'send',
+        debounceMs: 0,
+        rules: rules.map((r) => ruleFor(r.session, r.title, r.instructions)),
+      }),
+      revision ?? current.revision,
+    );
+  };
+  const addRetry = (jobId: number) => {
+    store.db
+      .prepare('INSERT INTO wxarc_retries(job_id, part, attempt, due) VALUES (?, 0, 0, ?)')
+      .run(jobId, auto.now() - 1);
+  };
+  const insertJob = (params: {
+    seq: number;
+    session: string;
+    title: string;
+    status: string;
+    runId?: string;
+    sessionId?: string;
+    text?: string;
+    decision?: Record<string, any> | null;
+    extraEvent?: Record<string, any>;
+  }): number => {
+    const nowMs = auto.now();
+    const revision = auto.settings().revision;
+    const event = {
+      id: params.seq,
+      seq: params.seq,
+      kind: 'text',
+      session: params.session,
+      session_name: params.title,
+      sender: 'peer',
+      senderId: 'wxid_peer',
+      sourceKey: `key-${params.seq}`,
+      local_type: 1,
+      text: params.text ?? `消息-${params.seq}`,
+      ts: Math.floor(nowMs / 1000),
+      ...(params.runId
+        ? {
+            dshRunId: params.runId,
+            dshSessionId: params.sessionId ?? `sess-${params.seq}`,
+            dshAcceptedAt: nowMs,
+          }
+        : {}),
+      ...(params.extraEvent ?? {}),
+    };
+    const rule = ruleFor(params.session, params.title);
+    const res = store.db
+      .prepare(
+        `INSERT INTO automation_jobs(event_seq, source_key, revision, event, rule, status, decision, detail, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, '', ?, ?)`,
+      )
+      .run(
+        params.seq,
+        event.sourceKey,
+        revision,
+        JSON.stringify(event),
+        JSON.stringify(rule),
+        params.status,
+        params.decision ? JSON.stringify(params.decision) : null,
+        nowMs,
+        nowMs,
+      );
+    const jobId = Number(res.lastInsertRowid);
+    if (params.runId) {
+      store.db
+        .prepare(
+          `INSERT INTO dsh_runs(id, session_id, job_id, status, preview, manual, detail, event)
+           VALUES (?, ?, ?, ?, 0, 0, '', ?)`,
+        )
+        .run(
+          params.runId,
+          params.sessionId ?? `sess-${params.seq}`,
+          jobId,
+          params.status === 'retry_wait' ? 'ready' : 'running',
+          JSON.stringify(event),
+        );
+    }
+    return jobId;
+  };
+  return { auto, store, cua, deliveries, ruleFor, saveRules, addRetry, insertJob };
+}
+
+type NativeConcurrencyFixture = ReturnType<typeof createNativeConcurrencyFixture>;
+
+type SeedRun = {
+  id: string;
+  sessionId: string;
+  jobId: number;
+  status: string;
+  decision?: Record<string, any>;
+};
+
+function makeRunRecord(seed: SeedRun) {
+  return {
+    id: seed.id,
+    session_id: seed.sessionId,
+    job_id: seed.jobId,
+    status: seed.status,
+    detail: '',
+    manual: false,
+    preview: false,
+    ...(seed.decision ? { decision: seed.decision } : {}),
+  };
+}
+
+function createRunBridge(
+  f: NativeConcurrencyFixture,
+  initialRuns: SeedRun[],
+  options: {
+    poll?: (id: string, signal: AbortSignal | undefined, runs: Map<string, any>) => Promise<any>;
+    startDecision?: (input: { jobId: number; event: Record<string, any> }) => Record<string, any>;
+    onStart?: (signal?: AbortSignal) => void;
+    active?: (sessionId: string, runs: Map<string, any>) => any;
+    withStickerCtx?: boolean;
+    cancelMarksDb?: boolean;
+  } = {},
+) {
+  const runs = new Map<string, any>(
+    initialRuns.map((seed) => [seed.id, makeRunRecord(seed)]),
+  );
+  const bridge: Record<string, any> = {
+    poll: async (id: string, signal?: AbortSignal) => {
+      if (options.poll) {
+        return options.poll(id, signal, runs);
+      }
+      return runs.get(id);
+    },
+    run: (id: string) => runs.get(id),
+    webSearchStats: () => ({ calls: 0, succeeded: 0 }),
+    update: (id: string, patch: Record<string, any>) => {
+      const r = runs.get(id);
+      if (r) Object.assign(r, patch);
+      if (patch.status) {
+        f.store.db.prepare('UPDATE dsh_runs SET status=? WHERE id=?').run(patch.status, id);
+      }
+    },
+    cancel: (id: string) => {
+      if (options.cancelMarksDb === false) return;
+      const r = runs.get(id);
+      if (r) r.status = 'cancelled';
+      f.store.db.prepare("UPDATE dsh_runs SET status='cancelled' WHERE id=?").run(id);
+    },
+    cancelAll: () => {},
+  };
+  if (options.startDecision) {
+    bridge.ensure = async (_ev: any, _rule: any, _pol: any, signal?: AbortSignal) => {
+      signal?.throwIfAborted();
+    };
+    bridge.start = async (input: { jobId: number; event: Record<string, any> }, signal?: AbortSignal) => {
+      options.onStart?.(signal);
+      signal?.throwIfAborted();
+      const id = `run-${input.jobId}`;
+      const record = makeRunRecord({
+        id,
+        sessionId: `sess-${input.jobId}`,
+        jobId: input.jobId,
+        status: 'ready',
+        decision: options.startDecision!(input),
+      });
+      runs.set(id, record);
+      f.store.db
+        .prepare(
+          `INSERT INTO dsh_runs(id, session_id, job_id, status, preview, manual, detail, event)
+           VALUES (?, ?, ?, 'running', 0, 0, '', ?)`,
+        )
+        .run(id, record.session_id, input.jobId, JSON.stringify(input.event));
+      return record;
+    };
+    bridge.active = options.active
+      ? (sessionId: string) => options.active!(sessionId, runs)
+      : () => undefined;
+  }
+  if (options.withStickerCtx) {
+    bridge.owner = (agent: { sessionId: string }) => ({ session_id: agent.sessionId });
+    bridge.active = options.active
+      ? (sessionId: string) => options.active!(sessionId, runs)
+      : (sessionId: string) =>
+          sessionId === 'sess-a' ? runs.get('run-a') : sessionId === 'sess-b' ? runs.get('run-b') : undefined;
+    bridge.ctx = { llm: { resolveModelInfo: async () => ({ inputModalities: ['image'] }) } };
+  }
+  f.auto.agentBridge = bridge as unknown as AgentBridge;
+  return { runs, bridge };
+}
+
+function mockRoundTimeout(t: TestContext, targetMs: number) {
+  const originalTimeout = AbortSignal.timeout.bind(AbortSignal);
+  const controllers: AbortController[] = [];
+  t.mock.method(AbortSignal, 'timeout', (ms: number) => {
+    if (ms === targetMs) {
+      const controller = new AbortController();
+      controllers.push(controller);
+      return controller.signal;
+    }
+    return originalTimeout(ms);
+  });
+  return {
+    controllers,
+    abortLatest: () => {
+      controllers.at(-1)?.abort(new DOMException('round timeout', 'TimeoutError'));
+    },
+  };
+}
+
+function waitForAbort(signal?: AbortSignal): Promise<void> {
+  return new Promise<void>((_resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason ?? new Error('aborted'));
+      return;
+    }
+    signal?.addEventListener('abort', () => reject(signal.reason ?? new Error('aborted')), {
+      once: true,
+    });
+  });
+}
+
+function setupStickerWindowMock(
+  f: NativeConcurrencyFixture,
+  options: {
+    shotPrefix: string;
+    idBase: number;
+    chatText: (title: string) => string;
+    stickerSession: (title: string) => string;
+  },
+) {
+  let panelOpen = false;
+  let searchValue = '';
+  let activeChatTitle = '';
+  let shotCount = 0;
+  let escapeCount = 0;
+  const stickerClicks: string[] = [];
+  const makePanelNode = (search: CuaNode): CuaNode => ({
+    role: 'AXWindow',
+    subrole: 'AXDialog',
+    frame: { x: 928, y: 267, width: 514, height: 514 },
+    children: [
+      search,
+      { identifier: 'emoticon_panel_tool_bar', frame: { x: 952, y: 709, width: 466, height: 48 } },
+    ],
+  });
+  const makeState = (): CuaAppState => ({
+    info: {
+      frontmostApp: 'com.tencent.xinWeChat',
+      window: { id: 73, bounds: { x: 0, y: 0, width: 1600, height: 1000 } },
+    },
+    text: options.chatText(activeChatTitle),
+    accessibility: {
+      nodes: [
+        { role: 'AXButton', title: '发送表情', frame: { x: 960, y: 800, width: 24, height: 24 } },
+        ...(panelOpen
+          ? [
+              { role: 'AXRadioButton', title: '搜索表情', frame: { x: 980, y: 720, width: 24, height: 24 } },
+              makePanelNode({
+                role: 'AXTextArea',
+                title: '搜索',
+                value: searchValue,
+                frame: { x: 1004, y: 319, width: 360, height: 20 },
+              }),
+            ]
+          : []),
+      ],
+    },
+  });
+  Object.assign(f.cua, {
+    openChat: async (rule: { title: string }) => {
+      activeChatTitle = rule.title;
+      return makeState();
+    },
+    state: async () => makeState(),
+    chat: (st: CuaAppState) => ({ nodes: st.accessibility?.nodes ?? [], input: { value: '' } }),
+    clickFrame: async (frame?: { y: number }) => {
+      if (frame?.y === 800) {
+        panelOpen = true;
+      } else if (frame?.y === 406) {
+        stickerClicks.push(activeChatTitle);
+        panelOpen = false;
+        f.store.commit(
+          'text',
+          f.store.cursor('text').id,
+          [
+            {
+              id: options.idBase + stickerClicks.length,
+              kind: 'text',
+              session: options.stickerSession(activeChatTitle),
+              sender: 'wxid_me',
+              senderId: 'wxid_me',
+              text: '[表情]',
+              ts: Math.floor(f.auto.now() / 1000),
+              local_type: 47,
+            },
+          ],
+          f.auto.now(),
+        );
+      }
+    },
+    call: async (method: string, params: Record<string, unknown>) => {
+      if (method === 'typeText') searchValue = String(params.text ?? '');
+      if (method === 'pressKey' && params.key === 'Escape') {
+        escapeCount++;
+        panelOpen = false;
+      }
+      if (method === 'captureScreenshot') {
+        shotCount++;
+        return { screenshots: [{ url: `data:image/jpeg;base64,${options.shotPrefix}_${shotCount}_XYZ` }] };
+      }
+      return { ok: true };
+    },
+    visibleText: async () => [{ text: '全部表情', rect: { x: 950, y: 360, width: 60, height: 20 } }],
+    pause: async () => {},
+  });
+  return {
+    stickerClicks,
+    getEscapeCount: () => escapeCount,
+    setPanelOpen: (open: boolean) => {
+      panelOpen = open;
+    },
+  };
+}
+
+test('processNative isolates per-task abort when save() updates only Chat A during A poll so ready Chat B sends once', async (t) => {
+  const f = createNativeConcurrencyFixture(t);
+  f.saveRules(
+    [
+      { session: 'chat_a', title: 'Chat A', instructions: '旧规则A' },
+      { session: 'chat_b', title: 'Chat B', instructions: '规则B' },
+    ],
+    0,
+  );
+  const jobA = f.insertJob({
+    seq: 101,
+    session: 'chat_a',
+    title: 'Chat A',
+    status: 'agent_running',
+    runId: 'run-a',
+    sessionId: 'sess-a',
+  });
+  const jobB = f.insertJob({
+    seq: 102,
+    session: 'chat_b',
+    title: 'Chat B',
+    status: 'agent_running',
+    runId: 'run-b',
+    sessionId: 'sess-b',
+  });
+  const observedSignals: Record<string, boolean> = {};
+  createRunBridge(
+    f,
+    [
+      { id: 'run-a', sessionId: 'sess-a', jobId: jobA, status: 'running' },
+      {
+        id: 'run-b',
+        sessionId: 'sess-b',
+        jobId: jobB,
+        status: 'ready',
+        decision: { action: 'reply', text: '给B的回复', reason: '正常回复' },
+      },
+    ],
+    {
+      poll: async (id, signal, runs) => {
+        observedSignals[`${id}:start`] = Boolean(signal?.aborted);
+        if (id === 'run-a') {
+          f.saveRules([
+            { session: 'chat_a', title: 'Chat A', instructions: '新规则A' },
+            { session: 'chat_b', title: 'Chat B', instructions: '规则B' },
+          ]);
+          observedSignals['run-a:afterSave'] = Boolean(signal?.aborted);
+          signal?.throwIfAborted();
+        }
+        return runs.get(id);
+      },
+    },
+  );
+
+  await f.auto.processNative();
+  assert.equal(observedSignals['run-a:start'], false);
+  assert.equal(observedSignals['run-a:afterSave'], true);
+  assert.equal(observedSignals['run-b:start'], false);
+  assert.equal(f.auto.job(jobA).status, 'cancelled');
+  assert.equal(f.auto.job(jobB).status, 'sent');
+  assert.deepEqual(
+    f.deliveries.map((d) => ({ session: d.session, text: d.text })),
+    [{ session: 'chat_b', text: '给B的回复' }],
+  );
+
+  await f.auto.processNative();
+  assert.equal(f.deliveries.length, 1);
+});
+
+test('processNative isolates aborted Chat A signal from subsequent retry_wait and queued Chat B/C jobs', async (t) => {
+  const f = createNativeConcurrencyFixture(t);
+  f.auto.archiveHistory = () => [];
+  f.saveRules(
+    [
+      { session: 'chat_a', title: 'Chat A', instructions: '旧A' },
+      { session: 'chat_b', title: 'Chat B', instructions: 'B' },
+      { session: 'chat_c', title: 'Chat C', instructions: 'C' },
+    ],
+    0,
+  );
+  const jobA = f.insertJob({
+    seq: 201,
+    session: 'chat_a',
+    title: 'Chat A',
+    status: 'agent_running',
+    runId: 'run-a',
+    sessionId: 'sess-a',
+  });
+  const jobB = f.insertJob({
+    seq: 202,
+    session: 'chat_b',
+    title: 'Chat B',
+    status: 'retry_wait',
+    runId: 'run-b',
+    sessionId: 'sess-b',
+    decision: { action: 'reply', text: '补发给B', reason: '重试' },
+  });
+  f.addRetry(jobB);
+  const jobC = f.insertJob({
+    seq: 203,
+    session: 'chat_c',
+    title: 'Chat C',
+    status: 'queued',
+    text: '队列里的C消息',
+  });
+  const startSignals: boolean[] = [];
+  const { runs } = createRunBridge(
+    f,
+    [
+      { id: 'run-a', sessionId: 'sess-a', jobId: jobA, status: 'running' },
+      {
+        id: 'run-b',
+        sessionId: 'sess-b',
+        jobId: jobB,
+        status: 'ready',
+        decision: { action: 'reply', text: '补发给B', reason: '重试' },
+      },
+    ],
+    {
+      poll: async (id, signal, map) => {
+        if (id === 'run-a') {
+          f.saveRules([
+            { session: 'chat_a', title: 'Chat A', instructions: '新A' },
+            { session: 'chat_b', title: 'Chat B', instructions: 'B' },
+            { session: 'chat_c', title: 'Chat C', instructions: 'C' },
+          ]);
+          signal?.throwIfAborted();
+        }
+        return map.get(id);
+      },
+      onStart: (signal) => startSignals.push(Boolean(signal?.aborted)),
+      startDecision: () => ({ action: 'reply', text: '回复给C', reason: '正常回复' }),
+    },
+  );
+
+  await f.auto.processNative();
+  assert.equal(f.auto.job(jobA).status, 'cancelled');
+  assert.equal(f.auto.job(jobB).status, 'sent');
+  assert.equal(f.auto.job(jobC).status, 'agent_running');
+  assert.deepEqual(startSignals, [false]);
+  assert.deepEqual(
+    f.deliveries.map((d) => ({ session: d.session, text: d.text })),
+    [{ session: 'chat_b', text: '补发给B' }],
+  );
+
+  await f.auto.processNative();
+  assert.equal(f.auto.job(jobC).status, 'sent');
+  assert.deepEqual(
+    f.deliveries.map((d) => ({ session: d.session, text: d.text })),
+    [
+      { session: 'chat_b', text: '补发给B' },
+      { session: 'chat_c', text: '回复给C' },
+    ],
+  );
+  await f.auto.processNative();
+  assert.equal(f.deliveries.length, 2);
+
+  const jobRetryA = f.insertJob({
+    seq: 204,
+    session: 'chat_a',
+    title: 'Chat A',
+    status: 'retry_wait',
+    runId: 'run-retry-a',
+    sessionId: 'sess-retry-a',
+    decision: { action: 'reply', text: '不该发送的A补发', reason: '重试' },
+  });
+  runs.set(
+    'run-retry-a',
+    makeRunRecord({
+      id: 'run-retry-a',
+      sessionId: 'sess-retry-a',
+      jobId: jobRetryA,
+      status: 'ready',
+      decision: { action: 'reply', text: '不该发送的A补发', reason: '重试' },
+    }),
+  );
+  f.addRetry(jobRetryA);
+  const jobQueuedC2 = f.insertJob({
+    seq: 205,
+    session: 'chat_c',
+    title: 'Chat C',
+    status: 'queued',
+    text: 'C的第二条队列消息',
+  });
+  let retryASignalAborted = false;
+  const origPrepare = f.cua.prepare;
+  f.cua.prepare = async (job: Record<string, any>, signal?: AbortSignal) => {
+    if (job.id === jobRetryA) {
+      f.saveRules([
+        { session: 'chat_a', title: 'Chat A', instructions: '再次改A' },
+        { session: 'chat_b', title: 'Chat B', instructions: 'B' },
+        { session: 'chat_c', title: 'Chat C', instructions: 'C' },
+      ]);
+      retryASignalAborted = Boolean(signal?.aborted);
+      signal?.throwIfAborted();
+    }
+    return origPrepare(job, signal);
+  };
+
+  await f.auto.processNative();
+  assert.equal(retryASignalAborted, true);
+  assert.equal(f.auto.job(jobRetryA).status, 'failed');
+  assert.equal(f.auto.job(jobQueuedC2).status, 'agent_running');
+  await f.auto.processNative();
+  assert.equal(f.auto.job(jobQueuedC2).status, 'sent');
+  assert.equal(f.deliveries.filter((d) => d.session === 'chat_a').length, 0);
+  assert.equal(f.deliveries.filter((d) => d.jobId === jobQueuedC2).length, 1);
+});
+
+test('processNative enforces round timeout boundary without failing subsequent ready, retry_wait, or queued jobs', async (t) => {
+  const timeoutMs = 120000;
+  const timeoutMock = mockRoundTimeout(t, timeoutMs);
+  const f = createNativeConcurrencyFixture(t);
+  f.auto.archiveHistory = () => [];
+  f.saveRules(
+    [
+      { session: 'chat_a', title: 'Chat A' },
+      { session: 'chat_b', title: 'Chat B' },
+      { session: 'chat_c', title: 'Chat C' },
+      { session: 'chat_d', title: 'Chat D' },
+    ],
+    0,
+  );
+  const jobA = f.insertJob({
+    seq: 301,
+    session: 'chat_a',
+    title: 'Chat A',
+    status: 'agent_running',
+    runId: 'run-timeout-a',
+    sessionId: 'sess-a',
+  });
+  const jobB = f.insertJob({
+    seq: 302,
+    session: 'chat_b',
+    title: 'Chat B',
+    status: 'agent_running',
+    runId: 'run-ready-b',
+    sessionId: 'sess-b',
+  });
+  const jobC = f.insertJob({
+    seq: 303,
+    session: 'chat_c',
+    title: 'Chat C',
+    status: 'retry_wait',
+    runId: 'run-retry-c',
+    sessionId: 'sess-c',
+    decision: { action: 'reply', text: '补发C', reason: '重试' },
+  });
+  f.addRetry(jobC);
+  const jobD = f.insertJob({
+    seq: 304,
+    session: 'chat_d',
+    title: 'Chat D',
+    status: 'queued',
+    text: '队列D',
+  });
+  let pollBCalls = 0;
+  createRunBridge(
+    f,
+    [
+      { id: 'run-timeout-a', sessionId: 'sess-a', jobId: jobA, status: 'running' },
+      {
+        id: 'run-ready-b',
+        sessionId: 'sess-b',
+        jobId: jobB,
+        status: 'ready',
+        decision: { action: 'reply', text: '回复B', reason: '正常' },
+      },
+      {
+        id: 'run-retry-c',
+        sessionId: 'sess-c',
+        jobId: jobC,
+        status: 'ready',
+        decision: { action: 'reply', text: '补发C', reason: '重试' },
+      },
+    ],
+    {
+      cancelMarksDb: false,
+      poll: async (id, signal, map) => {
+        if (id === 'run-timeout-a') {
+          const aborted = waitForAbort(signal);
+          timeoutMock.abortLatest();
+          await aborted;
+        }
+        if (id === 'run-ready-b') {
+          pollBCalls++;
+          assert.equal(signal?.aborted, false);
+        }
+        return map.get(id);
+      },
+      startDecision: () => ({ action: 'reply', text: '回复D', reason: '正常' }),
+    },
+  );
+
+  await f.auto.processNative();
+  assert.equal(timeoutMock.controllers.length, 1);
+  assert.equal(f.auto.job(jobA).status, 'failed');
+  assert.equal(pollBCalls, 0);
+  assert.equal(f.auto.job(jobB).status, 'agent_running');
+  assert.equal(f.auto.job(jobC).status, 'retry_wait');
+  assert.equal(f.auto.job(jobD).status, 'queued');
+
+  await f.auto.processNative();
+  assert.equal(timeoutMock.controllers.length, 2);
+  assert.equal(pollBCalls, 1);
+  assert.equal(f.auto.job(jobB).status, 'sent');
+  assert.equal(f.auto.job(jobC).status, 'sent');
+  assert.equal(f.auto.job(jobD).status, 'agent_running');
+
+  await f.auto.processNative();
+  assert.equal(timeoutMock.controllers.length, 3);
+  assert.equal(f.auto.job(jobD).status, 'sent');
+  assert.deepEqual(
+    f.deliveries.map((d) => ({ session: d.session, text: d.text })),
+    [
+      { session: 'chat_b', text: '回复B' },
+      { session: 'chat_c', text: '补发C' },
+      { session: 'chat_d', text: '回复D' },
+    ],
+  );
+  await f.auto.processNative();
+  assert.equal(timeoutMock.controllers.length, 4);
+  assert.equal(f.deliveries.length, 3);
+});
+
+test('processNative shares one round timeout budget so B sends within budget and C waits for next round when deadline expires', async (t) => {
+  const timeoutMs = 120000;
+  const timeoutMock = mockRoundTimeout(t, timeoutMs);
+  let nowMs = 1000000;
+  const f = createNativeConcurrencyFixture(t, {
+    now: () => nowMs,
+  });
+  f.saveRules(
+    [
+      { session: 'chat_a', title: 'Chat A' },
+      { session: 'chat_b', title: 'Chat B' },
+      { session: 'chat_c', title: 'Chat C' },
+    ],
+    0,
+  );
+  const jobA = f.insertJob({
+    seq: 311,
+    session: 'chat_a',
+    title: 'Chat A',
+    status: 'agent_running',
+    runId: 'run-slow-a',
+    sessionId: 'sess-a',
+  });
+  const jobB = f.insertJob({
+    seq: 312,
+    session: 'chat_b',
+    title: 'Chat B',
+    status: 'agent_running',
+    runId: 'run-mid-b',
+    sessionId: 'sess-b',
+  });
+  const jobC = f.insertJob({
+    seq: 313,
+    session: 'chat_c',
+    title: 'Chat C',
+    status: 'agent_running',
+    runId: 'run-after-c',
+    sessionId: 'sess-c',
+  });
+  const origPrepare = f.cua.prepare;
+  f.cua.prepare = async (job: Record<string, any>, signal?: AbortSignal) => {
+    const commit = await origPrepare(job, signal);
+    return async (commitSignal?: AbortSignal) => {
+      const result = await commit(commitSignal);
+      if (job.id === jobB) {
+        nowMs += 20000;
+        timeoutMock.abortLatest();
+      }
+      return result;
+    };
+  };
+  let round = 1;
+  let pollCCalls = 0;
+  createRunBridge(
+    f,
+    [
+      { id: 'run-slow-a', sessionId: 'sess-a', jobId: jobA, status: 'running' },
+      {
+        id: 'run-mid-b',
+        sessionId: 'sess-b',
+        jobId: jobB,
+        status: 'ready',
+        decision: { action: 'reply', text: 'B在原预算内发送', reason: '正常' },
+      },
+      {
+        id: 'run-after-c',
+        sessionId: 'sess-c',
+        jobId: jobC,
+        status: 'ready',
+        decision: { action: 'reply', text: 'C下轮发送', reason: '正常' },
+      },
+    ],
+    {
+      cancelMarksDb: false,
+      poll: async (id, signal, map) => {
+        if (id === 'run-slow-a' && round === 1) {
+          assert.equal(timeoutMock.controllers.length, 1);
+          assert.equal(signal?.aborted, false);
+          nowMs += 70000;
+        }
+        if (id === 'run-mid-b') {
+          assert.equal(timeoutMock.controllers.length, 1);
+          assert.equal(signal?.aborted, false);
+          nowMs += 40000;
+          assert.ok(nowMs - 1000000 < timeoutMs);
+        }
+        if (id === 'run-after-c') {
+          pollCCalls++;
+          assert.equal(signal?.aborted, false);
+        }
+        return map.get(id);
+      },
+    },
+  );
+
+  await f.auto.processNative();
+  assert.equal(timeoutMock.controllers.length, 1);
+  assert.equal(pollCCalls, 0);
+  assert.equal(f.auto.job(jobB).status, 'sent');
+  assert.equal(f.auto.job(jobC).status, 'agent_running');
+
+  round = 2;
+  await f.auto.processNative();
+  assert.equal(timeoutMock.controllers.length, 2);
+  assert.equal(pollCCalls, 1);
+  assert.equal(f.auto.job(jobC).status, 'sent');
+  assert.deepEqual(
+    f.deliveries.map((d) => ({ session: d.session, text: d.text })),
+    [
+      { session: 'chat_b', text: 'B在原预算内发送' },
+      { session: 'chat_c', text: 'C下轮发送' },
+    ],
+  );
+});
+
+test('processNative text reply on Chat A does not delete Chat B valid sticker ticket or force B to fall back to text', async (t) => {
+  for (const searchOrder of ['B_then_A', 'A_then_B'] as const) {
+    const f = createNativeConcurrencyFixture(t);
+    const { stickerClicks } = setupStickerWindowMock(f, {
+      shotPrefix: 'REAL_STICKER_SHOT',
+      idBase: 9000,
+      chatText: (title) => (title === '群A' ? '群A问候' : '群B斗图'),
+      stickerSession: (title) => (title === '群A' ? 'chat_a@chatroom' : 'chat_b@chatroom'),
+    });
+    f.saveRules(
+      [
+        { session: 'chat_a@chatroom', title: '群A' },
+        { session: 'chat_b@chatroom', title: '群B' },
+      ],
+      0,
+    );
+    const jobA = f.insertJob({
+      seq: 401,
+      session: 'chat_a@chatroom',
+      title: '群A',
+      status: 'agent_running',
+      runId: 'run-a',
+      sessionId: 'sess-a',
+      text: '群A问候',
+    });
+    const jobB = f.insertJob({
+      seq: 402,
+      session: 'chat_b@chatroom',
+      title: '群B',
+      status: 'agent_running',
+      runId: 'run-b',
+      sessionId: 'sess-b',
+      text: '群B斗图',
+    });
+    const { runs, bridge } = createRunBridge(
+      f,
+      [
+        { id: 'run-a', sessionId: 'sess-a', jobId: jobA, status: 'running' },
+        { id: 'run-b', sessionId: 'sess-b', jobId: jobB, status: 'running' },
+      ],
+      { withStickerCtx: true },
+    );
+    const stickers = (f.auto.stickers = new Stickers(f.auto as any, bridge as any));
+    const searchFor = (query: string, sessionId: string) =>
+      stickers.search({ query }, { agent: { sessionId }, signal: AbortSignal.timeout(5000) });
+
+    let searchA: Awaited<ReturnType<typeof searchFor>>;
+    let searchB: Awaited<ReturnType<typeof searchFor>>;
+    if (searchOrder === 'B_then_A') {
+      searchB = await searchFor('开心', 'sess-b');
+      searchA = await searchFor('点赞', 'sess-a');
+    } else {
+      searchA = await searchFor('点赞', 'sess-a');
+      searchB = await searchFor('开心', 'sess-b');
+    }
+    assert.equal(hasLiveStickerTicket(stickers, { ticket: searchB.ticket }), true, searchOrder);
+    assert.equal(hasLiveStickerTicket(stickers, { ticket: searchA.ticket }), true, searchOrder);
+
+    runs.get('run-a').status = 'ready';
+    runs.get('run-a').decision = { action: 'reply', text: '群A的文字回复', reason: '文字回应' };
+    runs.get('run-b').status = 'ready';
+    runs.get('run-b').decision = {
+      action: 'sticker',
+      text: '群B的兜底文字',
+      sticker: { ticket: searchB.ticket, index: 1 },
+      reason: '发表情',
+    };
+
+    await f.auto.processNative();
+    assert.equal(f.auto.job(jobA).status, 'sent', searchOrder);
+    assert.equal(f.auto.job(jobB).status, 'sent', searchOrder);
+    assert.equal(f.auto.job(jobB).decision?.action, 'sticker', searchOrder);
+    assert.deepEqual(stickerClicks, ['群B'], searchOrder);
+    assert.deepEqual(
+      f.deliveries.map((d) => ({ session: d.session, text: d.text })),
+      [{ session: 'chat_a@chatroom', text: '群A的文字回复' }],
+      searchOrder,
+    );
+    assert.equal(hasLiveStickerTicket(stickers, { ticket: searchA.ticket }), false, searchOrder);
+    assert.equal(hasLiveStickerTicket(stickers, { ticket: searchB.ticket }), false, searchOrder);
+  }
+});
+
+test('deliverOne failed sticker fallback and save while processNative waits for GUI lock drop only Chat A tickets', async (t) => {
+  const f = createNativeConcurrencyFixture(t);
+  const windowMock = setupStickerWindowMock(f, {
+    shotPrefix: 'VALID_SHOT',
+    idBase: 9500,
+    chatText: (title) => (title === '群A' ? '群A消息' : '群B消息'),
+    stickerSession: () => 'chat_b@chatroom',
+  });
+  f.saveRules(
+    [
+      { session: 'chat_a@chatroom', title: '群A', instructions: '旧A' },
+      { session: 'chat_b@chatroom', title: '群B', instructions: 'B' },
+    ],
+    0,
+  );
+  const jobA = f.insertJob({
+    seq: 501,
+    session: 'chat_a@chatroom',
+    title: '群A',
+    status: 'agent_running',
+    runId: 'run-a',
+    sessionId: 'sess-a',
+    text: '群A消息',
+  });
+  const jobB = f.insertJob({
+    seq: 502,
+    session: 'chat_b@chatroom',
+    title: '群B',
+    status: 'agent_running',
+    runId: 'run-b',
+    sessionId: 'sess-b',
+    text: '群B消息',
+  });
+  const polledRunIds: string[] = [];
+  const { runs, bridge } = createRunBridge(
+    f,
+    [
+      { id: 'run-a', sessionId: 'sess-a', jobId: jobA, status: 'running' },
+      { id: 'run-b', sessionId: 'sess-b', jobId: jobB, status: 'running' },
+    ],
+    {
+      withStickerCtx: true,
+      cancelMarksDb: false,
+      poll: async (id, _signal, map) => {
+        polledRunIds.push(id);
+        return map.get(id);
+      },
+    },
+  );
+  const stickers = (f.auto.stickers = new Stickers(f.auto as any, bridge as any));
+
+  const searchB = await stickers.search(
+    { query: '开心' },
+    { agent: { sessionId: 'sess-b' }, signal: AbortSignal.timeout(5000) },
+  );
+  const searchA = await stickers.search(
+    { query: '疑问' },
+    { agent: { sessionId: 'sess-a' }, signal: AbortSignal.timeout(5000) },
+  );
+
+  f.auto.state(jobA, 'draft', '', {
+    action: 'sticker',
+    text: 'A表情失败后的文字兜底',
+    sticker: { ticket: '00000000-0000-0000-0000-000000000000', index: 1 },
+  });
+  await f.auto.deliver(f.auto.job(jobA), AbortSignal.timeout(5000));
+  assert.equal(f.auto.job(jobA).status, 'sent');
+  assert.equal(hasLiveStickerTicket(stickers, { ticket: searchA.ticket }), false);
+  assert.equal(hasLiveStickerTicket(stickers, { ticket: searchB.ticket }), true);
+
+  const jobA2 = f.insertJob({
+    seq: 503,
+    session: 'chat_a@chatroom',
+    title: '群A',
+    status: 'agent_running',
+    runId: 'run-a2',
+    sessionId: 'sess-a',
+    text: '群A消息',
+  });
+  runs.set(
+    'run-a2',
+    makeRunRecord({ id: 'run-a2', sessionId: 'sess-a', jobId: jobA2, status: 'running' }),
+  );
+  bridge.active = (sessionId: string) =>
+    sessionId === 'sess-a' ? runs.get('run-a2') : sessionId === 'sess-b' ? runs.get('run-b') : undefined;
+  const searchA2 = await stickers.search(
+    { query: '微笑' },
+    { agent: { sessionId: 'sess-a' }, signal: AbortSignal.timeout(5000) },
+  );
+  runs.get('run-a2').status = 'ready';
+  runs.get('run-a2').decision = { action: 'reply', text: 'A2改发文字', reason: '文字' };
+  runs.get('run-b').status = 'ready';
+  runs.get('run-b').decision = {
+    action: 'sticker',
+    text: 'B兜底文字',
+    sticker: { ticket: searchB.ticket, index: 1 },
+    reason: '发表情',
+  };
+
+  windowMock.setPanelOpen(true);
+  (stickers as any).panelOpen = true;
+  (stickers as any).panelOwner = { runId: 'run-a2', jobId: jobA2, ticket: searchA2.ticket, query: '微笑' };
+  let releaseGuiHolder!: () => void;
+  let guiHolderEntered!: () => void;
+  const guiHolderReady = new Promise<void>((resolve) => {
+    guiHolderEntered = resolve;
+  });
+  let resolveWaitingForGuiLock!: () => void;
+  const waitingForGuiLock = new Promise<void>((resolve) => {
+    resolveWaitingForGuiLock = resolve;
+  });
+  let notifyNextGuiLock = false;
+  let processWaiting = false;
+  let processEnteredGuiTask = false;
+  const origWithGuiLock = f.auto.withGuiLock.bind(f.auto);
+  f.auto.withGuiLock = <T>(
+    options: Parameters<typeof origWithGuiLock>[0],
+    task: (abort: AbortController) => Promise<T>,
+  ): Promise<T> => {
+    if (!notifyNextGuiLock) {
+      return origWithGuiLock(options, task);
+    }
+    notifyNextGuiLock = false;
+    const promise = origWithGuiLock(options, (abort) => {
+      processEnteredGuiTask = true;
+      return task(abort);
+    });
+    processWaiting = true;
+    resolveWaitingForGuiLock();
+    return promise;
+  };
+  const guiHolder = origWithGuiLock({}, async () => {
+    guiHolderEntered();
+    await new Promise<void>((resolve) => {
+      releaseGuiHolder = resolve;
+    });
+  });
+  await guiHolderReady;
+
+  const escapesBefore = windowMock.getEscapeCount();
+  let procPromise: Promise<void> | undefined;
+  let holderReleased = false;
+  try {
+    notifyNextGuiLock = true;
+    procPromise = f.auto.processNative();
+    assert.equal(processWaiting, true);
+    await waitingForGuiLock;
+    assert.equal(processEnteredGuiTask, false);
+    assert.equal(f.auto.job(jobA2).status, 'agent_running');
+    assert.equal(runs.get('run-a2').status, 'ready');
+    assert.equal(polledRunIds.includes('run-a2'), false);
+    assert.equal(hasLiveStickerTicket(stickers, { ticket: searchA2.ticket }), true);
+    assert.equal(hasLiveStickerTicket(stickers, { ticket: searchB.ticket }), true);
+
+    f.saveRules([
+      { session: 'chat_a@chatroom', title: '群A', instructions: '改A触发中止' },
+      { session: 'chat_b@chatroom', title: '群B', instructions: 'B' },
+    ]);
+    assert.equal(processEnteredGuiTask, false);
+    assert.equal(f.auto.job(jobA2).status, 'cancelled');
+    assert.equal(runs.get('run-a2').status, 'ready');
+    assert.equal(polledRunIds.includes('run-a2'), false);
+    assert.equal(hasLiveStickerTicket(stickers, { ticket: searchA2.ticket }), false);
+    assert.equal(hasLiveStickerTicket(stickers, { ticket: searchB.ticket }), true);
+
+    windowMock.setPanelOpen(false);
+    (stickers as any).panelOpen = false;
+    (stickers as any).panelOwner = null;
+    holderReleased = true;
+    releaseGuiHolder();
+    await guiHolder;
+    await procPromise;
+  } finally {
+    f.auto.withGuiLock = origWithGuiLock;
+    if (!holderReleased) {
+      releaseGuiHolder();
+      await guiHolder;
+      await procPromise?.catch(() => {});
+    }
+  }
+
+  assert.equal(processEnteredGuiTask, true);
+  assert.equal(polledRunIds.includes('run-a2'), false);
+  assert.equal(windowMock.getEscapeCount(), escapesBefore);
+  assert.equal(f.auto.job(jobA2).status, 'cancelled');
+  assert.equal(hasLiveStickerTicket(stickers, { ticket: searchA2.ticket }), false);
+  assert.equal(f.auto.job(jobB).status, 'sent');
+  assert.equal(f.auto.job(jobB).decision?.action, 'sticker');
+  assert.deepEqual(windowMock.stickerClicks, ['群B']);
 });

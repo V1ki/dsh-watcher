@@ -692,6 +692,10 @@ export class RouterApprovals {
       }
       return isLiveRequestUnchanged();
     };
+    const isAuthorizedAfterGrant = (liveNow: string): boolean =>
+      this.isRunAllowed(run) &&
+      liveNow === owner &&
+      this.ownerEpoch === requestOwnerEpoch;
     if (!isOperationStillValid()) {
       return 'cancelled';
     }
@@ -704,9 +708,7 @@ export class RouterApprovals {
     ) {
       const liveNow = await this.syncCurrentOwner();
       if (
-        !this.isRunAllowed(run) ||
-        liveNow !== owner ||
-        this.ownerEpoch !== requestOwnerEpoch ||
+        !isAuthorizedAfterGrant(liveNow) ||
         operation.approvedEpoch !== this.ownerEpoch ||
         !isOperationStillValid()
       ) {
@@ -730,12 +732,7 @@ export class RouterApprovals {
         const joinedOutcome = await operation.pending;
         if (joinedOutcome === 'allowed-once' || joinedOutcome === 'allowed-task') {
           const liveNow = await this.syncCurrentOwner();
-          if (
-            !this.isRunAllowed(run) ||
-            liveNow !== owner ||
-            this.ownerEpoch !== requestOwnerEpoch ||
-            !isOperationStillValid()
-          ) {
+          if (!isAuthorizedAfterGrant(liveNow) || !isOperationStillValid()) {
             return 'cancelled';
           }
         }
@@ -854,12 +851,7 @@ export class RouterApprovals {
       if (result === 'allowed-once' || result === 'allowed-task') {
         await noticeDone;
         const liveNow = await this.syncCurrentOwner();
-        if (
-          !this.isRunAllowed(run) ||
-          liveNow !== owner ||
-          this.ownerEpoch !== requestOwnerEpoch ||
-          !isOperationStillValid()
-        ) {
+        if (!isAuthorizedAfterGrant(liveNow) || !isOperationStillValid()) {
           this.grants.delete(run.id);
           this.routerDb.db
             .prepare(

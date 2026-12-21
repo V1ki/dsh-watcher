@@ -223,6 +223,14 @@ function createWatcherMessage(text: string, payload: WakeupPayload): { id: strin
   };
 }
 
+function isThenable(value: unknown): value is PromiseLike<unknown> {
+  return (
+    value !== null &&
+    (typeof value === 'object' || typeof value === 'function') &&
+    typeof (value as { then?: unknown }).then === 'function'
+  );
+}
+
 function readService<T>(ctx: SessionBridgeContext, key: keyof SessionBridgeContext): T | undefined {
   if (typeof ctx.get === 'function') {
     return ctx.get(String(key)) as T | undefined;
@@ -597,12 +605,8 @@ export class SessionBridge {
       }
 
       const suppressAsyncRejection = (value: unknown): boolean => {
-        if (
-          value !== null &&
-          (typeof value === 'object' || typeof value === 'function') &&
-          typeof (value as { then?: unknown }).then === 'function'
-        ) {
-          (value as PromiseLike<unknown>).then(undefined, () => {});
+        if (isThenable(value)) {
+          value.then(undefined, () => {});
           return true;
         }
         return false;
@@ -889,6 +893,22 @@ export class SessionBridge {
           async () => {
             try {
               await this.runIsolated(async () => {
+                const markUncertain = (receipts: OpenReceiptRow[], reason: string, startIndex = 0): void => {
+                  for (let i = startIndex; i < receipts.length; i += 1) {
+                    this.updateReceiptState(receipts[i]!.id, 'uncertain', reason);
+                    markedUncertain += 1;
+                  }
+                };
+                const markReadOnlyFailed = (receipts: OpenReceiptRow[], startIndex = 0): void => {
+                  for (let i = startIndex; i < receipts.length; i += 1) {
+                    this.updateReceiptState(receipts[i]!.id, 'failed', 'read_only_enforcement_failed');
+                  }
+                };
+                const quarantineUncertain = (receipts: OpenReceiptRow[], reason: string, startIndex = 0): void => {
+                  this.quarantineSession(sessionId, receipts[startIndex]?.id);
+                  markUncertain(receipts, reason, startIndex);
+                };
+
                 activeBatch = this.filterStillOpenReceipts(batch);
                 if (activeBatch.length === 0) return;
 
@@ -899,10 +919,7 @@ export class SessionBridge {
                   return;
                 }
                 if (this.isSessionQuarantined(sessionId)) {
-                  for (const receipt of activeBatch) {
-                    this.updateReceiptState(receipt.id, 'uncertain', 'orphan_isolation_session_quarantined');
-                    markedUncertain += 1;
-                  }
+                  markUncertain(activeBatch, 'orphan_isolation_session_quarantined');
                   return;
                 }
                 let resolved: { agent?: DshAgent; error?: { code?: string; message?: string } };
@@ -915,12 +932,9 @@ export class SessionBridge {
                   const code = resolved.error?.code ?? 'resolve_failed';
                   const shouldQuarantine = code !== 'session/not-found';
                   if (shouldQuarantine) {
-                    this.quarantineSession(sessionId, activeBatch[0]?.id);
-                  }
-                  const reason = shouldQuarantine ? `orphan_isolation_resolve_failed:${code}` : code;
-                  for (const receipt of activeBatch) {
-                    this.updateReceiptState(receipt.id, 'uncertain', reason);
-                    markedUncertain += 1;
+                    quarantineUncertain(activeBatch, `orphan_isolation_resolve_failed:${code}`);
+                  } else {
+                    markUncertain(activeBatch, code);
                   }
                   return;
                 }
@@ -937,26 +951,19 @@ export class SessionBridge {
                   }
                 }
                 if (orphanEntries.length === 0) return;
+                const allOrphanReceipts = orphanEntries.map((entry) => entry.receipt);
 
                 if (this.isTakenOver(sessionId) || isAdmissionBusy(agent)) {
                   const reason = this.isTakenOver(sessionId)
                     ? 'orphan_isolation_session_taken_over'
                     : 'orphan_isolation_session_busy';
-                  this.quarantineSession(sessionId, orphanEntries[0]?.receipt.id);
-                  for (const entry of orphanEntries) {
-                    this.updateReceiptState(entry.receipt.id, 'uncertain', reason);
-                    markedUncertain += 1;
-                  }
+                  quarantineUncertain(allOrphanReceipts, reason);
                   return;
                 }
 
                 const sessions = readService<SessionBridgeContext['sessions']>(this.ctx, 'sessions');
                 if (typeof agent.inbox?.remove !== 'function' || typeof sessions?.flush !== 'function') {
-                  this.quarantineSession(sessionId, orphanEntries[0]?.receipt.id);
-                  for (const entry of orphanEntries) {
-                    this.updateReceiptState(entry.receipt.id, 'uncertain', 'orphan_isolation_unavailable');
-                    markedUncertain += 1;
-                  }
+                  quarantineUncertain(allOrphanReceipts, 'orphan_isolation_unavailable');
                   return;
                 }
 
@@ -992,11 +999,7 @@ export class SessionBridge {
                   flushed = false;
                 }
                 if (!flushed) {
-                  this.quarantineSession(sessionId, orphanEntries[0]?.receipt.id);
-                  for (const entry of orphanEntries) {
-                    this.updateReceiptState(entry.receipt.id, 'uncertain', 'orphan_isolation_flush_failed');
-                    markedUncertain += 1;
-                  }
+                  quarantineUncertain(allOrphanReceipts, 'orphan_isolation_flush_failed');
                   return;
                 }
 
@@ -1007,10 +1010,8 @@ export class SessionBridge {
                 if (batchRequiresReadOnly) {
                   const enforced = await this.applyReadOnlyPolicies(agent);
                   if (!enforced || !this.verifyReadOnlyStateSync(agent)) {
-                    this.quarantineSession(sessionId, orphanEntries[0]?.receipt.id);
-                    for (const entry of orphanEntries) {
-                      this.updateReceiptState(entry.receipt.id, 'failed', 'read_only_enforcement_failed');
-                    }
+                    this.quarantineSession(sessionId, allOrphanReceipts[0]?.id);
+                    markReadOnlyFailed(allOrphanReceipts);
                     return;
                   }
                   readOnlyApplied = true;
@@ -1022,34 +1023,19 @@ export class SessionBridge {
                     : this.isTakenOver(sessionId)
                       ? 'orphan_isolation_session_taken_over'
                       : 'orphan_isolation_session_busy';
-                  this.quarantineSession(sessionId, orphanEntries[0]?.receipt.id);
-                  for (const entry of orphanEntries) {
-                    this.updateReceiptState(entry.receipt.id, 'uncertain', reason);
-                    markedUncertain += 1;
-                  }
+                  quarantineUncertain(allOrphanReceipts, reason);
                   return;
                 }
 
                 if (typeof agent.followup !== 'function') {
-                  this.quarantineSession(sessionId, orphanEntries[0]?.receipt.id);
-                  for (const entry of orphanEntries) {
-                    this.updateReceiptState(entry.receipt.id, 'uncertain', 'orphan_isolation_followup_unavailable');
-                    markedUncertain += 1;
-                  }
+                  quarantineUncertain(allOrphanReceipts, 'orphan_isolation_followup_unavailable');
                   return;
                 }
 
                 for (let idx = 0; idx < orphanEntries.length; idx += 1) {
                   const { receipt, orphan } = orphanEntries[idx]!;
                   if (this.isSessionQuarantined(sessionId)) {
-                    for (let rem = idx; rem < orphanEntries.length; rem += 1) {
-                      this.updateReceiptState(
-                        orphanEntries[rem]!.receipt.id,
-                        'uncertain',
-                        'orphan_isolation_session_quarantined',
-                      );
-                      markedUncertain += 1;
-                    }
+                    markUncertain(allOrphanReceipts, 'orphan_isolation_session_quarantined', idx);
                     return;
                   }
                   const itemNeedsReadOnly = batchRequiresReadOnly || this.isReceiptReadOnlyRequired(receipt);
@@ -1059,36 +1045,17 @@ export class SessionBridge {
                       const enforced = await this.applyReadOnlyPolicies(agent);
                       if (!enforced || !this.verifyReadOnlyStateSync(agent)) {
                         this.quarantineSession(sessionId, receipt.id);
-                        for (let rem = idx; rem < orphanEntries.length; rem += 1) {
-                          this.updateReceiptState(
-                            orphanEntries[rem]!.receipt.id,
-                            'failed',
-                            'read_only_enforcement_failed',
-                          );
-                        }
+                        markReadOnlyFailed(allOrphanReceipts, idx);
                         return;
                       }
                       if (this.isSessionQuarantined(sessionId)) {
-                        for (let rem = idx; rem < orphanEntries.length; rem += 1) {
-                          this.updateReceiptState(
-                            orphanEntries[rem]!.receipt.id,
-                            'uncertain',
-                            'orphan_isolation_session_quarantined',
-                          );
-                          markedUncertain += 1;
-                        }
+                        markUncertain(allOrphanReceipts, 'orphan_isolation_session_quarantined', idx);
                         return;
                       }
                       readOnlyApplied = true;
                     } else if (!this.verifyReadOnlyStateSync(agent)) {
                       this.quarantineSession(sessionId, receipt.id);
-                      for (let rem = idx; rem < orphanEntries.length; rem += 1) {
-                        this.updateReceiptState(
-                          orphanEntries[rem]!.receipt.id,
-                          'failed',
-                          'read_only_enforcement_failed',
-                        );
-                      }
+                      markReadOnlyFailed(allOrphanReceipts, idx);
                       return;
                     }
                   }
@@ -1106,11 +1073,7 @@ export class SessionBridge {
                       this.isTakenOver(sessionId) || hasForeignNextTurn
                         ? 'orphan_isolation_session_taken_over'
                         : 'orphan_isolation_session_busy';
-                    this.quarantineSession(sessionId, receipt.id);
-                    for (let rem = idx; rem < orphanEntries.length; rem += 1) {
-                      this.updateReceiptState(orphanEntries[rem]!.receipt.id, 'uncertain', busyReason);
-                      markedUncertain += 1;
-                    }
+                    quarantineUncertain(allOrphanReceipts, busyReason, idx);
                     return;
                   }
                   try {
@@ -1121,25 +1084,13 @@ export class SessionBridge {
                     }
                     recIds.add(receipt.message_id);
                     const res: unknown = agent.followup(orphan);
-                    if (
-                      res &&
-                      (typeof res === 'object' || typeof res === 'function') &&
-                      typeof (res as PromiseLike<unknown>).then === 'function'
-                    ) {
+                    if (isThenable(res)) {
                       await res;
                     }
                     dispatchedMessageIds.add(receipt.message_id);
                   } catch {
                     this.recoveringDispatchIds.get(sessionId)?.delete(receipt.message_id);
-                    this.quarantineSession(sessionId, receipt.id);
-                    for (let rem = idx; rem < orphanEntries.length; rem += 1) {
-                      this.updateReceiptState(
-                        orphanEntries[rem]!.receipt.id,
-                        'uncertain',
-                        'orphan_isolation_followup_failed',
-                      );
-                      markedUncertain += 1;
-                    }
+                    quarantineUncertain(allOrphanReceipts, 'orphan_isolation_followup_failed', idx);
                     return;
                   }
                   let postFlushed = false;
@@ -1149,15 +1100,7 @@ export class SessionBridge {
                     postFlushed = false;
                   }
                   if (!postFlushed) {
-                    this.quarantineSession(sessionId, receipt.id);
-                    for (let rem = idx; rem < orphanEntries.length; rem += 1) {
-                      this.updateReceiptState(
-                        orphanEntries[rem]!.receipt.id,
-                        'uncertain',
-                        'orphan_isolation_post_flush_failed',
-                      );
-                      markedUncertain += 1;
-                    }
+                    quarantineUncertain(allOrphanReceipts, 'orphan_isolation_post_flush_failed', idx);
                     return;
                   }
                   dispatchedReceiptIds.add(receipt.id);

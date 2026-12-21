@@ -12,6 +12,9 @@ import {
 import { Automation } from '../src/automation.js';
 import { clipCodePoints, Store } from '../src/core.js';
 import { parseSilenceGateDecision } from '../src/silence-gate.js';
+import { Stickers } from '../src/stickers.js';
+import type { StickerReleaseScope } from '../src/stickers.js';
+import { hasLiveStickerTicket } from './sticker-ticket-helper.js';
 
 const signal = () => new AbortController().signal;
 
@@ -2283,4 +2286,188 @@ test('a quiet gap drops obsolete chatter and prior reply copies from both screen
   assert.equal(f.prompts.length, 2);
   assert.doesNotMatch(JSON.stringify(f.prompts[1].content), /铅笔|会议/);
   assert.equal(f.prompts[1].sessionId, first.event.dshSessionId);
+});
+
+function stickerScopeFixture(t: TestContext) {
+  const f = debounced(t, ['roomA@chatroom', 'roomB@chatroom']);
+  let escaped = 0;
+  let guiPanelOpen = false;
+  const stickers = new Stickers(
+    {
+      cua: {
+        state: async () => ({
+          info: {
+            frontmostApp: 'com.tencent.xinWeChat',
+            window: { id: 1, bounds: { x: 0, y: 0, width: 1200, height: 800 } },
+          },
+          accessibility: {
+            nodes: guiPanelOpen ? [{ identifier: 'emoticon_panel_tool_bar' }] : [],
+          },
+        }),
+        chat: () => ({ input: { value: '' } }),
+        call: async (method, params) => {
+          if (method === 'pressKey' && params.key === 'Escape') {
+            escaped++;
+            guiPanelOpen = false;
+          }
+          return {};
+        },
+        clickFrame: async () => {},
+        pause: async () => {},
+      },
+      job: (id) => f.auto.job(id) as any,
+      settings: () => f.auto.settings(),
+      tail: () => 0,
+      listener: {},
+      store: { db: f.store.db as any },
+      resolveSource: () => {
+        throw Error('unexpected');
+      },
+    },
+    { run: (id) => f.bridge.run(id) as any },
+  );
+  f.auto.stickers = stickers;
+  const seedTicket = (ticket: string, jobId: number, runId: string, query: string) => {
+    const now = Date.now();
+    const lease = {
+      ticket,
+      runId,
+      jobId,
+      query,
+      target: { title: '群' },
+      layout: {
+        panel: { x: 0, y: 0, width: 100, height: 100 },
+        search: { role: 'AXTextArea', frame: { x: 0, y: 0, width: 10, height: 10 } },
+        bar: { x: 0, y: 90, width: 100, height: 10 },
+        grid: { x: 0, y: 0, width: 100, height: 100 },
+        cells: [],
+      },
+      stable: [1],
+      candidates: [1],
+      createdAt: now,
+      expires: now + 90_000,
+    };
+    (stickers as any).tickets.set(ticket, lease);
+    stickers.lease = lease;
+  };
+  const setPanelOwner = (owner: { runId: string; jobId: number; ticket: string; query: string }) => {
+    guiPanelOpen = true;
+    (stickers as any).panelOpen = true;
+    (stickers as any).panelOwner = owner;
+  };
+  const releaseScopes: Array<StickerReleaseScope | undefined> = [];
+  const origRelease = stickers.release.bind(stickers);
+  stickers.release = async (sig, scope) => {
+    releaseScopes.push(scope);
+    return origRelease(sig, scope);
+  };
+  return { ...f, stickers, seedTicket, setPanelOwner, releaseScopes, escaped: () => escaped };
+}
+
+test('batch cancelRequested drops only scoped tickets without touching other chats or GUI concurrently', async (t) => {
+  const f = stickerScopeFixture(t);
+  f.push(1, 'a', '帮我找个表情', 'roomA@chatroom');
+  f.push(2, 'b', '另一群问题', 'roomB@chatroom');
+  await f.auto.collect();
+  f.advance(10_000);
+  await f.auto.process();
+  const jobA = f.auto.jobs().find((j) => j.event.session === 'roomA@chatroom')!;
+  const jobB = f.auto.jobs().find((j) => j.event.session === 'roomB@chatroom')!;
+  f.seedTicket('ticket-b', jobB.id, jobB.event.dshRunId!, '开心');
+  f.seedTicket('ticket-a', jobA.id, jobA.event.dshRunId!, '捂脸');
+  f.setPanelOwner({ runId: jobA.event.dshRunId!, jobId: jobA.id, ticket: 'ticket-a', query: '捂脸' });
+
+  f.push(3, 'a', '算了，不用了', 'roomA@chatroom');
+  await f.auto.collect();
+  assert.equal(await f.auto.batches.cancelRequested(f.auto.job(jobA.id) as any), true);
+  assert.equal(hasLiveStickerTicket(f.stickers, { ticket: 'ticket-a' }), false);
+  assert.equal(hasLiveStickerTicket(f.stickers, { ticket: 'ticket-b' }), true);
+  assert.equal(f.stickers.lease?.ticket, 'ticket-b');
+  assert.equal(f.releaseScopes.length, 0);
+  assert.equal(f.escaped(), 0);
+  assert.equal(f.stickers.hasActiveLease(), true);
+
+  await f.stickers.reconcile(signal());
+  assert.equal(f.escaped(), 1);
+  assert.equal(f.stickers.hasActiveLease(), false);
+  assert.equal(hasLiveStickerTicket(f.stickers, { ticket: 'ticket-b' }), true);
+});
+
+test('batch supersede drops only scoped tickets in both ambient and normal branches without closing another chat panel', async (t) => {
+  const f = stickerScopeFixture(t);
+  f.push(1, 'a', '群A问题一', 'roomA@chatroom');
+  f.push(2, 'b', '群B问题', 'roomB@chatroom');
+  await f.auto.collect();
+  f.advance(10_000);
+  await f.auto.process();
+  const jobA = f.auto.jobs().find((j) => j.event.session === 'roomA@chatroom')!;
+  const jobB = f.auto.jobs().find((j) => j.event.session === 'roomB@chatroom')!;
+  f.seedTicket('ticket-b', jobB.id, jobB.event.dshRunId!, '开心');
+  f.seedTicket('ticket-a', jobA.id, jobA.event.dshRunId!, '惊讶');
+  f.setPanelOwner({ runId: jobB.event.dshRunId!, jobId: jobB.id, ticket: 'ticket-b', query: '开心' });
+
+  f.push(3, 'a', '补充一句', 'roomA@chatroom');
+  await f.auto.collect();
+  const ambientJobA = f.auto.job(jobA.id);
+  ambientJobA.event.turnContract = { ambient: true };
+  assert.equal(await f.auto.batches.supersede(ambientJobA as any), true);
+  assert.equal(hasLiveStickerTicket(f.stickers, { ticket: 'ticket-a' }), false);
+  assert.equal(hasLiveStickerTicket(f.stickers, { ticket: 'ticket-b' }), true);
+  assert.equal(f.releaseScopes.length, 0);
+  assert.equal(f.escaped(), 0);
+
+  await f.stickers.reconcile(signal());
+  assert.equal(f.escaped(), 0);
+  assert.equal(f.stickers.hasActiveLease(), true);
+
+  f.seedTicket('ticket-a2', jobA.id, jobA.event.dshRunId!, '再见');
+  const normalJobA = f.auto.job(jobA.id);
+  delete normalJobA.event.turnContract;
+  assert.equal(await f.auto.batches.supersede(normalJobA as any), true);
+  assert.equal(hasLiveStickerTicket(f.stickers, { ticket: 'ticket-a2' }), false);
+  assert.equal(hasLiveStickerTicket(f.stickers, { ticket: 'ticket-b' }), true);
+  assert.equal(f.releaseScopes.length, 0);
+  assert.equal(f.escaped(), 0);
+});
+
+test('batch falls back to scoped stickers.release when dropTickets is unavailable and closes owned panel under existing GUI lock on supersede', async (t) => {
+  const f = stickerScopeFixture(t);
+  f.push(1, 'a', '帮我查一下', 'roomA@chatroom');
+  f.push(2, 'b', '另一群问题', 'roomB@chatroom');
+  await f.auto.collect();
+  f.advance(10_000);
+  await f.auto.process();
+  const jobA = f.auto.jobs().find((j) => j.event.session === 'roomA@chatroom')!;
+  const jobB = f.auto.jobs().find((j) => j.event.session === 'roomB@chatroom')!;
+
+  const fallbackScopes: Array<StickerReleaseScope | undefined> = [];
+  f.auto.stickers = {
+    release: async (_sig: AbortSignal, scope?: StickerReleaseScope) => {
+      fallbackScopes.push(scope);
+    },
+  };
+  f.push(3, 'a', '补一条', 'roomA@chatroom');
+  await f.auto.collect();
+  assert.equal(await f.auto.batches.supersede(f.auto.job(jobA.id) as any), true);
+  assert.deepEqual(fallbackScopes, [{ jobId: jobA.id, runId: jobA.event.dshRunId }]);
+
+  f.auto.stickers = f.stickers;
+  f.seedTicket('ticket-b', jobB.id, jobB.event.dshRunId!, '开心');
+  f.seedTicket('ticket-a', jobA.id, jobA.event.dshRunId!, '抱抱');
+  f.setPanelOwner({ runId: jobA.event.dshRunId!, jobId: jobA.id, ticket: 'ticket-a', query: '抱抱' });
+  const runA = f.bridge.run(jobA.event.dshRunId)!;
+  f.done(runA, JSON.stringify({ action: 'sticker', text: '兜底', sticker: { ticket: 'ticket-a', index: 1 } }));
+  f.stickers.prepare = async () => {
+    assert.ok(f.auto.active);
+    f.push(4, 'a', '等等换一个', 'roomA@chatroom');
+    const commit: any = async () => ({ confirmed: true });
+    commit.discard = async () => {};
+    return commit;
+  };
+  await f.auto.process();
+  assert.equal(f.auto.job(jobA.id).status, 'superseded');
+  assert.equal(hasLiveStickerTicket(f.stickers, { ticket: 'ticket-a' }), false);
+  assert.equal(hasLiveStickerTicket(f.stickers, { ticket: 'ticket-b' }), true);
+  assert.equal(f.stickers.hasActiveLease(), false);
+  assert.equal(f.escaped(), 1);
 });

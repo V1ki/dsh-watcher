@@ -354,6 +354,15 @@ test('searchVaultKnowledge enforces strict 4-tier circle filtering, snippet <=22
     assert.ok(timeFiltered.some((h) => h.itemId === `fact:${familyFact.id}`));
     assert.equal(timeFiltered.some((h) => h.itemId === `fact:${externalFact.id}`), false);
     assert.equal(timeFiltered.some((h) => h.itemId === `fact:${unlabeledRoomFact.id}`), false);
+
+    const timeFilteredMs = wardrobe.searchVaultKnowledge({
+      query: '发布计划',
+      allowedCircles: ['external', 'work', 'family', 'owner_private'],
+      since: String(workFact.createdAt),
+      until: String(familyFact.createdAt),
+      limit: 20,
+    });
+    assert.deepEqual(timeFilteredMs, timeFiltered);
   } finally {
     db.close();
   }
@@ -504,6 +513,19 @@ test('getVaultKnowledgeContext expands foundation, event_fact, and reference_car
     assert.equal(
       cardCtx.before.some((e) => e.itemId === 'fact:f-private-same-room'),
       false,
+    );
+
+    assert.equal(
+      wardrobe.getVaultKnowledgeContext(`fact:${fact2.id}`, {
+        allowedCircles: ['work', 'family', 'owner_private'],
+      }),
+      null,
+    );
+    assert.equal(
+      wardrobe.getVaultKnowledgeContext(`card:${card.id}`, {
+        allowedCircles: ['work', 'family', 'owner_private'],
+      }),
+      null,
     );
   } finally {
     db.close();

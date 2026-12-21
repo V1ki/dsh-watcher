@@ -626,6 +626,7 @@ test('github-app auth: parses multi-line double-quoted and literal block private
 
     for (const [label, content] of [
       ['double-quoted-multiline', doubleQuotedMultiline],
+      ['single-quoted-multiline', doubleQuotedMultiline.replaceAll('"', "'")],
       ['literal-block', blockScalarYaml],
       ['backslash-wrapped', backslashWrappedYaml],
     ] as const) {

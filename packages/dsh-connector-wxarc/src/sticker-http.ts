@@ -56,6 +56,19 @@ function sendJson(res: ServerResponse, code: number, payload: unknown): void {
   res.end(JSON.stringify(payload));
 }
 
+function sendStickerRouteError(
+  res: ServerResponse,
+  err: unknown,
+  fallbackStatus: number,
+): true {
+  if (err instanceof HttpPayloadError) {
+    sendJson(res, err.statusCode, { error: err.message });
+    return true;
+  }
+  sendJson(res, fallbackStatus, { error: err instanceof Error ? err.message : String(err) });
+  return true;
+}
+
 async function readJsonBody(
   req: IncomingMessage,
   maxBytes: number,
@@ -371,12 +384,7 @@ export async function handleStickerHttpRequest(
       });
       return true;
     } catch (e) {
-      if (e instanceof HttpPayloadError) {
-        sendJson(res, e.statusCode, { error: e.message });
-        return true;
-      }
-      sendJson(res, 400, { error: e instanceof Error ? e.message : String(e) });
-      return true;
+      return sendStickerRouteError(res, e, 400);
     }
   }
 
@@ -413,12 +421,7 @@ export async function handleStickerHttpRequest(
       });
       return true;
     } catch (e) {
-      if (e instanceof HttpPayloadError) {
-        sendJson(res, e.statusCode, { error: e.message });
-        return true;
-      }
-      sendJson(res, 503, { error: e instanceof Error ? e.message : String(e) });
-      return true;
+      return sendStickerRouteError(res, e, 503);
     }
   }
 
@@ -471,12 +474,7 @@ export async function handleStickerHttpRequest(
       });
       return true;
     } catch (e) {
-      if (e instanceof HttpPayloadError) {
-        sendJson(res, e.statusCode, { error: e.message });
-        return true;
-      }
-      sendJson(res, 503, { error: e instanceof Error ? e.message : String(e) });
-      return true;
+      return sendStickerRouteError(res, e, 503);
     }
   }
 
@@ -536,12 +534,7 @@ export async function handleStickerHttpRequest(
         sendJson(res, 200, { ok: true, item: toPublicStickerItem(updated) });
         return true;
       } catch (e) {
-        if (e instanceof HttpPayloadError) {
-          sendJson(res, e.statusCode, { error: e.message });
-          return true;
-        }
-        sendJson(res, 400, { error: e instanceof Error ? e.message : String(e) });
-        return true;
+        return sendStickerRouteError(res, e, 400);
       }
     }
     if (req.method === 'DELETE') {

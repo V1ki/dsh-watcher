@@ -1,115 +1,14 @@
 import type { HubService, PersonaWardrobe } from '@local/dsh-hub/contracts';
+import { createMemoStore } from './store.js';
+import type { WebSearchClient } from './web-scout.js';
 import {
-  DEFAULT_BACKOFF_MAX_MINUTES,
-  DEFAULT_GRACE_MINUTES,
-  DEFAULT_INTERVAL_ACTIVE_END,
-  DEFAULT_INTERVAL_ACTIVE_START,
-  DEFAULT_MAX_UNANSWERED,
-  DEFAULT_TIMEZONE,
-  MAX_INTERVAL_MINUTES,
-  MIN_INTERVAL_MINUTES,
-  addLocalDays,
-  assertValidTimeZone,
-  computeNextOccurrence,
-  formatDatePartsKey,
-  formatLocalDateKey,
-  getActiveOverride,
-  getLocalDateTimeParts,
-  localDateIsoWeekday,
-  localDateTimeToUtcMs,
-  localMidnightUtcIsoForNextDay,
-  nextLocalDateKey,
-  nextLocalMidnightUtcIso,
-  normalizeOptionalUtcIso,
-  normalizePlanRule,
-  normalizeTemporaryOverride,
-  parseLocalHm,
-  parseTimestampToUtcIso,
-  planOccurrenceDeliveryKey,
-  planOccurrenceIdempotencyKey,
-  resolveEffectiveIntervalMinutes,
-  type ComputeOccurrenceOptions,
-  type ComputedOccurrence,
-  type LocalDateParts,
-  type LocalDateTimeParts,
-  type NormalizedPlanRule,
-} from './plans.js';
-import {
-  MemoStore,
-  MemoRoomCapError,
-  MemoIdempotencyConflictError,
-  RESERVED_IDEMPOTENCY_PREFIXES,
-  assertAllowedCreationIdempotencyKey,
-  canonicalizeWechatRoomKey,
-  createMemoStore,
-  isOccurrenceDeliveryStarted,
-  normalizeUrlKey,
-  type CancelMemoOptions,
-  type CreateMemoInput,
-  type CreateMemoPlanInput,
-  type CreateMemoResult,
-  type DbHandle,
-  type ListMemosFilter,
-  type ListPlansFilter,
-  type MemoSeenUrlRecord,
-  type MemoStoreOptions,
-  type PendingDispatchToken,
-  type ProactiveBudgetMode,
-  type ProactiveBudgetRecord,
-  type RecordPlanDoneOptions,
-  type RecordPlanDoneResult,
-  type SettleOccurrenceOptions,
-  type SettleOccurrenceResult,
-  type SkipOccurrenceResult,
-} from './store.js';
-import {
-  WebScout,
-  buildSearchQuery,
-  extractDomain,
-  getKnownFactsCutoffMs,
-  isOfficialDomainMatch,
-  type NormalizedSearchItem,
-  type ScoutCandidate,
-  type ScoutOutcome,
-  type ScoutRejectedItem,
-  type ScoutVerdict,
-  type WebScoutOptions,
-  type WebSearchClient,
-  type WebSearchResponse,
-  type WebSearchResultItem,
-} from './web-scout.js';
-import {
-  MemoEngine,
   createMemoEngine,
   normalizeMemoConfig,
-  pickRandomFireAt,
-  type CreatePlanResult,
-  type MemoCheckResult,
-  type MemoEngineConfig,
-  type MemoEngineOptions,
   type MemoLogger,
-  type PlanActionScopeOptions,
-  type PlanScheduleUpdateInput,
   type RawMemoEngineConfig,
 } from './scheduler.js';
-import {
-  registerMemoTools,
-  MemoAuthorizationError,
-  MemoTargetError,
-  type MemoTargetBinding,
-  type MemoTargetErrorCode,
-  type MemoTargetResolution,
-  type MemoTargetResolver,
-  type MemoToolDefinition,
-  type MemoToolsContext,
-  type ToolExecutionContext,
-  type ToolsRegistryLike,
-} from './tools.js';
-import {
-  createMemoVaultProvider,
-  resolveMemoVaultVisibility,
-  type MemoVaultProviderOptions,
-} from './vault-provider.js';
+import { registerMemoTools, type MemoToolsContext } from './tools.js';
+import { createMemoVaultProvider } from './vault-provider.js';
 
 export const name = 'trigger-memo';
 
@@ -269,7 +168,6 @@ export {
   MIN_INTERVAL_MINUTES,
   addLocalDays,
   assertValidTimeZone,
-  canonicalizeWechatRoomKey,
   computeNextOccurrence,
   formatDatePartsKey,
   formatLocalDateKey,
@@ -288,49 +186,37 @@ export {
   planOccurrenceDeliveryKey,
   planOccurrenceIdempotencyKey,
   resolveEffectiveIntervalMinutes,
-  MemoStore,
-  MemoRoomCapError,
-  MemoIdempotencyConflictError,
-  MemoAuthorizationError,
-  MemoTargetError,
-  RESERVED_IDEMPOTENCY_PREFIXES,
-  assertAllowedCreationIdempotencyKey,
-  createMemoStore,
-  isOccurrenceDeliveryStarted,
-  normalizeUrlKey,
-  WebScout,
-  buildSearchQuery,
-  extractDomain,
-  getKnownFactsCutoffMs,
-  isOfficialDomainMatch,
-  MemoEngine,
-  createMemoEngine,
-  normalizeMemoConfig,
-  pickRandomFireAt,
-  registerMemoTools,
-  createMemoVaultProvider,
-  resolveMemoVaultVisibility,
-};
-
+} from './plans.js';
 export type {
   ComputeOccurrenceOptions,
   ComputedOccurrence,
   LocalDateParts,
   LocalDateTimeParts,
   NormalizedPlanRule,
+} from './plans.js';
+
+export {
+  MemoStore,
+  MemoRoomCapError,
+  MemoIdempotencyConflictError,
+  RESERVED_IDEMPOTENCY_PREFIXES,
+  assertAllowedCreationIdempotencyKey,
+  canonicalizeWechatRoomKey,
+  createMemoStore,
+  isOccurrenceDeliveryStarted,
+  normalizeUrlKey,
+} from './store.js';
+export type {
   CancelMemoOptions,
   CreateMemoInput,
   CreateMemoPlanInput,
   CreateMemoResult,
-  CreatePlanResult,
   DbHandle,
   ListMemosFilter,
   ListPlansFilter,
   MemoSeenUrlRecord,
   MemoStoreOptions,
   PendingDispatchToken,
-  PlanActionScopeOptions,
-  PlanScheduleUpdateInput,
   ProactiveBudgetMode,
   ProactiveBudgetRecord,
   RecordPlanDoneOptions,
@@ -338,6 +224,16 @@ export type {
   SettleOccurrenceOptions,
   SettleOccurrenceResult,
   SkipOccurrenceResult,
+} from './store.js';
+
+export {
+  WebScout,
+  buildSearchQuery,
+  extractDomain,
+  getKnownFactsCutoffMs,
+  isOfficialDomainMatch,
+} from './web-scout.js';
+export type {
   NormalizedSearchItem,
   ScoutCandidate,
   ScoutOutcome,
@@ -347,11 +243,31 @@ export type {
   WebSearchClient,
   WebSearchResponse,
   WebSearchResultItem,
+} from './web-scout.js';
+
+export {
+  MemoEngine,
+  createMemoEngine,
+  normalizeMemoConfig,
+  pickRandomFireAt,
+} from './scheduler.js';
+export type {
+  CreatePlanResult,
   MemoCheckResult,
   MemoEngineConfig,
   MemoEngineOptions,
   MemoLogger,
+  PlanActionScopeOptions,
+  PlanScheduleUpdateInput,
   RawMemoEngineConfig,
+} from './scheduler.js';
+
+export {
+  registerMemoTools,
+  MemoAuthorizationError,
+  MemoTargetError,
+} from './tools.js';
+export type {
   MemoTargetBinding,
   MemoTargetErrorCode,
   MemoTargetResolution,
@@ -360,5 +276,10 @@ export type {
   MemoToolsContext,
   ToolExecutionContext,
   ToolsRegistryLike,
-  MemoVaultProviderOptions,
-};
+} from './tools.js';
+
+export {
+  createMemoVaultProvider,
+  resolveMemoVaultVisibility,
+} from './vault-provider.js';
+export type { MemoVaultProviderOptions } from './vault-provider.js';

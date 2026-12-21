@@ -35,8 +35,27 @@ import {
   formatOutboundReceiptLine,
   normalizeWechatReceiptOrigin,
   outboundReceiptText,
-  parseStoredReceiptOrigin,
 } from './transport.js';
+import {
+  checkProactiveDeliveryReplay,
+  checkStagedDraftReplay,
+  ensureProactiveDeliveryTable,
+  getProactiveDeliveryByKey,
+  getProactiveDeliveryStatusByKey,
+  normalizeProactiveMemoRef,
+  normalizeRecentSessionQuery,
+  parseStoredProactiveMemoRef,
+  queryProactiveMemoDeliveryStatus,
+  readRecentSessionMessages,
+  recoverInterruptedProactiveDeliveries,
+  resolveProactiveReceiptOrigin,
+  stageProactiveDraft,
+  updateProactiveDeliveryStatus,
+  upsertProactiveDelivery,
+  type ProactiveDeliveryRow,
+} from './proactive-delivery-store.js';
+
+export { normalizeProactiveMemoRef, type ProactiveDeliveryRow } from './proactive-delivery-store.js';
 import type { AgentBridge, AgentRunRecord } from './agent.js';
 import type { WxarcEvent } from './core.js';
 import { ChatBatches, detectActiveHumanDyad, isClosing, messagesOf } from './batch.js';
@@ -57,6 +76,7 @@ import { resolvePublicMentionName } from './sender.js';
 import { sourceMessage, validateAccount } from './source.js';
 import type { StickerAutoTagger } from './sticker-autotag.js';
 import type { StickerLibrary, StickerLibraryItem } from './sticker-library.js';
+import type { StickerReleaseScope } from './stickers.js';
 
 export interface PolicyRule extends ChatOverrides {
   kind: 'text' | 'sns';
@@ -160,36 +180,6 @@ export interface ProactiveSendResult {
   receiptOrigin?: WechatReceiptOrigin;
 }
 
-export interface ProactiveDeliveryRow {
-  id: string;
-  idempotency_key: string;
-  session: string;
-  parts_json: string;
-  mode: string;
-  status: string;
-  detail: string;
-  reason: string;
-  clicked_at: number | null;
-  created_at: number;
-  updated_at: number;
-  memo_ref_json?: string | null;
-  require_owner_id?: string | null;
-  owner_revision?: number | null;
-  origin_meta?: string | null;
-}
-
-export interface MemoOutcomeOutboxRow {
-  id: number;
-  job_id: number | null;
-  memo_id: string;
-  payload_json: string;
-  attempts: number;
-  last_error: string | null;
-  created_at: number;
-  acked_at: number | null;
-  next_retry_at?: number | null;
-}
-
 interface MemoEligibilityCheckResult {
   eligible: boolean;
   jobStatus?: 'cancelled' | 'expired';
@@ -289,6 +279,7 @@ interface GuiLockWaiter {
 }
 
 const DEFAULT_PROACTIVE_GUI_WAIT_MS = 60_000;
+const DEFAULT_PROCESS_NATIVE_TIMEOUT_MS = 120_000;
 
 const DEFAULT: AutomationPolicy = {
   enabled: false,
@@ -364,8 +355,38 @@ export function normalizeProactiveMentions(
   }
   return { ok: true, mentions: normalized };
 }
-const DEFAULT_RECENT_LIMIT = 20;
-const MAX_RECENT_LIMIT = 200;
+
+export function verifyExpectedOwnId(
+  expectedOwnId: string | undefined | null,
+  currentOwnId: string | undefined | null,
+  options?: { rejectNewlyBound?: boolean },
+): { ok: true; currentOwnId: string; expectedOwnId: string } | { ok: false; detail: string } {
+  const normalizedCurrent = typeof currentOwnId === 'string' ? currentOwnId.trim() : '';
+  const normalizedExpected = typeof expectedOwnId === 'string' ? expectedOwnId.trim() : '';
+  if (normalizedExpected && normalizedCurrent && normalizedExpected !== normalizedCurrent) {
+    return {
+      ok: false,
+      detail: `Account ownId mismatch: expected "${normalizedExpected}", bridge bound to "${normalizedCurrent}"`,
+    };
+  }
+  if (normalizedExpected && !normalizedCurrent) {
+    return {
+      ok: false,
+      detail: `Account ownId verification failed: bridge has no configured ownId (expected "${normalizedExpected}")`,
+    };
+  }
+  if (options?.rejectNewlyBound && !normalizedExpected && normalizedCurrent) {
+    return {
+      ok: false,
+      detail: `Account ownId changed while queued: expected unbound "", bridge bound to "${normalizedCurrent}"`,
+    };
+  }
+  return {
+    ok: true,
+    currentOwnId: normalizedCurrent,
+    expectedOwnId: normalizedExpected,
+  };
+}
 const DEFAULT_PROACTIVE_RETRY_DELAYS_MS: readonly number[] = [2000, 5000];
 const DEFAULT_ADMIN_IMAGE_PENDING_POLL_MS = 3000;
 const DEFAULT_ADMIN_IMAGE_PENDING_MAX_WAIT_MS = 120_000;
@@ -443,54 +464,6 @@ function buildMemoSourceKey(
     return `memo:${memoId}:${Math.trunc(occurrenceSeq)}`;
   }
   return `memo:${memoId}`;
-}
-
-export function normalizeProactiveMemoRef(raw: unknown): WechatSendMemoRef | null {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    return null;
-  }
-  const record = raw as Record<string, unknown>;
-  const memoId = typeof record.memoId === 'string' ? record.memoId.trim() : '';
-  if (!memoId) {
-    return null;
-  }
-  const planId =
-    typeof record.planId === 'string' && record.planId.trim() ? record.planId.trim() : null;
-  const occurrenceSeq =
-    typeof record.occurrenceSeq === 'number' && Number.isFinite(record.occurrenceSeq)
-      ? Math.trunc(record.occurrenceSeq)
-      : null;
-  const planRevision =
-    typeof record.planRevision === 'number' && Number.isFinite(record.planRevision)
-      ? Math.trunc(record.planRevision)
-      : null;
-  const expiresAt =
-    typeof record.expiresAt === 'string' && record.expiresAt.trim()
-      ? record.expiresAt.trim()
-      : null;
-  const ownerRevision =
-    typeof record.ownerRevision === 'number' && Number.isFinite(record.ownerRevision)
-      ? Math.trunc(record.ownerRevision)
-      : null;
-  return {
-    memoId,
-    ...(planId !== null ? { planId } : {}),
-    ...(occurrenceSeq !== null ? { occurrenceSeq } : {}),
-    ...(planRevision !== null ? { planRevision } : {}),
-    ...(expiresAt !== null ? { expiresAt } : {}),
-    ...(ownerRevision !== null ? { ownerRevision } : {}),
-  };
-}
-
-function parseStoredMemoRef(raw: string | null | undefined): WechatSendMemoRef | null {
-  if (typeof raw !== 'string' || !raw.trim()) {
-    return null;
-  }
-  try {
-    return normalizeProactiveMemoRef(JSON.parse(raw));
-  } catch {
-    return null;
-  }
 }
 
 function extractProactiveMemoRef(idempotencyKey: string): {
@@ -940,14 +913,6 @@ export function normalizeProactiveParts(
   return { ok: true, parts: packedParts };
 }
 
-function normalizeTimestampMs(rawTs: unknown): number {
-  const num = Number(rawTs);
-  if (!Number.isFinite(num) || num <= 0) {
-    return 0;
-  }
-  return num < 10_000_000_000 ? Math.floor(num * 1000) : Math.floor(num);
-}
-
 function baseLocalTypeOf(event: Record<string, any>): number {
   const raw = event?.local_type;
   if (typeof raw !== 'number' || !Number.isFinite(raw)) {
@@ -960,8 +925,55 @@ function isRegularImageEvent(event: Record<string, any>): boolean {
   return event?.kind === 'text' && baseLocalTypeOf(event) === 3;
 }
 
+interface MemoDraftRow {
+  id: number;
+  source_key: string;
+  event: string;
+  status: string;
+  detail: string;
+  updated_at: number;
+}
+
+function nonEmptyString(value: unknown): string | null {
+  return typeof value === 'string' && value.trim() ? value.trim() : null;
+}
+
+function finiteInt(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) ? Math.trunc(value) : null;
+}
+
+function serializeDeliveryMentions(
+  mentions: Array<{
+    id: string;
+    name: string;
+    nickname?: string;
+    groupNickname?: string;
+  }>,
+): Array<{
+  id: string;
+  uiName: string;
+  nickname?: string;
+  groupNickname?: string;
+}> {
+  return mentions.map((m) => ({
+    id: m.id,
+    uiName: m.name,
+    nickname: m.nickname,
+    groupNickname: m.groupNickname,
+  }));
+}
+
 function isGroupChatEvent(event: Record<string, any>): boolean {
   return typeof event?.session === 'string' && event.session.endsWith('@chatroom');
+}
+
+function isGroupThumbTimeout(event: Record<string, any>): boolean {
+  return (
+    isRegularImageEvent(event) &&
+    event.image?.thumbnailOnly === true &&
+    isGroupChatEvent(event) &&
+    !event.manualRequestedAt
+  );
 }
 
 function isAdminMultimodalEvent(event: Record<string, any>): boolean {
@@ -1197,6 +1209,7 @@ export class Automation {
   lease: DatabaseSync | null;
   stopped: boolean;
   private jobActive: AbortController | null = null;
+  private jobTaskAbort: AbortController | null = null;
   private jobActiveEvent?: AdminEventLike;
   private guiActive: AbortController | null = null;
   private guiActiveEvent?: AdminEventLike;
@@ -1522,6 +1535,7 @@ export class Automation {
     }
     this.stopped = false;
     this.jobActive = null;
+    this.jobTaskAbort = null;
     this.guiActive = null;
     this.lastError = null;
     this.controller = new AbortController();
@@ -1594,31 +1608,7 @@ export class Automation {
     if (!deliveryColumns.some((c) => c.name === 'clicked_at')) {
       store.db.exec('alter table automation_deliveries add column clicked_at INTEGER');
     }
-    store.db.exec(`CREATE TABLE IF NOT EXISTS proactive_deliveries (
-      id TEXT PRIMARY KEY,
-      idempotency_key TEXT NOT NULL UNIQUE,
-      session TEXT NOT NULL,
-      parts_json TEXT NOT NULL,
-      mode TEXT NOT NULL,
-      status TEXT NOT NULL,
-      detail TEXT NOT NULL DEFAULT '',
-      reason TEXT NOT NULL DEFAULT '',
-      clicked_at INTEGER,
-      created_at INTEGER NOT NULL,
-      updated_at INTEGER NOT NULL
-    )`);
-    store.db.exec(
-      'CREATE INDEX IF NOT EXISTS idx_proactive_deliveries_session_created ON proactive_deliveries (session, created_at DESC)',
-    );
-    const proactiveColumns = store.db.prepare('PRAGMA table_info(proactive_deliveries)').all();
-    for (const column of ['own_id', 'persona_id', 'memo_ref_json', 'require_owner_id', 'origin_meta']) {
-      if (!proactiveColumns.some((item) => item.name === column)) {
-        store.db.exec('ALTER TABLE proactive_deliveries ADD COLUMN ' + column + ' TEXT');
-      }
-    }
-    if (!proactiveColumns.some((item) => item.name === 'owner_revision')) {
-      store.db.exec('ALTER TABLE proactive_deliveries ADD COLUMN owner_revision INTEGER');
-    }
+    ensureProactiveDeliveryTable(store.db);
     store.db.exec(`CREATE TABLE IF NOT EXISTS memo_outcome_outbox (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       job_id INTEGER,
@@ -1639,11 +1629,7 @@ export class Automation {
     store.db.exec(
       'CREATE INDEX IF NOT EXISTS idx_memo_outcome_outbox_unacked ON memo_outcome_outbox (acked_at, id)',
     );
-    store.db
-      .prepare(
-        "UPDATE proactive_deliveries SET status='uncertain',detail='Interrupted during active send before restart; never automatically replayed',updated_at=? WHERE status='sending'",
-      )
-      .run(now());
+    recoverInterruptedProactiveDeliveries(store.db, now());
     this.archiveHistory = archiveHistory;
     this.batches = new ChatBatches(this as any);
     this.reconcileMissingMemoOutcomes();
@@ -1700,6 +1686,7 @@ export class Automation {
       nextOwnerId !== prevOwnerId ? current.ownerRevision + 1 : current.ownerRevision;
     const cursor = !next.enabled || !current.policy.enabled ? this.tail() : current.cursor;
     const cancelledRuns: string[] = [];
+    const cancelledStickerScopes: StickerReleaseScope[] = [];
     db.exec('BEGIN IMMEDIATE');
     try {
       const update = db.prepare(
@@ -1722,9 +1709,16 @@ export class Automation {
         if (!changed(parsedEvent)) {
           carry.run(nextRevision, job.id);
         } else if (!['preparing', 'sending', 'processing'].includes(job.status)) {
-          cancel.run(this.now(), job.id);
-          if (parsedEvent?.memoTrigger?.memoId) {
-            cancelledMemoJobs.push({ id: job.id, source_key: job.source_key, event: parsedEvent });
+          if (cancel.run(this.now(), job.id).changes > 0) {
+            const rawRunId = parsedEvent?.dshRunId;
+            const runId =
+              typeof rawRunId === 'string' && rawRunId.trim().length > 0 ? rawRunId.trim() : undefined;
+            cancelledStickerScopes.push(
+              runId !== undefined ? { jobId: job.id, runId } : { jobId: job.id },
+            );
+            if (parsedEvent?.memoTrigger?.memoId) {
+              cancelledMemoJobs.push({ id: job.id, source_key: job.source_key, event: parsedEvent });
+            }
           }
         }
       }
@@ -1753,7 +1747,12 @@ export class Automation {
       db.exec('ROLLBACK');
       throw error;
     }
-    if (this.jobActiveEvent && changed(this.jobActiveEvent)) this.jobActive?.abort();
+    for (const scope of cancelledStickerScopes) {
+      this.stickers?.dropTickets?.(scope);
+    }
+    if (this.jobActiveEvent && changed(this.jobActiveEvent)) {
+      (this.jobTaskAbort ?? this.jobActive)?.abort();
+    }
     if (this.guiActiveEvent && changed(this.guiActiveEvent)) this.guiActive?.abort();
     for (const id of cancelledRuns) this.agentBridge?.cancel(id, '本会话设置已改变');
     this.agentBridge?.syncLoadedConversations?.();
@@ -2346,6 +2345,33 @@ export class Automation {
       : Boolean(this.stickers.lease);
   }
 
+  private async releaseStickersForScope(
+    scope: StickerReleaseScope,
+    event: Record<string, any> | undefined,
+    signal: AbortSignal,
+    options?: { alreadyLocked?: boolean },
+  ): Promise<void> {
+    if (!this.stickers) return;
+    const needsGui =
+      typeof this.stickers.needsGuiRelease === 'function'
+        ? Boolean(this.stickers.needsGuiRelease(scope))
+        : Boolean(this.stickers.panelOpen || this.stickers.lease);
+    if (!needsGui || options?.alreadyLocked || typeof this.withGuiLock !== 'function') {
+      await this.stickers.release(signal, scope);
+      return;
+    }
+    try {
+      await this.withGuiLock({ event, signal }, async (guiAbort) => {
+        const releaseSignal = AbortSignal.any([signal, guiAbort.signal]);
+        releaseSignal.throwIfAborted();
+        await this.stickers.release(releaseSignal, scope);
+      });
+    } catch (err) {
+      this.stickers.dropTickets?.(scope);
+      throw err;
+    }
+  }
+
   async collect(
     selectedRows?: Array<{ seq: number; payload: string }>,
     manualAt = 0,
@@ -2812,6 +2838,83 @@ export class Automation {
     }
   }
 
+  private saveJobEvent(
+    jobId: number,
+    event: Record<string, any>,
+    attemptedAt?: number,
+  ): void {
+    if (attemptedAt !== undefined) {
+      this.store.db
+        .prepare('UPDATE automation_jobs SET event=?,attempted_at=? WHERE id=?')
+        .run(JSON.stringify(event), attemptedAt, jobId);
+      return;
+    }
+    this.store.db
+      .prepare('UPDATE automation_jobs SET event=? WHERE id=?')
+      .run(JSON.stringify(event), jobId);
+  }
+
+  private attachPersonaMetadata(
+    event: Record<string, any>,
+    policy: AutomationPolicy,
+  ): Record<string, any> {
+    if (!policy.personaId || !this.personas) {
+      return event;
+    }
+    const person = this.personas.get(policy.personaId);
+    return {
+      ...event,
+      personaId: person.id,
+      personaName: person.name,
+      personaRevision: person.revision,
+    };
+  }
+
+  private shouldAutoSendDecision(
+    policy: AutomationPolicy,
+    event: Record<string, any>,
+    decision: Record<string, any>,
+  ): boolean {
+    return (
+      decision.action !== 'ignore' &&
+      policy.mode === 'send' &&
+      (event.kind !== 'sns' ||
+        (policy.moments === 'send' &&
+          this.now() >= policy.momentsNotBefore &&
+          event.ts * 1000 >= policy.momentsNotBefore))
+    );
+  }
+
+  private settleNonSendDecision(
+    jobId: number,
+    decision: Record<string, any>,
+    hasMemoTrigger: boolean,
+  ): void {
+    if (decision.action === 'ignore') {
+      this.transitionJobStateWithMemoOutcome(jobId, 'ignored', decision.reason, {
+        decision,
+        outcome: hasMemoTrigger
+          ? {
+              outcome: 'ignored',
+              reasonCode: 'already_addressed',
+              detail: decision.reason || '模型判断无需提醒',
+            }
+          : null,
+      });
+      return;
+    }
+    this.transitionJobStateWithMemoOutcome(jobId, 'draft', decision.reason, {
+      decision,
+      outcome: hasMemoTrigger
+        ? {
+            outcome: 'queued',
+            reasonCode: 'staged_draft',
+            detail: 'staged_draft',
+          }
+        : null,
+    });
+  }
+
   async process(): Promise<void> {
     if (this.agentBridge) {
       return this.processNative();
@@ -2868,31 +2971,13 @@ export class Automation {
         );
         return;
       }
-      if (
-        isRegularImageEvent(job.event) &&
-        job.event.image?.thumbnailOnly === true &&
-        isGroupChatEvent(job.event) &&
-        !job.event.manualRequestedAt
-      ) {
+      if (isGroupThumbTimeout(job.event)) {
         this.state(job.id, 'ignored', GROUP_THUMB_TIMEOUT_DETAIL);
         return;
       }
       this.assertCurrent(job, signal);
-      if (policy.personaId && this.personas) {
-        const person = this.personas.get(policy.personaId);
-        job.event = {
-          ...job.event,
-          personaId: person.id,
-          personaName: person.name,
-          personaRevision: person.revision,
-        };
-      }
-      this.store.db
-        .prepare('UPDATE automation_jobs SET event=? WHERE id=?')
-        .run(JSON.stringify(job.event), job.id);
-      this.store.db
-        .prepare('UPDATE automation_jobs SET attempted_at=? WHERE id=?')
-        .run(this.now(), job.id);
+      job.event = this.attachPersonaMetadata(job.event, policy);
+      this.saveJobEvent(job.id, job.event, this.now());
       if ([3, 43, 47].includes(job.event.local_type % 4294967296)) {
         throw new Error('图片或视频消息需要 DSH 原生 Agent');
       }
@@ -2906,38 +2991,11 @@ export class Automation {
       );
       this.assertCurrent(job, signal);
       this.recordOptionalMemory(policy, job, decision);
-      const willAutoSend =
-        decision.action !== 'ignore' &&
-        policy.mode === 'send' &&
-        (job.event.kind !== 'sns' ||
-          (policy.moments === 'send' &&
-            this.now() >= policy.momentsNotBefore &&
-            job.event.ts * 1000 >= policy.momentsNotBefore));
-      if (willAutoSend) {
+      if (this.shouldAutoSendDecision(policy, job.event, decision)) {
         this.state(job.id, 'draft', decision.reason, decision);
         await this.deliver(this.job(job.id), signal);
-      } else if (decision.action === 'ignore') {
-        this.transitionJobStateWithMemoOutcome(job.id, 'ignored', decision.reason, {
-          decision,
-          outcome: job.event.memoTrigger
-            ? {
-                outcome: 'ignored',
-                reasonCode: 'already_addressed',
-                detail: decision.reason || '模型判断无需提醒',
-              }
-            : null,
-        });
       } else {
-        this.transitionJobStateWithMemoOutcome(job.id, 'draft', decision.reason, {
-          decision,
-          outcome: job.event.memoTrigger
-            ? {
-                outcome: 'queued',
-                reasonCode: 'staged_draft',
-                detail: 'staged_draft',
-              }
-            : null,
-        });
+        this.settleNonSendDecision(job.id, decision, Boolean(job.event.memoTrigger));
       }
     } catch (e) {
       const state = this.job(job.id).status;
@@ -3046,35 +3104,70 @@ export class Automation {
     if (this.jobActive || !this.settings().policy.enabled || !this.agentBridge) {
       return;
     }
-    const abort = (this.jobActive = new AbortController());
-    const signal = AbortSignal.any([
-      abort.signal,
+    const roundAbort = (this.jobActive = new AbortController());
+    const roundSignal = AbortSignal.any([
+      roundAbort.signal,
       this.controller.signal,
-      AbortSignal.timeout(120000),
+      AbortSignal.timeout(DEFAULT_PROCESS_NATIVE_TIMEOUT_MS),
     ]);
+    const roundHalted = (): boolean => this.stopped || roundSignal.aborted;
+    const beginTask = (
+      event: AdminEventLike,
+      jobId: number,
+    ): { signal: AbortSignal; dispose: () => void } => {
+      const taskAbort = new AbortController();
+      this.jobTaskAbort = taskAbort;
+      this.jobActiveEvent = event;
+      this.activeJobId = jobId;
+      return {
+        signal: AbortSignal.any([taskAbort.signal, roundSignal]),
+        dispose: () => {
+          if (this.jobTaskAbort === taskAbort) {
+            this.jobTaskAbort = null;
+          }
+          this.jobActiveEvent = undefined;
+          this.activeJobId = null;
+        },
+      };
+    };
     try {
       if (this.stickers) {
-        if (this.stickers.panelOpen) {
-          await this.withGuiLock({ signal }, (guiAbort) =>
-            this.stickers.reconcile(AbortSignal.any([signal, guiAbort.signal])),
-          );
+        const needsGui =
+          typeof this.stickers.hasActiveLease === 'function'
+            ? Boolean(this.stickers.hasActiveLease())
+            : Boolean(this.stickers.panelOpen);
+        if (needsGui) {
+          await this.withGuiLock({ signal: roundSignal }, async (guiAbort) => {
+            const lockedSignal = AbortSignal.any([roundSignal, guiAbort.signal]);
+            lockedSignal.throwIfAborted();
+            await this.stickers.reconcile(lockedSignal);
+          });
         } else {
-          await this.stickers.reconcile(signal);
+          await this.stickers.reconcile(roundSignal);
         }
       }
       const previewRuns = this.store.db
         .prepare("SELECT id FROM dsh_runs WHERE preview=1 AND status IN ('admitting','running','waiting')")
         .all() as unknown as Array<{ id: string }>;
       for (const row of previewRuns) {
-        await this.agentBridge.poll(row.id, signal);
+        if (roundHalted() || !this.settings().policy.enabled) {
+          return;
+        }
+        await this.agentBridge.poll(row.id, roundSignal);
       }
       const activeJobs = this.store.db
         .prepare("SELECT id FROM automation_jobs WHERE status IN ('agent_running','agent_waiting') ORDER BY id")
         .all() as unknown as Array<{ id: number }>;
       for (const row of activeJobs) {
+        if (roundHalted() || !this.settings().policy.enabled) {
+          return;
+        }
         const job = this.job(row.id);
-        this.jobActiveEvent = job.event;
-        this.activeJobId = job.id;
+        if (!['agent_running', 'agent_waiting'].includes(job.status)) {
+          continue;
+        }
+        const task = beginTask(job.event, job.id);
+        const signal = task.signal;
         try {
           if (await this.batches.cancelRequested(job as any)) {
             if (job.event.memoTrigger) {
@@ -3087,7 +3180,10 @@ export class Automation {
             continue;
           }
           const run = await this.agentBridge.poll(job.event.dshRunId, signal);
-          if (this.job(job.id).status === 'cancelled') continue;
+          if (this.job(job.id).status === 'cancelled') {
+            this.stickers?.dropTickets?.({ runId: job.event.dshRunId, jobId: job.id });
+            continue;
+          }
           if (!run) {
             throw new Error('DSH 任务记录不存在');
           }
@@ -3096,6 +3192,7 @@ export class Automation {
             continue;
           }
           if (run.status !== 'ready') {
+            this.stickers?.dropTickets?.({ runId: run.id, jobId: job.id });
             const nextStatus = run.status === 'manual' ? 'manual' : 'failed';
             const detail = run.detail || 'DSH 任务未完成';
             this.transitionJobStateWithMemoOutcome(job.id, nextStatus, detail, {
@@ -3110,19 +3207,21 @@ export class Automation {
           if (await this.batches.supersede(job as any)) {
             continue;
           }
-          if (this.hasActiveStickerPanelLease() && this.stickers?.lease?.runId !== run.id) {
+          const activePanelRunId =
+            typeof this.stickers?.panelOwnerRunId === 'function'
+              ? this.stickers.panelOwnerRunId()
+              : this.stickers?.lease?.runId;
+          if (this.hasActiveStickerPanelLease() && activePanelRunId !== run.id) {
             continue;
           }
           const policy = this.assertCurrent(job, signal);
           const decision = run.decision!;
           if ((decision.action !== 'sticker' || decision.stickerId) && this.stickers) {
-            if (this.stickers.panelOpen || this.stickers.lease) {
-              await this.withGuiLock({ event: job.event, signal }, (guiAbort) =>
-                this.stickers.release(AbortSignal.any([signal, guiAbort.signal])),
-              );
-            } else {
-              await this.stickers.release(signal);
-            }
+            await this.releaseStickersForScope(
+              { runId: run.id, jobId: job.id },
+              job.event,
+              signal,
+            );
           }
           if (
             decision.action === 'reply' &&
@@ -3177,9 +3276,7 @@ export class Automation {
                 dshSessionId: retryRun.session_id,
                 dshAcceptedAt: this.now(),
               };
-              this.store.db
-                .prepare('UPDATE automation_jobs SET event=?,attempted_at=? WHERE id=?')
-                .run(JSON.stringify(job.event), this.now(), job.id);
+              this.saveJobEvent(job.id, job.event, this.now());
               this.state(job.id, 'agent_running', '正在核实草稿中的公开事实');
               continue;
             }
@@ -3191,46 +3288,22 @@ export class Automation {
             }
           }
           this.recordOptionalMemory(policy, job, decision);
-          const willAutoSend =
-            decision.action !== 'ignore' &&
-            policy.mode === 'send' &&
-            (job.event.kind !== 'sns' ||
-              (policy.moments === 'send' &&
-                this.now() >= policy.momentsNotBefore &&
-                job.event.ts * 1000 >= policy.momentsNotBefore));
-          if (willAutoSend) {
+          if (this.shouldAutoSendDecision(policy, job.event, decision)) {
             this.state(job.id, 'draft', decision.reason, decision);
             await this.deliver(this.job(job.id), signal);
-          } else if (decision.action === 'ignore') {
-            this.transitionJobStateWithMemoOutcome(job.id, 'ignored', decision.reason, {
-              decision,
-              outcome: job.event.memoTrigger
-                ? {
-                    outcome: 'ignored',
-                    reasonCode: 'already_addressed',
-                    detail: decision.reason || '模型判断无需提醒',
-                  }
-                : null,
-            });
-            await this.agentBridge.settleSilence?.(run, this.now(), signal).catch(() => {
-              this.logger?.warn?.(`任务 ${job.id} 的静默记录将在下次对话前整理`);
-            });
           } else {
-            this.transitionJobStateWithMemoOutcome(job.id, 'draft', decision.reason, {
-              decision,
-              outcome: job.event.memoTrigger
-                ? {
-                    outcome: 'queued',
-                    reasonCode: 'staged_draft',
-                    detail: 'staged_draft',
-                  }
-                : null,
-            });
+            this.settleNonSendDecision(job.id, decision, Boolean(job.event.memoTrigger));
+            if (decision.action === 'ignore') {
+              await this.agentBridge.settleSilence?.(run, this.now(), signal).catch(() => {
+                this.logger?.warn?.(`任务 ${job.id} 的静默记录将在下次对话前整理`);
+              });
+            }
           }
           if (['sent', 'ignored'].includes(this.job(job.id).status)) {
             this.agentBridge.update(run.id, { status: 'completed' });
           }
         } catch (e) {
+          this.stickers?.dropTickets?.({ runId: job.event.dshRunId, jobId: job.id });
           const status = this.job(job.id).status;
           const msg = e instanceof Error ? e.message : String(e);
           if (!['sent', 'uncertain', 'partial', 'cancelled', 'superseded', 'expired'].includes(status)) {
@@ -3244,19 +3317,38 @@ export class Automation {
               },
             });
           }
+        } finally {
+          task.dispose();
         }
       }
       if (this.hasActiveStickerPanelLease()) {
         return;
       }
-      await this.checkReceipts(signal);
+      if (roundHalted() || !this.settings().policy.enabled) {
+        return;
+      }
+      await this.checkReceipts(roundSignal);
+      if (roundHalted() || !this.settings().policy.enabled) {
+        return;
+      }
       const retry = this.store.db
         .prepare(
           "select r.* from wxarc_retries r join automation_jobs j on j.id=r.job_id where j.status='retry_wait' and r.due<=? order by r.due limit 1",
         )
         .get(this.now()) as { job_id: number; part: number } | undefined;
       if (retry) {
-        await this.retryReply(this.job(retry.job_id), retry.part, signal);
+        const retryJob = this.job(retry.job_id);
+        if (retryJob.status === 'retry_wait') {
+          const task = beginTask(retryJob.event, retryJob.id);
+          try {
+            await this.retryReply(retryJob, retry.part, task.signal);
+          } finally {
+            task.dispose();
+          }
+        }
+      }
+      if (roundHalted() || !this.settings().policy.enabled) {
+        return;
       }
       const openRuns = (): number =>
         (
@@ -3277,27 +3369,30 @@ export class Automation {
           ? `seq:${ev.seq}`
           : `id:${ev.id ?? ''}:${ev.sourceKey ?? ''}`;
       for (const row of queuedRows) {
+        if (roundHalted() || !this.settings().policy.enabled) {
+          return;
+        }
         if (openRuns() >= 3) {
           break;
         }
         let job = this.job(row.id);
-        this.jobActiveEvent = job.event;
-        this.activeJobId = job.id;
         if (job.status !== 'queued') {
           continue;
         }
-        if (job.event.memoTrigger) {
-          const eligibility = this.checkMemoJobEligibility(job);
-          if (!eligibility.eligible) {
-            if (eligibility.transient) {
-              this.state(job.id, 'queued', eligibility.detail || '便签发送资格检查暂不可用，等待重试');
+        const task = beginTask(job.event, job.id);
+        const signal = task.signal;
+        try {
+          if (job.event.memoTrigger) {
+            const eligibility = this.checkMemoJobEligibility(job);
+            if (!eligibility.eligible) {
+              if (eligibility.transient) {
+                this.state(job.id, 'queued', eligibility.detail || '便签发送资格检查暂不可用，等待重试');
+                continue;
+              }
+              await this.abortIneligibleMemoJob(job, eligibility);
               continue;
             }
-            await this.abortIneligibleMemoJob(job, eligibility);
-            continue;
           }
-        }
-        try {
           const plan = this.batches.plan(job as any);
           if (!plan.ready) {
             continue;
@@ -3312,20 +3407,19 @@ export class Automation {
             const timedOutSenders = new Set<string>();
             const hdImageJobIds = new Set<number>();
             let deferBatch = false;
+            const markGroupThumbTimeout = (targetJob: AutomationJob): void => {
+              timedOutJobIds.add(targetJob.id);
+              if (typeof targetJob.event.senderId === 'string' && targetJob.event.senderId) {
+                timedOutSenders.add(targetJob.event.senderId);
+              }
+            };
             for (const j of planJobs) {
               if (!isRegularImageEvent(j.event)) {
                 continue;
               }
               if (j.event.image) {
-                if (
-                  j.event.image.thumbnailOnly === true &&
-                  isGroupChatEvent(j.event) &&
-                  !j.event.manualRequestedAt
-                ) {
-                  timedOutJobIds.add(j.id);
-                  if (typeof j.event.senderId === 'string' && j.event.senderId) {
-                    timedOutSenders.add(j.event.senderId);
-                  }
+                if (isGroupThumbTimeout(j.event)) {
+                  markGroupThumbTimeout(j);
                 } else {
                   hdImageJobIds.add(j.id);
                 }
@@ -3339,10 +3433,7 @@ export class Automation {
                   isGroupChatEvent(j.event) &&
                   !j.event.manualRequestedAt
                 ) {
-                  timedOutJobIds.add(j.id);
-                  if (typeof j.event.senderId === 'string' && j.event.senderId) {
-                    timedOutSenders.add(j.event.senderId);
-                  }
+                  markGroupThumbTimeout(j);
                 } else {
                   if (enriched.image && !enriched.image.thumbnailOnly) {
                     hdImageJobIds.add(j.id);
@@ -3402,6 +3493,7 @@ export class Automation {
             continue;
           }
           job = preparedJob;
+          this.jobActiveEvent = job.event;
           const policy = this.assertCurrent(job, signal);
           if (openRuns() >= 3) {
             break;
@@ -3498,15 +3590,7 @@ export class Automation {
             };
           }
           await this.agentBridge.ensure(job.event, job.rule, policy, signal);
-          if (policy.personaId && this.personas) {
-            const p = this.personas.get(policy.personaId);
-            job.event = {
-              ...job.event,
-              personaId: p.id,
-              personaName: p.name,
-              personaRevision: p.revision,
-            };
-          }
+          job.event = this.attachPersonaMetadata(job.event, policy);
           const run = await this.agentBridge.start(
             { jobId: job.id, event: job.event, rule: job.rule, policy, nowMs: gateNowMs },
             signal,
@@ -3523,9 +3607,7 @@ export class Automation {
             dshSessionId: run.session_id,
             dshAcceptedAt: this.now(),
           };
-          this.store.db
-            .prepare('UPDATE automation_jobs SET event=?,attempted_at=? WHERE id=?')
-            .run(JSON.stringify(job.event), this.now(), job.id);
+          this.saveJobEvent(job.id, job.event, this.now());
           this.batches.admitted(job.event as any);
           this.state(job.id, 'agent_running', '已交给 DSH Agent');
           return;
@@ -3550,10 +3632,16 @@ export class Automation {
               },
             });
           }
+          if (this.job(job.id).status === 'cancelled' && !roundHalted()) {
+            continue;
+          }
           return;
+        } finally {
+          task.dispose();
         }
       }
     } finally {
+      this.jobTaskAbort = null;
       this.jobActiveEvent = undefined;
       this.activeJobId = null;
       this.jobActive = null;
@@ -3641,14 +3729,12 @@ export class Automation {
     return this.now() <= job.event.ts * 1000 + Math.min(p.maxAgeSeconds, 300) * 1000;
   }
 
-  history(job: AutomationJob, part: number): {
-    rows: Array<Record<string, any>>;
-    matches: Array<Record<string, any>>;
-    parts: string[];
-    own: string;
-  } {
-    const own = this.settings().policy.ownId;
-    const parts = [job.decision!.text].flat() as string[];
+  private resolveHistoryNameGroups(
+    job: AutomationJob,
+    part: number,
+    own: string,
+    requireIdentityName: boolean,
+  ): string[] | string[][] {
     const storedMentions =
       part === 0 && Array.isArray(job.event.deliveryMentions)
         ? (job.event.deliveryMentions as Array<{
@@ -3658,19 +3744,28 @@ export class Automation {
             groupNickname?: string;
           }>)
         : null;
-    let nameGroups: string[] | string[][] = [];
     if (storedMentions && storedMentions.length > 0) {
-      nameGroups = storedMentions.map((m) =>
+      return storedMentions.map((m) =>
         [m.uiName || m.name, m.nickname, m.groupNickname].filter((n): n is string => Boolean(n)),
       );
-    } else {
-      const target = part === 0 ? replyTarget(job.event as any, job.decision as any, own) : null;
-      const identity = target?.mention ? (target.event as Record<string, any>).senderIdentity : null;
-      if (target?.mention && !identity?.uiName) {
-        throw Error('无法核对被 @ 成员的名字');
-      }
-      nameGroups = identity ? [identity.uiName, identity.nickname, identity.groupNickname] : [];
     }
+    const target = part === 0 ? replyTarget(job.event as any, job.decision as any, own) : null;
+    const identity = target?.mention ? (target.event as Record<string, any>).senderIdentity : null;
+    if (requireIdentityName && target?.mention && !identity?.uiName) {
+      throw Error('无法核对被 @ 成员的名字');
+    }
+    return identity ? [identity.uiName, identity.nickname, identity.groupNickname] : [];
+  }
+
+  history(job: AutomationJob, part: number): {
+    rows: Array<Record<string, any>>;
+    matches: Array<Record<string, any>>;
+    parts: string[];
+    own: string;
+  } {
+    const own = this.settings().policy.ownId;
+    const parts = [job.decision!.text].flat() as string[];
+    const nameGroups = this.resolveHistoryNameGroups(job, part, own, true);
     const rows = this.archiveHistory(
       this.wxarcHome,
       job.event as any,
@@ -3763,25 +3858,7 @@ export class Automation {
   }
 
   historyMatchPart(job: AutomationJob, i: number, row: Record<string, any>, own: string): boolean {
-    const storedMentions =
-      i === 0 && Array.isArray(job.event.deliveryMentions)
-        ? (job.event.deliveryMentions as Array<{
-            name?: string;
-            uiName?: string;
-            nickname?: string;
-            groupNickname?: string;
-          }>)
-        : null;
-    let nameGroups: string[] | string[][] = [];
-    if (storedMentions && storedMentions.length > 0) {
-      nameGroups = storedMentions.map((m) =>
-        [m.uiName || m.name, m.nickname, m.groupNickname].filter((n): n is string => Boolean(n)),
-      );
-    } else {
-      const t = i === 0 ? replyTarget(job.event as any, job.decision as any, own) : null;
-      const v = t?.mention ? (t.event as Record<string, any>).senderIdentity : null;
-      nameGroups = v ? [v.uiName, v.nickname, v.groupNickname] : [];
-    }
+    const nameGroups = this.resolveHistoryNameGroups(job, i, own, false);
     const flatText = [job.decision!.text].flat() as string[];
     return matchHistory([row] as any, own, flatText[i], nameGroups).length === 1;
   }
@@ -4168,6 +4245,48 @@ export class Automation {
       const seenMentionIds = new Set<string>();
       const detailPartsInit: string[] = [];
       let freshEvent: Record<string, any> | undefined;
+      const pushMention = (
+        id: string,
+        identity: {
+          uiName?: string;
+          nickname?: string;
+          groupNickname?: string;
+          uniqueUiName?: boolean;
+        } | undefined,
+        missingPublicDetail: string,
+        duplicateDetail: string,
+      ): void => {
+        const publicMentionName = resolvePublicMentionName(identity);
+        if (nativeComposeActive) {
+          if (!publicMentionName) {
+            detailPartsInit.push(missingPublicDetail);
+            return;
+          }
+          seenMentionIds.add(id);
+          resolvedMentions.push({
+            id,
+            name: identity?.uiName || publicMentionName,
+            publicMentionName,
+            nickname: identity?.nickname,
+            groupNickname: identity?.groupNickname,
+            uniqueUiName: Boolean(identity?.uniqueUiName),
+          });
+          return;
+        }
+        if (identity?.uiName && identity.uniqueUiName) {
+          seenMentionIds.add(id);
+          resolvedMentions.push({
+            id,
+            name: identity.uiName,
+            ...(publicMentionName ? { publicMentionName } : {}),
+            nickname: identity.nickname,
+            groupNickname: identity.groupNickname,
+            uniqueUiName: true,
+          });
+          return;
+        }
+        detailPartsInit.push(duplicateDetail);
+      };
       const appendExtraMentions = (
         members: Array<{
           id: string;
@@ -4218,36 +4337,12 @@ export class Automation {
           if (seenMentionIds.has(member.id) || member.id === currentPolicy.ownId) {
             continue;
           }
-          const publicMentionName = resolvePublicMentionName(member);
-          if (nativeComposeActive) {
-            if (!publicMentionName) {
-              detailPartsInit.push(`群成员「${member.uiName || member.id}」缺少公开昵称，已跳过原生 @`);
-              continue;
-            }
-            seenMentionIds.add(member.id);
-            resolvedMentions.push({
-              id: member.id,
-              name: member.uiName || publicMentionName,
-              publicMentionName,
-              nickname: member.nickname,
-              groupNickname: member.groupNickname,
-              uniqueUiName: Boolean(member.uniqueUiName),
-            });
-            continue;
-          }
-          if (!member.uiName || !member.uniqueUiName) {
-            detailPartsInit.push(`群成员「${member.uiName || uid}」存在重名，已跳过原生 @`);
-            continue;
-          }
-          seenMentionIds.add(member.id);
-          resolvedMentions.push({
-            id: member.id,
-            name: member.uiName,
-            ...(publicMentionName ? { publicMentionName } : {}),
-            nickname: member.nickname,
-            groupNickname: member.groupNickname,
-            uniqueUiName: true,
-          });
+          pushMention(
+            member.id,
+            member,
+            `群成员「${member.uiName || member.id}」缺少公开昵称，已跳过原生 @`,
+            `群成员「${member.uiName || uid}」存在重名，已跳过原生 @`,
+          );
         }
       };
       if (target) {
@@ -4285,36 +4380,16 @@ export class Automation {
           useQuote = false;
           detailPartsInit.unshift('原文在本会话重复，已取消引用并直接回复');
         }
-        const senderPublicName = resolvePublicMentionName(fresh.senderIdentity);
         if (target.mention) {
           if (isNotifyAllMention(fresh.senderId)) {
             detailPartsInit.push('未授权 @全体成员，已跳过原生 @');
-          } else if (nativeComposeActive) {
-            if (senderPublicName) {
-              seenMentionIds.add(fresh.senderId);
-              resolvedMentions.push({
-                id: fresh.senderId,
-                name: fresh.senderIdentity?.uiName || senderPublicName,
-                publicMentionName: senderPublicName,
-                nickname: fresh.senderIdentity?.nickname,
-                groupNickname: fresh.senderIdentity?.groupNickname,
-                uniqueUiName: Boolean(fresh.senderIdentity?.uniqueUiName),
-              });
-            } else {
-              detailPartsInit.push('群成员缺少公开昵称，已跳过原生 @');
-            }
-          } else if (fresh.senderIdentity?.uiName && fresh.senderIdentity.uniqueUiName) {
-            seenMentionIds.add(fresh.senderId);
-            resolvedMentions.push({
-              id: fresh.senderId,
-              name: fresh.senderIdentity.uiName,
-              ...(senderPublicName ? { publicMentionName: senderPublicName } : {}),
-              nickname: fresh.senderIdentity.nickname,
-              groupNickname: fresh.senderIdentity.groupNickname,
-              uniqueUiName: true,
-            });
           } else {
-            detailPartsInit.push('群内存在重名显示名，已取消原生 @ 并改为引用/直接回复');
+            pushMention(
+              fresh.senderId,
+              fresh.senderIdentity,
+              '群成员缺少公开昵称，已跳过原生 @',
+              '群内存在重名显示名，已取消原生 @ 并改为引用/直接回复',
+            );
           }
         }
         if (!target.quote) {
@@ -4350,19 +4425,10 @@ export class Automation {
             quote: useQuote,
           },
           ...(resolvedMentions.length
-            ? {
-                deliveryMentions: resolvedMentions.map((m) => ({
-                  id: m.id,
-                  uiName: m.name,
-                  nickname: m.nickname,
-                  groupNickname: m.groupNickname,
-                })),
-              }
+            ? { deliveryMentions: serializeDeliveryMentions(resolvedMentions) }
             : {}),
         };
-        this.store.db
-          .prepare('UPDATE automation_jobs SET event=? WHERE id=?')
-          .run(JSON.stringify(job.event), job.id);
+        this.saveJobEvent(job.id, job.event);
       } else {
         freshEvent = await this.identify(job.event, signal);
         const members =
@@ -4382,20 +4448,18 @@ export class Automation {
         if (resolvedMentions.length > 0) {
           job.event = {
             ...job.event,
-            deliveryMentions: resolvedMentions.map((m) => ({
-              id: m.id,
-              uiName: m.name,
-              nickname: m.nickname,
-              groupNickname: m.groupNickname,
-            })),
+            deliveryMentions: serializeDeliveryMentions(resolvedMentions),
           };
-          this.store.db
-            .prepare('UPDATE automation_jobs SET event=? WHERE id=?')
-            .run(JSON.stringify(job.event), job.id);
+          this.saveJobEvent(job.id, job.event);
         }
       }
       if (resolvedMentions.length > 0) {
-        await this.stickers?.release(signal);
+        await this.releaseStickersForScope(
+          { runId: job.event.dshRunId, jobId: job.id },
+          job.event,
+          signal,
+          { alreadyLocked: true },
+        );
       }
     } else if (job.decision?.replyTo === 'none') {
       const { replyTo: _replyTo, ...decision } = job.decision;
@@ -4408,6 +4472,12 @@ export class Automation {
     if (job.decision!.action === 'image') {
       commit = await prepareImage(this as any, job as any, job.imageBytes, signal);
     }
+    const fallbackStickerToText = (text: string, reason: string): void => {
+      this.assertCurrent(job, signal);
+      const fallback = { action: 'reply', text, reason };
+      this.state(job.id, 'preparing', fallback.reason, fallback);
+      job = { ...job, decision: fallback };
+    };
     if (job.decision!.action === 'sticker') {
       const libraryStickerId =
         typeof job.decision!.stickerId === 'string' && job.decision!.stickerId.trim()
@@ -4437,14 +4507,7 @@ export class Automation {
           if (!fallbackText) {
             throw e;
           }
-          this.assertCurrent(job, signal);
-          const fallback = {
-            action: 'reply',
-            text: fallbackText,
-            reason: '表情库表情未发送，改用文字：' + msg,
-          };
-          this.state(job.id, 'preparing', fallback.reason, fallback);
-          job = { ...job, decision: fallback };
+          fallbackStickerToText(fallbackText, '表情库表情未发送，改用文字：' + msg);
         }
       } else {
         tier2BeforeSeq = this.tail();
@@ -4462,15 +4525,13 @@ export class Automation {
           commit = await this.stickers.prepare(job, signal);
         } catch (e) {
           const msg = e instanceof Error ? e.message : String(e);
-          await this.stickers?.release(signal);
-          this.assertCurrent(job, signal);
-          const fallback = {
-            action: 'reply',
-            text: job.decision!.text,
-            reason: '表情未发送，改用文字：' + msg,
-          };
-          this.state(job.id, 'preparing', fallback.reason, fallback);
-          job = { ...job, decision: fallback };
+          await this.releaseStickersForScope(
+            { runId: job.event.dshRunId, jobId: job.id },
+            job.event,
+            signal,
+            { alreadyLocked: true },
+          );
+          fallbackStickerToText(job.decision!.text, '表情未发送，改用文字：' + msg);
         }
       }
     }
@@ -4509,12 +4570,7 @@ export class Automation {
             const mergedDetail = [job.deliveryDetail, fallbackNote].filter(Boolean).join('；');
             const updatedEvent = { ...job.event };
             if (remaining.length > 0) {
-              updatedEvent.deliveryMentions = remaining.map((m) => ({
-                id: m.id,
-                uiName: m.name,
-                nickname: m.nickname,
-                groupNickname: m.groupNickname,
-              }));
+              updatedEvent.deliveryMentions = serializeDeliveryMentions(remaining);
             } else {
               delete updatedEvent.deliveryMentions;
             }
@@ -4531,9 +4587,7 @@ export class Automation {
               mention: remaining[0] ?? null,
               deliveryDetail: mergedDetail,
             };
-            this.store.db
-              .prepare('UPDATE automation_jobs SET event=? WHERE id=?')
-              .run(JSON.stringify(job.event), job.id);
+            this.saveJobEvent(job.id, job.event);
             this.assertCurrent(job, signal);
           } else {
             throw err;
@@ -4541,21 +4595,29 @@ export class Automation {
         }
       }
     }
-    try {
-      this.assertCurrent(job, signal);
-    } catch (error) {
-      if (commit.discard && !this.stopped) {
+    const discardCommitSafely = async (): Promise<void> => {
+      if (typeof commit.discard === 'function' && !this.stopped) {
         try {
           await commit.discard(AbortSignal.timeout(10000));
         } catch {}
       }
+    };
+    try {
+      this.assertCurrent(job, signal);
+    } catch (error) {
+      await discardCommitSafely();
       throw error;
     }
     if (this.batches.enabled(job.event as any)) {
       await this.collect();
       if (this.batches.pending(job as any).length) {
         if (job.decision!.action === 'sticker' && !usedLibraryStickerId) {
-          await this.stickers?.release(signal);
+          await this.releaseStickersForScope(
+            { runId: job.event.dshRunId, jobId: job.id },
+            job.event,
+            signal,
+            { alreadyLocked: true },
+          );
         } else if (commit.discard) {
           await commit.discard(signal);
         } else {
@@ -4596,27 +4658,29 @@ export class Automation {
     try {
       this.assertCurrent(job, signal);
     } catch (error) {
-      if (commit.discard && !this.stopped) {
-        try {
-          await commit.discard(AbortSignal.timeout(10000));
-        } catch {}
-      }
+      await discardCommitSafely();
       throw error;
     }
     if (job.event.memoTrigger) {
       const eligibilityBeforeClick = this.checkMemoJobEligibility(job);
       if (!eligibilityBeforeClick.eligible) {
-        if (commit.discard && !this.stopped) {
-          try {
-            await commit.discard(AbortSignal.timeout(10000));
-          } catch {}
-        }
+        await discardCommitSafely();
         await this.handleIneligibleMemoDelivery(job, eligibilityBeforeClick, partIndex, total);
         return false;
       }
     }
     let clickRecorded = false;
     let preClickIneligible: MemoEligibilityCheckResult | null = null;
+    const handlePreClickAbort = async (err: unknown): Promise<false> => {
+      if (!clickRecorded) {
+        await discardCommitSafely();
+      }
+      if (preClickIneligible) {
+        await this.handleIneligibleMemoDelivery(job, preClickIneligible, partIndex, total);
+        return false;
+      }
+      throw err;
+    };
     const recordClickPoint = (): void => {
       if (clickRecorded) return;
       if (job.event.memoTrigger) {
@@ -4652,38 +4716,18 @@ export class Automation {
       try {
         recordClickPoint();
       } catch (err) {
-        if (!clickRecorded && typeof commit.discard === 'function' && !this.stopped) {
-          try {
-            await commit.discard(AbortSignal.timeout(10000));
-          } catch {}
-        }
-        if (preClickIneligible) {
-          await this.handleIneligibleMemoDelivery(job, preClickIneligible, partIndex, total);
-          return false;
-        }
-        throw err;
+        return handlePreClickAbort(err);
       }
     }
     let receipt: { confirmed: boolean; detail?: string };
     try {
       receipt = await commit(signal, { onBeforeClick: recordClickPoint });
     } catch (err) {
-      if (!clickRecorded && typeof commit.discard === 'function' && !this.stopped) {
-        try {
-          await commit.discard(AbortSignal.timeout(10000));
-        } catch {}
-      }
-      if (preClickIneligible) {
-        await this.handleIneligibleMemoDelivery(job, preClickIneligible, partIndex, total);
-        return false;
-      }
-      throw err;
+      return handlePreClickAbort(err);
     }
     if (!receipt.confirmed) {
-      if (!clickRecorded && typeof commit.discard === 'function' && !this.stopped) {
-        try {
-          await commit.discard(AbortSignal.timeout(10000));
-        } catch {}
+      if (!clickRecorded) {
+        await discardCommitSafely();
       }
       throw new Error(receipt.detail || '发送结果未确认');
     }
@@ -4857,14 +4901,7 @@ export class Automation {
     if (!session) {
       throw new Error('session is required');
     }
-    const limit = Math.max(
-      1,
-      Math.min(MAX_RECENT_LIMIT, Math.floor(Number(params.limit) || DEFAULT_RECENT_LIMIT)),
-    );
-    const sinceTsMs =
-      params.sinceTs !== undefined && Number.isFinite(Number(params.sinceTs))
-        ? normalizeTimestampMs(params.sinceTs)
-        : 0;
+    const { limit, sinceTsMs } = normalizeRecentSessionQuery(params);
     if (!this.listener.status().healthy && typeof this.listener.tick === 'function') {
       try {
         await this.listener.tick();
@@ -4873,60 +4910,13 @@ export class Automation {
     const healthy = Boolean(this.listener.status()?.healthy);
     const paused = this.isChatPaused(session);
     const ownId = (this.settings().policy.ownId || '').trim();
-    const messages: SessionMessageSummary[] = [];
-    const rows = this.store.db
-      .prepare(
-        `SELECT seq, payload
-         FROM events
-         WHERE kind = 'text' AND json_extract(payload, '$.session') = ?
-         ORDER BY seq DESC
-         LIMIT ?`,
-      )
-      .all(session, limit) as unknown as Array<{ seq: number; payload: string }>;
-    for (const row of rows) {
-      try {
-        const parsed = JSON.parse(row.payload) as Record<string, unknown>;
-        const tsMs = normalizeTimestampMs(parsed.ts ?? parsed.timestamp);
-        if (sinceTsMs > 0 && tsMs > 0 && tsMs < sinceTsMs) {
-          continue;
-        }
-        const senderId =
-          typeof parsed.senderId === 'string'
-            ? parsed.senderId
-            : typeof parsed.sender_id === 'string'
-              ? parsed.sender_id
-              : undefined;
-        const sender = typeof parsed.sender === 'string' ? parsed.sender : undefined;
-        const isOwn =
-          parsed.isOwn === true ||
-          parsed.is_own === true ||
-          (Boolean(ownId) && (senderId === ownId || sender === ownId));
-        const text = typeof parsed.text === 'string' ? parsed.text : '';
-        messages.push({
-          seq: row.seq,
-          chatId: session,
-          sender,
-          senderId,
-          isOwn,
-          text,
-          timestamp: tsMs,
-        });
-      } catch {}
-    }
-    messages.reverse();
-    let lastMessageAt: number | null = null;
-    let ownSpokeSince = false;
-    for (const msg of messages) {
-      if (msg.timestamp > 0 && (lastMessageAt === null || msg.timestamp > lastMessageAt)) {
-        lastMessageAt = msg.timestamp;
-      }
-      if (msg.isOwn && (sinceTsMs === 0 || msg.timestamp >= sinceTsMs)) {
-        ownSpokeSince = true;
-      }
-    }
-    const nowMs = this.now();
-    const secondsSinceLastMessage =
-      lastMessageAt !== null ? Math.max(0, Math.floor((nowMs - lastMessageAt) / 1000)) : null;
+    const recent = readRecentSessionMessages(this.store.db, {
+      chatId: session,
+      limit,
+      sinceTsMs,
+      ownId,
+      now: () => this.now(),
+    });
     return {
       session,
       chatId: session,
@@ -4934,74 +4924,12 @@ export class Automation {
       paused,
       chatPaused: paused,
       ownId: ownId || undefined,
-      messages,
-      lastMessageAt,
-      secondsSinceLastMessage,
-      ownSpokeSince,
+      ...recent,
     };
   }
 
-  private upsertProactiveDelivery(params: {
-    id: string;
-    idempotencyKey: string;
-    session: string;
-    parts: string[];
-    mode: string;
-    status: string;
-    detail: string;
-    reason: string;
-    clickedAt: number | null;
-    nowMs: number;
-    memoRefJson?: string | null;
-    requireOwnerId?: string | null;
-    ownerRevision?: number | null;
-    originMetaJson?: string | null;
-  }): void {
-    this.store.db
-      .prepare(
-        `INSERT INTO proactive_deliveries (
-           id, idempotency_key, session, parts_json, mode, status, detail, reason,
-           clicked_at, created_at, updated_at, memo_ref_json, require_owner_id, owner_revision, origin_meta
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(idempotency_key) DO UPDATE SET
-           parts_json = excluded.parts_json,
-           mode = excluded.mode,
-           status = excluded.status,
-           detail = excluded.detail,
-           reason = excluded.reason,
-           updated_at = excluded.updated_at,
-           memo_ref_json = COALESCE(excluded.memo_ref_json, proactive_deliveries.memo_ref_json),
-           require_owner_id = COALESCE(excluded.require_owner_id, proactive_deliveries.require_owner_id),
-           owner_revision = COALESCE(excluded.owner_revision, proactive_deliveries.owner_revision),
-           origin_meta = CASE
-             WHEN proactive_deliveries.status IN ('sent', 'uncertain', 'sending')
-             THEN COALESCE(proactive_deliveries.origin_meta, excluded.origin_meta)
-             ELSE excluded.origin_meta
-           END`,
-      )
-      .run(
-        params.id,
-        params.idempotencyKey,
-        params.session,
-        JSON.stringify(params.parts),
-        params.mode,
-        params.status,
-        params.detail,
-        params.reason,
-        params.clickedAt,
-        params.nowMs,
-        params.nowMs,
-        params.memoRefJson ?? null,
-        params.requireOwnerId ?? null,
-        params.ownerRevision ?? null,
-        params.originMetaJson ?? null,
-      );
-  }
-
   private updateProactiveStatus(id: string, status: string, detail: string): void {
-    this.store.db
-      .prepare('UPDATE proactive_deliveries SET status = ?, detail = ?, updated_at = ? WHERE id = ?')
-      .run(status, detail, this.now(), id);
+    updateProactiveDeliveryStatus(this.store.db, id, status, detail, this.now());
   }
 
   private enqueueProactive<T>(task: () => Promise<T>): Promise<T> {
@@ -5029,24 +4957,15 @@ export class Automation {
     return Boolean(row?.hit);
   }
 
-  private checkMemoJobEligibility(job: AutomationJob): MemoEligibilityCheckResult {
-    const memo = job.event?.memoTrigger;
-    if (!memo?.memoId) {
-      return { eligible: true };
-    }
-    const chatId = typeof job.event.session === 'string' ? job.event.session.trim() : '';
-    const ownerId = resolveOwnerId(this.settings().policy);
-    if (chatId && this.isChatPaused(chatId)) {
-      return {
-        eligible: false,
-        jobStatus: 'cancelled',
-        reasonCode: 'chat_paused',
-        detail: '会话已暂停，取消发送便签提醒',
-      };
-    }
-    if (typeof memo.expiresAt === 'string' && memo.expiresAt.trim()) {
-      const expiresMs = Date.parse(memo.expiresAt);
-      if (Number.isFinite(expiresMs) && this.now() >= expiresMs) {
+  private checkMemoExpiryAndQuietHours(
+    expiresAt: unknown,
+    isNonOwnerGroup: boolean,
+    nowMs: number,
+  ): MemoEligibilityCheckResult | null {
+    const cleanExpiresAt = nonEmptyString(expiresAt);
+    if (cleanExpiresAt) {
+      const expiresMs = Date.parse(cleanExpiresAt);
+      if (Number.isFinite(expiresMs) && nowMs >= expiresMs) {
         return {
           eligible: false,
           jobStatus: 'expired',
@@ -5055,10 +4974,7 @@ export class Automation {
         };
       }
     }
-    const isNonOwnerGroup = Boolean(
-      chatId && chatId.endsWith('@chatroom') && (!ownerId || chatId !== ownerId),
-    );
-    if (isNonOwnerGroup && isShanghaiQuietHours(this.now())) {
+    if (isNonOwnerGroup && isShanghaiQuietHours(nowMs)) {
       return {
         eligible: false,
         jobStatus: 'cancelled',
@@ -5066,28 +4982,31 @@ export class Automation {
         detail: '深夜静默时段（23:00-08:30），暂不向群聊发送便签提醒',
       };
     }
+    return null;
+  }
+
+  private evaluateMemoEligibilityChecker(
+    memoId: string,
+    planId: string | null,
+    planRevision: number | null,
+    transientDetailSuffix: string,
+  ): MemoEligibilityCheckResult {
     if (!this.memoEligibilityChecker) {
       return {
         eligible: false,
         reasonCode: 'eligibility_checker_unavailable',
-        detail: '便签发送资格检查器暂不可用，暂缓发送并等待重试',
+        detail: `便签发送资格检查器暂不可用，暂缓发送${transientDetailSuffix}`,
         transient: true,
       };
     }
     let result: MemoEligibilityResult | undefined;
     try {
-      result = this.memoEligibilityChecker(
-        String(memo.memoId),
-        typeof memo.planId === 'string' ? memo.planId : null,
-        typeof memo.planRevision === 'number' && Number.isFinite(memo.planRevision)
-          ? memo.planRevision
-          : null,
-      );
+      result = this.memoEligibilityChecker(memoId, planId, planRevision);
     } catch {
       return {
         eligible: false,
         reasonCode: 'eligibility_check_error',
-        detail: '便签发送资格检查异常，暂缓发送并等待重试',
+        detail: `便签发送资格检查异常，暂缓发送${transientDetailSuffix}`,
         transient: true,
       };
     }
@@ -5095,7 +5014,7 @@ export class Automation {
       return {
         eligible: false,
         reasonCode: 'eligibility_check_error',
-        detail: '便签发送资格检查未返回明确结果，暂缓发送并等待重试',
+        detail: `便签发送资格检查未返回明确结果，暂缓发送${transientDetailSuffix}`,
         transient: true,
       };
     }
@@ -5105,7 +5024,7 @@ export class Automation {
         return {
           eligible: false,
           reasonCode,
-          detail: result.detail || '便签发送资格暂不可核验，暂缓发送并等待重试',
+          detail: result.detail || `便签发送资格暂不可核验，暂缓发送${transientDetailSuffix}`,
           transient: true,
         };
       }
@@ -5121,6 +5040,38 @@ export class Automation {
     return { eligible: true };
   }
 
+  private checkMemoJobEligibility(job: AutomationJob): MemoEligibilityCheckResult {
+    const memo = job.event?.memoTrigger;
+    if (!memo?.memoId) {
+      return { eligible: true };
+    }
+    const chatId = typeof job.event.session === 'string' ? job.event.session.trim() : '';
+    const ownerId = resolveOwnerId(this.settings().policy);
+    if (chatId && this.isChatPaused(chatId)) {
+      return {
+        eligible: false,
+        jobStatus: 'cancelled',
+        reasonCode: 'chat_paused',
+        detail: '会话已暂停，取消发送便签提醒',
+      };
+    }
+    const isNonOwnerGroup = Boolean(
+      chatId && chatId.endsWith('@chatroom') && (!ownerId || chatId !== ownerId),
+    );
+    const timeFailure = this.checkMemoExpiryAndQuietHours(memo.expiresAt, isNonOwnerGroup, this.now());
+    if (timeFailure) {
+      return timeFailure;
+    }
+    return this.evaluateMemoEligibilityChecker(
+      String(memo.memoId),
+      typeof memo.planId === 'string' ? memo.planId : null,
+      typeof memo.planRevision === 'number' && Number.isFinite(memo.planRevision)
+        ? memo.planRevision
+        : null,
+      '并等待重试',
+    );
+  }
+
   private checkProactiveMemoEligibility(
     memoRef: WechatSendMemoRef,
     session: string,
@@ -5128,11 +5079,8 @@ export class Automation {
   ): MemoEligibilityCheckResult {
     const liveSettings = this.settings();
     const ownerId = resolveOwnerId(liveSettings.policy);
-    if (
-      typeof memoRef.ownerRevision === 'number' &&
-      Number.isFinite(memoRef.ownerRevision) &&
-      liveSettings.ownerRevision !== Math.trunc(memoRef.ownerRevision)
-    ) {
+    const expectedOwnerRev = finiteInt(memoRef.ownerRevision);
+    if (expectedOwnerRev !== null && liveSettings.ownerRevision !== expectedOwnerRev) {
       return {
         eligible: false,
         jobStatus: 'cancelled',
@@ -5150,27 +5098,12 @@ export class Automation {
       };
     }
     const nowMs = this.now();
-    if (typeof memoRef.expiresAt === 'string' && memoRef.expiresAt.trim()) {
-      const expiresMs = Date.parse(memoRef.expiresAt);
-      if (Number.isFinite(expiresMs) && nowMs >= expiresMs) {
-        return {
-          eligible: false,
-          jobStatus: 'expired',
-          reasonCode: 'memo_expired',
-          detail: '便签已过截止时间，取消发送',
-        };
-      }
-    }
     const isNonOwnerGroup = Boolean(
       session && session.endsWith('@chatroom') && (!ownerId || session !== ownerId),
     );
-    if (isNonOwnerGroup && isShanghaiQuietHours(nowMs)) {
-      return {
-        eligible: false,
-        jobStatus: 'cancelled',
-        reasonCode: 'quiet_hours',
-        detail: '深夜静默时段（23:00-08:30），暂不向群聊发送便签提醒',
-      };
+    const timeFailure = this.checkMemoExpiryAndQuietHours(memoRef.expiresAt, isNonOwnerGroup, nowMs);
+    if (timeFailure) {
+      return timeFailure;
     }
     if (
       typeof createdAtMs === 'number' &&
@@ -5185,58 +5118,14 @@ export class Automation {
         detail: '已进入深夜静默时段，取消发送白天排队的便签提醒',
       };
     }
-    if (!this.memoEligibilityChecker) {
-      return {
-        eligible: false,
-        reasonCode: 'eligibility_checker_unavailable',
-        detail: '便签发送资格检查器暂不可用，暂缓发送',
-        transient: true,
-      };
-    }
-    let result: MemoEligibilityResult | undefined;
-    try {
-      result = this.memoEligibilityChecker(
-        memoRef.memoId,
-        memoRef.planId ?? null,
-        typeof memoRef.planRevision === 'number' && Number.isFinite(memoRef.planRevision)
-          ? memoRef.planRevision
-          : null,
-      );
-    } catch {
-      return {
-        eligible: false,
-        reasonCode: 'eligibility_check_error',
-        detail: '便签发送资格检查异常，暂缓发送',
-        transient: true,
-      };
-    }
-    if (!result || typeof result.eligible !== 'boolean') {
-      return {
-        eligible: false,
-        reasonCode: 'eligibility_check_error',
-        detail: '便签发送资格检查未返回明确结果，暂缓发送',
-        transient: true,
-      };
-    }
-    if (!result.eligible) {
-      const reasonCode = result.reasonCode || 'memo_ineligible';
-      if (TRANSIENT_ELIGIBILITY_REASON_CODES.has(reasonCode)) {
-        return {
-          eligible: false,
-          reasonCode,
-          detail: result.detail || '便签发送资格暂不可核验，暂缓发送',
-          transient: true,
-        };
-      }
-      const isExpired = reasonCode === 'memo_expired' || result.memoStatus === 'expired';
-      return {
-        eligible: false,
-        jobStatus: isExpired ? 'expired' : 'cancelled',
-        reasonCode,
-        detail: result.detail || (isExpired ? '便签已过期，取消发送' : '便签状态已变更，取消发送'),
-      };
-    }
-    return { eligible: true };
+    return this.evaluateMemoEligibilityChecker(
+      memoRef.memoId,
+      memoRef.planId ?? null,
+      typeof memoRef.planRevision === 'number' && Number.isFinite(memoRef.planRevision)
+        ? memoRef.planRevision
+        : null,
+      '',
+    );
   }
 
   private buildMemoJobOutcomeInput(
@@ -5461,104 +5350,56 @@ export class Automation {
     return raw ? Date.parse(raw) : NaN;
   }
 
-  private expireSingleStaleMemoDraft(
-    candidate: {
-      id: number;
-      source_key: string;
-      event: string;
-      status: string;
-      detail: string;
-      updated_at: number;
-    },
-    nowMs: number,
-  ): {
-    id: number;
-    source_key: string;
-    event: string;
-    status: string;
-    detail: string;
-    updated_at: number;
-  } | null {
+  private parseExpiredMemoDraft(row: MemoDraftRow, nowMs: number): Record<string, any> | null {
     if (
-      candidate.status !== 'draft' ||
-      !candidate.source_key.startsWith('memo:') ||
-      REKEYED_MEMO_SOURCE_KEY_RE.test(candidate.source_key) ||
-      this.activeJobId === candidate.id
+      row.status !== 'draft' ||
+      !row.source_key.startsWith('memo:') ||
+      REKEYED_MEMO_SOURCE_KEY_RE.test(row.source_key) ||
+      this.activeJobId === row.id
     ) {
       return null;
     }
-    let parsedCandidate: Record<string, any> | null = null;
+    let parsedEvent: Record<string, any>;
     try {
-      parsedCandidate = JSON.parse(candidate.event) as Record<string, any>;
+      parsedEvent = JSON.parse(row.event) as Record<string, any>;
     } catch {
       return null;
     }
     const trigger =
-      parsedCandidate?.memoTrigger && typeof parsedCandidate.memoTrigger === 'object'
-        ? (parsedCandidate.memoTrigger as Record<string, unknown>)
+      parsedEvent?.memoTrigger && typeof parsedEvent.memoTrigger === 'object'
+        ? (parsedEvent.memoTrigger as Record<string, unknown>)
         : null;
-    if (!trigger || typeof trigger.memoId !== 'string' || !trigger.memoId.trim()) {
+    if (!trigger || !nonEmptyString(trigger.memoId)) {
       return null;
     }
     const expiresMs = this.resolveMemoTriggerExpiryMs(trigger);
     if (!Number.isFinite(expiresMs) || expiresMs > nowMs) {
       return null;
     }
-    if (this.hasClickedOrSentDeliveries(candidate.id)) {
+    if (this.hasClickedOrSentDeliveries(row.id)) {
       return null;
     }
-    let expiredRow: {
-      id: number;
-      source_key: string;
-      event: string;
-      status: string;
-      detail: string;
-      updated_at: number;
-    } | null = null;
+    return parsedEvent;
+  }
+
+  private expireSingleStaleMemoDraft(candidate: MemoDraftRow, nowMs: number): MemoDraftRow | null {
+    if (!this.parseExpiredMemoDraft(candidate, nowMs)) {
+      return null;
+    }
+    let expiredRow: MemoDraftRow | null = null;
     let dshRunId: string | null = null;
     let enqueued = false;
     this.runInImmediateTransaction(() => {
-      if (this.activeJobId === candidate.id) {
-        return;
-      }
       const liveRow = this.store.db
         .prepare(
           'SELECT id, source_key, event, status, detail, updated_at FROM automation_jobs WHERE id = ?',
         )
-        .get(candidate.id) as
-        | {
-            id: number;
-            source_key: string;
-            event: string;
-            status: string;
-            detail: string;
-            updated_at: number;
-          }
-        | undefined;
-      if (
-        !liveRow ||
-        liveRow.status !== 'draft' ||
-        !liveRow.source_key.startsWith('memo:') ||
-        REKEYED_MEMO_SOURCE_KEY_RE.test(liveRow.source_key) ||
-        this.hasClickedOrSentDeliveries(liveRow.id)
-      ) {
+        .get(candidate.id) as MemoDraftRow | undefined;
+      if (!liveRow) {
         return;
       }
-      let liveEvent: Record<string, any>;
-      try {
-        liveEvent = JSON.parse(liveRow.event) as Record<string, any>;
-      } catch {
-        return;
-      }
-      const liveTrigger =
-        liveEvent?.memoTrigger && typeof liveEvent.memoTrigger === 'object'
-          ? (liveEvent.memoTrigger as Record<string, unknown>)
-          : null;
-      if (!liveTrigger || typeof liveTrigger.memoId !== 'string' || !liveTrigger.memoId.trim()) {
-        return;
-      }
-      const liveExpiresMs = this.resolveMemoTriggerExpiryMs(liveTrigger);
-      if (!Number.isFinite(liveExpiresMs) || liveExpiresMs > nowMs) {
+      const liveEvent = this.parseExpiredMemoDraft(liveRow, nowMs);
+      if (!liveEvent) {
         return;
       }
       const updatedEvent: Record<string, any> = {
@@ -5588,9 +5429,7 @@ export class Automation {
         this.insertMemoOutcomeRow(payload, liveRow.id);
         enqueued = true;
       }
-      if (typeof updatedEvent.dshRunId === 'string' && updatedEvent.dshRunId.trim()) {
-        dshRunId = updatedEvent.dshRunId.trim();
-      }
+      dshRunId = nonEmptyString(updatedEvent.dshRunId);
       expiredRow = {
         id: liveRow.id,
         source_key: liveRow.source_key,
@@ -5621,14 +5460,7 @@ export class Automation {
            AND source_key LIKE 'memo:%'
          ORDER BY id ASC`,
       )
-      .all() as unknown as Array<{
-      id: number;
-      source_key: string;
-      event: string;
-      status: string;
-      detail: string;
-      updated_at: number;
-    }>;
+      .all() as unknown as MemoDraftRow[];
     let expiredCount = 0;
     for (const row of candidates) {
       if (this.expireSingleStaleMemoDraft(row, nowMs)) {
@@ -5655,23 +5487,27 @@ export class Automation {
         )
         .get(Math.trunc(input.jobId)) as JobLookupRow | undefined;
     }
-    const candidateKeys: string[] = [];
-    const addCandidate = (value: string | null | undefined): void => {
-      if (typeof value !== 'string') return;
-      const trimmed = value.trim();
-      if (trimmed && !candidateKeys.includes(trimmed)) {
-        candidateKeys.push(trimmed);
+    const formatRoomKey = (raw: unknown): string | null => {
+      const trimmed = nonEmptyString(raw);
+      if (!trimmed) return null;
+      return trimmed.startsWith('wechat:') ? trimmed : `wechat:${trimmed}`;
+    };
+    const addUniqueKey = (list: string[], value: string | null | undefined): void => {
+      const trimmed = nonEmptyString(value);
+      if (trimmed && !list.includes(trimmed)) {
+        list.push(trimmed);
       }
     };
-    addCandidate(input?.sourceKey);
-    if (typeof input?.idempotencyKey === 'string' && input.idempotencyKey.trim()) {
-      const cleanIdem = input.idempotencyKey.trim();
-      addCandidate(cleanIdem.startsWith('memo:') ? cleanIdem : `memo:${cleanIdem}`);
-      addCandidate(cleanIdem);
+    const candidateKeys: string[] = [];
+    addUniqueKey(candidateKeys, input?.sourceKey);
+    const cleanIdem = nonEmptyString(input?.idempotencyKey);
+    if (cleanIdem) {
+      addUniqueKey(candidateKeys, cleanIdem.startsWith('memo:') ? cleanIdem : `memo:${cleanIdem}`);
+      addUniqueKey(candidateKeys, cleanIdem);
     }
-    const cleanMemoId = typeof input?.memoId === 'string' ? input.memoId.trim() : '';
+    const cleanMemoId = nonEmptyString(input?.memoId) ?? '';
     if (cleanMemoId) {
-      addCandidate(`memo:${cleanMemoId}`);
+      addUniqueKey(candidateKeys, `memo:${cleanMemoId}`);
     }
     if (!foundJob) {
       const bySourceKey = this.store.db.prepare(
@@ -5734,45 +5570,19 @@ export class Automation {
         parsedEvent?.memoTrigger && typeof parsedEvent.memoTrigger === 'object'
           ? (parsedEvent.memoTrigger as Record<string, unknown>)
           : null;
-      const memoId =
-        typeof trigger?.memoId === 'string' && trigger.memoId.trim()
-          ? trigger.memoId.trim()
-          : null;
-      const planId =
-        typeof trigger?.planId === 'string' && trigger.planId.trim()
-          ? trigger.planId.trim()
-          : null;
-      const occurrenceSeq =
-        typeof trigger?.occurrenceSeq === 'number' && Number.isFinite(trigger.occurrenceSeq)
-          ? Math.trunc(trigger.occurrenceSeq)
-          : null;
-      const planRevision =
-        typeof trigger?.planRevision === 'number' && Number.isFinite(trigger.planRevision)
-          ? Math.trunc(trigger.planRevision)
-          : null;
+      const memoId = nonEmptyString(trigger?.memoId);
+      const planId = nonEmptyString(trigger?.planId);
+      const occurrenceSeq = finiteInt(trigger?.occurrenceSeq);
+      const planRevision = finiteInt(trigger?.planRevision);
       const deliveryKey =
-        typeof trigger?.idempotencyKey === 'string' && trigger.idempotencyKey.trim()
-          ? trigger.idempotencyKey.trim()
-          : typeof foundJob.source_key === 'string' && foundJob.source_key.trim()
-            ? foundJob.source_key.trim().replace(/^memo:/, '') || null
-            : null;
-      const rawSession =
-        typeof parsedEvent?.session === 'string' && parsedEvent.session.trim()
-          ? parsedEvent.session.trim()
-          : typeof parsedEvent?.sourceId === 'string' && parsedEvent.sourceId.trim()
-            ? parsedEvent.sourceId.trim()
-            : '';
-      const roomKey = rawSession
-        ? rawSession.startsWith('wechat:')
-          ? rawSession
-          : `wechat:${rawSession}`
-        : null;
+        nonEmptyString(trigger?.idempotencyKey) ??
+        (nonEmptyString(foundJob.source_key)?.replace(/^memo:/, '') || null);
+      const roomKey = formatRoomKey(nonEmptyString(parsedEvent?.session) ?? parsedEvent?.sourceId);
       const cancelReason =
         foundJob.status === 'cancelled' || foundJob.status === 'expired'
-          ? typeof parsedEvent?.memoCancelReason === 'string' && parsedEvent.memoCancelReason.trim()
-            ? parsedEvent.memoCancelReason.trim()
-            : inferMemoCancelReasonFromDetail(foundJob.detail || '') ||
-              (foundJob.status === 'expired' ? 'memo_expired' : null)
+          ? nonEmptyString(parsedEvent?.memoCancelReason) ??
+            inferMemoCancelReasonFromDetail(foundJob.detail || '') ??
+            (foundJob.status === 'expired' ? 'memo_expired' : null)
           : null;
       return {
         found: true,
@@ -5797,114 +5607,9 @@ export class Automation {
       };
     }
 
-    type ProactiveLookupRow = {
-      id: string;
-      idempotency_key: string;
-      session: string;
-      status: string;
-      detail: string;
-      updated_at: number;
-      memo_ref_json: string | null;
-    };
-    let foundProactive: ProactiveLookupRow | undefined;
-    const proactiveKeys: string[] = [];
-    const addProactiveKey = (value: string | null | undefined): void => {
-      if (typeof value !== 'string') return;
-      const trimmed = value.trim();
-      if (!trimmed) return;
-      if (!proactiveKeys.includes(trimmed)) proactiveKeys.push(trimmed);
-      if (trimmed.startsWith('memo:')) {
-        const stripped = trimmed.slice('memo:'.length).trim();
-        if (stripped && !proactiveKeys.includes(stripped)) proactiveKeys.push(stripped);
-      }
-    };
-    addProactiveKey(input?.idempotencyKey);
-    addProactiveKey(input?.sourceKey);
-    const byProactiveKey = this.store.db.prepare(
-      'SELECT id, idempotency_key, session, status, detail, updated_at, memo_ref_json FROM proactive_deliveries WHERE idempotency_key = ?',
+    return queryProactiveMemoDeliveryStatus(this.store.db, input, (updatedAt) =>
+      typeof updatedAt === 'number' && Number.isFinite(updatedAt) ? updatedAt : this.now(),
     );
-    for (const key of proactiveKeys) {
-      const hit = byProactiveKey.get(key) as ProactiveLookupRow | undefined;
-      if (hit) {
-        foundProactive = hit;
-        break;
-      }
-    }
-    if (!foundProactive && cleanMemoId) {
-      foundProactive = this.store.db
-        .prepare(
-          `SELECT id, idempotency_key, session, status, detail, updated_at, memo_ref_json
-           FROM proactive_deliveries
-           WHERE json_extract(memo_ref_json, '$.memoId') = ?
-           ORDER BY updated_at DESC
-           LIMIT 1`,
-        )
-        .get(cleanMemoId) as ProactiveLookupRow | undefined;
-    }
-    if (foundProactive) {
-      let mappedStatus: WechatMemoJobStatusResult['status'];
-      if (foundProactive.status === 'sent') {
-        mappedStatus = 'sent';
-      } else if (foundProactive.status === 'uncertain' || foundProactive.status === 'sending') {
-        mappedStatus = 'uncertain';
-      } else if (foundProactive.status === 'staged') {
-        mappedStatus = 'draft';
-      } else if (foundProactive.status === 'skipped') {
-        mappedStatus = 'cancelled';
-      } else if (foundProactive.status === 'failed') {
-        mappedStatus = 'failed';
-      } else {
-        mappedStatus = 'queued';
-      }
-      const storedMemoRef = parseStoredMemoRef(foundProactive.memo_ref_json);
-      const rawSession =
-        typeof foundProactive.session === 'string' ? foundProactive.session.trim() : '';
-      const roomKey = rawSession
-        ? rawSession.startsWith('wechat:')
-          ? rawSession
-          : `wechat:${rawSession}`
-        : null;
-      const deliveryKey =
-        typeof foundProactive.idempotency_key === 'string' && foundProactive.idempotency_key.trim()
-          ? foundProactive.idempotency_key.trim()
-          : null;
-      return {
-        found: true,
-        status: mappedStatus,
-        ...(mappedStatus === 'sent'
-          ? {
-              sentAt: new Date(
-                typeof foundProactive.updated_at === 'number' &&
-                  Number.isFinite(foundProactive.updated_at)
-                  ? foundProactive.updated_at
-                  : this.now(),
-              ).toISOString(),
-            }
-          : {}),
-        detail: foundProactive.detail || foundProactive.status,
-        memoId: storedMemoRef?.memoId ?? null,
-        planId: storedMemoRef?.planId ?? null,
-        occurrenceSeq:
-          typeof storedMemoRef?.occurrenceSeq === 'number' &&
-          Number.isFinite(storedMemoRef.occurrenceSeq)
-            ? Math.trunc(storedMemoRef.occurrenceSeq)
-            : null,
-        planRevision:
-          typeof storedMemoRef?.planRevision === 'number' &&
-          Number.isFinite(storedMemoRef.planRevision)
-            ? Math.trunc(storedMemoRef.planRevision)
-            : null,
-        deliveryKey,
-        roomKey,
-      };
-    }
-    return { found: false };
-  }
-
-  private enqueueMemoOutcome(input: MemoDeliveryOutcomeInput, jobId: number | null): number {
-    const outboxId = this.insertMemoOutcomeRow(input, jobId);
-    this.scheduleMemoOutcomeOutboxFlush();
-    return outboxId;
   }
 
   private scheduleMemoOutcomeOutboxFlush(): void {
@@ -6090,7 +5795,8 @@ export class Automation {
     if (!input) {
       return;
     }
-    this.enqueueMemoOutcome(input, job.id);
+    this.insertMemoOutcomeRow(input, job.id);
+    this.scheduleMemoOutcomeOutboxFlush();
   }
 
   private async abortIneligibleMemoJob(
@@ -6226,7 +5932,7 @@ export class Automation {
         detail: 'already_addressed',
       };
     }
-    if (existingJob.status === 'failed') {
+    if (existingJob.status === 'failed' || existingJob.status === 'cancelled') {
       if (this.hasClickedOrSentDeliveries(existingJob.id)) {
         return {
           status: 'uncertain',
@@ -6235,18 +5941,7 @@ export class Automation {
           detail: 'already_uncertain',
         };
       }
-      return null;
-    }
-    if (existingJob.status === 'cancelled') {
-      if (this.hasClickedOrSentDeliveries(existingJob.id)) {
-        return {
-          status: 'uncertain',
-          jobId: existingJob.id,
-          sessionId,
-          detail: 'already_uncertain',
-        };
-      }
-      if (this.isRetryablePreClickCancelledMemoJob(existingJob)) {
+      if (existingJob.status === 'failed' || this.isRetryablePreClickCancelledMemoJob(existingJob)) {
         return null;
       }
     }
@@ -6483,14 +6178,8 @@ export class Automation {
     const preSendReceiptText =
       !input.skipOwnerReceipt && this.ownerReceiptSink ? outboundReceiptText(input) : '';
     const isPreSendOwner = Boolean(preSendOwnerId && input.session === preSendOwnerId);
-    const inputOwnerRevision =
-      typeof input.ownerRevision === 'number' && Number.isFinite(input.ownerRevision)
-        ? Math.trunc(input.ownerRevision)
-        : undefined;
-    const fallbackOwnerRevision =
-      typeof preSendOwnerRevision === 'number' && Number.isFinite(preSendOwnerRevision)
-        ? Math.trunc(preSendOwnerRevision)
-        : undefined;
+    const inputOwnerRevision = finiteInt(input.ownerRevision) ?? undefined;
+    const fallbackOwnerRevision = finiteInt(preSendOwnerRevision) ?? undefined;
     const preSendHintOwnerRevision = inputOwnerRevision ?? fallbackOwnerRevision;
     const preSendReceiptLine = preSendReceiptText
       ? formatOutboundReceiptLine(preSendReceiptText)
@@ -6505,11 +6194,7 @@ export class Automation {
             ...(preSendReceiptLine ? { originalLines: [preSendReceiptLine] } : {}),
           }) ?? null)
         : null;
-    const capturedOwnerRevision =
-      typeof preSendCaptured?.expectedOwnerRevision === 'number' &&
-      Number.isFinite(preSendCaptured.expectedOwnerRevision)
-        ? Math.trunc(preSendCaptured.expectedOwnerRevision)
-        : undefined;
+    const capturedOwnerRevision = finiteInt(preSendCaptured?.expectedOwnerRevision) ?? undefined;
     const expectedOwnerRevision =
       preSendCaptured?.ledgerExistedBeforeCapture === true
         ? capturedOwnerRevision
@@ -6647,21 +6332,11 @@ export class Automation {
     if (requestedMentions.length > 0 && normalized.parts.length === 0) {
       return warnOutcome('failed', 'mentions requires at least one text segment');
     }
-    const currentOwnId = (this.settings().policy.ownId || '').trim();
-    const expectedOwnId =
-      typeof input.expectedOwnId === 'string' ? input.expectedOwnId.trim() : '';
-    if (expectedOwnId && currentOwnId && expectedOwnId !== currentOwnId) {
-      return warnOutcome(
-        'failed',
-        `Account ownId mismatch: expected "${expectedOwnId}", bridge bound to "${currentOwnId}"`,
-      );
+    const entryOwnCheck = verifyExpectedOwnId(input.expectedOwnId, this.settings().policy.ownId);
+    if (!entryOwnCheck.ok) {
+      return warnOutcome('failed', entryOwnCheck.detail);
     }
-    if (expectedOwnId && !currentOwnId) {
-      return warnOutcome(
-        'failed',
-        `Account ownId verification failed: bridge has no configured ownId (expected "${expectedOwnId}")`,
-      );
-    }
+    const boundOwnId = entryOwnCheck.expectedOwnId || entryOwnCheck.currentOwnId;
     const inFlight = this.inFlightProactive.get(idempotencyKey);
     if (inFlight) {
       if (inFlight.session && session && inFlight.session !== session) {
@@ -6673,40 +6348,16 @@ export class Automation {
           : res,
       );
     }
-    const existing = this.store.db
-      .prepare('SELECT * FROM proactive_deliveries WHERE idempotency_key = ?')
-      .get(idempotencyKey) as ProactiveDeliveryRow | undefined;
-    if (existing) {
-      const existingSession = typeof existing.session === 'string' ? existing.session.trim() : '';
-      if (existingSession && session && existingSession !== session) {
-        return warnOutcome('failed', 'idempotency_key_target_mismatch');
-      }
-      const existingOrigin = parseStoredReceiptOrigin(existing.origin_meta);
-      if (existing.status === 'sent') {
-        return {
-          status: 'sent',
-          deliveryId: existing.id,
-          detail: 'Idempotent replay: already sent',
-          idempotentReplay: true,
-          ...(existingOrigin ? { receiptOrigin: existingOrigin } : {}),
-        };
-      }
-      if (existing.status === 'uncertain' || existing.status === 'sending') {
-        return {
-          status: 'uncertain',
-          deliveryId: existing.id,
-          detail: existing.detail || 'Previous delivery uncertain; never automatically replayed',
-        };
-      }
-      if (existing.status === 'staged' && mode === 'draft') {
-        return {
-          status: 'staged',
-          deliveryId: existing.id,
-          detail: existing.detail || 'Draft already staged',
-          idempotentReplay: true,
-          ...(existingOrigin ? { receiptOrigin: existingOrigin } : {}),
-        };
-      }
+    const existing = getProactiveDeliveryByKey(this.store.db, idempotencyKey);
+    const existingReplay = checkProactiveDeliveryReplay(existing, session);
+    if (existingReplay) {
+      return existingReplay.status === 'failed'
+        ? warnOutcome('failed', existingReplay.detail)
+        : existingReplay;
+    }
+    const stagedReplay = checkStagedDraftReplay(existing, mode);
+    if (stagedReplay) {
+      return stagedReplay;
     }
     const nowMs = this.now();
     const deliveryId = existing?.id ?? `wxp_${randomUUID()}`;
@@ -6715,36 +6366,13 @@ export class Automation {
       ...(imageData ? [`[image:${imagePath}]`] : []),
       ...(stickerItem ? [`[sticker:${stickerItem.id}]`] : []),
     ];
-    const incomingReceiptOrigin = normalizeWechatReceiptOrigin(input.receiptOrigin);
-    const existingReceiptOrigin = parseStoredReceiptOrigin(existing?.origin_meta);
-    const existingFrozen =
-      existing?.status === 'sent' ||
-      existing?.status === 'uncertain' ||
-      existing?.status === 'sending';
-    const existingPartsUnchanged =
-      typeof existing?.parts_json === 'string' &&
-      existing.parts_json === JSON.stringify(storedParts);
-    const fallbackExistingOrigin = existingReceiptOrigin
-      ? existingPartsUnchanged
-        ? existingReceiptOrigin
-        : normalizeWechatReceiptOrigin({
-            ...(existingReceiptOrigin.ownerId !== undefined
-              ? { ownerId: existingReceiptOrigin.ownerId }
-              : {}),
-            ...(existingReceiptOrigin.ownerRevision !== undefined
-              ? { ownerRevision: existingReceiptOrigin.ownerRevision }
-              : {}),
-            ...(existingReceiptOrigin.sessionId !== undefined
-              ? { sessionId: existingReceiptOrigin.sessionId }
-              : {}),
-          })
-      : null;
-    const effectiveReceiptOrigin = existingFrozen
-      ? (existingReceiptOrigin ?? incomingReceiptOrigin)
-      : (incomingReceiptOrigin ?? fallbackExistingOrigin);
-    const originMetaJson = effectiveReceiptOrigin ? JSON.stringify(effectiveReceiptOrigin) : null;
+    const { effectiveReceiptOrigin, originMetaJson } = resolveProactiveReceiptOrigin(
+      existing,
+      storedParts,
+      input.receiptOrigin,
+    );
     const effectiveMemoRef =
-      normalizeProactiveMemoRef(input.memoRef) ?? parseStoredMemoRef(existing?.memo_ref_json);
+      normalizeProactiveMemoRef(input.memoRef) ?? parseStoredProactiveMemoRef(existing?.memo_ref_json);
     const memoRefJson = effectiveMemoRef ? JSON.stringify(effectiveMemoRef) : null;
     const requireOwnerId =
       typeof input.requireOwnerId === 'string' && input.requireOwnerId.trim()
@@ -6765,45 +6393,12 @@ export class Automation {
       typeof existing?.created_at === 'number' && Number.isFinite(existing.created_at)
         ? existing.created_at
         : nowMs;
-    if (mode === 'draft') {
-      this.upsertProactiveDelivery({
-        id: deliveryId,
-        idempotencyKey,
-        session,
-        parts: storedParts,
-        mode,
-        status: 'staged',
-        detail: 'Staged as proactive draft',
-        reason,
-        clickedAt: null,
-        nowMs,
-        memoRefJson,
-        requireOwnerId,
-        ownerRevision: expectedOwnerRevision,
-        originMetaJson,
-      });
-      const extras = [
-        ...(imageData ? ['1 image'] : []),
-        ...(stickerItem ? ['1 sticker'] : []),
-      ];
-      return {
-        status: 'staged',
-        deliveryId,
-        detail:
-          extras.length > 0
-            ? `Staged ${normalized.parts.length} segment(s) and ${extras.join(' + ')} for ${session}`
-            : `Staged ${normalized.parts.length} segment(s) for ${session}`,
-        ...(effectiveReceiptOrigin ? { receiptOrigin: effectiveReceiptOrigin } : {}),
-      };
-    }
-    this.upsertProactiveDelivery({
+    const deliveryRecord = {
       id: deliveryId,
       idempotencyKey,
       session,
       parts: storedParts,
       mode,
-      status: 'queued',
-      detail: 'Queued for serialized GUI delivery',
       reason,
       clickedAt: null,
       nowMs,
@@ -6811,59 +6406,74 @@ export class Automation {
       requireOwnerId,
       ownerRevision: expectedOwnerRevision,
       originMetaJson,
+    };
+    if (mode === 'draft') {
+      return stageProactiveDraft(this.store.db, deliveryRecord, {
+        textPartCount: normalized.parts.length,
+        hasImage: Boolean(imageData),
+        hasSticker: Boolean(stickerItem),
+        receiptOrigin: effectiveReceiptOrigin,
+      });
+    }
+    upsertProactiveDelivery(this.store.db, {
+      ...deliveryRecord,
+      status: 'queued',
+      detail: 'Queued for serialized GUI delivery',
     });
     let enqueuedMemoOutcome = false;
     const taskPromise = this.enqueueProactive(async (): Promise<ProactiveSendResult> => {
       this.activeProactiveId = deliveryId;
       try {
-        const currentRow = this.store.db
-          .prepare(
-            'SELECT id, session, status, detail, origin_meta FROM proactive_deliveries WHERE idempotency_key = ?',
-          )
-          .get(idempotencyKey) as
-          | {
-              id: string;
-              session?: string | null;
-              status: string;
-              detail: string;
-              origin_meta?: string | null;
-            }
-          | undefined;
-        const currentRowSession =
-          typeof currentRow?.session === 'string' ? currentRow.session.trim() : '';
-        if (currentRowSession && session && currentRowSession !== session) {
-          return warnOutcome('failed', 'idempotency_key_target_mismatch');
+        const currentRow = getProactiveDeliveryStatusByKey(this.store.db, idempotencyKey);
+        const currentReplay = checkProactiveDeliveryReplay(
+          currentRow,
+          session,
+          effectiveReceiptOrigin,
+        );
+        if (currentReplay) {
+          return currentReplay.status === 'failed'
+            ? warnOutcome('failed', currentReplay.detail)
+            : currentReplay;
         }
-        if (currentRow?.status === 'sent') {
-          const currentOrigin =
-            parseStoredReceiptOrigin(currentRow.origin_meta) ?? effectiveReceiptOrigin;
-          return {
-            status: 'sent',
-            deliveryId: currentRow.id,
-            detail: 'Idempotent replay: already sent',
-            idempotentReplay: true,
-            ...(currentOrigin ? { receiptOrigin: currentOrigin } : {}),
-          };
-        }
-        if (currentRow?.status === 'uncertain' || currentRow?.status === 'sending') {
-          return {
-            status: 'uncertain',
-            deliveryId: currentRow.id,
-            detail:
-              currentRow.detail || 'Previous delivery uncertain; never automatically replayed',
-          };
-        }
+        const recordProactiveOutcome = (
+          status: 'failed' | 'uncertain' | 'skipped',
+          detail: string,
+        ): ProactiveSendResult => {
+          this.updateProactiveStatus(deliveryId, status, detail);
+          return warnOutcome(status, detail, deliveryId);
+        };
         const executeWithGuiLock = async (abort: AbortController): Promise<ProactiveSendResult> => {
         if (this.hasActiveStickerPanelLease()) {
-          const detail = 'Sticker panel lease active; skipped GUI conflict';
-          this.updateProactiveStatus(deliveryId, 'skipped', detail);
-          return warnOutcome('skipped', detail, deliveryId);
+          return recordProactiveOutcome('skipped', 'Sticker panel lease active; skipped GUI conflict');
         }
         if (!this.listener.status().healthy) {
-          const detail = 'wxarc listener unhealthy';
-          this.updateProactiveStatus(deliveryId, 'failed', detail);
-          return warnOutcome('failed', detail, deliveryId);
+          return recordProactiveOutcome('failed', 'wxarc listener unhealthy');
         }
+        const verifyLiveOwnId = () =>
+          verifyExpectedOwnId(boundOwnId, (this.settings().policy.ownId || '').trim(), {
+            rejectNewlyBound: true,
+          });
+        const abortProactiveGuard = (
+          sentSoFar: number,
+          preClickStatus: 'failed' | 'skipped',
+          preClickDetail: string,
+          midSendDetail: string,
+        ): ProactiveSendResult =>
+          sentSoFar > 0
+            ? recordProactiveOutcome('uncertain', midSendDetail)
+            : recordProactiveOutcome(preClickStatus, preClickDetail);
+        const checkAccountBinding = (sentSoFar: number): ProactiveSendResult | null => {
+          const ownCheck = verifyLiveOwnId();
+          if (ownCheck.ok) {
+            return null;
+          }
+          return abortProactiveGuard(
+            sentSoFar,
+            'failed',
+            ownCheck.detail,
+            `Account ownId changed after ${sentSoFar} segment(s) sent (${ownCheck.detail}); marked uncertain`,
+          );
+        };
         const checkOwnerBinding = (sentSoFar: number): ProactiveSendResult | null => {
           if (requireOwnerId === null && expectedOwnerRevision === null) {
             return null;
@@ -6878,15 +6488,17 @@ export class Automation {
           if (!ownerIdMismatch && !sessionNotOwner && !ownerRevMismatch) {
             return null;
           }
-          if (sentSoFar > 0) {
-            const detail = `Owner changed after ${sentSoFar} segment(s) sent (owner_changed); marked uncertain`;
-            this.updateProactiveStatus(deliveryId, 'uncertain', detail);
-            return warnOutcome('uncertain', detail, deliveryId);
-          }
-          const detail = 'owner_changed';
-          this.updateProactiveStatus(deliveryId, 'skipped', detail);
-          return warnOutcome('skipped', detail, deliveryId);
+          return abortProactiveGuard(
+            sentSoFar,
+            'skipped',
+            'owner_changed',
+            `Owner changed after ${sentSoFar} segment(s) sent (owner_changed); marked uncertain`,
+          );
         };
+        const postQueueAccountFailure = checkAccountBinding(0);
+        if (postQueueAccountFailure) {
+          return postQueueAccountFailure;
+        }
         const postQueueOwnerFailure = checkOwnerBinding(0);
         if (postQueueOwnerFailure) {
           return postQueueOwnerFailure;
@@ -6910,15 +6522,18 @@ export class Automation {
           try {
             rule = await this.resolveTarget(syntheticEvent, this.listener.wechatRoot, combinedSignal);
           } catch (err) {
-            const detail = `Target verification failed: ${err instanceof Error ? err.message : String(err)}`;
-            this.updateProactiveStatus(deliveryId, 'failed', detail);
-            return warnOutcome('failed', detail, deliveryId);
+            return recordProactiveOutcome(
+              'failed',
+              `Target verification failed: ${err instanceof Error ? err.message : String(err)}`,
+            );
           }
         }
         if (!rule) {
-          const detail = `Target verification failed: unknown session "${session}"`;
-          this.updateProactiveStatus(deliveryId, 'failed', detail);
-          return warnOutcome('failed', detail, deliveryId);
+          return recordProactiveOutcome('failed', `Target verification failed: unknown session "${session}"`);
+        }
+        const postTargetAccountFailure = checkAccountBinding(0);
+        if (postTargetAccountFailure) {
+          return postTargetAccountFailure;
         }
         const resolvedProactiveMentions: Array<{
           id: string;
@@ -6930,9 +6545,7 @@ export class Automation {
         }> = [];
         if (requestedMentions.length > 0) {
           if (!this.resolveGroupMembers) {
-            const detail = 'Group member lookup unavailable for proactive mentions';
-            this.updateProactiveStatus(deliveryId, 'failed', detail);
-            return warnOutcome('failed', detail, deliveryId);
+            return recordProactiveOutcome('failed', 'Group member lookup unavailable for proactive mentions');
           }
           let groupMembers: GroupMemberIdentity[];
           try {
@@ -6942,63 +6555,56 @@ export class Automation {
               combinedSignal,
             );
           } catch (err) {
-            const detail = `Group member lookup failed: ${err instanceof Error ? err.message : String(err)}`;
-            this.updateProactiveStatus(deliveryId, 'failed', detail);
-            return warnOutcome('failed', detail, deliveryId);
+            return recordProactiveOutcome(
+              'failed',
+              `Group member lookup failed: ${err instanceof Error ? err.message : String(err)}`,
+            );
           }
           const byId = new Map(groupMembers.map((m) => [m.id, m]));
           const seenMemberIds = new Set<string>();
           const nativeComposeActive = Boolean(this.cua?.hasNativeCompose?.());
           for (const token of requestedMentions) {
             if (resolvedProactiveMentions.length >= MAX_PROACTIVE_MENTIONS) break;
-            if (currentOwnId && token === currentOwnId) {
-              const detail = `Cannot mention bot own account "${currentOwnId}"`;
-              this.updateProactiveStatus(deliveryId, 'failed', detail);
-              return warnOutcome('failed', detail, deliveryId);
+            if (boundOwnId && token === boundOwnId) {
+              return recordProactiveOutcome('failed', `Cannot mention bot own account "${boundOwnId}"`);
             }
             let member = byId.get(token);
             if (!member) {
               const cleanToken = token.replace(/^@+/, '').trim();
               const matches = groupMembers.filter(
                 (m) =>
-                  m.id !== currentOwnId &&
+                  m.id !== boundOwnId &&
                   (m.groupNickname === cleanToken ||
                     m.nickname === cleanToken ||
                     resolvePublicMentionName(m) === cleanToken),
               );
               if (matches.length > 1) {
-                const detail = `Ambiguous mention target "${token}" in ${session}`;
-                this.updateProactiveStatus(deliveryId, 'failed', detail);
-                return warnOutcome('failed', detail, deliveryId);
+                return recordProactiveOutcome('failed', `Ambiguous mention target "${token}" in ${session}`);
               }
               member = matches[0];
             }
             if (!member) {
-              const detail = `Mention target "${token}" is not a member of ${session}`;
-              this.updateProactiveStatus(deliveryId, 'failed', detail);
-              return warnOutcome('failed', detail, deliveryId);
+              return recordProactiveOutcome('failed', `Mention target "${token}" is not a member of ${session}`);
             }
             if (isNotifyAllMention(member.id)) {
-              const detail = 'Mentioning notify@all (@everyone) is not allowed';
-              this.updateProactiveStatus(deliveryId, 'failed', detail);
-              return warnOutcome('failed', detail, deliveryId);
+              return recordProactiveOutcome('failed', 'Mentioning notify@all (@everyone) is not allowed');
             }
-            if (currentOwnId && member.id === currentOwnId) {
-              const detail = `Cannot mention bot own account "${currentOwnId}"`;
-              this.updateProactiveStatus(deliveryId, 'failed', detail);
-              return warnOutcome('failed', detail, deliveryId);
+            if (boundOwnId && member.id === boundOwnId) {
+              return recordProactiveOutcome('failed', `Cannot mention bot own account "${boundOwnId}"`);
             }
             if (seenMemberIds.has(member.id)) continue;
             const publicMentionName = resolvePublicMentionName(member);
             if (!publicMentionName) {
-              const detail = `Mention target "${member.id}" has no public groupNickname or nickname`;
-              this.updateProactiveStatus(deliveryId, 'failed', detail);
-              return warnOutcome('failed', detail, deliveryId);
+              return recordProactiveOutcome(
+                'failed',
+                `Mention target "${member.id}" has no public groupNickname or nickname`,
+              );
             }
             if (!nativeComposeActive && (!member.uiName || !member.uniqueUiName)) {
-              const detail = `Mention target "${member.id}" has non-unique display name and native compose is unavailable`;
-              this.updateProactiveStatus(deliveryId, 'failed', detail);
-              return warnOutcome('failed', detail, deliveryId);
+              return recordProactiveOutcome(
+                'failed',
+                `Mention target "${member.id}" has non-unique display name and native compose is unavailable`,
+              );
             }
             seenMemberIds.add(member.id);
             resolvedProactiveMentions.push({
@@ -7027,8 +6633,10 @@ export class Automation {
               const rowState = this.store.db
                 .prepare('SELECT status, clicked_at FROM proactive_deliveries WHERE id = ?')
                 .get(deliveryId) as { status: string; clicked_at: number | null } | undefined;
+              const liveOwnCheck = verifyLiveOwnId();
               const canRetry =
                 sentSteps === 0 &&
+                liveOwnCheck.ok &&
                 rowState?.status === 'queued' &&
                 rowState.clicked_at === null &&
                 attempt < delays.length &&
@@ -7044,6 +6652,10 @@ export class Automation {
           }
         };
         const checkProactiveMemoBeforeStep = (): ProactiveSendResult | null => {
+          const accountFailure = checkAccountBinding(sentSteps);
+          if (accountFailure) {
+            return accountFailure;
+          }
           const ownerFailure = checkOwnerBinding(sentSteps);
           if (ownerFailure) {
             return ownerFailure;
@@ -7060,19 +6672,37 @@ export class Automation {
             return null;
           }
           const reason = check.reasonCode || 'memo_ineligible';
-          if (sentSteps > 0) {
-            const detail = `Memo became ineligible after ${sentSteps} segment(s) sent (${reason}); marked uncertain`;
-            this.updateProactiveStatus(deliveryId, 'uncertain', detail);
-            return warnOutcome('uncertain', detail, deliveryId);
+          return abortProactiveGuard(
+            sentSteps,
+            check.transient ? 'failed' : 'skipped',
+            check.transient ? `${PRE_SEND_PREPARE_FAILED_PREFIX}${reason}` : reason,
+            `Memo became ineligible after ${sentSteps} segment(s) sent (${reason}); marked uncertain`,
+          );
+        };
+        const handlePrepareError = (err: unknown, label: string): ProactiveSendResult => {
+          const accountAfterError = checkAccountBinding(sentSteps);
+          if (accountAfterError) {
+            return accountAfterError;
           }
-          if (check.transient) {
-            const detail = `${PRE_SEND_PREPARE_FAILED_PREFIX}${reason}`;
-            this.updateProactiveStatus(deliveryId, 'failed', detail);
-            return warnOutcome('failed', detail, deliveryId);
+          const msg = err instanceof Error ? err.message : String(err);
+          return abortProactiveGuard(
+            sentSteps,
+            'failed',
+            `${label}: ${msg}`,
+            `${label} after ${sentSteps} segment(s) sent (${msg}); marked uncertain`,
+          );
+        };
+        const discardCommitDraft = async (commit: any): Promise<void> => {
+          if (typeof commit?.discard !== 'function') {
+            return;
           }
-          const detail = reason;
-          this.updateProactiveStatus(deliveryId, 'skipped', detail);
-          return warnOutcome('skipped', detail, deliveryId);
+          try {
+            await commit.discard(AbortSignal.timeout(5000));
+          } catch (err) {
+            this.logger?.warn?.(
+              `[wxarc] sendProactive draft cleanup failed (session=${session}, key=${idempotencyKey}): ${err instanceof Error ? err.message : String(err)}`,
+            );
+          }
         };
         const runProactiveCommit = async (
           commit: any,
@@ -7105,10 +6735,8 @@ export class Automation {
             try {
               recordClickPoint();
             } catch (err) {
-              if (!clickRecorded && typeof commit.discard === 'function') {
-                try {
-                  await commit.discard(AbortSignal.timeout(5000));
-                } catch {}
+              if (!clickRecorded) {
+                await discardCommitDraft(commit);
               }
               if (preClickMemoFailure) {
                 return preClickMemoFailure;
@@ -7118,67 +6746,101 @@ export class Automation {
           }
           try {
             const receipt = await commit(combinedSignal, { onBeforeClick: recordClickPoint });
+            if (preClickMemoFailure) {
+              if (!clickRecorded) {
+                await discardCommitDraft(commit);
+              }
+              return preClickMemoFailure;
+            }
             if (!receipt?.confirmed) {
               const rawDetail = receipt?.detail || missingConfirmDetail;
               if (!clickRecorded) {
-                if (typeof commit.discard === 'function') {
-                  try {
-                    await commit.discard(AbortSignal.timeout(5000));
-                  } catch {}
-                }
-                if (sentSteps > 0) {
-                  const detail = `Pre-click ${kindLabel} aborted after ${sentSteps} segment(s) sent (${rawDetail}); marked uncertain`;
-                  this.updateProactiveStatus(deliveryId, 'uncertain', detail);
-                  return warnOutcome('uncertain', detail, deliveryId);
-                }
-                const detail = `Pre-send ${kindLabel} aborted before click: ${rawDetail}`;
-                this.updateProactiveStatus(deliveryId, 'failed', detail);
-                return warnOutcome('failed', detail, deliveryId);
+                await discardCommitDraft(commit);
+                return abortProactiveGuard(
+                  sentSteps,
+                  'failed',
+                  `Pre-send ${kindLabel} aborted before click: ${rawDetail}`,
+                  `Pre-click ${kindLabel} aborted after ${sentSteps} segment(s) sent (${rawDetail}); marked uncertain`,
+                );
               }
-              this.updateProactiveStatus(deliveryId, 'uncertain', rawDetail);
-              return warnOutcome('uncertain', rawDetail, deliveryId);
+              return recordProactiveOutcome('uncertain', rawDetail);
             }
             return null;
           } catch (err) {
             const msg = err instanceof Error ? err.message : String(err);
             if (!clickRecorded) {
-              if (typeof commit.discard === 'function') {
-                try {
-                  await commit.discard(AbortSignal.timeout(5000));
-                } catch {}
-              }
+              await discardCommitDraft(commit);
               if (preClickMemoFailure) {
                 return preClickMemoFailure;
               }
-              if (sentSteps > 0) {
-                const detail = `Pre-click ${kindLabel} failed after ${sentSteps} segment(s) sent (${msg}); marked uncertain`;
-                this.updateProactiveStatus(deliveryId, 'uncertain', detail);
-                return warnOutcome('uncertain', detail, deliveryId);
-              }
-              const detail = `Pre-send ${kindLabel} aborted before click: ${msg}`;
-              this.updateProactiveStatus(deliveryId, 'failed', detail);
-              return warnOutcome('failed', detail, deliveryId);
+              return abortProactiveGuard(
+                sentSteps,
+                'failed',
+                `Pre-send ${kindLabel} aborted before click: ${msg}`,
+                `Pre-click ${kindLabel} failed after ${sentSteps} segment(s) sent (${msg}); marked uncertain`,
+              );
             }
             const midPrefix =
               kindLabel === 'segment' ? 'Mid-send failure' : `Mid-send ${kindLabel} failure`;
-            const detail = `${midPrefix} (${msg}); marked uncertain and never automatically replayed`;
-            this.updateProactiveStatus(deliveryId, 'uncertain', detail);
-            return warnOutcome('uncertain', detail, deliveryId);
+            return recordProactiveOutcome(
+              'uncertain',
+              `${midPrefix} (${msg}); marked uncertain and never automatically replayed`,
+            );
           }
         };
-        for (let i = 0; i < normalized.parts.length; i++) {
-          const preSegmentMemoFailure = checkProactiveMemoBeforeStep();
-          if (preSegmentMemoFailure) {
-            return preSegmentMemoFailure;
+        const sendProactiveStep = async (step: {
+          kindLabel: 'segment' | 'image' | 'sticker';
+          prepareLabel: string;
+          missingConfirmDetail: string;
+          pauseDetailPrefix?: string;
+          prepareFn: () => Promise<any>;
+          onSent?: () => void;
+        }): Promise<ProactiveSendResult | null> => {
+          const preFailure = checkProactiveMemoBeforeStep();
+          if (preFailure) {
+            return preFailure;
           }
+          let commit: any;
+          try {
+            commit = await prepareWithRetry(step.prepareFn);
+          } catch (err) {
+            return handlePrepareError(err, step.prepareLabel);
+          }
+          const failure = await runProactiveCommit(
+            commit,
+            step.kindLabel,
+            step.missingConfirmDetail,
+          );
+          if (failure) {
+            return failure;
+          }
+          step.onSent?.();
+          sentSteps += 1;
+          if (step.pauseDetailPrefix && sentSteps < totalSteps) {
+            try {
+              await pause(350, undefined, { signal: combinedSignal });
+            } catch (err) {
+              return recordProactiveOutcome(
+                'uncertain',
+                `${step.pauseDetailPrefix} (${err instanceof Error ? err.message : String(err)}); marked uncertain`,
+              );
+            }
+          }
+          return null;
+        };
+        for (let i = 0; i < normalized.parts.length; i++) {
           const partText = normalized.parts[i];
           const segmentMentions =
             i === 0 && resolvedProactiveMentions.length > 0
               ? resolvedProactiveMentions
               : undefined;
-          let commit: any;
-          try {
-            commit = await prepareWithRetry(() =>
+          const segmentFailure = await sendProactiveStep({
+            kindLabel: 'segment',
+            prepareLabel: 'Pre-send prepare failed',
+            missingConfirmDetail:
+              'Send confirmation missing; marked uncertain and never automatically replayed',
+            pauseDetailPrefix: 'Interrupted between segments',
+            prepareFn: () =>
               this.cua.prepare(
                 {
                   event: {
@@ -7196,45 +6858,19 @@ export class Automation {
                 },
                 combinedSignal,
               ),
-            );
-          } catch (err) {
-            const msg = err instanceof Error ? err.message : String(err);
-            if (sentSteps > 0) {
-              const detail = `Pre-send prepare failed after ${sentSteps} segment(s) sent (${msg}); marked uncertain`;
-              this.updateProactiveStatus(deliveryId, 'uncertain', detail);
-              return warnOutcome('uncertain', detail, deliveryId);
-            }
-            const detail = `Pre-send prepare failed: ${msg}`;
-            this.updateProactiveStatus(deliveryId, 'failed', detail);
-            return warnOutcome('failed', detail, deliveryId);
-          }
-          const segmentFailure = await runProactiveCommit(
-            commit,
-            'segment',
-            'Send confirmation missing; marked uncertain and never automatically replayed',
-          );
+          });
           if (segmentFailure) {
             return segmentFailure;
           }
-          sentSteps += 1;
-          if (sentSteps < totalSteps) {
-            try {
-              await pause(350, undefined, { signal: combinedSignal });
-            } catch (err) {
-              const detail = `Interrupted between segments (${err instanceof Error ? err.message : String(err)}); marked uncertain`;
-              this.updateProactiveStatus(deliveryId, 'uncertain', detail);
-              return warnOutcome('uncertain', detail, deliveryId);
-            }
-          }
         }
         if (imageData) {
-          const preImageFailure = checkProactiveMemoBeforeStep();
-          if (preImageFailure) {
-            return preImageFailure;
-          }
-          let imageCommit: any;
-          try {
-            imageCommit = await prepareWithRetry(() =>
+          const imageFailure = await sendProactiveStep({
+            kindLabel: 'image',
+            prepareLabel: 'Pre-send image prepare failed',
+            missingConfirmDetail:
+              'Image send confirmation missing; marked uncertain and never automatically replayed',
+            pauseDetailPrefix: 'Interrupted before sticker',
+            prepareFn: () =>
               this.prepareOutgoingImage(
                 this as any,
                 {
@@ -7249,45 +6885,18 @@ export class Automation {
                 imageData,
                 combinedSignal,
               ),
-            );
-          } catch (err) {
-            const msg = err instanceof Error ? err.message : String(err);
-            if (sentSteps > 0) {
-              const detail = `Pre-send image prepare failed after ${sentSteps} segment(s) sent (${msg}); marked uncertain`;
-              this.updateProactiveStatus(deliveryId, 'uncertain', detail);
-              return warnOutcome('uncertain', detail, deliveryId);
-            }
-            const detail = `Pre-send image prepare failed: ${msg}`;
-            this.updateProactiveStatus(deliveryId, 'failed', detail);
-            return warnOutcome('failed', detail, deliveryId);
-          }
-          const imageFailure = await runProactiveCommit(
-            imageCommit,
-            'image',
-            'Image send confirmation missing; marked uncertain and never automatically replayed',
-          );
+          });
           if (imageFailure) {
             return imageFailure;
           }
-          sentSteps += 1;
-          if (sentSteps < totalSteps) {
-            try {
-              await pause(350, undefined, { signal: combinedSignal });
-            } catch (err) {
-              const detail = `Interrupted before sticker (${err instanceof Error ? err.message : String(err)}); marked uncertain`;
-              this.updateProactiveStatus(deliveryId, 'uncertain', detail);
-              return warnOutcome('uncertain', detail, deliveryId);
-            }
-          }
         }
         if (stickerItem) {
-          const preStickerFailure = checkProactiveMemoBeforeStep();
-          if (preStickerFailure) {
-            return preStickerFailure;
-          }
-          let stickerCommit: any;
-          try {
-            stickerCommit = await prepareWithRetry(() =>
+          const stickerFailure = await sendProactiveStep({
+            kindLabel: 'sticker',
+            prepareLabel: 'Pre-send sticker prepare failed',
+            missingConfirmDetail:
+              'Sticker send confirmation missing; marked uncertain and never automatically replayed',
+            prepareFn: () =>
               this.outgoingStickerSender!.prepare(
                 {
                   rule,
@@ -7297,28 +6906,11 @@ export class Automation {
                 },
                 combinedSignal,
               ),
-            );
-          } catch (err) {
-            const msg = err instanceof Error ? err.message : String(err);
-            if (sentSteps > 0) {
-              const detail = `Pre-send sticker prepare failed after ${sentSteps} segment(s) sent (${msg}); marked uncertain`;
-              this.updateProactiveStatus(deliveryId, 'uncertain', detail);
-              return warnOutcome('uncertain', detail, deliveryId);
-            }
-            const detail = `Pre-send sticker prepare failed: ${msg}`;
-            this.updateProactiveStatus(deliveryId, 'failed', detail);
-            return warnOutcome('failed', detail, deliveryId);
-          }
-          const stickerFailure = await runProactiveCommit(
-            stickerCommit,
-            'sticker',
-            'Sticker send confirmation missing; marked uncertain and never automatically replayed',
-          );
+            onSent: () => this.stickerLibrary?.recordUse(stickerItem!.id),
+          });
           if (stickerFailure) {
             return stickerFailure;
           }
-          this.stickerLibrary?.recordUse(stickerItem.id);
-          sentSteps += 1;
         }
         const deliveredParts = [
           ...(normalized.parts.length > 0 ? [`${normalized.parts.length} segment(s)`] : []),
@@ -7331,7 +6923,7 @@ export class Automation {
           const sentNowMs = this.now();
           this.store.db.prepare(
             "UPDATE proactive_deliveries SET status='sent', detail=?, updated_at=?, own_id=?, persona_id=? WHERE id=?",
-          ).run(detail, sentNowMs, currentOwnId, chatPolicy.personaId || '', deliveryId);
+          ).run(detail, sentNowMs, boundOwnId, chatPolicy.personaId || '', deliveryId);
           if (effectiveMemoRef) {
             const occurredAt = new Date(sentNowMs).toISOString();
             this.insertMemoOutcomeRow(
@@ -7366,7 +6958,7 @@ export class Automation {
               id: 0,
               kind: 'text',
               session,
-              senderId: currentOwnId,
+              senderId: boundOwnId,
               ts: Math.floor(this.now() / 1000),
               local_type: 1,
             },
@@ -7396,13 +6988,9 @@ export class Automation {
         } catch (err) {
           if (err instanceof GuiLockWaitError) {
             if (err.code === 'aborted') {
-              const detail = 'Aborted while waiting for GUI slot';
-              this.updateProactiveStatus(deliveryId, 'failed', detail);
-              return warnOutcome('failed', detail, deliveryId);
+              return recordProactiveOutcome('failed', 'Aborted while waiting for GUI slot');
             }
-            const detail = 'Automation GUI busy; skipped proactive send';
-            this.updateProactiveStatus(deliveryId, 'skipped', detail);
-            return warnOutcome('skipped', detail, deliveryId);
+            return recordProactiveOutcome('skipped', 'Automation GUI busy; skipped proactive send');
           }
           throw err;
         }
@@ -7494,7 +7082,7 @@ export class Automation {
       }
       const hasRawMemoRef =
         typeof row.memo_ref_json === 'string' && row.memo_ref_json.trim().length > 0;
-      const storedMemoRef = parseStoredMemoRef(row.memo_ref_json);
+      const storedMemoRef = parseStoredProactiveMemoRef(row.memo_ref_json);
       const legacyMemoRef = !hasRawMemoRef ? extractProactiveMemoRef(row.idempotency_key) : null;
       let resolvedMemoRef: WechatSendMemoRef | null = null;
       if (hasRawMemoRef) {
@@ -7607,6 +7195,7 @@ export class Automation {
       this.outboxFlushTimer = null;
     }
     this.controller.abort();
+    this.jobTaskAbort?.abort();
     this.jobActive?.abort();
     this.guiActive?.abort();
   }

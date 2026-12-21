@@ -1,19 +1,9 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { createDoorGuard, createHubService, openHubDb } from '@local/dsh-hub';
 import type {
-  HubOwnerAlertInput,
   HubService,
   MemoPlanRecord,
-  MemoRecord,
-  NormalizedEvent,
-  WechatAtmosphere,
-  WechatMemoJobStatusQuery,
-  WechatMemoJobStatusResult,
-  WechatMemoNudgeInput,
   WechatMemoNudgeResult,
-  WechatSendInput,
-  WechatTransport,
 } from '@local/dsh-hub/contracts';
 import {
   MemoEngine,
@@ -26,177 +16,14 @@ import {
   parseTimestampToUtcIso,
   pickRandomFireAt,
   registerMemoTools,
-  type MemoLogger,
   type MemoToolDefinition,
-  type ToolExecutionContext,
   type WebSearchClient,
 } from '../src/index.js';
-
-function createSilentLogger(): MemoLogger {
-  return {
-    info: () => undefined,
-    warn: () => undefined,
-    error: () => undefined,
-    debug: () => undefined,
-  };
-}
-
-interface HarnessOptions {
-  atmosphere?: Partial<WechatAtmosphere>;
-  atmosphereHandler?: (
-    params: { chatId: string; sinceMinutes?: number; limit?: number; quietThresholdSeconds?: number },
-    signal?: AbortSignal,
-  ) => Promise<WechatAtmosphere>;
-  nudgeHandler?: (
-    input: WechatMemoNudgeInput,
-    signal?: AbortSignal,
-  ) => Promise<WechatMemoNudgeResult>;
-  jobStatusHandler?: (
-    input: WechatMemoJobStatusQuery,
-    signal?: AbortSignal,
-  ) => Promise<WechatMemoJobStatusResult | null>;
-  ownerAlertHandler?: (alert: HubOwnerAlertInput) => Promise<boolean> | boolean;
-}
-
-function createHarness(opts: HarnessOptions = {}) {
-  const db = openHubDb({ inMemory: true });
-  const ingested: NormalizedEvent[] = [];
-  const nudges: WechatMemoNudgeInput[] = [];
-  const alerts: HubOwnerAlertInput[] = [];
-
-  let atmosphere: WechatAtmosphere = {
-    chatId: 'group@chatroom',
-    healthy: true,
-    paused: false,
-    messageCount: 0,
-    lastMessageAt: null,
-    lastHumanMessageAt: null,
-    secondsSinceLastMessage: 3600,
-    ownSpokeSince: false,
-    quiet: true,
-    recentMessages: [],
-    ...opts.atmosphere,
-  };
-
-  let nudgeHandler =
-    opts.nudgeHandler ??
-    (async (input: WechatMemoNudgeInput): Promise<WechatMemoNudgeResult> => ({
-      status: 'queued',
-      sessionId: input.targetSessionId ?? undefined,
-    }));
-  let atmosphereHandler = opts.atmosphereHandler;
-  let jobStatusHandler = opts.jobStatusHandler;
-  const jobStatusQueries: WechatMemoJobStatusQuery[] = [];
-  const sentInputs: WechatSendInput[] = [];
-  let ownerRevision: number | undefined;
-
-  const transport: WechatTransport = {
-    async send(input) {
-      sentInputs.push(input);
-      return { status: 'sent', deliveryId: 'del_1' };
-    },
-    async triggerMemoNudge(input, signal) {
-      nudges.push(input);
-      return nudgeHandler(input, signal);
-    },
-    async queryMemoJobStatus(input, signal) {
-      jobStatusQueries.push(input);
-      if (jobStatusHandler) {
-        return jobStatusHandler(input, signal);
-      }
-      return { found: false };
-    },
-    async recentMessages() {
-      return atmosphere.recentMessages;
-    },
-    async getAtmosphere(params, signal) {
-      if (atmosphereHandler) {
-        return atmosphereHandler(params, signal);
-      }
-      return { ...atmosphere, chatId: params.chatId };
-    },
-    async status() {
-      return {
-        ok: true,
-        mode: 'cordis',
-        healthy: true,
-        controllerId: 'wxid_owner',
-        ...(ownerRevision !== undefined ? { ownerRevision } : {}),
-      };
-    },
-  };
-
-  const hub = createHubService(undefined, {
-    db,
-    guard: createDoorGuard(),
-    wardrobe: null,
-  });
-  hub.registerWechatTransport(transport);
-  hub.registerOwnerAlertHandler(
-    opts.ownerAlertHandler ??
-      ((alert) => {
-        alerts.push(alert);
-        return true;
-      }),
-  );
-
-  const baseIngest = hub.ingest.bind(hub);
-  (hub as unknown as { ingest: HubService['ingest'] }).ingest = async (event) => {
-    ingested.push(event);
-    return baseIngest(event);
-  };
-
-  return {
-    db,
-    hub,
-    ingested,
-    nudges,
-    alerts,
-    jobStatusQueries,
-    sentInputs,
-    setOwnerRevision(next?: number) {
-      ownerRevision = next;
-    },
-    setAtmosphere(next: Partial<WechatAtmosphere>) {
-      atmosphere = { ...atmosphere, ...next };
-    },
-    setAtmosphereHandler(
-      fn?: (
-        params: { chatId: string; sinceMinutes?: number; limit?: number; quietThresholdSeconds?: number },
-        signal?: AbortSignal,
-      ) => Promise<WechatAtmosphere>,
-    ) {
-      atmosphereHandler = fn;
-    },
-    setJobStatusHandler(
-      fn?: (
-        input: WechatMemoJobStatusQuery,
-        signal?: AbortSignal,
-      ) => Promise<WechatMemoJobStatusResult | null>,
-    ) {
-      jobStatusHandler = fn;
-    },
-    setNudgeHandler(
-      fn: (input: WechatMemoNudgeInput, signal?: AbortSignal) => Promise<WechatMemoNudgeResult>,
-    ) {
-      nudgeHandler = fn;
-    },
-    close() {
-      db.close();
-    },
-  };
-}
-
-function makeExec(sessionId: string): ToolExecutionContext {
-  return {
-    agent: {
-      id: sessionId,
-      session: {
-        header: { delegationDepth: 0 },
-      },
-    },
-  };
-}
+import {
+  createPlanTestHarness as createHarness,
+  createSilentLogger,
+  makeExec,
+} from './helpers.js';
 
 describe('Trigger-Memo P0/P1/P2 Review Regression Suite', () => {
   it('P0-01: supersedes queued occurrence instead of mutating in-place, rejects stale receipts, handles transient/permanent skip, and reconciles stranded active plans', async () => {

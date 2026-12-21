@@ -24,32 +24,8 @@ import {
   registerMemoTools,
   resolveMemoVaultVisibility,
   type MemoToolDefinition,
-  type ToolExecutionContext,
 } from '../src/index.js';
-
-function makeExec(
-  sessionId: string,
-  opts: {
-    delegationDepth?: number;
-    origin?: string;
-    parentSessionId?: string;
-    rootSessionId?: string;
-  } = {},
-): ToolExecutionContext {
-  return {
-    agent: {
-      id: sessionId,
-      session: {
-        header: {
-          delegationDepth: opts.delegationDepth ?? 0,
-          origin: opts.origin,
-          parentSessionId: opts.parentSessionId,
-          rootSessionId: opts.rootSessionId,
-        },
-      },
-    },
-  };
-}
+import { makeExec } from './helpers.js';
 
 function createMockWechatTransport(controllerId?: string): WechatTransport {
   return {

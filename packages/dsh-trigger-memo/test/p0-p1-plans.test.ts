@@ -1,17 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { createDoorGuard, createHubService, openHubDb } from '@local/dsh-hub';
-import type {
-  HubOwnerAlertInput,
-  HubService,
-  MemoPlanRecord,
-  MemoRecord,
-  NormalizedEvent,
-  WechatAtmosphere,
-  WechatMemoNudgeInput,
-  WechatMemoNudgeResult,
-  WechatTransport,
-} from '@local/dsh-hub/contracts';
+import type { MemoPlanRecord, MemoRecord } from '@local/dsh-hub/contracts';
 import {
   MemoAuthorizationError,
   MemoEngine,
@@ -20,131 +9,14 @@ import {
   parseTimestampToUtcIso,
   pickRandomFireAt,
   registerMemoTools,
-  type MemoLogger,
   type MemoToolDefinition,
-  type ToolExecutionContext,
   type WebSearchClient,
 } from '../src/index.js';
-
-interface HarnessOptions {
-  atmosphere?: Partial<WechatAtmosphere>;
-  nudgeHandler?: (
-    input: WechatMemoNudgeInput,
-    signal?: AbortSignal,
-  ) => Promise<WechatMemoNudgeResult>;
-}
-
-function createSilentLogger(): MemoLogger {
-  return {
-    info: () => undefined,
-    warn: () => undefined,
-    error: () => undefined,
-    debug: () => undefined,
-  };
-}
-
-function createTestHarness(opts: HarnessOptions = {}) {
-  const db = openHubDb({ inMemory: true });
-  const ingested: NormalizedEvent[] = [];
-  const nudges: WechatMemoNudgeInput[] = [];
-  const alerts: HubOwnerAlertInput[] = [];
-
-  let atmosphere: WechatAtmosphere = {
-    chatId: 'group@chatroom',
-    healthy: true,
-    paused: false,
-    messageCount: 0,
-    lastMessageAt: null,
-    lastHumanMessageAt: null,
-    secondsSinceLastMessage: 3600,
-    ownSpokeSince: false,
-    quiet: true,
-    recentMessages: [],
-    ...opts.atmosphere,
-  };
-
-  let nudgeHandler =
-    opts.nudgeHandler ??
-    (async (input: WechatMemoNudgeInput): Promise<WechatMemoNudgeResult> => ({
-      status: 'queued',
-      sessionId: input.targetSessionId ?? undefined,
-    }));
-
-  const transport: WechatTransport = {
-    async send() {
-      return { status: 'sent', deliveryId: 'del_1' };
-    },
-    async triggerMemoNudge(input, signal) {
-      nudges.push(input);
-      return nudgeHandler(input, signal);
-    },
-    async queryMemoJobStatus() {
-      return { found: false };
-    },
-    async recentMessages() {
-      return atmosphere.recentMessages;
-    },
-    async getAtmosphere(params) {
-      return { ...atmosphere, chatId: params.chatId };
-    },
-    async status() {
-      return { ok: true, mode: 'cordis', healthy: true, controllerId: 'wxid_owner' };
-    },
-  };
-
-  const hub = createHubService(undefined, {
-    db,
-    guard: createDoorGuard(),
-    wardrobe: null,
-  });
-  hub.registerWechatTransport(transport);
-  hub.registerOwnerAlertHandler((alert) => {
-    alerts.push(alert);
-    return true;
-  });
-
-  const baseIngest = hub.ingest.bind(hub);
-  (hub as unknown as { ingest: HubService['ingest'] }).ingest = async (event) => {
-    ingested.push(event);
-    return baseIngest(event);
-  };
-
-  return {
-    db,
-    hub,
-    ingested,
-    nudges,
-    alerts,
-    setAtmosphere(next: Partial<WechatAtmosphere>) {
-      atmosphere = { ...atmosphere, ...next };
-    },
-    setNudgeHandler(
-      fn: (input: WechatMemoNudgeInput, signal?: AbortSignal) => Promise<WechatMemoNudgeResult>,
-    ) {
-      nudgeHandler = fn;
-    },
-    close() {
-      db.close();
-    },
-  };
-}
-
-function makeExec(
-  sessionId: string,
-  opts: { delegationDepth?: number; origin?: string } = {},
-): ToolExecutionContext {
-  return {
-    agent: {
-      id: sessionId,
-      session: {
-        header: {
-          delegationDepth: opts.delegationDepth ?? 0,
-          origin: opts.origin,
-        },
-      },
-    },
-  };
-}
+import {
+  createPlanTestHarness as createTestHarness,
+  createSilentLogger,
+  makeExec,
+} from './helpers.js';
 
 describe('P0 Reliability Fixes', () => {
   it('normalizes timestamps to strict UTC ISO and rejects invalid or past timestamps on creation', () => {

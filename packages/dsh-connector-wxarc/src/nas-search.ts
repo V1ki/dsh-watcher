@@ -169,7 +169,6 @@ interface TrackedNasItem {
   item: NasSearchItem;
   targetSession: string;
   pageStartCursor: string | null;
-  pageNextCursor: string | null;
   pageIndex: number;
 }
 
@@ -321,10 +320,6 @@ export function parseNasTimeBoundMs(
   }
   const parsed = Date.parse(trimmed);
   return Number.isFinite(parsed) ? parsed : null;
-}
-
-function parseTimeBoundMs(raw: string | number | undefined, isUpperBound: boolean): number | null {
-  return parseNasTimeBoundMs(raw, isUpperBound);
 }
 
 function itemTimestampMs(ts: number | undefined): number | null {
@@ -830,21 +825,22 @@ function filterItems(
   });
 }
 
+function getFetcherCache<T>(
+  store: WeakMap<FetchLike, Map<string, T>>,
+  fetcher: FetchLike,
+): Map<string, T> {
+  let map = store.get(fetcher);
+  if (!map) {
+    map = new Map();
+    store.set(fetcher, map);
+  }
+  return map;
+}
+
 const sessionsCacheByFetcher = new WeakMap<
   FetchLike,
   Map<string, { expiresAt: number; sessions: NasSessionEntry[] }>
 >();
-
-function getFetcherSessionsCache(
-  fetcher: FetchLike,
-): Map<string, { expiresAt: number; sessions: NasSessionEntry[] }> {
-  let map = sessionsCacheByFetcher.get(fetcher);
-  if (!map) {
-    map = new Map();
-    sessionsCacheByFetcher.set(fetcher, map);
-  }
-  return map;
-}
 
 function normalizeNasSessionEntry(raw: unknown): NasSessionEntry | null {
   if (!raw || typeof raw !== 'object') {
@@ -899,17 +895,6 @@ const sessionCookieCacheByFetcher = new WeakMap<
   Map<string, { expiresAt: number; cookie: string }>
 >();
 
-function getFetcherCookieCache(
-  fetcher: FetchLike,
-): Map<string, { expiresAt: number; cookie: string }> {
-  let map = sessionCookieCacheByFetcher.get(fetcher);
-  if (!map) {
-    map = new Map();
-    sessionCookieCacheByFetcher.set(fetcher, map);
-  }
-  return map;
-}
-
 export function clearNasSessionCookie(fetcher: FetchLike, baseUrl: string): void {
   sessionCookieCacheByFetcher.get(fetcher)?.delete(baseUrl);
 }
@@ -942,7 +927,7 @@ export async function getNasSessionCookie(
   if (!auth.passwordFile) {
     return undefined;
   }
-  const cache = getFetcherCookieCache(auth.fetcher);
+  const cache = getFetcherCache(sessionCookieCacheByFetcher, auth.fetcher);
   const now = Date.now();
   if (!forceRefresh) {
     const cached = cache.get(auth.baseUrl);
@@ -967,7 +952,7 @@ export async function listNasSessions(
   signal?: AbortSignal,
 ): Promise<NasSessionEntry[]> {
   const auth = resolveNasAuthContext(options);
-  const cache = getFetcherSessionsCache(auth.fetcher);
+  const cache = getFetcherCache(sessionsCacheByFetcher, auth.fetcher);
   const cached = cache.get(auth.baseUrl);
   const now = Date.now();
   if (cached && cached.expiresAt > now) {
@@ -983,7 +968,7 @@ export async function listNasSessions(
     ? rawPayload
     : rawPayload && typeof rawPayload === 'object' && Array.isArray((rawPayload as Record<string, unknown>).sessions)
       ? ((rawPayload as Record<string, unknown>).sessions as unknown[])
-      : extractResponseArray(rawPayload);
+      : extractNasResponseArray(rawPayload);
   const sessions = rawList
     .map(normalizeNasSessionEntry)
     .filter((entry): entry is NasSessionEntry => entry !== null);
@@ -1121,6 +1106,104 @@ function paginateLocalSortedItems(
   };
 }
 
+function resolveLocalArchiveTargetPath(
+  archivePath: string,
+): { path: string } | { error: string } {
+  if (!existsSync(archivePath)) {
+    return { error: `NAS 只读归档路径不存在：${archivePath}` };
+  }
+  const st = statSync(archivePath);
+  if (st.isDirectory()) {
+    const appDb = join(archivePath, 'app-state', 'app.db');
+    if (existsSync(appDb) && statSync(appDb).isFile()) {
+      return { path: appDb };
+    }
+    return { error: `NAS 只读归档目录未包含 app-state/app.db：${archivePath}` };
+  }
+  if (!st.isFile()) {
+    return { error: `NAS 只读归档路径必须是文件或归档目录：${archivePath}` };
+  }
+  return { path: archivePath };
+}
+
+function readLocalJsonRows(targetPath: string): unknown[] {
+  const raw = readFileSync(targetPath, 'utf8');
+  if (targetPath.endsWith('.json')) {
+    const obj = JSON.parse(raw) as unknown;
+    if (Array.isArray(obj)) {
+      return obj;
+    }
+    if (obj && typeof obj === 'object' && Array.isArray((obj as { items?: unknown[] }).items)) {
+      return (obj as { items: unknown[] }).items;
+    }
+    return [];
+  }
+  const parsedRows: unknown[] = [];
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    try {
+      parsedRows.push(JSON.parse(trimmed));
+    } catch {
+      void 0;
+    }
+  }
+  return parsedRows;
+}
+
+function buildMessagesSelect(
+  colNames: Set<string>,
+  hasNamesTable: boolean,
+): { alias: string; selectSql: string } {
+  const hasLocalTypeCol = colNames.has('local_type');
+  if (colNames.has('session_name') && colNames.has('sender_id')) {
+    const ltCol = hasLocalTypeCol ? ', local_type' : '';
+    return {
+      alias: '',
+      selectSql: `SELECT id, session, session_name, sender, sender_id, text, ts${ltCol} FROM messages`,
+    };
+  }
+  if (hasNamesTable) {
+    const ltCol = hasLocalTypeCol ? ', m.local_type' : '';
+    return {
+      alias: 'm.',
+      selectSql: `SELECT m.id, m.session, COALESCE(ns.name, '') AS session_name, COALESCE(nu.name, m.sender) AS sender_name, m.sender, m.text, m.ts${ltCol} FROM messages m LEFT JOIN names ns ON ns.username = m.session LEFT JOIN names nu ON nu.username = m.sender`,
+    };
+  }
+  const ltCol = hasLocalTypeCol ? ', local_type' : '';
+  return {
+    alias: '',
+    selectSql: `SELECT id, session, sender, text, ts${ltCol} FROM messages`,
+  };
+}
+
+function buildNasSearchResult(
+  query: string,
+  limit: number,
+  output: LocalArchiveSearchOutput,
+): NasSearchResult {
+  return {
+    ok: true,
+    readOnly: true,
+    source: 'nas_wxarc_archive',
+    untrustedReferenceMaterial: true,
+    warning: UNTRUSTED_NAS_MATERIAL_WARNING,
+    query,
+    count: output.items.length,
+    limit,
+    truncated: output.truncated,
+    hasMore: output.hasMore,
+    ...(output.totalMatched !== undefined ? { totalMatched: output.totalMatched } : {}),
+    ...(output.remaining !== undefined ? { remaining: output.remaining } : {}),
+    ...(output.remainingAtLeast !== undefined
+      ? { remainingAtLeast: output.remainingAtLeast }
+      : {}),
+    ...(output.nextCursor !== undefined ? { nextCursor: output.nextCursor } : {}),
+    ...(output.scannedRange !== undefined ? { scannedRange: output.scannedRange } : {}),
+    items: output.items,
+  };
+}
+
 function searchLocalArchive(
   archivePath: string,
   query: string,
@@ -1131,43 +1214,14 @@ function searchLocalArchive(
   limit: number,
   parsedCursor: NasCursorPayload | null,
 ): LocalArchiveSearchOutput {
-  if (!existsSync(archivePath)) {
-    throw new Error(`NAS 只读归档路径不存在：${archivePath}`);
+  const resolved = resolveLocalArchiveTargetPath(archivePath);
+  if ('error' in resolved) {
+    throw new Error(resolved.error);
   }
-  let targetPath = archivePath;
-  const st = statSync(targetPath);
-  if (st.isDirectory()) {
-    const appDb = join(targetPath, 'app-state', 'app.db');
-    if (existsSync(appDb) && statSync(appDb).isFile()) {
-      targetPath = appDb;
-    } else {
-      throw new Error(`NAS 只读归档目录未包含 app-state/app.db：${archivePath}`);
-    }
-  } else if (!st.isFile()) {
-    throw new Error(`NAS 只读归档路径必须是文件或归档目录：${archivePath}`);
-  }
+  const targetPath = resolved.path;
 
   if (targetPath.endsWith('.jsonl') || targetPath.endsWith('.json')) {
-    const raw = readFileSync(targetPath, 'utf8');
-    const parsedRows: unknown[] = [];
-    if (targetPath.endsWith('.json')) {
-      const obj = JSON.parse(raw) as unknown;
-      if (Array.isArray(obj)) {
-        parsedRows.push(...obj);
-      } else if (obj && typeof obj === 'object' && Array.isArray((obj as { items?: unknown[] }).items)) {
-        parsedRows.push(...(obj as { items: unknown[] }).items);
-      }
-    } else {
-      for (const line of raw.split(/\r?\n/)) {
-        const trimmed = line.trim();
-        if (!trimmed) continue;
-        try {
-          parsedRows.push(JSON.parse(trimmed));
-        } catch {
-          void 0;
-        }
-      }
-    }
+    const parsedRows = readLocalJsonRows(targetPath);
     let oldestMs: number | null = null;
     let newestMs: number | null = null;
     const normalized: NasSearchItem[] = [];
@@ -1188,11 +1242,7 @@ function searchLocalArchive(
 
   const db = new DatabaseSync(targetPath, { readOnly: true });
   try {
-    const tables = (
-      db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as unknown as Array<{
-        name: string;
-      }>
-    ).map((r) => r.name);
+    const tables = readSqliteTableNames(db);
 
     let resolvedSessionIds: Set<string> | undefined;
 
@@ -1247,8 +1297,7 @@ function searchLocalArchive(
 
       const whereClauses: string[] = [];
       const sqlParams: Array<string | number> = [];
-      const useNamesJoin = !(hasSessionNameCol && colNames.has('sender_id')) && hasNamesTable;
-      const alias = useNamesJoin ? 'm.' : '';
+      const { alias, selectSql } = buildMessagesSelect(colNames, hasNamesTable);
 
       if (query) {
         whereClauses.push(`instr(lower(${alias}text), lower(?)) > 0`);
@@ -1279,18 +1328,7 @@ function searchLocalArchive(
 
       const whereSql = whereClauses.length > 0 ? `WHERE ${whereClauses.join(' AND ')}` : '';
       const orderBySql = hasIdCol ? `${alias}ts DESC, ${alias}id DESC` : `${alias}ts DESC`;
-      const hasLocalTypeCol = colNames.has('local_type');
-      let baseSelectSql: string;
-      if (hasSessionNameCol && colNames.has('sender_id')) {
-        const ltCol = hasLocalTypeCol ? ', local_type' : '';
-        baseSelectSql = `SELECT id, session, session_name, sender, sender_id, text, ts${ltCol} FROM messages ${whereSql} ORDER BY ${orderBySql} LIMIT ? OFFSET ?`;
-      } else if (hasNamesTable) {
-        const ltCol = hasLocalTypeCol ? ', m.local_type' : '';
-        baseSelectSql = `SELECT m.id, m.session, COALESCE(ns.name, '') AS session_name, COALESCE(nu.name, m.sender) AS sender_name, m.sender, m.text, m.ts${ltCol} FROM messages m LEFT JOIN names ns ON ns.username = m.session LEFT JOIN names nu ON nu.username = m.sender ${whereSql} ORDER BY ${orderBySql} LIMIT ? OFFSET ?`;
-      } else {
-        const ltCol = hasLocalTypeCol ? ', local_type' : '';
-        baseSelectSql = `SELECT id, session, sender, text, ts${ltCol} FROM messages ${whereSql} ORDER BY ${orderBySql} LIMIT ? OFFSET ?`;
-      }
+      const baseSelectSql = `${selectSql} ${whereSql} ORDER BY ${orderBySql} LIMIT ? OFFSET ?`;
       const stmt = db.prepare(baseSelectSql);
 
       const useCutoff = hasCursorCutoff(parsedCursor);
@@ -1470,15 +1508,25 @@ function searchLocalArchive(
   }
 }
 
+function readSqliteTableNames(db: DatabaseSync): string[] {
+  return (
+    db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as unknown as Array<{
+      name: string;
+    }>
+  ).map((r) => r.name);
+}
+
+interface NasFetchInit {
+  method?: string;
+  headers?: Record<string, string>;
+  body?: string;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}
+
 export async function fetchNasWithAuth(
   url: string,
-  init: {
-    method?: string;
-    headers?: Record<string, string>;
-    body?: string;
-    timeoutMs?: number;
-    signal?: AbortSignal;
-  },
+  init: NasFetchInit,
   auth: NasAuthContext,
 ): Promise<FetchResponseLike> {
   const timeoutMs = Math.max(1000, Number(init.timeoutMs) || auth.timeoutMs);
@@ -1512,13 +1560,7 @@ export async function fetchNasWithAuth(
 
 export async function fetchNasJsonWithAuth(
   url: string,
-  init: {
-    method?: string;
-    headers?: Record<string, string>;
-    body?: string;
-    timeoutMs?: number;
-    signal?: AbortSignal;
-  },
+  init: NasFetchInit,
   auth: NasAuthContext,
 ): Promise<unknown> {
   const response = await fetchNasWithAuth(
@@ -1557,10 +1599,6 @@ export function extractNasResponseArray(payload: unknown): unknown[] {
   return [];
 }
 
-function extractResponseArray(payload: unknown): unknown[] {
-  return extractNasResponseArray(payload);
-}
-
 export function extractNasNextCursor(payload: unknown): string | null {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
     return null;
@@ -1575,47 +1613,20 @@ export function extractNasNextCursor(payload: unknown): string | null {
   return null;
 }
 
-function extractNextCursor(payload: unknown): string | null {
-  return extractNasNextCursor(payload);
-}
-
 async function fetchNasPage(
   auth: NasAuthContext,
   params: URLSearchParams,
   preferMessagesApi: boolean,
   signal?: AbortSignal,
 ): Promise<unknown> {
-  if (preferMessagesApi) {
-    try {
-      return await fetchNasJsonWithAuth(
-        `${auth.baseUrl}/api/messages?${params.toString()}`,
-        { signal },
-        auth,
-      );
-    } catch (err) {
-      if (err instanceof WxarcBridgeHttpError && err.statusCode === 404) {
-        return fetchNasJsonWithAuth(
-          `${auth.baseUrl}/api/search?${params.toString()}`,
-          { signal },
-          auth,
-        );
-      }
-      throw err;
-    }
-  }
+  const primaryPath = preferMessagesApi ? '/api/messages' : '/api/search';
+  const fallbackPath = preferMessagesApi ? '/api/search' : '/search';
+  const qs = params.toString();
   try {
-    return await fetchNasJsonWithAuth(
-      `${auth.baseUrl}/api/search?${params.toString()}`,
-      { signal },
-      auth,
-    );
+    return await fetchNasJsonWithAuth(`${auth.baseUrl}${primaryPath}?${qs}`, { signal }, auth);
   } catch (err) {
     if (err instanceof WxarcBridgeHttpError && err.statusCode === 404) {
-      return fetchNasJsonWithAuth(
-        `${auth.baseUrl}/search?${params.toString()}`,
-        { signal },
-        auth,
-      );
+      return fetchNasJsonWithAuth(`${auth.baseUrl}${fallbackPath}?${qs}`, { signal }, auth);
     }
     throw err;
   }
@@ -1641,8 +1652,8 @@ export async function searchNasArchive(
   }
   const sessionFilter = typeof input.session === 'string' ? input.session.trim() : '';
   const senderFilter = typeof input.sender === 'string' ? input.sender.trim() : '';
-  const sinceMs = parseTimeBoundMs(input.since, false);
-  const untilMs = parseTimeBoundMs(input.until, true);
+  const sinceMs = parseNasTimeBoundMs(input.since, false);
+  const untilMs = parseNasTimeBoundMs(input.until, true);
   if (!query && !sessionFilter && !senderFilter && sinceMs === null && untilMs === null) {
     throw new TypeError(
       'wxarc_nas_search requires a query or at least one filter (session, sender, since, until)',
@@ -1651,21 +1662,13 @@ export async function searchNasArchive(
   const limit = clampLimit(input.limit);
 
   if (sinceMs !== null && untilMs !== null && sinceMs > untilMs) {
-    return {
-      ok: true,
-      readOnly: true,
-      source: 'nas_wxarc_archive',
-      untrustedReferenceMaterial: true,
-      warning: UNTRUSTED_NAS_MATERIAL_WARNING,
-      query,
-      count: 0,
-      limit,
+    return buildNasSearchResult(query, limit, {
+      items: [],
       truncated: false,
       hasMore: false,
       totalMatched: 0,
       remaining: 0,
-      items: [],
-    };
+    });
   }
 
   const trimmedArchivePath = options.archivePath?.trim() || '';
@@ -1682,26 +1685,7 @@ export async function searchNasArchive(
       limit,
       parsedCursor,
     );
-    return {
-      ok: true,
-      readOnly: true,
-      source: 'nas_wxarc_archive',
-      untrustedReferenceMaterial: true,
-      warning: UNTRUSTED_NAS_MATERIAL_WARNING,
-      query,
-      count: local.items.length,
-      limit,
-      truncated: local.truncated,
-      hasMore: local.hasMore,
-      ...(local.totalMatched !== undefined ? { totalMatched: local.totalMatched } : {}),
-      ...(local.remaining !== undefined ? { remaining: local.remaining } : {}),
-      ...(local.remainingAtLeast !== undefined
-        ? { remainingAtLeast: local.remainingAtLeast }
-        : {}),
-      ...(local.nextCursor !== undefined ? { nextCursor: local.nextCursor } : {}),
-      ...(local.scannedRange !== undefined ? { scannedRange: local.scannedRange } : {}),
-      items: local.items,
-    };
+    return buildNasSearchResult(query, limit, local);
   }
 
   const auth = resolveNasAuthContext(options);
@@ -1721,21 +1705,13 @@ export async function searchNasArchive(
       );
       const matched = resolveNasSessions(allSessions, sessionFilter);
       if (matched.length === 0) {
-        return {
-          ok: true,
-          readOnly: true,
-          source: 'nas_wxarc_archive',
-          untrustedReferenceMaterial: true,
-          warning: UNTRUSTED_NAS_MATERIAL_WARNING,
-          query,
-          count: 0,
-          limit,
+        return buildNasSearchResult(query, limit, {
+          items: [],
           truncated: false,
           hasMore: false,
           ...(!parsedCursor ? { totalMatched: 0 } : {}),
           remaining: 0,
-          items: [],
-        };
+        });
       }
       resolvedTargets = matched.slice(0, MAX_RESOLVED_SESSIONS);
     } catch (err) {
@@ -1865,7 +1841,7 @@ export async function searchNasArchive(
       totalPagesFetched += 1;
       state.pagesFetched += 1;
 
-      const pageItems = extractResponseArray(rawPayload)
+      const pageItems = extractNasResponseArray(rawPayload)
         .map(normalizeNasItem)
         .filter((item): item is NasSearchItem => item !== null)
         .map((item) => ({
@@ -1888,7 +1864,7 @@ export async function searchNasArchive(
         }
       }
 
-      const serverNext = extractNextCursor(rawPayload);
+      const serverNext = extractNasNextCursor(rawPayload);
       state.lastServerNext = serverNext;
 
       const isPreWindowSkipPage =
@@ -1949,7 +1925,6 @@ export async function searchNasArchive(
           item,
           targetSession: target.session,
           pageStartCursor,
-          pageNextCursor: serverNext,
           pageIndex: targetPageIndex,
         });
       }
@@ -2093,15 +2068,8 @@ export async function searchNasArchive(
   const remainingAtLeast =
     !allTargetsComplete && leftoverCount > 0 ? leftoverCount : undefined;
 
-  return {
-    ok: true,
-    readOnly: true,
-    source: 'nas_wxarc_archive',
-    untrustedReferenceMaterial: true,
-    warning: UNTRUSTED_NAS_MATERIAL_WARNING,
-    query,
-    count: items.length,
-    limit,
+  return buildNasSearchResult(query, limit, {
+    items,
     truncated: hasMore,
     hasMore,
     ...(totalMatched !== undefined ? { totalMatched } : {}),
@@ -2109,8 +2077,7 @@ export async function searchNasArchive(
     ...(remainingAtLeast !== undefined ? { remainingAtLeast } : {}),
     ...(nextCursor !== undefined ? { nextCursor } : {}),
     scannedRange: buildScannedRange(oldestMs, newestMs, totalPagesFetched, anyHitCap),
-    items,
-  };
+  });
 }
 
 function clampContextWindow(raw: unknown): number {
@@ -2168,43 +2135,14 @@ function readLocalArchiveContext(
   before: number,
   after: number,
 ): NasContextResult | null {
-  if (!existsSync(archivePath)) {
+  const resolved = resolveLocalArchiveTargetPath(archivePath);
+  if ('error' in resolved) {
     return null;
   }
-  let targetPath = archivePath;
-  const st = statSync(targetPath);
-  if (st.isDirectory()) {
-    const appDb = join(targetPath, 'app-state', 'app.db');
-    if (existsSync(appDb) && statSync(appDb).isFile()) {
-      targetPath = appDb;
-    } else {
-      return null;
-    }
-  } else if (!st.isFile()) {
-    return null;
-  }
+  const targetPath = resolved.path;
 
   if (targetPath.endsWith('.jsonl') || targetPath.endsWith('.json')) {
-    const raw = readFileSync(targetPath, 'utf8');
-    const parsedRows: unknown[] = [];
-    if (targetPath.endsWith('.json')) {
-      const obj = JSON.parse(raw) as unknown;
-      if (Array.isArray(obj)) {
-        parsedRows.push(...obj);
-      } else if (obj && typeof obj === 'object' && Array.isArray((obj as { items?: unknown[] }).items)) {
-        parsedRows.push(...(obj as { items: unknown[] }).items);
-      }
-    } else {
-      for (const line of raw.split(/\r?\n/)) {
-        const trimmed = line.trim();
-        if (!trimmed) continue;
-        try {
-          parsedRows.push(JSON.parse(trimmed));
-        } catch {
-          void 0;
-        }
-      }
-    }
+    const parsedRows = readLocalJsonRows(targetPath);
     const ordered = parsedRows
       .map(normalizeNasItem)
       .filter((x): x is NasSearchItem => x !== null && (x.session || '') === session)
@@ -2214,11 +2152,7 @@ function readLocalArchiveContext(
 
   const db = new DatabaseSync(targetPath, { readOnly: true });
   try {
-    const tables = (
-      db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as unknown as Array<{
-        name: string;
-      }>
-    ).map((r) => r.name);
+    const tables = readSqliteTableNames(db);
 
     const ordered: NasSearchItem[] = [];
     if (tables.includes('messages')) {
@@ -2227,31 +2161,10 @@ function readLocalArchiveContext(
           (c) => c.name,
         ),
       );
-      const hasNamesTable = tables.includes('names');
-      const hasLocalTypeCol = colNames.has('local_type');
-      let rows: Array<Record<string, unknown>>;
-      if (colNames.has('session_name') && colNames.has('sender_id')) {
-        const ltCol = hasLocalTypeCol ? ', local_type' : '';
-        rows = db
-          .prepare(
-            `SELECT id, session, session_name, sender, sender_id, text, ts${ltCol} FROM messages WHERE session = ? ORDER BY ts ASC, id ASC`,
-          )
-          .all(session) as unknown as Array<Record<string, unknown>>;
-      } else if (hasNamesTable) {
-        const ltCol = hasLocalTypeCol ? ', m.local_type' : '';
-        rows = db
-          .prepare(
-            `SELECT m.id, m.session, COALESCE(ns.name, '') AS session_name, COALESCE(nu.name, m.sender) AS sender_name, m.sender, m.text, m.ts${ltCol} FROM messages m LEFT JOIN names ns ON ns.username = m.session LEFT JOIN names nu ON nu.username = m.sender WHERE m.session = ? ORDER BY m.ts ASC, m.id ASC`,
-          )
-          .all(session) as unknown as Array<Record<string, unknown>>;
-      } else {
-        const ltCol = hasLocalTypeCol ? ', local_type' : '';
-        rows = db
-          .prepare(
-            `SELECT id, session, sender, text, ts${ltCol} FROM messages WHERE session = ? ORDER BY ts ASC, id ASC`,
-          )
-          .all(session) as unknown as Array<Record<string, unknown>>;
-      }
+      const { alias, selectSql } = buildMessagesSelect(colNames, tables.includes('names'));
+      const rows = db
+        .prepare(`${selectSql} WHERE ${alias}session = ? ORDER BY ${alias}ts ASC, ${alias}id ASC`)
+        .all(session) as unknown as Array<Record<string, unknown>>;
       for (const row of rows) {
         const item = normalizeNasItem(row);
         if (item) ordered.push(item);
@@ -2319,26 +2232,9 @@ export async function getNasArchiveContext(
     params.set('after', String(after));
   }
 
-  let rawPayload: unknown;
-  try {
-    rawPayload = await fetchNasJsonWithAuth(
-      `${auth.baseUrl}/api/messages?${params.toString()}`,
-      { signal },
-      auth,
-    );
-  } catch (err) {
-    if (err instanceof WxarcBridgeHttpError && err.statusCode === 404) {
-      rawPayload = await fetchNasJsonWithAuth(
-        `${auth.baseUrl}/api/search?${params.toString()}`,
-        { signal },
-        auth,
-      );
-    } else {
-      throw err;
-    }
-  }
+  const rawPayload = await fetchNasPage(auth, params, true, signal);
 
-  const ordered = extractResponseArray(rawPayload)
+  const ordered = extractNasResponseArray(rawPayload)
     .map(normalizeNasItem)
     .filter((item): item is NasSearchItem => item !== null && (!item.session || item.session === session))
     .sort((a, b) => (a.ts ?? 0) - (b.ts ?? 0));

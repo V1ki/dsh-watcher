@@ -14,7 +14,8 @@ import type {
   PreparedCommitOptions,
 } from './cua.js';
 import type { NativeUiFn } from './native-ui.js';
-import { buildNativeSendState, findEnabledSendButton } from './outgoing-image.js';
+import { assertSendAllowed, isNativeInputCleared } from './native-ui-ax.js';
+import { createOutgoingInputGuards, findEnabledSendButton } from './outgoing-image.js';
 import { sessionPoint } from './session-position.js';
 import type { DesktopLayout } from './session-position.js';
 import { validateAccount } from './source.js';
@@ -147,54 +148,26 @@ export class OutgoingStickerSender {
     const beforeClickHook = job.beforeClickSend ?? this.beforeClickSend ?? cua.beforeClickSend;
     let handoffToCommit = false;
     let pasted = false;
-    let nativeUiSession: string | undefined;
-    let assertInput: ((s: AbortSignal, expected: string) => Promise<{ st: CuaAppState; nodes: CuaNode[] }>) | null = null;
-    let pressKey: ((key: string, s: AbortSignal) => Promise<Record<string, unknown>>) | null = null;
+    let clearPastedDraft: ((s: AbortSignal) => Promise<void>) | null = null;
     try {
       let state = await cua.openChat(job.rule, signal);
-      nativeUiSession = state.nativeUi?.session;
-      if (nativeUiSession && !cua.nativeUi) {
+      const activeNativeUiSession = state.nativeUi?.session;
+      if (activeNativeUiSession && !cua.nativeUi) {
         throw new Error('微信原生界面辅助未配置');
       }
       state = await cua.focusInput(state, title, signal);
       const wid = state.info?.window?.id;
-      const activeNativeUiSession = nativeUiSession;
-      assertInput = async (s: AbortSignal, expected: string): Promise<{ st: CuaAppState; nodes: CuaNode[] }> => {
-        if (activeNativeUiSession) {
-          const axState = await cua.state(s);
-          const res = await cua.nativeUi!(
-            { action: 'read_input', expectedSession: activeNativeUiSession },
-            s,
-          );
-          if (
-            axState.info?.frontmostApp !== 'com.tencent.xinWeChat' ||
-            axState.info?.window?.id !== wid ||
-            !res.ok ||
-            res.sessionWxid !== activeNativeUiSession ||
-            !res.inputVisible ||
-            res.draftText !== expected ||
-            !res.inputFocused ||
-            res.hasRefer
-          ) {
-            throw new Error('表情发送前会话、焦点或草稿已改变');
-          }
-          return buildNativeSendState(axState, res, activeNativeUiSession, title);
-        }
-        const st = await cua.state(s);
-        const { input: field, nodes } = cua.chat(st, title);
-        if (
-          st.info?.frontmostApp !== 'com.tencent.xinWeChat' ||
-          st.info?.window?.id !== wid ||
-          field.value !== expected ||
-          !field.states?.includes('focused') ||
-          nodes.some((n) => n.title === '删除引用消息')
-        ) {
-          throw new Error('表情发送前会话、焦点或草稿已改变');
-        }
-        return { st, nodes };
-      };
-      pressKey = (key: string, s: AbortSignal): Promise<Record<string, unknown>> =>
-        cua.call('pressKey', { key, windowId: wid }, s, true);
+      const { assertInput, pressKey, clearPastedDraft: clearDraft } = createOutgoingInputGuards(
+        cua,
+        {
+          title,
+          windowId: wid,
+          nativeUiSession: activeNativeUiSession,
+          inputChangedError: '表情发送前会话、焦点或草稿已改变',
+          clearDraftError: '表情草稿清理后发送按钮仍可用',
+        },
+      );
+      clearPastedDraft = clearDraft;
       await assertInput(signal, '');
       const snap = await cua.pasteboard({ action: 'snapshot' }, signal);
       let own: number | undefined;
@@ -213,29 +186,6 @@ export class OutgoingStickerSender {
           } catch {}
         }
       }
-      const verifiedInput = assertInput;
-      const verifiedKey = pressKey;
-      const clearPastedStickerDraft = async (s: AbortSignal): Promise<void> => {
-        await verifiedInput(s, '\uFFFC');
-        await verifiedKey('Cmd+a', s);
-        await verifiedKey('Backspace', s);
-        const { st, nodes } = await verifiedInput(s, '');
-        if (activeNativeUiSession) {
-          if (st.nativeUi?.sendButtonEnabled) {
-            throw new Error('表情草稿清理后发送按钮仍可用');
-          }
-        } else if (
-          nodes.some(
-            (n) =>
-              n.role === 'AXButton' &&
-              n.title === '发送' &&
-              Boolean(n.states?.includes('enabled')) &&
-              !n.states?.includes('disabled'),
-          )
-        ) {
-          throw new Error('表情草稿清理后发送按钮仍可用');
-        }
-      };
       let used = false;
       let discarded = false;
       const commit: PreparedCommit = async (
@@ -245,7 +195,7 @@ export class OutgoingStickerSender {
         if (used) throw new Error('表情已尝试发送');
         if (discarded) throw new Error('表情草稿已清理');
         try {
-          const { nodes, st } = await verifiedInput(s, '\uFFFC');
+          const { nodes, st } = await assertInput(s, '\uFFFC');
           const sendButton = findEnabledSendButton(nodes, !activeNativeUiSession, '表情发送按钮不可核实');
           if (beforeClickHook) {
             const gate = await beforeClickHook({
@@ -258,13 +208,7 @@ export class OutgoingStickerSender {
               button: sendButton,
               nativeUi: Boolean(activeNativeUiSession),
             });
-            if (gate === false || (gate && typeof gate === 'object' && gate.allow === false)) {
-              const reason =
-                gate && typeof gate === 'object' && typeof gate.reason === 'string' && gate.reason.trim()
-                  ? gate.reason.trim()
-                  : '发送前校验拦截，未点击发送';
-              throw new Error(reason);
-            }
+            assertSendAllowed(gate);
           }
           let point: { x: number; y: number } | undefined;
           if (activeNativeUiSession) {
@@ -277,7 +221,7 @@ export class OutgoingStickerSender {
               { signal: s, timeout: 5000 },
             );
             ({ point } = sessionPoint(sendButton.frame, st.info?.window?.bounds, JSON.parse(stdout) as DesktopLayout, false));
-            await verifiedInput(s, '\uFFFC');
+            await assertInput(s, '\uFFFC');
           }
           const before = this.confirm?.tail() ?? 0;
           await commitOptions?.onBeforeClick?.();
@@ -297,14 +241,8 @@ export class OutgoingStickerSender {
                   s,
                 );
               }
-              const cleared = Boolean(
-                after.ok &&
-                  after.sessionWxid === activeNativeUiSession &&
-                  after.inputVisible &&
-                  after.draftText === '' &&
-                  !after.sendButtonEnabled &&
-                  !after.hasRefer,
-              );
+              const cleared =
+                isNativeInputCleared(after, activeNativeUiSession) && !after.sendButtonEnabled;
               if (!this.confirm) {
                 return {
                   confirmed: cleared,
@@ -318,14 +256,14 @@ export class OutgoingStickerSender {
                 return { confirmed: false, detail: '点击发送后表情草稿未清空，不自动重发' };
               }
             }
-            return await this.confirmDelivery(before, job.session, s, verifiedInput);
+            return await this.confirmDelivery(before, job.session, s, assertInput);
           } finally {
             staged.cleanup();
           }
         } catch (err) {
           if (!used) {
             try {
-              await clearPastedStickerDraft(AbortSignal.timeout(5000));
+              await clearDraft(AbortSignal.timeout(5000));
               discarded = true;
             } catch {}
             staged.cleanup();
@@ -336,7 +274,7 @@ export class OutgoingStickerSender {
       commit.discard = async (s: AbortSignal): Promise<void> => {
         if (used || discarded) return;
         try {
-          await clearPastedStickerDraft(s);
+          await clearDraft(s);
           discarded = true;
         } finally {
           staged.cleanup();
@@ -348,13 +286,9 @@ export class OutgoingStickerSender {
       return commit;
     } finally {
       if (!handoffToCommit) {
-        if (pasted && assertInput && pressKey) {
+        if (pasted && clearPastedDraft) {
           try {
-            const cleanupSignal = AbortSignal.timeout(5000);
-            await assertInput(cleanupSignal, '\uFFFC');
-            await pressKey('Cmd+a', cleanupSignal);
-            await pressKey('Backspace', cleanupSignal);
-            await assertInput(cleanupSignal, '');
+            await clearPastedDraft(AbortSignal.timeout(5000));
           } catch {}
         }
         staged.cleanup();

@@ -4,7 +4,7 @@ import {
   clampNativeTimeoutMs,
   classifyNativeHelperError,
   compactNativeText,
-  findLastNativeJsonRecord,
+  parseNativeEnvelope,
   spawnNativeHelper,
 } from './native-helper-runner.js';
 import type { Rect } from './session-position.js';
@@ -142,15 +142,9 @@ export function parseNativeUiOutput(
   stderr: string,
   exitCode: number | null,
 ): NativeUiResult {
-  const parsed = findLastNativeJsonRecord(stdout);
-  if (parsed) {
-    const ok = parsed.ok === true;
-    const code =
-      typeof parsed.code === 'string' && parsed.code.trim()
-        ? parsed.code.trim()
-        : ok
-          ? 'ok'
-          : 'helper_error';
+  const envelope = parseNativeEnvelope(stdout);
+  if (envelope) {
+    const { parsed, ok, code } = envelope;
     const rawDetail =
       typeof parsed.error === 'string' && parsed.error.trim()
         ? parsed.error

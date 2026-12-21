@@ -12,25 +12,38 @@ import type {
 import { resolveEffectiveChatPolicy } from './admin.js';
 import type { AdminPolicyLike } from './admin.js';
 import {
-  normalizeProactiveMemoRef,
   normalizeProactiveMentions,
   normalizeProactiveParts,
+  verifyExpectedOwnId,
 } from './automation.js';
 import type { MemoNudgeQueueInput, MemoNudgeQueueResult } from './automation.js';
 import {
-  constantTimeTokenMatch,
-  extractHostname,
-  parseMemoNudgeBody,
-  readJsonBody,
+  handleBridgeHttpRequest,
+  resolveBridgeToken,
   sendJson,
+  type BridgeSendSharedFields,
+  type BridgeStatusSharedFields,
 } from './bridge.js';
 import { loadLocalImage } from './outgoing-image.js';
-import { normalizeWechatReceiptOrigin, parseStoredReceiptOrigin } from './transport.js';
+import {
+  checkProactiveDeliveryReplay,
+  checkStagedDraftReplay,
+  ensureProactiveDeliveryTable,
+  getProactiveDeliveryByKey,
+  getProactiveDeliveryStatusByKey,
+  normalizeProactiveMemoRef,
+  normalizeRecentSessionQuery,
+  parseStoredProactiveMemoRef,
+  queryProactiveMemoDeliveryStatus,
+  readRecentSessionMessages,
+  recoverInterruptedProactiveDeliveries,
+  resolveProactiveReceiptOrigin,
+  stageProactiveDraft,
+  updateProactiveDeliveryStatus,
+  upsertProactiveDelivery,
+  type ProactiveDeliveryRow,
+} from './proactive-delivery-store.js';
 
-const DEFAULT_FALLBACK_ORIGIN = 'http://localhost';
-const DEFAULT_RECENT_LIMIT = 20;
-const MAX_RECENT_LIMIT = 200;
-const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
 const SHANGHAI_UTC_OFFSET_MINUTES = 8 * 60;
 const QUIET_HOURS_START_MINUTES = 23 * 60;
 const QUIET_HOURS_END_MINUTES = 8 * 60 + 30;
@@ -49,20 +62,8 @@ function isShanghaiQuietHours(timestampMs: number): boolean {
 
 export type HostBridgeDeliveryStatus = 'sent' | 'staged' | 'uncertain' | 'skipped' | 'failed';
 
-export interface HostBridgeSendRequest {
+export interface HostBridgeSendRequest extends BridgeSendSharedFields {
   chatId: string;
-  text: string | string[];
-  imagePath?: string;
-  stickerId?: string;
-  mentions?: string[];
-  idempotencyKey: string;
-  mode?: 'send' | 'draft';
-  reason?: string;
-  expectedOwnId?: string;
-  memoRef?: WechatSendMemoRef;
-  requireOwnerId?: string | null;
-  ownerRevision?: number | null;
-  receiptOrigin?: WechatReceiptOrigin;
 }
 
 export interface HostBridgeSendResponse {
@@ -100,14 +101,7 @@ export interface HostBridgeRecentResponse {
   ownSpokeSince: boolean;
 }
 
-export interface HostBridgeStatusResponse {
-  ok: boolean;
-  healthy: boolean;
-  ownId?: string;
-  controllerId?: string;
-  ownerRevision?: number;
-  queueDepth: number;
-  activeDeliveryId: string | null;
+export interface HostBridgeStatusResponse extends BridgeStatusSharedFields {
   detail?: string;
 }
 
@@ -165,57 +159,8 @@ export interface HostBridgeOptions {
   now?: () => number;
 }
 
-interface ProactiveDeliveryRow {
-  id: string;
-  idempotency_key: string;
-  session: string;
-  parts_json: string;
-  mode: string;
-  status: string;
-  detail: string;
-  reason: string;
-  clicked_at: number | null;
-  created_at: number;
-  updated_at: number;
-  memo_ref_json?: string | null;
-  require_owner_id?: string | null;
-  owner_revision?: number | null;
-  origin_meta?: string | null;
-}
-
-interface EventTableRow {
-  seq: number;
-  payload: string;
-}
-
 export function ensureHostBridgeTables(db: DatabaseSync): void {
-  db.exec(`CREATE TABLE IF NOT EXISTS proactive_deliveries (
-    id TEXT PRIMARY KEY,
-    idempotency_key TEXT NOT NULL UNIQUE,
-    session TEXT NOT NULL,
-    parts_json TEXT NOT NULL,
-    mode TEXT NOT NULL,
-    status TEXT NOT NULL,
-    detail TEXT NOT NULL DEFAULT '',
-    reason TEXT NOT NULL DEFAULT '',
-    clicked_at INTEGER,
-    created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL
-  )`);
-  db.exec(
-    'CREATE INDEX IF NOT EXISTS idx_proactive_deliveries_session_created ON proactive_deliveries (session, created_at DESC)',
-  );
-  const columns = db
-    .prepare('PRAGMA table_info(proactive_deliveries)')
-    .all() as unknown as Array<{ name: string }>;
-  for (const column of ['own_id', 'persona_id', 'memo_ref_json', 'require_owner_id', 'origin_meta']) {
-    if (!columns.some((item) => item.name === column)) {
-      db.exec('ALTER TABLE proactive_deliveries ADD COLUMN ' + column + ' TEXT');
-    }
-  }
-  if (!columns.some((item) => item.name === 'owner_revision')) {
-    db.exec('ALTER TABLE proactive_deliveries ADD COLUMN owner_revision INTEGER');
-  }
+  ensureProactiveDeliveryTable(db);
 }
 
 function tableExists(db: DatabaseSync, tableName: string): boolean {
@@ -232,12 +177,6 @@ function normalizeParts(
   return normalizeProactiveParts(text, allowEmpty);
 }
 
-function normalizeTimestampMs(rawTs: unknown): number {
-  const num = Number(rawTs);
-  if (!Number.isFinite(num) || num <= 0) return 0;
-  return num < 10_000_000_000 ? Math.floor(num * 1000) : Math.floor(num);
-}
-
 function formatError(err: unknown): string {
   if (err instanceof Error) return err.message;
   return String(err);
@@ -247,17 +186,6 @@ class HostPreClickAbortError extends Error {
   constructor(message: string) {
     super(message);
     this.name = 'HostPreClickAbortError';
-  }
-}
-
-function parseHostMemoRefJson(raw: string | null | undefined): WechatSendMemoRef | null {
-  if (typeof raw !== 'string' || !raw.trim()) {
-    return null;
-  }
-  try {
-    return normalizeProactiveMemoRef(JSON.parse(raw));
-  } catch {
-    return null;
   }
 }
 
@@ -312,7 +240,7 @@ function resolveProtectedDeliveryFields(
 
   const hasRawStoredMemoRef =
     typeof existing?.memo_ref_json === 'string' && existing.memo_ref_json.trim().length > 0;
-  const storedMemoRef = parseHostMemoRefJson(existing?.memo_ref_json);
+  const storedMemoRef = parseStoredProactiveMemoRef(existing?.memo_ref_json);
   if (hasRawStoredMemoRef && !storedMemoRef) {
     return { ok: false, detail: 'protected_delivery_conflict' };
   }
@@ -468,21 +396,11 @@ export class WxarcHostBridge {
   }
 
   private recoverInterruptedDeliveries(): void {
-    this.db
-      .prepare(
-        `UPDATE proactive_deliveries
-         SET status = 'uncertain',
-             detail = 'Interrupted during active send before restart; never automatically replayed',
-             updated_at = ?
-         WHERE status = 'sending'`,
-      )
-      .run(this.now());
+    recoverInterruptedProactiveDeliveries(this.db, this.now());
   }
 
   private resolveToken(): string {
-    const raw =
-      typeof this.tokenProvider === 'function' ? this.tokenProvider() : this.tokenProvider;
-    return typeof raw === 'string' ? raw.trim() : '';
+    return resolveBridgeToken(this.tokenProvider);
   }
 
   getOwnId(): string {
@@ -517,24 +435,31 @@ export class WxarcHostBridge {
   private checkHostPreClickGuards(params: {
     deliveryId: string;
     session: string;
+    boundOwnId: string;
     memoRef: WechatSendMemoRef | null;
     requireOwnerId: string | null;
     expectedOwnerRevision: number | null;
     alreadyClicked?: boolean;
     partIndex?: number;
     totalSteps?: number;
+    skipEligibilityCheck?: boolean;
   }): HostBridgeSendResponse | null {
     const {
       deliveryId,
       session,
+      boundOwnId,
       memoRef,
       requireOwnerId,
       expectedOwnerRevision,
       alreadyClicked = false,
       partIndex,
       totalSteps,
+      skipEligibilityCheck = false,
     } = params;
-    const rejectGuard = (reasonCode: string, transient: boolean): HostBridgeSendResponse => {
+    const rejectGuard = (
+      reasonCode: string,
+      mode: 'failed' | 'transient' | 'skipped',
+    ): HostBridgeSendResponse => {
       if (alreadyClicked) {
         const partLabel =
           typeof partIndex === 'number' && typeof totalSteps === 'number'
@@ -544,14 +469,18 @@ export class WxarcHostBridge {
         this.updateDeliveryStatus(deliveryId, 'uncertain', detail);
         return { status: 'uncertain', deliveryId, detail };
       }
-      if (transient) {
-        const detail = `Pre-send prepare failed: ${reasonCode}`;
-        this.updateDeliveryStatus(deliveryId, 'failed', detail);
-        return { status: 'failed', deliveryId, detail };
+      if (mode === 'skipped') {
+        this.updateDeliveryStatus(deliveryId, 'skipped', reasonCode);
+        return { status: 'skipped', deliveryId, detail: reasonCode };
       }
-      this.updateDeliveryStatus(deliveryId, 'skipped', reasonCode);
-      return { status: 'skipped', deliveryId, detail: reasonCode };
+      const detail = mode === 'transient' ? `Pre-send prepare failed: ${reasonCode}` : reasonCode;
+      this.updateDeliveryStatus(deliveryId, 'failed', detail);
+      return { status: 'failed', deliveryId, detail };
     };
+    const ownCheck = verifyExpectedOwnId(boundOwnId, this.getOwnId(), { rejectNewlyBound: true });
+    if (!ownCheck.ok) {
+      return rejectGuard(ownCheck.detail, 'failed');
+    }
     const liveOwnerId = this.getControllerId();
     const liveOwnerRevision = this.getOwnerRevision();
     if (requireOwnerId !== null || expectedOwnerRevision !== null) {
@@ -562,32 +491,32 @@ export class WxarcHostBridge {
         expectedOwnerRevision !== null &&
         (liveOwnerRevision === undefined || liveOwnerRevision !== expectedOwnerRevision);
       if (ownerIdMismatch || sessionNotOwner || ownerRevMismatch) {
-        return rejectGuard('owner_changed', false);
+        return rejectGuard('owner_changed', 'skipped');
       }
     }
-    if (!memoRef) {
+    if (skipEligibilityCheck || !memoRef) {
       return null;
     }
     const isOwnerChat = Boolean(liveOwnerId && session === liveOwnerId);
     if (!isOwnerChat && this.isChatPaused(session)) {
-      return rejectGuard('chat_paused', false);
+      return rejectGuard('chat_paused', 'skipped');
     }
     const nowMs = this.now();
     if (typeof memoRef.expiresAt === 'string' && memoRef.expiresAt.trim()) {
       const expiresMs = Date.parse(memoRef.expiresAt);
       if (Number.isFinite(expiresMs) && nowMs >= expiresMs) {
-        return rejectGuard('memo_expired', false);
+        return rejectGuard('memo_expired', 'skipped');
       }
     }
     const isNonOwnerGroup = Boolean(
       session && session.endsWith('@chatroom') && (!liveOwnerId || session !== liveOwnerId),
     );
     if (isNonOwnerGroup && isShanghaiQuietHours(nowMs)) {
-      return rejectGuard('quiet_hours', false);
+      return rejectGuard('quiet_hours', 'skipped');
     }
     const checker = this.resolveEligibilityChecker();
     if (!checker) {
-      return rejectGuard('eligibility_checker_unavailable', true);
+      return rejectGuard('eligibility_checker_unavailable', 'transient');
     }
     let result: MemoEligibilityResult | undefined;
     try {
@@ -599,14 +528,17 @@ export class WxarcHostBridge {
           : null,
       );
     } catch {
-      return rejectGuard('eligibility_check_error', true);
+      return rejectGuard('eligibility_check_error', 'transient');
     }
     if (!result || typeof result.eligible !== 'boolean') {
-      return rejectGuard('eligibility_check_error', true);
+      return rejectGuard('eligibility_check_error', 'transient');
     }
     if (!result.eligible) {
       const reasonCode = result.reasonCode || 'memo_ineligible';
-      return rejectGuard(reasonCode, HOST_TRANSIENT_ELIGIBILITY_REASONS.has(reasonCode));
+      return rejectGuard(
+        reasonCode,
+        HOST_TRANSIENT_ELIGIBILITY_REASONS.has(reasonCode) ? 'transient' : 'skipped',
+      );
     }
     return null;
   }
@@ -615,101 +547,11 @@ export class WxarcHostBridge {
     if (typeof this.automation?.queryMemoJobStatus === 'function') {
       return this.automation.queryMemoJobStatus(input);
     }
-    type HostProactiveLookupRow = {
-      id: string;
-      idempotency_key: string;
-      session: string;
-      status: string;
-      detail: string;
-      updated_at: number;
-      memo_ref_json: string | null;
-    };
-    const keys: string[] = [];
-    const addKey = (value: string | null | undefined): void => {
-      if (typeof value !== 'string') return;
-      const trimmed = value.trim();
-      if (!trimmed) return;
-      if (!keys.includes(trimmed)) keys.push(trimmed);
-      if (trimmed.startsWith('memo:')) {
-        const stripped = trimmed.slice('memo:'.length).trim();
-        if (stripped && !keys.includes(stripped)) keys.push(stripped);
-      }
-    };
-    addKey(input?.idempotencyKey);
-    addKey(input?.sourceKey);
-    let hit: HostProactiveLookupRow | undefined;
-    const byKey = this.db.prepare(
-      'SELECT id, idempotency_key, session, status, detail, updated_at, memo_ref_json FROM proactive_deliveries WHERE idempotency_key = ?',
+    return queryProactiveMemoDeliveryStatus(
+      this.db,
+      input,
+      (updatedAt) => updatedAt || this.now(),
     );
-    for (const key of keys) {
-      const row = byKey.get(key) as HostProactiveLookupRow | undefined;
-      if (row) {
-        hit = row;
-        break;
-      }
-    }
-    const cleanMemoId = typeof input?.memoId === 'string' ? input.memoId.trim() : '';
-    if (!hit && cleanMemoId) {
-      hit = this.db
-        .prepare(
-          `SELECT id, idempotency_key, session, status, detail, updated_at, memo_ref_json
-           FROM proactive_deliveries
-           WHERE json_extract(memo_ref_json, '$.memoId') = ?
-           ORDER BY updated_at DESC
-           LIMIT 1`,
-        )
-        .get(cleanMemoId) as HostProactiveLookupRow | undefined;
-    }
-    if (!hit) {
-      return { found: false };
-    }
-    let status: WechatMemoJobStatusResult['status'];
-    if (hit.status === 'sent') {
-      status = 'sent';
-    } else if (hit.status === 'uncertain' || hit.status === 'sending') {
-      status = 'uncertain';
-    } else if (hit.status === 'staged') {
-      status = 'draft';
-    } else if (hit.status === 'skipped') {
-      status = 'cancelled';
-    } else if (hit.status === 'failed') {
-      status = 'failed';
-    } else {
-      status = 'queued';
-    }
-    const storedMemoRef = parseHostMemoRefJson(hit.memo_ref_json);
-    const rawSession = typeof hit.session === 'string' ? hit.session.trim() : '';
-    const roomKey = rawSession
-      ? rawSession.startsWith('wechat:')
-        ? rawSession
-        : `wechat:${rawSession}`
-      : null;
-    const deliveryKey =
-      typeof hit.idempotency_key === 'string' && hit.idempotency_key.trim()
-        ? hit.idempotency_key.trim()
-        : null;
-    return {
-      found: true,
-      status,
-      ...(status === 'sent'
-        ? { sentAt: new Date(hit.updated_at || this.now()).toISOString() }
-        : {}),
-      detail: hit.detail || hit.status,
-      memoId: storedMemoRef?.memoId ?? null,
-      planId: storedMemoRef?.planId ?? null,
-      occurrenceSeq:
-        typeof storedMemoRef?.occurrenceSeq === 'number' &&
-        Number.isFinite(storedMemoRef.occurrenceSeq)
-          ? Math.trunc(storedMemoRef.occurrenceSeq)
-          : null,
-      planRevision:
-        typeof storedMemoRef?.planRevision === 'number' &&
-        Number.isFinite(storedMemoRef.planRevision)
-          ? Math.trunc(storedMemoRef.planRevision)
-          : null,
-      deliveryKey,
-      roomKey,
-    };
   }
 
   private getPersonaId(session: string): string {
@@ -776,15 +618,7 @@ export class WxarcHostBridge {
     if (!chatId) {
       throw new Error('chatId is required');
     }
-
-    const limit = Math.max(
-      1,
-      Math.min(MAX_RECENT_LIMIT, Math.floor(Number(params.limit) || DEFAULT_RECENT_LIMIT)),
-    );
-    const sinceTsMs =
-      params.sinceTs !== undefined && Number.isFinite(Number(params.sinceTs))
-        ? normalizeTimestampMs(params.sinceTs)
-        : 0;
+    const { limit, sinceTsMs } = normalizeRecentSessionQuery(params);
 
     if (this.listener && !this.isHealthy() && typeof this.listener.tick === 'function') {
       try {
@@ -797,79 +631,21 @@ export class WxarcHostBridge {
     const healthy = this.isHealthy();
     const paused = this.isChatPaused(chatId);
     const ownId = this.getOwnId();
-    const messages: HostBridgeMessage[] = [];
-
-    if (tableExists(this.db, 'events')) {
-      const rows = this.db
-        .prepare(
-          `SELECT seq, payload
-           FROM events
-           WHERE kind = 'text' AND json_extract(payload, '$.session') = ?
-           ORDER BY seq DESC
-           LIMIT ?`,
-        )
-        .all(chatId, limit) as unknown as EventTableRow[];
-
-      for (const row of rows) {
-        try {
-          const parsed = JSON.parse(row.payload) as Record<string, unknown>;
-          const tsMs = normalizeTimestampMs(parsed.ts ?? parsed.timestamp);
-          if (sinceTsMs > 0 && tsMs > 0 && tsMs < sinceTsMs) {
-            continue;
-          }
-          const senderId =
-            typeof parsed.senderId === 'string'
-              ? parsed.senderId
-              : typeof parsed.sender_id === 'string'
-                ? parsed.sender_id
-                : undefined;
-          const sender = typeof parsed.sender === 'string' ? parsed.sender : undefined;
-          const isOwn =
-            parsed.isOwn === true ||
-            parsed.is_own === true ||
-            (Boolean(ownId) && (senderId === ownId || sender === ownId));
-          const text = typeof parsed.text === 'string' ? parsed.text : '';
-          messages.push({
-            seq: row.seq,
-            chatId,
-            sender,
-            senderId,
-            isOwn,
-            text,
-            timestamp: tsMs,
-          });
-        } catch {
-          void 0;
-        }
-      }
-    }
-
-    messages.reverse();
-
-    let lastMessageAt: number | null = null;
-    let ownSpokeSince = false;
-    for (const msg of messages) {
-      if (msg.timestamp > 0 && (lastMessageAt === null || msg.timestamp > lastMessageAt)) {
-        lastMessageAt = msg.timestamp;
-      }
-      if (msg.isOwn && (sinceTsMs === 0 || msg.timestamp >= sinceTsMs)) {
-        ownSpokeSince = true;
-      }
-    }
-
-    const nowMs = this.now();
-    const secondsSinceLastMessage =
-      lastMessageAt !== null ? Math.max(0, Math.floor((nowMs - lastMessageAt) / 1000)) : null;
+    const recent = readRecentSessionMessages(this.db, {
+      chatId,
+      limit,
+      sinceTsMs,
+      ownId,
+      now: () => this.now(),
+      skipIfMissingTable: true,
+    });
 
     return {
       chatId,
       healthy,
       paused,
       ownId: ownId || undefined,
-      messages,
-      lastMessageAt,
-      secondsSinceLastMessage,
-      ownSpokeSince,
+      ...recent,
     };
   }
 
@@ -919,21 +695,14 @@ export class WxarcHostBridge {
       return { status: 'failed', detail: 'mentions requires at least one text segment' };
     }
 
-    const currentOwnId = this.getOwnId();
-    const expectedOwnId =
-      typeof input.expectedOwnId === 'string' ? input.expectedOwnId.trim() : '';
-    if (expectedOwnId && currentOwnId && expectedOwnId !== currentOwnId) {
+    const entryOwnCheck = verifyExpectedOwnId(input.expectedOwnId, this.getOwnId());
+    if (!entryOwnCheck.ok) {
       return {
         status: 'failed',
-        detail: `Account ownId mismatch: expected "${expectedOwnId}", bridge bound to "${currentOwnId}"`,
+        detail: entryOwnCheck.detail,
       };
     }
-    if (expectedOwnId && !currentOwnId) {
-      return {
-        status: 'failed',
-        detail: `Account ownId verification failed: bridge has no configured ownId (expected "${expectedOwnId}")`,
-      };
-    }
+    const boundOwnId = entryOwnCheck.expectedOwnId || entryOwnCheck.currentOwnId;
 
     const inFlight = this.inFlightDeliveries.get(idempotencyKey);
     if (inFlight) {
@@ -950,35 +719,10 @@ export class WxarcHostBridge {
       );
     }
 
-    const existing = this.db
-      .prepare('SELECT * FROM proactive_deliveries WHERE idempotency_key = ?')
-      .get(idempotencyKey) as ProactiveDeliveryRow | undefined;
-
-    if (existing) {
-      const existingSession = typeof existing.session === 'string' ? existing.session.trim() : '';
-      if (existingSession && session && existingSession !== session) {
-        return {
-          status: 'failed',
-          detail: 'idempotency_key_target_mismatch',
-        };
-      }
-      const existingOrigin = parseStoredReceiptOrigin(existing.origin_meta);
-      if (existing.status === 'sent') {
-        return {
-          status: 'sent',
-          deliveryId: existing.id,
-          detail: 'Idempotent replay: already sent',
-          idempotentReplay: true,
-          ...(existingOrigin ? { receiptOrigin: existingOrigin } : {}),
-        };
-      }
-      if (existing.status === 'uncertain' || existing.status === 'sending') {
-        return {
-          status: 'uncertain',
-          deliveryId: existing.id,
-          detail: existing.detail || 'Previous delivery uncertain; never automatically replayed',
-        };
-      }
+    const existing = getProactiveDeliveryByKey(this.db, idempotencyKey);
+    const existingReplay = checkProactiveDeliveryReplay(existing, session);
+    if (existingReplay) {
+      return existingReplay;
     }
 
     const resolvedProtection = resolveProtectedDeliveryFields(existing, session, input);
@@ -990,15 +734,9 @@ export class WxarcHostBridge {
       };
     }
 
-    if (existing && existing.status === 'staged' && mode === 'draft') {
-      const existingOrigin = parseStoredReceiptOrigin(existing.origin_meta);
-      return {
-        status: 'staged',
-        deliveryId: existing.id,
-        detail: existing.detail || 'Draft already staged',
-        idempotentReplay: true,
-        ...(existingOrigin ? { receiptOrigin: existingOrigin } : {}),
-      };
+    const stagedReplay = checkStagedDraftReplay(existing, mode);
+    if (stagedReplay) {
+      return stagedReplay;
     }
 
     const nowMs = this.now();
@@ -1008,79 +746,21 @@ export class WxarcHostBridge {
       ...(imagePath ? [`[image:${imagePath}]`] : []),
       ...(stickerId ? [`[sticker:${stickerId}]`] : []),
     ];
-    const incomingReceiptOrigin = normalizeWechatReceiptOrigin(input.receiptOrigin);
-    const existingReceiptOrigin = parseStoredReceiptOrigin(existing?.origin_meta);
-    const existingFrozen =
-      existing?.status === 'sent' ||
-      existing?.status === 'uncertain' ||
-      existing?.status === 'sending';
-    const existingPartsUnchanged =
-      typeof existing?.parts_json === 'string' &&
-      existing.parts_json === JSON.stringify(storedParts);
-    const fallbackExistingOrigin = existingReceiptOrigin
-      ? existingPartsUnchanged
-        ? existingReceiptOrigin
-        : normalizeWechatReceiptOrigin({
-            ...(existingReceiptOrigin.ownerId !== undefined
-              ? { ownerId: existingReceiptOrigin.ownerId }
-              : {}),
-            ...(existingReceiptOrigin.ownerRevision !== undefined
-              ? { ownerRevision: existingReceiptOrigin.ownerRevision }
-              : {}),
-            ...(existingReceiptOrigin.sessionId !== undefined
-              ? { sessionId: existingReceiptOrigin.sessionId }
-              : {}),
-          })
-      : null;
-    const effectiveReceiptOrigin = existingFrozen
-      ? (existingReceiptOrigin ?? incomingReceiptOrigin)
-      : (incomingReceiptOrigin ?? fallbackExistingOrigin);
-    const originMetaJson = effectiveReceiptOrigin ? JSON.stringify(effectiveReceiptOrigin) : null;
+    const { effectiveReceiptOrigin, originMetaJson } = resolveProactiveReceiptOrigin(
+      existing,
+      storedParts,
+      input.receiptOrigin,
+    );
     const normalizedMemoRef = resolvedProtection.memoRef;
     const memoRefJson = normalizedMemoRef ? JSON.stringify(normalizedMemoRef) : null;
     const requireOwnerId = resolvedProtection.requireOwnerId;
     const expectedOwnerRevision = resolvedProtection.ownerRevision;
-
-    if (mode === 'draft') {
-      this.upsertDelivery({
-        id: deliveryId,
-        idempotencyKey,
-        session,
-        parts: storedParts,
-        mode,
-        status: 'staged',
-        detail: 'Staged as proactive draft',
-        reason,
-        clickedAt: null,
-        nowMs,
-        memoRefJson,
-        requireOwnerId,
-        ownerRevision: expectedOwnerRevision,
-        originMetaJson,
-      });
-      const extras = [
-        ...(imagePath ? ['1 image'] : []),
-        ...(stickerId ? ['1 sticker'] : []),
-      ];
-      return {
-        status: 'staged',
-        deliveryId,
-        detail:
-          extras.length > 0
-            ? `Staged ${normalized.parts.length} segment(s) and ${extras.join(' + ')} for ${session}`
-            : `Staged ${normalized.parts.length} segment(s) for ${session}`,
-        ...(effectiveReceiptOrigin ? { receiptOrigin: effectiveReceiptOrigin } : {}),
-      };
-    }
-
-    this.upsertDelivery({
+    const deliveryRecord = {
       id: deliveryId,
       idempotencyKey,
       session,
       parts: storedParts,
       mode,
-      status: 'queued',
-      detail: 'Queued for serialized GUI delivery',
       reason,
       clickedAt: null,
       nowMs,
@@ -1088,51 +768,35 @@ export class WxarcHostBridge {
       requireOwnerId,
       ownerRevision: expectedOwnerRevision,
       originMetaJson,
+    };
+
+    if (mode === 'draft') {
+      return stageProactiveDraft(this.db, deliveryRecord, {
+        textPartCount: normalized.parts.length,
+        hasImage: Boolean(imagePath),
+        hasSticker: Boolean(stickerId),
+        receiptOrigin: effectiveReceiptOrigin,
+      });
+    }
+
+    upsertProactiveDelivery(this.db, {
+      ...deliveryRecord,
+      status: 'queued',
+      detail: 'Queued for serialized GUI delivery',
     });
 
     const taskPromise: Promise<HostBridgeSendResponse> = this.enqueueSerialized<HostBridgeSendResponse>(
       async (): Promise<HostBridgeSendResponse> => {
       this.activeDeliveryId = deliveryId;
       try {
-        const currentRow = this.db
-          .prepare(
-            'SELECT id, session, status, detail, origin_meta FROM proactive_deliveries WHERE idempotency_key = ?',
-          )
-          .get(idempotencyKey) as
-          | {
-              id: string;
-              session?: string | null;
-              status: string;
-              detail: string;
-              origin_meta?: string | null;
-            }
-          | undefined;
-        const currentRowSession =
-          typeof currentRow?.session === 'string' ? currentRow.session.trim() : '';
-        if (currentRowSession && session && currentRowSession !== session) {
-          return {
-            status: 'failed' as const,
-            detail: 'idempotency_key_target_mismatch',
-          };
-        }
-        if (currentRow?.status === 'sent') {
-          const currentOrigin =
-            parseStoredReceiptOrigin(currentRow.origin_meta) ?? effectiveReceiptOrigin;
-          return {
-            status: 'sent' as const,
-            deliveryId: currentRow.id,
-            detail: 'Idempotent replay: already sent',
-            idempotentReplay: true,
-            ...(currentOrigin ? { receiptOrigin: currentOrigin } : {}),
-          };
-        }
-        if (currentRow?.status === 'uncertain' || currentRow?.status === 'sending') {
-          return {
-            status: 'uncertain' as const,
-            deliveryId: currentRow.id,
-            detail:
-              currentRow.detail || 'Previous delivery uncertain; never automatically replayed',
-          };
+        const currentRow = getProactiveDeliveryStatusByKey(this.db, idempotencyKey);
+        const currentReplay = checkProactiveDeliveryReplay(
+          currentRow,
+          session,
+          effectiveReceiptOrigin,
+        );
+        if (currentReplay) {
+          return currentReplay;
         }
         if (signal?.aborted) {
           this.updateDeliveryStatus(deliveryId, 'failed', 'Aborted before send started');
@@ -1156,13 +820,15 @@ export class WxarcHostBridge {
           };
         }
 
-        const preQueueGuardFailure = this.checkHostPreClickGuards({
+        const guardInput = {
           deliveryId,
           session,
+          boundOwnId,
           memoRef: normalizedMemoRef,
           requireOwnerId,
           expectedOwnerRevision,
-        });
+        };
+        const preQueueGuardFailure = this.checkHostPreClickGuards(guardInput);
         if (preQueueGuardFailure) {
           return preQueueGuardFailure;
         }
@@ -1185,11 +851,7 @@ export class WxarcHostBridge {
             throw new Error(`Invalid onBeforeClick partIndex: ${String(partIndex)}`);
           }
           const guardFailure = this.checkHostPreClickGuards({
-            deliveryId,
-            session,
-            memoRef: normalizedMemoRef,
-            requireOwnerId,
-            expectedOwnerRevision,
+            ...guardInput,
             alreadyClicked: anyClickRecorded,
             partIndex,
             totalSteps: expectedStepCount,
@@ -1242,6 +904,13 @@ export class WxarcHostBridge {
             this.updateDeliveryStatus(deliveryId, 'failed', detail);
             return { status: 'failed', deliveryId, detail };
           }
+          const postVerifyGuardFailure = this.checkHostPreClickGuards({
+            ...guardInput,
+            skipEligibilityCheck: true,
+          });
+          if (postVerifyGuardFailure) {
+            return postVerifyGuardFailure;
+          }
         }
 
         if (this.prepareSend) {
@@ -1252,18 +921,10 @@ export class WxarcHostBridge {
             this.updateDeliveryStatus(deliveryId, 'failed', detail);
             return { status: 'failed', deliveryId, detail };
           }
-        }
-
-        const preClickGuardFailure = this.checkHostPreClickGuards({
-          deliveryId,
-          session,
-          memoRef: normalizedMemoRef,
-          requireOwnerId,
-          expectedOwnerRevision,
-          alreadyClicked: anyClickRecorded,
-        });
-        if (preClickGuardFailure) {
-          return preClickGuardFailure;
+          const preClickGuardFailure = this.checkHostPreClickGuards(guardInput);
+          if (preClickGuardFailure) {
+            return preClickGuardFailure;
+          }
         }
 
         if (!this.deliverParts) {
@@ -1377,7 +1038,7 @@ export class WxarcHostBridge {
           ...(stickerId ? ['1 sticker'] : []),
         ];
         const detail = `Delivered ${deliveredItems.join(' and ')} to ${session}`;
-        this.updateDeliveryStatus(deliveryId, 'sent', detail);
+        this.updateDeliveryStatus(deliveryId, 'sent', detail, boundOwnId);
         return {
           status: 'sent',
           deliveryId,
@@ -1396,67 +1057,13 @@ export class WxarcHostBridge {
     return taskPromise;
   }
 
-  private upsertDelivery(params: {
-    id: string;
-    idempotencyKey: string;
-    session: string;
-    parts: string[];
-    mode: string;
-    status: string;
-    detail: string;
-    reason: string;
-    clickedAt: number | null;
-    nowMs: number;
-    memoRefJson?: string | null;
-    requireOwnerId?: string | null;
-    ownerRevision?: number | null;
-    originMetaJson?: string | null;
-  }): void {
-    this.db
-      .prepare(
-        `INSERT INTO proactive_deliveries (
-           id, idempotency_key, session, parts_json, mode, status, detail, reason,
-           clicked_at, created_at, updated_at, memo_ref_json, require_owner_id, owner_revision, origin_meta
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(idempotency_key) DO UPDATE SET
-           parts_json = excluded.parts_json,
-           mode = excluded.mode,
-           status = excluded.status,
-           detail = excluded.detail,
-           reason = excluded.reason,
-           updated_at = excluded.updated_at,
-           memo_ref_json = COALESCE(excluded.memo_ref_json, proactive_deliveries.memo_ref_json),
-           require_owner_id = COALESCE(excluded.require_owner_id, proactive_deliveries.require_owner_id),
-           owner_revision = COALESCE(excluded.owner_revision, proactive_deliveries.owner_revision),
-           origin_meta = CASE
-             WHEN proactive_deliveries.status IN ('sent', 'uncertain', 'sending')
-             THEN COALESCE(proactive_deliveries.origin_meta, excluded.origin_meta)
-             ELSE excluded.origin_meta
-           END`,
-      )
-      .run(
-        params.id,
-        params.idempotencyKey,
-        params.session,
-        JSON.stringify(params.parts),
-        params.mode,
-        params.status,
-        params.detail,
-        params.reason,
-        params.clickedAt,
-        params.nowMs,
-        params.nowMs,
-        params.memoRefJson ?? null,
-        params.requireOwnerId ?? null,
-        params.ownerRevision ?? null,
-        params.originMetaJson ?? null,
-      );
-  }
-
-  private updateDeliveryStatus(id: string, status: string, detail: string): void {
-    this.db
-      .prepare('UPDATE proactive_deliveries SET status = ?, detail = ?, updated_at = ? WHERE id = ?')
-      .run(status, detail, this.now(), id);
+  private updateDeliveryStatus(
+    id: string,
+    status: string,
+    detail: string,
+    ownId?: string,
+  ): void {
+    updateProactiveDeliveryStatus(this.db, id, status, detail, this.now(), ownId);
   }
 
   private enqueueSerialized<T>(task: () => Promise<T>): Promise<T> {
@@ -1476,150 +1083,22 @@ export class WxarcHostBridge {
   }
 
   async handleHttpRequest(req: IncomingMessage, res: ServerResponse): Promise<boolean> {
-    const parsedUrl = new URL(req.url || '/', DEFAULT_FALLBACK_ORIGIN);
-    const pathname = parsedUrl.pathname;
-    if (!pathname.startsWith('/wxarc/bridge/')) {
-      return false;
-    }
-
-    if (!this.allowLanHost) {
-      const host = extractHostname(req.headers.host);
-      if (host && !LOOPBACK_HOSTS.has(host)) {
-        sendJson(res, 403, { error: 'Forbidden: loopback host required' });
-        return true;
-      }
-    }
-
-    const expectedToken = this.resolveToken();
-    if (!expectedToken) {
-      sendJson(res, 503, { error: 'Bridge Bearer token not configured' });
-      return true;
-    }
-
-    const authHeader = String(req.headers.authorization || '');
-    const prefix = 'Bearer ';
-    if (!authHeader.startsWith(prefix)) {
-      sendJson(res, 401, { error: 'Unauthorized: missing Bearer token' });
-      return true;
-    }
-    const providedToken = authHeader.slice(prefix.length).trim();
-    if (!providedToken || !constantTimeTokenMatch(expectedToken, providedToken)) {
-      sendJson(res, 401, { error: 'Unauthorized: invalid Bearer token' });
-      return true;
-    }
-
-    try {
-      if (pathname === '/wxarc/bridge/status' && req.method === 'GET') {
-        sendJson(res, 200, this.status());
-        return true;
-      }
-
-      if (pathname === '/wxarc/bridge/recent' && (req.method === 'GET' || req.method === 'POST')) {
-        let chatId = '';
-        let limit: number | undefined;
-        let sinceTs: number | undefined;
-
-        if (req.method === 'GET') {
-          chatId =
-            parsedUrl.searchParams.get('chatId') || parsedUrl.searchParams.get('session') || '';
-          const limitParam = parsedUrl.searchParams.get('limit');
-          const sinceParam = parsedUrl.searchParams.get('sinceTs');
-          if (limitParam !== null && limitParam !== '') limit = Number(limitParam);
-          if (sinceParam !== null && sinceParam !== '') sinceTs = Number(sinceParam);
-        } else {
-          const body = await readJsonBody(req);
-          chatId = String(body.chatId || body.session || '');
-          if (body.limit !== undefined) limit = Number(body.limit);
-          if (body.sinceTs !== undefined) sinceTs = Number(body.sinceTs);
-        }
-
-        if (!chatId.trim()) {
-          sendJson(res, 400, { error: 'Missing chatId' });
-          return true;
-        }
-        const result = await this.recentMessages({ chatId, limit, sinceTs });
-        sendJson(res, 200, result);
-        return true;
-      }
-
-      if (pathname === '/wxarc/bridge/memo-nudge' && req.method === 'POST') {
-        const input = parseMemoNudgeBody(await readJsonBody(req));
-        const result = await this.automation?.queueMemoNudge?.(input);
-        sendJson(res, 200, result ?? { status: 'failed', detail: 'wxarc native agent bridge unavailable' });
-        return true;
-      }
-
-      if (
-        pathname === '/wxarc/bridge/memo-status' &&
-        (req.method === 'GET' || req.method === 'POST')
-      ) {
-        let query: WechatMemoJobStatusQuery;
-        if (req.method === 'GET') {
-          const jobIdParam = parsedUrl.searchParams.get('jobId');
-          const parsedJobId =
-            jobIdParam !== null && jobIdParam !== '' && Number.isFinite(Number(jobIdParam))
-              ? Math.trunc(Number(jobIdParam))
-              : null;
-          query = {
-            jobId: parsedJobId,
-            sourceKey: parsedUrl.searchParams.get('sourceKey'),
-            memoId: parsedUrl.searchParams.get('memoId'),
-            idempotencyKey: parsedUrl.searchParams.get('idempotencyKey'),
-          };
-        } else {
-          const body = await readJsonBody(req);
-          query = {
-            jobId:
-              typeof body.jobId === 'number' && Number.isFinite(body.jobId)
-                ? Math.trunc(body.jobId)
-                : null,
-            sourceKey: typeof body.sourceKey === 'string' ? body.sourceKey : null,
-            memoId: typeof body.memoId === 'string' ? body.memoId : null,
-            idempotencyKey: typeof body.idempotencyKey === 'string' ? body.idempotencyKey : null,
-          };
-        }
-        sendJson(res, 200, this.queryMemoJobStatus(query));
-        return true;
-      }
-
-      if (pathname === '/wxarc/bridge/send' && req.method === 'POST') {
-        const body = await readJsonBody(req);
-        const result = await this.send({
-          chatId: String(body.chatId || body.session || ''),
-          text: body.text as string | string[],
-          imagePath: typeof body.imagePath === 'string' ? body.imagePath : undefined,
-          stickerId: typeof body.stickerId === 'string' ? body.stickerId : undefined,
-          ...(body.mentions !== undefined ? { mentions: body.mentions as string[] } : {}),
-          idempotencyKey: String(body.idempotencyKey || ''),
-          mode: body.mode === 'draft' ? 'draft' : 'send',
-          reason: typeof body.reason === 'string' ? body.reason : undefined,
-          expectedOwnId:
-            typeof body.expectedOwnId === 'string' ? body.expectedOwnId : undefined,
+    return handleBridgeHttpRequest(req, res, {
+      allowLanHost: this.allowLanHost,
+      resolveToken: () => this.resolveToken(),
+      status: () => this.status(),
+      recentMessages: (params) => this.recentMessages(params),
+      send: (base, body) =>
+        this.send({
+          ...base,
           ...(body.memoRef !== undefined ? { memoRef: body.memoRef as WechatSendMemoRef } : {}),
-          ...(typeof body.requireOwnerId === 'string' && body.requireOwnerId.trim()
-            ? { requireOwnerId: body.requireOwnerId.trim() }
-            : {}),
-          ...(typeof body.ownerRevision === 'number' && Number.isFinite(body.ownerRevision)
-            ? { ownerRevision: Math.trunc(body.ownerRevision) }
-            : {}),
-          ...(normalizeWechatReceiptOrigin(body.receiptOrigin)
-            ? { receiptOrigin: normalizeWechatReceiptOrigin(body.receiptOrigin)! }
-            : {}),
-        });
-        sendJson(res, 200, result);
-        return true;
-      }
-
-      sendJson(res, 404, { error: 'Not found' });
-      return true;
-    } catch (err) {
-      const statusCode =
-        err instanceof Error && 'statusCode' in err && typeof err.statusCode === 'number'
-          ? err.statusCode
-          : 500;
-      sendJson(res, statusCode, { error: formatError(err) });
-      return true;
-    }
+        }),
+      memoNudge: async (input) => {
+        const result = await this.automation?.queueMemoNudge?.(input);
+        return result ?? { status: 'failed', detail: 'wxarc native agent bridge unavailable' };
+      },
+      queryMemoJobStatus: (query) => this.queryMemoJobStatus(query),
+    });
   }
 
   asHttpListener(): (req: IncomingMessage, res: ServerResponse) => void {

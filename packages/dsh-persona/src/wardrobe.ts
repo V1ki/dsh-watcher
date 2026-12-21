@@ -80,6 +80,7 @@ import {
   FOUNDATION_MATCH_LIMIT,
   FOUNDATION_SOURCE_PREFIX,
   OWNER_SCOPE_PREFIX,
+  PERSONA_MEMORY_COLUMNS,
   type PersonaMemoryFullRow,
   bumpMemoryVersion,
   coerceAudienceTag,
@@ -101,9 +102,10 @@ import { getVaultKnowledgeContextOp, searchVaultKnowledgeOp } from './wardrobe-v
 
 const DEFAULT_CARD_MEMORY_LIMIT = 16;
 const DEFAULT_MAX_MEMORIES_PER_SCOPE = 24;
-const DEFAULT_CATEGORY = DEFAULT_MEMORY_CATEGORY;
-const FOUNDATION_PREFIX = FOUNDATION_SOURCE_PREFIX;
 const SAMPLE_FILENAME = 'owner-style-sample.json';
+const PERSONA_SELECT_SQL = `SELECT p.id, p.revision, p.config, p.style, p.style_meta,
+       (SELECT COUNT(*) FROM persona_memory m WHERE m.persona_id = p.id AND m.revoked_at IS NULL) AS memory_count
+FROM personas p`;
 
 const DEFAULT_NAMES: Record<PersonaKind, string> = {
   double: '我的分身',
@@ -457,24 +459,14 @@ export class PersonaWardrobeImpl implements PersonaWardrobe {
   }
 
   private findPersonaRow(id: string): PersonaRow | undefined {
-    return this.store.db
-      .prepare(
-        `SELECT p.id, p.revision, p.config, p.style, p.style_meta,
-                (SELECT COUNT(*) FROM persona_memory m WHERE m.persona_id = p.id AND m.revoked_at IS NULL) AS memory_count
-         FROM personas p
-         WHERE p.id = ?`,
-      )
-      .get(id) as PersonaRow | undefined;
+    return this.store.db.prepare(`${PERSONA_SELECT_SQL} WHERE p.id = ?`).get(id) as
+      | PersonaRow
+      | undefined;
   }
 
   list(): PersonaRecord[] {
     const rows = this.store.db
-      .prepare(
-        `SELECT p.id, p.revision, p.config, p.style, p.style_meta,
-                (SELECT COUNT(*) FROM persona_memory m WHERE m.persona_id = p.id AND m.revoked_at IS NULL) AS memory_count
-         FROM personas p
-         ORDER BY p.id ASC`,
-      )
+      .prepare(`${PERSONA_SELECT_SQL} ORDER BY p.id ASC`)
       .all() as unknown as PersonaRow[];
     return rows.map(rowToPersonaRecord);
   }
@@ -674,7 +666,7 @@ export class PersonaWardrobeImpl implements PersonaWardrobe {
         const sourceKey =
           item.sourceKey ??
           (input.sourceKey ? (items.length === 1 ? input.sourceKey : `${input.sourceKey}#${idx}`) : null);
-        const category = item.category?.trim() || DEFAULT_CATEGORY;
+        const category = item.category?.trim() || DEFAULT_MEMORY_CATEGORY;
         const visibility = coerceVisibility(item.visibility ?? defaultVisibility, 'room');
         const audienceTag = coerceAudienceTag(
           item.audienceTag ?? defaultAudience,
@@ -765,7 +757,7 @@ export class PersonaWardrobeImpl implements PersonaWardrobe {
           (input.quote ?? '').trim(),
           ts,
           input.sourceKey ?? null,
-          input.category?.trim() || DEFAULT_CATEGORY,
+          input.category?.trim() || DEFAULT_MEMORY_CATEGORY,
           subjectWxid,
           speakerWxid,
           visibility,
@@ -776,10 +768,7 @@ export class PersonaWardrobeImpl implements PersonaWardrobe {
       return Number(res.lastInsertRowid);
     });
     const row = this.store.db
-      .prepare(
-        `SELECT id, persona_id, scope, event_seq, note, quote, at, source_key, category, subject_wxid, speaker_wxid, visibility, audience_tag, edited_at, revoked_at, metadata
-         FROM persona_memory WHERE id = ?`,
-      )
+      .prepare(`SELECT ${PERSONA_MEMORY_COLUMNS} FROM persona_memory WHERE id = ?`)
       .get(id) as unknown as PersonaMemoryFullRow;
     return rowToFullMemoryRecord(row);
   }
@@ -803,7 +792,7 @@ export class PersonaWardrobeImpl implements PersonaWardrobe {
     }
     const rows = this.store.db
       .prepare(
-        `SELECT id, persona_id, scope, event_seq, note, quote, at, source_key, category, subject_wxid, speaker_wxid, visibility, audience_tag, edited_at, revoked_at, metadata
+        `SELECT ${PERSONA_MEMORY_COLUMNS}
          FROM persona_memory
          WHERE ${clauses.join(' AND ')}
          ORDER BY at DESC, id DESC${limitClause}`,
@@ -845,7 +834,9 @@ export class PersonaWardrobeImpl implements PersonaWardrobe {
           .get(id, memoryIdOrSourceKey) as { id: number; metadata: string } | undefined;
       } else {
         const key = memoryIdOrSourceKey.trim();
-        const prefixed = key.startsWith(FOUNDATION_PREFIX) ? key : `${FOUNDATION_PREFIX}${key}`;
+        const prefixed = key.startsWith(FOUNDATION_SOURCE_PREFIX)
+          ? key
+          : `${FOUNDATION_SOURCE_PREFIX}${key}`;
         existing = this.store.db
           .prepare(
             'SELECT id, metadata FROM persona_memory WHERE persona_id = ? AND (source_key = ? OR source_key = ?) AND revoked_at IS NULL',
@@ -1190,10 +1181,10 @@ export class PersonaWardrobeImpl implements PersonaWardrobe {
             const sourceKey = cols.has('source_key') && typeof row.source_key === 'string' ? row.source_key : null;
             const category = cols.has('category') && typeof row.category === 'string' && row.category
               ? row.category
-              : DEFAULT_CATEGORY;
+              : DEFAULT_MEMORY_CATEGORY;
             const metadata = cols.has('metadata') && typeof row.metadata === 'string' ? row.metadata : '{}';
             const defaultVis: MemoryVisibility =
-              scope.startsWith(OWNER_SCOPE_PREFIX) || sourceKey?.startsWith(FOUNDATION_PREFIX)
+              scope.startsWith(OWNER_SCOPE_PREFIX) || sourceKey?.startsWith(FOUNDATION_SOURCE_PREFIX)
                 ? 'owner_private'
                 : 'room';
             const subjectWxid =

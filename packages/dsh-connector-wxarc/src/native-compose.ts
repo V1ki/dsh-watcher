@@ -3,7 +3,7 @@ import {
   clampNativeTimeoutMs,
   classifyNativeHelperError,
   compactNativeText,
-  findLastNativeJsonRecord,
+  parseNativeEnvelope,
   spawnNativeHelper,
 } from './native-helper-runner.js';
 
@@ -96,15 +96,9 @@ export function parseNativeComposeOutput(
   stderr: string,
   exitCode: number | null,
 ): NativeComposeResult {
-  const parsed = findLastNativeJsonRecord(stdout);
-  if (parsed) {
-    const ok = parsed.ok === true;
-    const code =
-      typeof parsed.code === 'string' && parsed.code.trim()
-        ? parsed.code.trim()
-        : ok
-          ? 'ok'
-          : 'helper_error';
+  const envelope = parseNativeEnvelope(stdout);
+  if (envelope) {
+    const { parsed, ok, code } = envelope;
     const quoteApplied = parsed.quoteApplied === true;
     const rawMentions = parsed.mentionsApplied;
     const mentionsApplied =

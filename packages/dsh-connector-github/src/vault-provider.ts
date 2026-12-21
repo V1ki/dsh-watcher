@@ -19,12 +19,15 @@ import {
   VAULT_MAX_LIMIT,
   VAULT_SNIPPET_MAX_LENGTH,
 } from '@local/dsh-hub';
-import type { GitHubRecentEvent, IssueSnapshotState, RepoIssueSnapshotEntry } from './poller.js';
+import type { GitHubRecentEvent, RepoIssueSnapshotEntry } from './poller.js';
 import type { DbHandle, GitHubRepoEntry } from './sink.js';
-import { resolveSqlite, safeJsonParse } from './utils.js';
+import {
+  readRepoIssueSnapshotsFromSqlite,
+  resolveSqlite,
+  safeJsonParse,
+} from './utils.js';
 
 const SOURCE_ID = 'github';
-const REPO_ISSUES_CURSOR_PREFIX = 'state:repo_issues:';
 const MAX_INBOX_SCAN = 500;
 const VALID_VISIBILITIES = new Set<VaultVisibility>(['external', 'work', 'family', 'owner_private']);
 
@@ -110,6 +113,19 @@ function resolveExplicitWardrobeVisibility(
   return null;
 }
 
+function isRepoMarkedPrivate(
+  entry: GitHubRepoEntry | undefined,
+  repoPrivateHint: boolean | undefined,
+): boolean {
+  return Boolean(
+    entry?.sensitive === true ||
+      entry?.private === true ||
+      entry?.visibility === 'private' ||
+      entry?.visibility === 'internal' ||
+      repoPrivateHint === true,
+  );
+}
+
 export function resolveGitHubRepoVaultVisibility(
   repo: string,
   opts: GitHubVisibilityOptions = {},
@@ -119,13 +135,7 @@ export function resolveGitHubRepoVaultVisibility(
   if (explicit) return explicit;
 
   const entry = findRepoEntry(opts.config?.repoMap, trimmed);
-  if (
-    entry?.sensitive === true ||
-    entry?.private === true ||
-    entry?.visibility === 'private' ||
-    entry?.visibility === 'internal' ||
-    opts.repoPrivateHint === true
-  ) {
+  if (isRepoMarkedPrivate(entry, opts.repoPrivateHint)) {
     return 'work';
   }
   if (
@@ -148,16 +158,7 @@ export function resolveGitHubOutboundTargetCircle(
   if (explicit) return explicit;
 
   const entry = findRepoEntry(opts.config?.repoMap, trimmed);
-  if (
-    entry?.sensitive === true ||
-    entry?.private === true ||
-    entry?.visibility === 'private' ||
-    entry?.visibility === 'internal' ||
-    opts.repoPrivateHint === true
-  ) {
-    return 'work';
-  }
-  return 'external';
+  return isRepoMarkedPrivate(entry, opts.repoPrivateHint) ? 'work' : 'external';
 }
 
 function clampInt(value: number | undefined, fallback: number, min: number, max: number): number {
@@ -272,55 +273,52 @@ function formatEventSnippet(ev: StoredEventRecord): string {
   return truncateVaultSnippet(`[${ref}] ${actorPart}${text}`, VAULT_SNIPPET_MAX_LENGTH);
 }
 
-function readSnapshotsFromSqlite(sqlite: DatabaseSync): RepoIssueSnapshotEntry[] {
-  const results: RepoIssueSnapshotEntry[] = [];
-  try {
-    const rows = sqlite
-      .prepare(
-        `SELECT cursor_key, cursor_value
-         FROM source_cursors
-         WHERE source_id = ? AND cursor_key LIKE 'state:repo_issues:%'`,
-      )
-      .all(SOURCE_ID) as Array<{ cursor_key: string; cursor_value: string }>;
-    for (const row of rows) {
-      const repo = row.cursor_key.slice(REPO_ISSUES_CURSOR_PREFIX.length).trim();
-      if (!repo) continue;
-      const parsed = safeJsonParse<Record<string, unknown>>(row.cursor_value, {});
-      const isPrivate = typeof parsed.isPrivate === 'boolean' ? parsed.isPrivate : undefined;
-      const rawItems =
-        parsed.items && typeof parsed.items === 'object' && !Array.isArray(parsed.items)
-          ? (parsed.items as Record<string, unknown>)
-          : {};
-      for (const [key, value] of Object.entries(rawItems)) {
-        const number = Number(key);
-        if (!Number.isInteger(number) || number <= 0) continue;
-        if (!value || typeof value !== 'object' || Array.isArray(value)) continue;
-        const e = value as Record<string, unknown>;
-        const snapshot: IssueSnapshotState = {
-          updatedAt: typeof e.updatedAt === 'string' ? e.updatedAt : null,
-          title: typeof e.title === 'string' ? e.title : '',
-          state: typeof e.state === 'string' ? e.state : '',
-          draft: Boolean(e.draft),
-          labels: Array.isArray(e.labels) ? e.labels.map(String) : [],
-          bodyHash: typeof e.bodyHash === 'string' ? e.bodyHash : '',
-          commentsCount:
-            typeof e.commentsCount === 'number' && Number.isFinite(e.commentsCount)
-              ? e.commentsCount
-              : 0,
-          ...(typeof e.lastCommentSyncAt === 'string' ? { lastCommentSyncAt: e.lastCommentSyncAt } : {}),
-          ...(typeof e.lastReviewSyncAt === 'string' ? { lastReviewSyncAt: e.lastReviewSyncAt } : {}),
-          ...(typeof e.isPr === 'boolean' ? { isPr: e.isPr } : {}),
-          ...(typeof e.author === 'string' && e.author ? { author: e.author } : {}),
-          ...(typeof e.url === 'string' && e.url ? { url: e.url } : {}),
-          ...(typeof e.bodySnippet === 'string' && e.bodySnippet ? { bodySnippet: e.bodySnippet } : {}),
-          ...(e.merged === true ? { merged: true } : {}),
-        };
-        results.push({ repo, number, isPrivate, snapshot });
-      }
-    }
-  } catch {
-  }
-  return results;
+function buildStoredEventRecord(params: {
+  id: string;
+  inboxId?: string;
+  type: string;
+  repo?: string | null;
+  number?: number | null;
+  threadKey?: string | null;
+  entityKey: string | null;
+  actor: string;
+  summary: string;
+  payload: Record<string, unknown>;
+  url: string | null;
+  occurredAt: string;
+}): StoredEventRecord | null {
+  const { payload } = params;
+  const parsedKey = parseRepoAndNumberFromKey(params.entityKey || params.threadKey);
+  const repo =
+    (typeof params.repo === 'string' && params.repo.trim()) ||
+    (typeof payload.repo === 'string' && payload.repo.trim()) ||
+    parsedKey.repo ||
+    '';
+  if (!repo) return null;
+  const rawNum =
+    typeof params.number === 'number' && Number.isInteger(params.number) && params.number > 0
+      ? params.number
+      : typeof payload.number === 'number' && Number.isInteger(payload.number) && payload.number > 0
+        ? payload.number
+        : parsedKey.number;
+  const labels = Array.isArray(payload.labels) ? payload.labels.map(String) : [];
+  return {
+    id: params.id,
+    ...(params.inboxId !== undefined ? { inboxId: params.inboxId } : {}),
+    type: params.type || 'github.event',
+    repo,
+    number: rawNum,
+    threadKey: params.threadKey || (rawNum ? `github:${repo}#${rawNum}` : `github:${repo}`),
+    entityKey: params.entityKey,
+    actor: params.actor || 'github',
+    summary: params.summary || '',
+    title: typeof payload.title === 'string' ? payload.title : '',
+    body: typeof payload.body === 'string' ? payload.body : '',
+    labels,
+    state: typeof payload.state === 'string' ? payload.state : undefined,
+    url: params.url ?? null,
+    occurredAt: params.occurredAt,
+  };
 }
 
 function readEventsFromSqlite(sqlite: DatabaseSync): StoredEventRecord[] {
@@ -349,33 +347,19 @@ function readEventsFromSqlite(sqlite: DatabaseSync): StoredEventRecord[] {
     }>;
 
     for (const row of rows) {
-      const payload = safeJsonParse<Record<string, unknown>>(row.payload_json, {});
-      const parsedKey = parseRepoAndNumberFromKey(row.entity_key || row.thread_key);
-      const repo =
-        (typeof payload.repo === 'string' && payload.repo.trim()) || parsedKey.repo || '';
-      if (!repo) continue;
-      const rawNum =
-        typeof payload.number === 'number' && Number.isInteger(payload.number) && payload.number > 0
-          ? payload.number
-          : parsedKey.number;
-      const labels = Array.isArray(payload.labels) ? payload.labels.map(String) : [];
-      results.push({
+      const record = buildStoredEventRecord({
         id: row.event_id || row.id,
         inboxId: row.id,
-        type: row.type || 'github.event',
-        repo,
-        number: rawNum,
-        threadKey: row.thread_key || (rawNum ? `github:${repo}#${rawNum}` : `github:${repo}`),
+        type: row.type,
+        threadKey: row.thread_key,
         entityKey: row.entity_key,
-        actor: row.actor || 'github',
-        summary: row.summary || '',
-        title: typeof payload.title === 'string' ? payload.title : '',
-        body: typeof payload.body === 'string' ? payload.body : '',
-        labels,
-        state: typeof payload.state === 'string' ? payload.state : undefined,
+        actor: row.actor,
+        summary: row.summary,
+        payload: safeJsonParse<Record<string, unknown>>(row.payload_json, {}),
         url: row.raw_url ?? null,
         occurredAt: row.occurred_at || row.created_at || '',
       });
+      if (record) results.push(record);
     }
   } catch {
   }
@@ -383,37 +367,19 @@ function readEventsFromSqlite(sqlite: DatabaseSync): StoredEventRecord[] {
 }
 
 function normalizeRecentEvent(ev: GitHubRecentEvent): StoredEventRecord | null {
-  const payload = ev.payload ?? {};
-  const parsedKey = parseRepoAndNumberFromKey(ev.entityKey || ev.threadKey);
-  const repo =
-    (typeof ev.repo === 'string' && ev.repo.trim()) ||
-    (typeof payload.repo === 'string' && payload.repo.trim()) ||
-    parsedKey.repo ||
-    '';
-  if (!repo) return null;
-  const rawNum =
-    typeof ev.number === 'number' && Number.isInteger(ev.number) && ev.number > 0
-      ? ev.number
-      : typeof payload.number === 'number' && Number.isInteger(payload.number) && payload.number > 0
-        ? payload.number
-        : parsedKey.number;
-  const labels = Array.isArray(payload.labels) ? payload.labels.map(String) : [];
-  return {
+  return buildStoredEventRecord({
     id: ev.id,
-    type: ev.type || 'github.event',
-    repo,
-    number: rawNum,
-    threadKey: ev.threadKey || (rawNum ? `github:${repo}#${rawNum}` : `github:${repo}`),
+    type: ev.type,
+    repo: ev.repo,
+    number: ev.number,
+    threadKey: ev.threadKey,
     entityKey: ev.entityKey,
-    actor: ev.actor || 'github',
-    summary: ev.summary || '',
-    title: typeof payload.title === 'string' ? payload.title : '',
-    body: typeof payload.body === 'string' ? payload.body : '',
-    labels,
-    state: typeof payload.state === 'string' ? payload.state : undefined,
+    actor: ev.actor,
+    summary: ev.summary,
+    payload: ev.payload ?? {},
     url: ev.url ?? null,
     occurredAt: ev.occurredAt || ev.ingestedAt || '',
-  };
+  });
 }
 
 export function createGitHubVaultProvider(opts: GitHubVaultProviderOptions): VaultProvider {
@@ -422,7 +388,7 @@ export function createGitHubVaultProvider(opts: GitHubVaultProviderOptions): Vau
   const loadAllSnapshots = (): RepoIssueSnapshotEntry[] => {
     const byKey = new Map<string, RepoIssueSnapshotEntry>();
     if (sqlite) {
-      for (const entry of readSnapshotsFromSqlite(sqlite)) {
+      for (const entry of readRepoIssueSnapshotsFromSqlite(sqlite, SOURCE_ID)) {
         byKey.set(`${entry.repo.toLowerCase()}#${entry.number}`, entry);
       }
     }

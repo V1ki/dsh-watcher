@@ -451,6 +451,60 @@ function formatAppGrantRecordLines(recordKey: string, record: GitHubAppCredentia
   return lines;
 }
 
+function findYamlSectionEnd(lines: string[], recordsIdx: number): number {
+  for (let i = recordsIdx + 1; i < lines.length; i += 1) {
+    if (lines[i].trim() !== '' && !/^\s/.test(lines[i])) {
+      return i;
+    }
+  }
+  return lines.length;
+}
+
+function findYamlRecordEntry(
+  lines: string[],
+  recordsIdx: number,
+  sectionEnd: number,
+  recordKey: string,
+): { matchStart: number; matchIndent: number } | null {
+  for (let i = recordsIdx + 1; i < sectionEnd; i += 1) {
+    const m = /^(\s+)([^:\s][^:]*?)\s*:\s*$/.exec(lines[i]);
+    if (!m) continue;
+    if (unquoteYamlScalar(m[2]) === recordKey) {
+      return { matchStart: i, matchIndent: m[1].length };
+    }
+  }
+  return null;
+}
+
+function findYamlRecordEnd(
+  lines: string[],
+  matchStart: number,
+  matchIndent: number,
+  sectionEnd: number,
+): number {
+  for (let i = matchStart + 1; i < sectionEnd; i += 1) {
+    if (lines[i].trim() === '') continue;
+    const indent = /^(\s*)/.exec(lines[i])?.[1].length ?? 0;
+    if (indent <= matchIndent) {
+      return i;
+    }
+  }
+  return sectionEnd;
+}
+
+function locateYamlRecordBlock(
+  content: string,
+  recordKey: string,
+): { lines: string[]; recordsIdx: number; sectionEnd: number; matchStart: number; matchIndent: number } | null {
+  const lines = content.replace(/\r\n/g, '\n').split('\n');
+  const recordsIdx = lines.findIndex((line) => /^records\s*:\s*$/.test(line));
+  if (recordsIdx === -1) return null;
+  const sectionEnd = findYamlSectionEnd(lines, recordsIdx);
+  const match = findYamlRecordEntry(lines, recordsIdx, sectionEnd, recordKey);
+  if (!match) return null;
+  return { lines, recordsIdx, sectionEnd, matchStart: match.matchStart, matchIndent: match.matchIndent };
+}
+
 function upsertYamlRecordLines(
   existingText: string,
   recordKey: string,
@@ -476,13 +530,7 @@ function upsertYamlRecordLines(
   }
 
   const lines = existingText.replace(/\r\n/g, '\n').split('\n');
-  let recordsIdx = -1;
-  for (let i = 0; i < lines.length; i += 1) {
-    if (/^records\s*:\s*(\{\s*\})?\s*$/.test(lines[i])) {
-      recordsIdx = i;
-      break;
-    }
-  }
+  const recordsIdx = lines.findIndex((line) => /^records\s*:\s*(\{\s*\})?\s*$/.test(line));
 
   if (recordsIdx === -1) {
     while (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
@@ -493,38 +541,12 @@ function upsertYamlRecordLines(
     lines[recordsIdx] = 'records:';
   }
 
-  let sectionEnd = lines.length;
-  for (let i = recordsIdx + 1; i < lines.length; i += 1) {
-    if (lines[i].trim() !== '' && !/^\s/.test(lines[i])) {
-      sectionEnd = i;
-      break;
-    }
-  }
+  const sectionEnd = findYamlSectionEnd(lines, recordsIdx);
+  const match = findYamlRecordEntry(lines, recordsIdx, sectionEnd, recordKey);
 
-  let matchStart = -1;
-  let matchIndent = 2;
-  for (let i = recordsIdx + 1; i < sectionEnd; i += 1) {
-    const m = /^(\s+)([^:\s][^:]*?)\s*:\s*$/.exec(lines[i]);
-    if (!m) continue;
-    const keyName = unquoteYamlScalar(m[2]);
-    if (keyName === recordKey) {
-      matchStart = i;
-      matchIndent = m[1].length;
-      break;
-    }
-  }
-
-  if (matchStart !== -1) {
-    let matchEnd = sectionEnd;
-    for (let i = matchStart + 1; i < sectionEnd; i += 1) {
-      if (lines[i].trim() === '') continue;
-      const indent = /^(\s*)/.exec(lines[i])?.[1].length ?? 0;
-      if (indent <= matchIndent) {
-        matchEnd = i;
-        break;
-      }
-    }
-    const nextLines = [...lines.slice(0, matchStart), ...entryLines, ...lines.slice(matchEnd)];
+  if (match) {
+    const matchEnd = findYamlRecordEnd(lines, match.matchStart, match.matchIndent, sectionEnd);
+    const nextLines = [...lines.slice(0, match.matchStart), ...entryLines, ...lines.slice(matchEnd)];
     return `${nextLines.join('\n').replace(/\n*$/, '')}\n`;
   }
 
@@ -585,46 +607,11 @@ function deleteYamlRecord(existingText: string, recordKey: string): string {
     }
   }
 
-  const lines = existingText.replace(/\r\n/g, '\n').split('\n');
-  let recordsIdx = -1;
-  for (let i = 0; i < lines.length; i += 1) {
-    if (/^records\s*:\s*$/.test(lines[i])) {
-      recordsIdx = i;
-      break;
-    }
-  }
-  if (recordsIdx === -1) return existingText;
+  const located = locateYamlRecordBlock(existingText, recordKey);
+  if (!located) return existingText;
 
-  let sectionEnd = lines.length;
-  for (let i = recordsIdx + 1; i < lines.length; i += 1) {
-    if (lines[i].trim() !== '' && !/^\s/.test(lines[i])) {
-      sectionEnd = i;
-      break;
-    }
-  }
-
-  let matchStart = -1;
-  let matchIndent = 2;
-  for (let i = recordsIdx + 1; i < sectionEnd; i += 1) {
-    const m = /^(\s+)([^:\s][^:]*?)\s*:\s*$/.exec(lines[i]);
-    if (!m) continue;
-    if (unquoteYamlScalar(m[2]) === recordKey) {
-      matchStart = i;
-      matchIndent = m[1].length;
-      break;
-    }
-  }
-  if (matchStart === -1) return existingText;
-
-  let matchEnd = sectionEnd;
-  for (let i = matchStart + 1; i < sectionEnd; i += 1) {
-    if (lines[i].trim() === '') continue;
-    const indent = /^(\s*)/.exec(lines[i])?.[1].length ?? 0;
-    if (indent <= matchIndent) {
-      matchEnd = i;
-      break;
-    }
-  }
+  const { lines, recordsIdx, sectionEnd, matchStart, matchIndent } = located;
+  const matchEnd = findYamlRecordEnd(lines, matchStart, matchIndent, sectionEnd);
 
   const nextLines = [...lines.slice(0, matchStart), ...lines.slice(matchEnd)];
   let hasRemainingEntries = false;
@@ -840,60 +827,51 @@ function readYamlFieldValue(
   }
 
   if (trimmed.startsWith('"')) {
-    const closeSameLine = findClosingDoubleQuote(trimmed, 1);
-    if (closeSameLine !== -1) {
-      return { value: unquoteYamlScalar(trimmed.slice(0, closeSameLine + 1)), nextIdx: startIdx };
-    }
-    const chunkLines: string[] = [trimmed.slice(1)];
-    let lastIdx = startIdx;
-    for (let j = startIdx + 1; j < sectionEnd; j += 1) {
-      const line = lines[j];
-      if (line.trim() === '') {
-        chunkLines.push('');
-        lastIdx = j;
-        continue;
-      }
-      const stripped = line.replace(/^\s+/, '');
-      const closeIdx = findClosingDoubleQuote(stripped, 0);
-      lastIdx = j;
-      if (closeIdx !== -1) {
-        chunkLines.push(stripped.slice(0, closeIdx));
-        break;
-      }
-      chunkLines.push(stripped);
-    }
-    const folded = foldFlowQuotedLines(chunkLines, true);
-    return { value: decodeDoubleQuotedYamlEscapes(folded), nextIdx: lastIdx };
+    return readFlowQuotedYamlScalar(lines, startIdx, sectionEnd, trimmed, findClosingDoubleQuote, true);
   }
 
   if (trimmed.startsWith("'")) {
-    const closeSameLine = findClosingSingleQuote(trimmed, 1);
-    if (closeSameLine !== -1) {
-      return { value: unquoteYamlScalar(trimmed.slice(0, closeSameLine + 1)), nextIdx: startIdx };
-    }
-    const chunkLines: string[] = [trimmed.slice(1)];
-    let lastIdx = startIdx;
-    for (let j = startIdx + 1; j < sectionEnd; j += 1) {
-      const line = lines[j];
-      if (line.trim() === '') {
-        chunkLines.push('');
-        lastIdx = j;
-        continue;
-      }
-      const stripped = line.replace(/^\s+/, '');
-      const closeIdx = findClosingSingleQuote(stripped, 0);
-      lastIdx = j;
-      if (closeIdx !== -1) {
-        chunkLines.push(stripped.slice(0, closeIdx));
-        break;
-      }
-      chunkLines.push(stripped);
-    }
-    const folded = foldFlowQuotedLines(chunkLines, false).replace(/''/g, "'");
-    return { value: folded, nextIdx: lastIdx };
+    return readFlowQuotedYamlScalar(lines, startIdx, sectionEnd, trimmed, findClosingSingleQuote, false);
   }
 
   return { value: unquoteYamlScalar(trimmed), nextIdx: startIdx };
+}
+
+function readFlowQuotedYamlScalar(
+  lines: string[],
+  startIdx: number,
+  sectionEnd: number,
+  trimmed: string,
+  findClosingQuote: (text: string, fromIndex?: number) => number,
+  isDoubleQuoted: boolean,
+): { value: string; nextIdx: number } {
+  const closeSameLine = findClosingQuote(trimmed, 1);
+  if (closeSameLine !== -1) {
+    return { value: unquoteYamlScalar(trimmed.slice(0, closeSameLine + 1)), nextIdx: startIdx };
+  }
+  const chunkLines: string[] = [trimmed.slice(1)];
+  let lastIdx = startIdx;
+  for (let j = startIdx + 1; j < sectionEnd; j += 1) {
+    const line = lines[j];
+    if (line.trim() === '') {
+      chunkLines.push('');
+      lastIdx = j;
+      continue;
+    }
+    const stripped = line.replace(/^\s+/, '');
+    const closeIdx = findClosingQuote(stripped, 0);
+    lastIdx = j;
+    if (closeIdx !== -1) {
+      chunkLines.push(stripped.slice(0, closeIdx));
+      break;
+    }
+    chunkLines.push(stripped);
+  }
+  const folded = foldFlowQuotedLines(chunkLines, isDoubleQuoted);
+  return {
+    value: isDoubleQuoted ? decodeDoubleQuotedYamlEscapes(folded) : folded.replace(/''/g, "'"),
+    nextIdx: lastIdx,
+  };
 }
 
 function readYamlAppRecord(content: string, recordKey: string): GitHubAppCredentialRecord | null {
@@ -908,36 +886,9 @@ function readYamlAppRecord(content: string, recordKey: string): GitHubAppCredent
     }
   }
 
-  const lines = content.replace(/\r\n/g, '\n').split('\n');
-  let recordsIdx = -1;
-  for (let i = 0; i < lines.length; i += 1) {
-    if (/^records\s*:\s*$/.test(lines[i])) {
-      recordsIdx = i;
-      break;
-    }
-  }
-  if (recordsIdx === -1) return null;
-
-  let sectionEnd = lines.length;
-  for (let i = recordsIdx + 1; i < lines.length; i += 1) {
-    if (lines[i].trim() !== '' && !/^\s/.test(lines[i])) {
-      sectionEnd = i;
-      break;
-    }
-  }
-
-  let matchStart = -1;
-  let matchIndent = 2;
-  for (let i = recordsIdx + 1; i < sectionEnd; i += 1) {
-    const m = /^(\s+)([^:\s][^:]*?)\s*:\s*$/.exec(lines[i]);
-    if (!m) continue;
-    if (unquoteYamlScalar(m[2]) === recordKey) {
-      matchStart = i;
-      matchIndent = m[1].length;
-      break;
-    }
-  }
-  if (matchStart === -1) return null;
+  const located = locateYamlRecordBlock(content, recordKey);
+  if (!located) return null;
+  const { lines, sectionEnd, matchStart, matchIndent } = located;
 
   let appId = 0;
   let privateKeyPem = '';
@@ -987,36 +938,9 @@ function readYamlGrantRecord(content: string, recordKey: string): GitHubCredenti
     }
   }
 
-  const lines = content.replace(/\r\n/g, '\n').split('\n');
-  let recordsIdx = -1;
-  for (let i = 0; i < lines.length; i += 1) {
-    if (/^records\s*:\s*$/.test(lines[i])) {
-      recordsIdx = i;
-      break;
-    }
-  }
-  if (recordsIdx === -1) return null;
-
-  let sectionEnd = lines.length;
-  for (let i = recordsIdx + 1; i < lines.length; i += 1) {
-    if (lines[i].trim() !== '' && !/^\s/.test(lines[i])) {
-      sectionEnd = i;
-      break;
-    }
-  }
-
-  let matchStart = -1;
-  let matchIndent = 2;
-  for (let i = recordsIdx + 1; i < sectionEnd; i += 1) {
-    const m = /^(\s+)([^:\s][^:]*?)\s*:\s*$/.exec(lines[i]);
-    if (!m) continue;
-    if (unquoteYamlScalar(m[2]) === recordKey) {
-      matchStart = i;
-      matchIndent = m[1].length;
-      break;
-    }
-  }
-  if (matchStart === -1) return null;
+  const located = locateYamlRecordBlock(content, recordKey);
+  if (!located) return null;
+  const { lines, sectionEnd, matchStart, matchIndent } = located;
 
   let token = '';
   let login: string | null = null;

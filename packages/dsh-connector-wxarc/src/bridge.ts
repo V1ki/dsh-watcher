@@ -13,7 +13,6 @@ import type {
   Automation,
   MemoNudgeQueueInput,
   MemoNudgeQueueResult,
-  ProactiveDeliveryRow,
   ProactiveSendResult,
   RecentSessionMessagesResult,
 } from './automation.js';
@@ -55,9 +54,7 @@ export function parseMemoNudgeBody(body: Record<string, unknown>): MemoNudgeQueu
   };
 }
 
-export interface WxarcBridgeSendInput {
-  chatId?: string;
-  session?: string;
+export interface BridgeSendSharedFields {
   text: string | string[];
   imagePath?: string;
   stickerId?: string;
@@ -70,6 +67,11 @@ export interface WxarcBridgeSendInput {
   requireOwnerId?: string | null;
   ownerRevision?: number | null;
   receiptOrigin?: WechatReceiptOrigin;
+}
+
+export interface WxarcBridgeSendInput extends BridgeSendSharedFields {
+  chatId?: string;
+  session?: string;
   skipOwnerReceipt?: boolean;
 }
 
@@ -80,7 +82,7 @@ export interface WxarcBridgeRecentParams {
   sinceTs?: number;
 }
 
-export interface WxarcBridgeStatus {
+export interface BridgeStatusSharedFields {
   ok: boolean;
   healthy: boolean;
   ownId?: string;
@@ -88,6 +90,9 @@ export interface WxarcBridgeStatus {
   ownerRevision?: number;
   queueDepth: number;
   activeDeliveryId: string | null;
+}
+
+export interface WxarcBridgeStatus extends BridgeStatusSharedFields {
   detail: string;
 }
 
@@ -166,6 +171,218 @@ export async function readJsonBody(req: IncomingMessage): Promise<Record<string,
   }
 }
 
+export interface BridgeSendBaseInput {
+  chatId: string;
+  text: string | string[];
+  imagePath?: string;
+  stickerId?: string;
+  mentions?: string[];
+  idempotencyKey: string;
+  mode: 'send' | 'draft';
+  reason?: string;
+  expectedOwnId?: string;
+  requireOwnerId?: string;
+  ownerRevision?: number;
+  receiptOrigin?: WechatReceiptOrigin;
+}
+
+export interface BridgeHttpHandlers {
+  allowLanHost: boolean;
+  resolveToken(): string;
+  status(): unknown;
+  recentMessages(params: {
+    chatId: string;
+    limit?: number;
+    sinceTs?: number;
+  }): Promise<unknown>;
+  send(base: BridgeSendBaseInput, body: Record<string, unknown>): Promise<unknown>;
+  memoNudge(input: MemoNudgeQueueInput): Promise<unknown>;
+  queryMemoJobStatus(query: WechatMemoJobStatusQuery): WechatMemoJobStatusResult;
+}
+
+export function resolveBridgeToken(
+  tokenProvider: string | (() => string | null | undefined) | undefined,
+): string {
+  const raw = typeof tokenProvider === 'function' ? tokenProvider() : tokenProvider;
+  return typeof raw === 'string' ? raw.trim() : '';
+}
+
+function parseBridgeSendBase(body: Record<string, unknown>): BridgeSendBaseInput {
+  const requireOwnerId =
+    typeof body.requireOwnerId === 'string' && body.requireOwnerId.trim()
+      ? body.requireOwnerId.trim()
+      : undefined;
+  const ownerRevision =
+    typeof body.ownerRevision === 'number' && Number.isFinite(body.ownerRevision)
+      ? Math.trunc(body.ownerRevision)
+      : undefined;
+  const receiptOrigin = normalizeWechatReceiptOrigin(body.receiptOrigin);
+  return {
+    chatId: String(body.chatId || body.session || ''),
+    text: body.text as string | string[],
+    imagePath: typeof body.imagePath === 'string' ? body.imagePath : undefined,
+    stickerId: typeof body.stickerId === 'string' ? body.stickerId : undefined,
+    ...(body.mentions !== undefined ? { mentions: body.mentions as string[] } : {}),
+    idempotencyKey: String(body.idempotencyKey || ''),
+    mode: body.mode === 'draft' ? 'draft' : 'send',
+    reason: typeof body.reason === 'string' ? body.reason : undefined,
+    expectedOwnId: typeof body.expectedOwnId === 'string' ? body.expectedOwnId : undefined,
+    ...(requireOwnerId !== undefined ? { requireOwnerId } : {}),
+    ...(ownerRevision !== undefined ? { ownerRevision } : {}),
+    ...(receiptOrigin ? { receiptOrigin } : {}),
+  };
+}
+
+async function parseRecentRequest(
+  req: IncomingMessage,
+  parsedUrl: URL,
+): Promise<{ chatId: string; limit?: number; sinceTs?: number }> {
+  let chatId = '';
+  let limit: number | undefined;
+  let sinceTs: number | undefined;
+  if (req.method === 'GET') {
+    chatId = parsedUrl.searchParams.get('chatId') || parsedUrl.searchParams.get('session') || '';
+    const limitParam = parsedUrl.searchParams.get('limit');
+    const sinceParam = parsedUrl.searchParams.get('sinceTs');
+    if (limitParam !== null && limitParam !== '') {
+      limit = Number(limitParam);
+    }
+    if (sinceParam !== null && sinceParam !== '') {
+      sinceTs = Number(sinceParam);
+    }
+  } else {
+    const body = await readJsonBody(req);
+    chatId = String(body.chatId || body.session || '');
+    if (body.limit !== undefined) {
+      limit = Number(body.limit);
+    }
+    if (body.sinceTs !== undefined) {
+      sinceTs = Number(body.sinceTs);
+    }
+  }
+  return { chatId, limit, sinceTs };
+}
+
+async function parseMemoStatusRequest(
+  req: IncomingMessage,
+  parsedUrl: URL,
+): Promise<WechatMemoJobStatusQuery> {
+  if (req.method === 'GET') {
+    const jobIdParam = parsedUrl.searchParams.get('jobId');
+    const parsedJobId =
+      jobIdParam !== null && jobIdParam !== '' && Number.isFinite(Number(jobIdParam))
+        ? Math.trunc(Number(jobIdParam))
+        : null;
+    return {
+      jobId: parsedJobId,
+      sourceKey: parsedUrl.searchParams.get('sourceKey'),
+      memoId: parsedUrl.searchParams.get('memoId'),
+      idempotencyKey: parsedUrl.searchParams.get('idempotencyKey'),
+    };
+  }
+  const body = await readJsonBody(req);
+  return {
+    jobId:
+      typeof body.jobId === 'number' && Number.isFinite(body.jobId)
+        ? Math.trunc(body.jobId)
+        : null,
+    sourceKey: typeof body.sourceKey === 'string' ? body.sourceKey : null,
+    memoId: typeof body.memoId === 'string' ? body.memoId : null,
+    idempotencyKey: typeof body.idempotencyKey === 'string' ? body.idempotencyKey : null,
+  };
+}
+
+export async function handleBridgeHttpRequest(
+  req: IncomingMessage,
+  res: ServerResponse,
+  handlers: BridgeHttpHandlers,
+): Promise<boolean> {
+  const parsedUrl = new URL(req.url || '/', DEFAULT_FALLBACK_ORIGIN);
+  const pathname = parsedUrl.pathname;
+  if (!pathname.startsWith('/wxarc/bridge/')) {
+    return false;
+  }
+
+  if (!handlers.allowLanHost) {
+    const host = extractHostname(req.headers.host);
+    if (host && !LOOPBACK_HOSTS.has(host)) {
+      sendJson(res, 403, { error: 'Forbidden: loopback host required' });
+      return true;
+    }
+  }
+
+  const expectedToken = handlers.resolveToken();
+  if (!expectedToken) {
+    sendJson(res, 503, { error: 'Bridge Bearer token not configured' });
+    return true;
+  }
+
+  const authHeader = String(req.headers.authorization || '');
+  const prefix = 'Bearer ';
+  if (!authHeader.startsWith(prefix)) {
+    sendJson(res, 401, { error: 'Unauthorized: missing Bearer token' });
+    return true;
+  }
+  const providedToken = authHeader.slice(prefix.length).trim();
+  if (!providedToken || !constantTimeTokenMatch(expectedToken, providedToken)) {
+    sendJson(res, 401, { error: 'Unauthorized: invalid Bearer token' });
+    return true;
+  }
+
+  try {
+    if (pathname === '/wxarc/bridge/status' && req.method === 'GET') {
+      sendJson(res, 200, handlers.status());
+      return true;
+    }
+
+    if (pathname === '/wxarc/bridge/recent' && (req.method === 'GET' || req.method === 'POST')) {
+      const params = await parseRecentRequest(req, parsedUrl);
+      if (!params.chatId.trim()) {
+        sendJson(res, 400, { error: 'Missing chatId' });
+        return true;
+      }
+      const result = await handlers.recentMessages(params);
+      sendJson(res, 200, result);
+      return true;
+    }
+
+    if (pathname === '/wxarc/bridge/send' && req.method === 'POST') {
+      const body = await readJsonBody(req);
+      const result = await handlers.send(parseBridgeSendBase(body), body);
+      sendJson(res, 200, result);
+      return true;
+    }
+
+    if (pathname === '/wxarc/bridge/memo-nudge' && req.method === 'POST') {
+      const body = await readJsonBody(req);
+      const result = await handlers.memoNudge(parseMemoNudgeBody(body));
+      sendJson(res, 200, result);
+      return true;
+    }
+
+    if (
+      pathname === '/wxarc/bridge/memo-status' &&
+      (req.method === 'GET' || req.method === 'POST')
+    ) {
+      const query = await parseMemoStatusRequest(req, parsedUrl);
+      sendJson(res, 200, handlers.queryMemoJobStatus(query));
+      return true;
+    }
+
+    sendJson(res, 404, { error: 'Not found' });
+    return true;
+  } catch (err) {
+    const statusCode =
+      err instanceof Error && 'statusCode' in err && typeof err.statusCode === 'number'
+        ? err.statusCode
+        : 500;
+    sendJson(res, statusCode, {
+      error: err instanceof Error ? err.message : String(err),
+    });
+    return true;
+  }
+}
+
 export class WxarcBridge {
   private readonly automation: Automation;
   private readonly listener: WxarcBridgeOptions['listener'];
@@ -180,9 +397,7 @@ export class WxarcBridge {
   }
 
   private resolveToken(): string {
-    const raw =
-      typeof this.tokenProvider === 'function' ? this.tokenProvider() : this.tokenProvider;
-    return typeof raw === 'string' ? raw.trim() : '';
+    return resolveBridgeToken(this.tokenProvider);
   }
 
   status(): WxarcBridgeStatus {
@@ -263,160 +478,22 @@ export class WxarcBridge {
   }
 
   async handleHttpRequest(req: IncomingMessage, res: ServerResponse): Promise<boolean> {
-    const parsedUrl = new URL(req.url || '/', DEFAULT_FALLBACK_ORIGIN);
-    const pathname = parsedUrl.pathname;
-    if (!pathname.startsWith('/wxarc/bridge/')) {
-      return false;
-    }
-
-    if (!this.allowLanHost) {
-      const host = extractHostname(req.headers.host);
-      if (host && !LOOPBACK_HOSTS.has(host)) {
-        sendJson(res, 403, { error: 'Forbidden: loopback host required' });
-        return true;
-      }
-    }
-
-    const expectedToken = this.resolveToken();
-    if (!expectedToken) {
-      sendJson(res, 503, { error: 'Bridge Bearer token not configured' });
-      return true;
-    }
-
-    const authHeader = String(req.headers.authorization || '');
-    const prefix = 'Bearer ';
-    if (!authHeader.startsWith(prefix)) {
-      sendJson(res, 401, { error: 'Unauthorized: missing Bearer token' });
-      return true;
-    }
-    const providedToken = authHeader.slice(prefix.length).trim();
-    if (!providedToken || !constantTimeTokenMatch(expectedToken, providedToken)) {
-      sendJson(res, 401, { error: 'Unauthorized: invalid Bearer token' });
-      return true;
-    }
-
-    try {
-      if (pathname === '/wxarc/bridge/status' && req.method === 'GET') {
-        sendJson(res, 200, this.status());
-        return true;
-      }
-
-      if (pathname === '/wxarc/bridge/recent' && (req.method === 'GET' || req.method === 'POST')) {
-        let chatId = '';
-        let limit: number | undefined;
-        let sinceTs: number | undefined;
-        if (req.method === 'GET') {
-          chatId =
-            parsedUrl.searchParams.get('chatId') || parsedUrl.searchParams.get('session') || '';
-          const limitParam = parsedUrl.searchParams.get('limit');
-          const sinceParam = parsedUrl.searchParams.get('sinceTs');
-          if (limitParam !== null && limitParam !== '') {
-            limit = Number(limitParam);
-          }
-          if (sinceParam !== null && sinceParam !== '') {
-            sinceTs = Number(sinceParam);
-          }
-        } else {
-          const body = await readJsonBody(req);
-          chatId = String(body.chatId || body.session || '');
-          if (body.limit !== undefined) {
-            limit = Number(body.limit);
-          }
-          if (body.sinceTs !== undefined) {
-            sinceTs = Number(body.sinceTs);
-          }
-        }
-        if (!chatId.trim()) {
-          sendJson(res, 400, { error: 'Missing chatId' });
-          return true;
-        }
-        const result = await this.recentMessages({ chatId, limit, sinceTs });
-        sendJson(res, 200, result);
-        return true;
-      }
-
-      if (pathname === '/wxarc/bridge/send' && req.method === 'POST') {
-        const body = await readJsonBody(req);
-        const result = await this.send({
-          chatId: String(body.chatId || body.session || ''),
-          text: body.text as string | string[],
-          imagePath: typeof body.imagePath === 'string' ? body.imagePath : undefined,
-          stickerId: typeof body.stickerId === 'string' ? body.stickerId : undefined,
-          ...(body.mentions !== undefined ? { mentions: body.mentions as string[] } : {}),
-          idempotencyKey: String(body.idempotencyKey || ''),
-          mode: body.mode === 'draft' ? 'draft' : 'send',
-          reason: typeof body.reason === 'string' ? body.reason : undefined,
-          expectedOwnId: typeof body.expectedOwnId === 'string' ? body.expectedOwnId : undefined,
-          ...(normalizeProactiveMemoRef(body.memoRef)
-            ? { memoRef: normalizeProactiveMemoRef(body.memoRef)! }
-            : {}),
-          ...(typeof body.requireOwnerId === 'string' && body.requireOwnerId.trim()
-            ? { requireOwnerId: body.requireOwnerId.trim() }
-            : {}),
-          ...(typeof body.ownerRevision === 'number' && Number.isFinite(body.ownerRevision)
-            ? { ownerRevision: Math.trunc(body.ownerRevision) }
-            : {}),
-          ...(normalizeWechatReceiptOrigin(body.receiptOrigin)
-            ? { receiptOrigin: normalizeWechatReceiptOrigin(body.receiptOrigin)! }
-            : {}),
+    return handleBridgeHttpRequest(req, res, {
+      allowLanHost: this.allowLanHost,
+      resolveToken: () => this.resolveToken(),
+      status: () => this.status(),
+      recentMessages: (params) => this.recentMessages(params),
+      send: (base, body) => {
+        const memoRef = normalizeProactiveMemoRef(body.memoRef);
+        return this.send({
+          ...base,
+          ...(memoRef ? { memoRef } : {}),
           ...(body.skipOwnerReceipt === true ? { skipOwnerReceipt: true } : {}),
         });
-        sendJson(res, 200, result);
-        return true;
-      }
-
-      if (pathname === '/wxarc/bridge/memo-nudge' && req.method === 'POST') {
-        const body = await readJsonBody(req);
-        const result = await this.triggerMemoNudge(parseMemoNudgeBody(body));
-        sendJson(res, 200, result);
-        return true;
-      }
-
-      if (
-        pathname === '/wxarc/bridge/memo-status' &&
-        (req.method === 'GET' || req.method === 'POST')
-      ) {
-        let query: WechatMemoJobStatusQuery;
-        if (req.method === 'GET') {
-          const jobIdParam = parsedUrl.searchParams.get('jobId');
-          const parsedJobId =
-            jobIdParam !== null && jobIdParam !== '' && Number.isFinite(Number(jobIdParam))
-              ? Math.trunc(Number(jobIdParam))
-              : null;
-          query = {
-            jobId: parsedJobId,
-            sourceKey: parsedUrl.searchParams.get('sourceKey'),
-            memoId: parsedUrl.searchParams.get('memoId'),
-            idempotencyKey: parsedUrl.searchParams.get('idempotencyKey'),
-          };
-        } else {
-          const body = await readJsonBody(req);
-          query = {
-            jobId:
-              typeof body.jobId === 'number' && Number.isFinite(body.jobId)
-                ? Math.trunc(body.jobId)
-                : null,
-            sourceKey: typeof body.sourceKey === 'string' ? body.sourceKey : null,
-            memoId: typeof body.memoId === 'string' ? body.memoId : null,
-            idempotencyKey: typeof body.idempotencyKey === 'string' ? body.idempotencyKey : null,
-          };
-        }
-        sendJson(res, 200, this.queryMemoJobStatus(query));
-        return true;
-      }
-
-      sendJson(res, 404, { error: 'Not found' });
-      return true;
-    } catch (err) {
-      const statusCode =
-        err instanceof Error && 'statusCode' in err && typeof err.statusCode === 'number'
-          ? err.statusCode
-          : 500;
-      sendJson(res, statusCode, {
-        error: err instanceof Error ? err.message : String(err),
-      });
-      return true;
-    }
+      },
+      memoNudge: (input) => this.triggerMemoNudge(input),
+      queryMemoJobStatus: (query) => this.queryMemoJobStatus(query),
+    });
   }
 }
 

@@ -351,34 +351,18 @@ export class PosteriorLayer {
           { type: 'text', text: JSON.stringify(value) },
         ],
       };
-      const whenOwnerOrInteractive: PosteriorToolRegistrationOptions | undefined =
+      const whenTopLevelRoles = (...roles: string[]): PosteriorToolRegistrationOptions | undefined =>
         typeof this.watcher.resolveSessionPrincipal === 'function'
           ? {
               when: ({ agent }) => {
                 if (!agent?.id) return false;
                 const p = this.watcher.resolveSessionPrincipal!({ agent });
-                return (
-                  !p.isSubagent &&
-                  p.delegationDepth === 0 &&
-                  (p.role === 'owner_session' || p.role === 'interactive')
-                );
+                return !p.isSubagent && p.delegationDepth === 0 && roles.includes(p.role);
               },
             }
           : undefined;
-      const whenDraftStageAllowed: PosteriorToolRegistrationOptions | undefined =
-        typeof this.watcher.resolveSessionPrincipal === 'function'
-          ? {
-              when: ({ agent }) => {
-                if (!agent?.id) return false;
-                const p = this.watcher.resolveSessionPrincipal!({ agent });
-                return (
-                  !p.isSubagent &&
-                  p.delegationDepth === 0 &&
-                  (p.role === 'owner_session' || p.role === 'interactive' || p.role === 'worker')
-                );
-              },
-            }
-          : undefined;
+      const whenOwnerOrInteractive = whenTopLevelRoles('owner_session', 'interactive');
+      const whenDraftStageAllowed = whenTopLevelRoles('owner_session', 'interactive', 'worker');
       const listSchema: Record<string, unknown> = {
         type: 'object',
         properties: {

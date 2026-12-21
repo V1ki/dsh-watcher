@@ -5,9 +5,17 @@ import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { imageType } from './images.js';
 import { sessionPoint } from './session-position.js';
-import type { DesktopLayout } from './session-position.js';
 import { validateAccount } from './source.js';
 import type { ClipboardFn } from './clipboard.js';
+import {
+  assertSendAllowed,
+  buildNativeUiChatNodes,
+  buildNativeUiContext,
+  isEnabledSendButton,
+  isNativeInputCleared,
+  pollNativeInputAfterClick,
+  readDesktopLayout,
+} from './native-ui-ax.js';
 import type {
   CuaAppState,
   CuaBeforeClickSendHook,
@@ -93,6 +101,46 @@ export const validImageName = (n: unknown): n is string =>
 const MAX_LOCAL_IMAGE_BYTES = 8 * 1024 * 1024;
 const ALLOWED_LOCAL_IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg']);
 
+function readImageFromFd(
+  fd: number,
+  expectedMime: 'image/png' | 'image/jpeg',
+  options: { requireSingleLink?: boolean; wrapImageTypeError?: boolean } = {},
+): OutgoingImageData {
+  const stat = fstatSync(fd);
+  if (
+    !stat.isFile() ||
+    (options.requireSingleLink && stat.nlink !== 1) ||
+    stat.size < 1 ||
+    stat.size > MAX_LOCAL_IMAGE_BYTES
+  ) {
+    throw new Error('图片必须是普通文件且不超过 8 MiB');
+  }
+  const bytes = Buffer.alloc(stat.size);
+  let n = 0;
+  while (n < bytes.length) {
+    const k = readSync(fd, bytes, n, bytes.length - n, n);
+    if (!k) throw new Error('图片读取不完整');
+    n += k;
+  }
+  let mime: string;
+  try {
+    mime = imageType(bytes);
+  } catch (err) {
+    if (options.wrapImageTypeError) {
+      throw new Error('图片内容不是有效的 PNG 或 JPEG 文件');
+    }
+    throw err;
+  }
+  if (mime !== expectedMime) {
+    throw new Error('图片格式与文件名不一致');
+  }
+  return {
+    bytes,
+    mime: expectedMime,
+    hash: createHash('sha256').update(bytes).digest('hex'),
+  };
+}
+
 export function loadLocalImage(imagePath: unknown): OutgoingImageData {
   if (typeof imagePath !== 'string') {
     throw new Error('图片路径必须是字符串');
@@ -112,32 +160,8 @@ export function loadLocalImage(imagePath: unknown): OutgoingImageData {
     throw new Error('图片文件不存在或无法读取');
   }
   try {
-    const stat = fstatSync(fd);
-    if (!stat.isFile() || stat.size < 1 || stat.size > MAX_LOCAL_IMAGE_BYTES) {
-      throw new Error('图片必须是普通文件且不超过 8 MiB');
-    }
-    const bytes = Buffer.alloc(stat.size);
-    let n = 0;
-    while (n < bytes.length) {
-      const k = readSync(fd, bytes, n, bytes.length - n, n);
-      if (!k) throw new Error('图片读取不完整');
-      n += k;
-    }
-    let mime: string;
-    try {
-      mime = imageType(bytes);
-    } catch {
-      throw new Error('图片内容不是有效的 PNG 或 JPEG 文件');
-    }
     const expectedMime = ext === '.png' ? 'image/png' : 'image/jpeg';
-    if (mime !== expectedMime) {
-      throw new Error('图片格式与文件名不一致');
-    }
-    return {
-      bytes,
-      mime: expectedMime,
-      hash: createHash('sha256').update(bytes).digest('hex'),
-    };
+    return readImageFromFd(fd, expectedMime, { wrapImageTypeError: true });
   } finally {
     closeSync(fd);
   }
@@ -159,27 +183,8 @@ export function outgoingImage(
   }
   const fd = openSync(join(cwd, name), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
-    const stat = fstatSync(fd);
-    if (!stat.isFile() || stat.nlink !== 1 || stat.size < 1 || stat.size > 8 * 1024 * 1024) {
-      throw Error('图片必须是普通文件且不超过 8 MiB');
-    }
-    const bytes = Buffer.alloc(stat.size);
-    let n = 0;
-    while (n < bytes.length) {
-      const k = readSync(fd, bytes, n, bytes.length - n, n);
-      if (!k) throw Error('图片读取不完整');
-      n += k;
-    }
-    const mime = imageType(bytes);
     const expectedMime = name.toLowerCase().endsWith('.png') ? 'image/png' : 'image/jpeg';
-    if (mime !== expectedMime) {
-      throw Error('图片格式与文件名不一致');
-    }
-    return {
-      bytes,
-      mime,
-      hash: createHash('sha256').update(bytes).digest('hex'),
-    };
+    return readImageFromFd(fd, expectedMime, { requireSingleLink: true });
   } finally {
     closeSync(fd);
   }
@@ -207,57 +212,14 @@ export function buildNativeSendState(
   expectedSession: string,
   title: string,
 ): { st: CuaAppState; nodes: CuaNode[] } {
-  const nodes: CuaNode[] = [
-    { identifier: 'current_chat_name_label', value: title },
-    {
-      identifier: 'chat_input_field',
-      role: 'AXTextArea',
-      value: res.draftText,
-      ...(res.inputRect ? { frame: res.inputRect } : {}),
-      states: res.inputFocused ? ['focused'] : [],
-    },
-    ...(res.hasRefer
-      ? [
-          {
-            role: 'AXButton',
-            title: '删除引用消息',
-            ...(res.referCloseRect ? { frame: res.referCloseRect } : {}),
-          },
-        ]
-      : []),
-    ...(res.sendButtonRect
-      ? [
-          {
-            role: 'AXButton',
-            title: '发送',
-            frame: res.sendButtonRect,
-            states: res.sendButtonEnabled ? ['enabled'] : ['disabled'],
-          },
-        ]
-      : []),
-  ];
+  const nodes = buildNativeUiChatNodes(res, title);
   const st: CuaAppState = {
     ...axState,
     accessibility: {
       ...axState.accessibility,
       nodes,
     },
-    nativeUi: {
-      session: expectedSession,
-      windowBounds: res.windowBounds,
-      sessionWxid: res.sessionWxid,
-      chatTitle: res.chatTitle,
-      chatCount: res.chatCount,
-      inputVisible: res.inputVisible,
-      inputFocused: res.inputFocused,
-      draftText: res.draftText,
-      hasRefer: res.hasRefer,
-      referText: res.referText,
-      referCloseRect: res.referCloseRect,
-      inputRect: res.inputRect,
-      sendButtonRect: res.sendButtonRect,
-      sendButtonEnabled: res.sendButtonEnabled,
-    },
+    nativeUi: buildNativeUiContext(res, expectedSession),
   };
   return { st, nodes };
 }
@@ -267,13 +229,7 @@ export function findEnabledSendButton(
   requireIndex: boolean,
   errorMessage = '图片发送按钮不可核实',
 ): CuaNode {
-  const buttons = nodes.filter(
-    (n) =>
-      n.role === 'AXButton' &&
-      n.title === '发送' &&
-      Boolean(n.states?.includes('enabled')) &&
-      !n.states?.includes('disabled'),
-  );
+  const buttons = nodes.filter(isEnabledSendButton);
   if (buttons.length !== 1) {
     throw new Error(errorMessage);
   }
@@ -285,6 +241,83 @@ export function findEnabledSendButton(
     throw new Error(errorMessage);
   }
   return button;
+}
+
+export function createOutgoingInputGuards(
+  cua: Pick<OutgoingImageCua, 'state' | 'chat' | 'nativeUi' | 'call'>,
+  ctx: {
+    title: string;
+    windowId: number | undefined;
+    nativeUiSession: string | undefined;
+    inputChangedError: string;
+    clearDraftError: string;
+  },
+): {
+  assertInput: (
+    signal: AbortSignal,
+    expected: string,
+  ) => Promise<{ st: CuaAppState; nodes: CuaNode[] }>;
+  pressKey: (key: string, signal: AbortSignal) => Promise<Record<string, unknown>>;
+  clearPastedDraft: (signal: AbortSignal) => Promise<void>;
+} {
+  const { title, windowId: wid, nativeUiSession, inputChangedError, clearDraftError } = ctx;
+
+  async function assertInput(
+    s: AbortSignal,
+    expected: string,
+  ): Promise<{ st: CuaAppState; nodes: CuaNode[] }> {
+    if (nativeUiSession) {
+      const axState = await cua.state(s);
+      const res = await cua.nativeUi!(
+        { action: 'read_input', expectedSession: nativeUiSession },
+        s,
+      );
+      if (
+        axState.info?.frontmostApp !== 'com.tencent.xinWeChat' ||
+        axState.info?.window?.id !== wid ||
+        !res.ok ||
+        res.sessionWxid !== nativeUiSession ||
+        !res.inputVisible ||
+        res.draftText !== expected ||
+        !res.inputFocused ||
+        res.hasRefer
+      ) {
+        throw new Error(inputChangedError);
+      }
+      return buildNativeSendState(axState, res, nativeUiSession, title);
+    }
+    const st = await cua.state(s);
+    const { input: field, nodes } = cua.chat(st, title);
+    if (
+      st.info?.frontmostApp !== 'com.tencent.xinWeChat' ||
+      st.info?.window?.id !== wid ||
+      field.value !== expected ||
+      !field.states?.includes('focused') ||
+      nodes.some((n) => n.title === '删除引用消息')
+    ) {
+      throw new Error(inputChangedError);
+    }
+    return { st, nodes };
+  }
+
+  const pressKey = (key: string, s: AbortSignal): Promise<Record<string, unknown>> =>
+    cua.call('pressKey', { key, windowId: wid }, s, true);
+
+  async function clearPastedDraft(s: AbortSignal): Promise<void> {
+    await assertInput(s, '\uFFFC');
+    await pressKey('Cmd+a', s);
+    await pressKey('Backspace', s);
+    const { st, nodes } = await assertInput(s, '');
+    if (nativeUiSession) {
+      if (st.nativeUi?.sendButtonEnabled) {
+        throw new Error(clearDraftError);
+      }
+    } else if (nodes.some(isEnabledSendButton)) {
+      throw new Error(clearDraftError);
+    }
+  }
+
+  return { assertInput, pressKey, clearPastedDraft };
 }
 
 export async function prepareImage(
@@ -306,69 +339,13 @@ export async function prepareImage(
   }
   state = await c.focusInput(state, title, signal);
   const wid = state.info?.window?.id;
-
-  async function input(
-    s: AbortSignal,
-    expected: string,
-  ): Promise<{ st: CuaAppState; nodes: CuaNode[] }> {
-    if (nativeUiSession) {
-      const axState = await c.state(s);
-      const res = await c.nativeUi!(
-        { action: 'read_input', expectedSession: nativeUiSession },
-        s,
-      );
-      if (
-        axState.info?.frontmostApp !== 'com.tencent.xinWeChat' ||
-        axState.info?.window?.id !== wid ||
-        !res.ok ||
-        res.sessionWxid !== nativeUiSession ||
-        !res.inputVisible ||
-        res.draftText !== expected ||
-        !res.inputFocused ||
-        res.hasRefer
-      ) {
-        throw Error('图片发送前会话、焦点或草稿已改变');
-      }
-      return buildNativeSendState(axState, res, nativeUiSession, title);
-    }
-    const st = await c.state(s);
-    const { input: field, nodes } = c.chat(st, title);
-    if (
-      st.info?.frontmostApp !== 'com.tencent.xinWeChat' ||
-      st.info?.window?.id !== wid ||
-      field.value !== expected ||
-      !field.states?.includes('focused') ||
-      nodes.some((n) => n.title === '删除引用消息')
-    ) {
-      throw Error('图片发送前会话、焦点或草稿已改变');
-    }
-    return { st, nodes };
-  }
-
-  const key = (keyName: string, s: AbortSignal): Promise<Record<string, unknown>> =>
-    c.call('pressKey', { key: keyName, windowId: wid }, s, true);
-
-  const clearPastedDraft = async (s: AbortSignal): Promise<void> => {
-    await input(s, '\uFFFC');
-    await key('Cmd+a', s);
-    await key('Backspace', s);
-    const { st, nodes } = await input(s, '');
-    if (nativeUiSession) {
-      if (st.nativeUi?.sendButtonEnabled) {
-        throw Error('图片草稿清理后发送按钮仍可用');
-      }
-    } else if (
-      nodes.some(
-        (n) =>
-          n.role === 'AXButton' &&
-          n.title === '发送' &&
-          Boolean(n.states?.includes('enabled')) &&
-          !n.states?.includes('disabled'),
-      )
-    ) {
-      throw Error('图片草稿清理后发送按钮仍可用');
-    }
-  };
+  const { assertInput: input, pressKey: key, clearPastedDraft } = createOutgoingInputGuards(c, {
+    title,
+    windowId: wid,
+    nativeUiSession,
+    inputChangedError: '图片发送前会话、焦点或草稿已改变',
+    clearDraftError: '图片草稿清理后发送按钮仍可用',
+  });
 
   let handoffToCommit = false;
   let pasted = false;
@@ -454,30 +431,19 @@ export async function prepareImage(
             button: sendButton,
             nativeUi: Boolean(nativeUiSession),
           });
-          if (gate === false || (gate && typeof gate === 'object' && gate.allow === false)) {
-            const reason =
-              gate && typeof gate === 'object' && typeof gate.reason === 'string' && gate.reason.trim()
-                ? gate.reason.trim()
-                : '发送前校验拦截，未点击发送';
-            throw Error(reason);
-          }
+          assertSendAllowed(gate);
         }
         let point: { x: number; y: number } | undefined;
         if (nativeUiSession) {
           const frame = sendButton.frame!;
           point = { x: frame.x + frame.width / 2, y: frame.y + frame.height / 2 };
         } else {
-          const { stdout } = await c.runner(
-            '/usr/bin/osascript',
-            ['-l', 'JavaScript', fileURLToPath(new URL('./desktop-layout.jxa', import.meta.url)), String(wid)],
-            { signal: s, timeout: 5000 },
+          const layout = await readDesktopLayout(
+            (file, args, opts) => c.runner(file, args, opts),
+            wid,
+            s,
           );
-          ({ point } = sessionPoint(
-            sendButton.frame,
-            st.info?.window?.bounds,
-            JSON.parse(stdout) as DesktopLayout,
-            false,
-          ));
+          ({ point } = sessionPoint(sendButton.frame, st.info?.window?.bounds, layout, false));
           await input(s, '\uFFFC');
         }
         const before = auto.tail();
@@ -491,25 +457,14 @@ export async function prepareImage(
         );
         if (nativeUiSession) {
           await c.pause(500, s);
-          let after = await c.nativeUi!(
-            { action: 'read_input', expectedSession: nativeUiSession },
+          const after = await pollNativeInputAfterClick(
+            (req, sig) => c.nativeUi!(req, sig),
+            nativeUiSession,
+            (ms, sig) => c.pause(ms, sig),
             s,
           );
-          if (after.ok && after.draftText !== '') {
-            await c.pause(500, s);
-            after = await c.nativeUi!(
-              { action: 'read_input', expectedSession: nativeUiSession },
-              s,
-            );
-          }
-          const inputCleared = Boolean(
-            after.ok &&
-              after.sessionWxid === nativeUiSession &&
-              after.inputVisible &&
-              after.draftText === '' &&
-              !after.sendButtonEnabled &&
-              !after.hasRefer,
-          );
+          const inputCleared =
+            isNativeInputCleared(after, nativeUiSession) && !after.sendButtonEnabled;
           if (checkDbSent(before)) {
             return { confirmed: true, detail: '已核对本账号在目标会话发出的图片' };
           }

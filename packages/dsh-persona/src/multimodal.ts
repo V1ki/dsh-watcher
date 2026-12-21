@@ -90,7 +90,7 @@ export function extractSearchTokens(text: string): string[] {
   return Array.from(tokens);
 }
 
-export function buildFtsIndexDocument(parts: Array<string | string[] | undefined>): string {
+function collectFtsTokens(parts: Array<string | string[] | undefined>): Set<string> {
   const tokens = new Set<string>();
   for (const part of parts) {
     if (!part) continue;
@@ -102,21 +102,18 @@ export function buildFtsIndexDocument(parts: Array<string | string[] | undefined
       }
     }
   }
-  return Array.from(tokens).join(' ');
+  return tokens;
+}
+
+export function buildFtsIndexDocument(parts: Array<string | string[] | undefined>): string {
+  return Array.from(collectFtsTokens(parts)).join(' ');
 }
 
 export function buildFtsMatchQuery(parts: Array<string | string[] | undefined>): string | null {
   const tokens = new Set<string>();
-  for (const part of parts) {
-    if (!part) continue;
-    const values = Array.isArray(part) ? part : [part];
-    for (const val of values) {
-      if (typeof val !== 'string' || !val.trim()) continue;
-      for (const tok of extractSearchTokens(val)) {
-        const clean = tok.replace(/[^a-z0-9_\u4e00-\u9fff]/g, '');
-        if (clean) tokens.add(clean);
-      }
-    }
+  for (const tok of collectFtsTokens(parts)) {
+    const clean = tok.replace(/[^a-z0-9_\u4e00-\u9fff]/g, '');
+    if (clean) tokens.add(clean);
   }
   if (tokens.size === 0) return null;
   return Array.from(tokens)

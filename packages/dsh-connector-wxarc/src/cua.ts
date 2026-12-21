@@ -1,8 +1,7 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { fileURLToPath } from 'node:url';
 import { mainWindowPoint, sessionPoint } from './session-position.js';
-import type { DesktopLayout, Rect } from './session-position.js';
+import type { Rect } from './session-position.js';
 import { clipboard } from './clipboard.js';
 import type { ClipboardFn } from './clipboard.js';
 import { messageBody, isQuote } from './core.js';
@@ -13,6 +12,15 @@ import {
   type NativeComposeFn,
 } from './native-compose.js';
 import type { NativeUiFn, NativeUiResult, NativeUiState } from './native-ui.js';
+import {
+  assertSendAllowed,
+  buildNativeUiChatNodes,
+  buildNativeUiContext,
+  isEnabledSendButton,
+  isNativeInputCleared,
+  pollNativeInputAfterClick,
+  readDesktopLayout,
+} from './native-ui-ax.js';
 import { resolvePublicMentionName } from './sender.js';
 
 export interface CuaNode {
@@ -665,33 +673,7 @@ export class SwiftCua {
       : baseWin;
     const nodes: CuaNode[] = [
       ...(winInfo ? [{ role: 'AXWindow', title: winInfo.title || '微信', frame: winInfo.bounds }] : []),
-      { identifier: 'current_chat_name_label', value: title },
-      {
-        identifier: 'chat_input_field',
-        role: 'AXTextArea',
-        value: res.draftText,
-        ...(res.inputRect ? { frame: res.inputRect } : {}),
-        states: res.inputFocused ? ['focused'] : [],
-      },
-      ...(res.hasRefer
-        ? [
-            {
-              role: 'AXButton',
-              title: '删除引用消息',
-              ...(res.referCloseRect ? { frame: res.referCloseRect } : {}),
-            },
-          ]
-        : []),
-      ...(res.sendButtonRect
-        ? [
-            {
-              role: 'AXButton',
-              title: '发送',
-              frame: res.sendButtonRect,
-              states: res.sendButtonEnabled ? ['enabled'] : ['disabled'],
-            },
-          ]
-        : []),
+      ...buildNativeUiChatNodes(res, title),
     ];
     return {
       ...axState,
@@ -705,22 +687,7 @@ export class SwiftCua {
         ...axState.accessibility,
         nodes,
       },
-      nativeUi: {
-        session: expectedSession,
-        windowBounds: res.windowBounds,
-        sessionWxid: res.sessionWxid,
-        chatTitle: res.chatTitle,
-        chatCount: res.chatCount,
-        inputVisible: res.inputVisible,
-        inputFocused: res.inputFocused,
-        draftText: res.draftText,
-        hasRefer: res.hasRefer,
-        referText: res.referText,
-        referCloseRect: res.referCloseRect,
-        inputRect: res.inputRect,
-        sendButtonRect: res.sendButtonRect,
-        sendButtonEnabled: res.sendButtonEnabled,
-      },
+      nativeUi: buildNativeUiContext(res, expectedSession),
     };
   }
 
@@ -766,9 +733,6 @@ export class SwiftCua {
       { action: 'read_input', expectedSession },
       signal,
     );
-    if (!res.ok) {
-      throw this.formatNativeUiError('微信原生界面读取失败', res);
-    }
     return this.synthesizeNativeUiState(axState, res, expectedSession, title);
   }
 
@@ -796,11 +760,7 @@ export class SwiftCua {
       );
       const afterTitle = (state.info?.window?.title ?? '').trim();
       if (!MAIN_WINDOW_TITLES.has(afterTitle)) {
-        throw new Error(
-          afterTitle
-            ? `找不到微信聊天入口（当前活动窗口为「${afterTitle}」，请切回微信主窗口）`
-            : '找不到微信聊天入口（无法切回微信主窗口）',
-        );
+        throw new Error(nonMainWindowError(state));
       }
     }
     const res = await this.nativeUi(
@@ -919,9 +879,7 @@ export class SwiftCua {
     const name = one(nodes, (n) => n.identifier === 'current_chat_name_label', '无法确定当前微信会话');
     if (
       name.value !== title &&
-      !new RegExp(`^${title.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}[（(]\\d+[）)]$`).test(
-        name.value || '',
-      )
+      !new RegExp(`^${escapeRegExp(title)}[（(]\\d+[）)]$`).test(name.value || '')
     ) {
       throw new Error('当前微信会话与收件人不一致');
     }
@@ -1013,15 +971,15 @@ export class SwiftCua {
         } catch {}
         row = one(refreshed, (n) => n.identifier === 'session_item_' + rule.title, '会话列表已改变');
       }
-      const { stdout } = await this.runner(
-        '/usr/bin/osascript',
-        ['-l', 'JavaScript', fileURLToPath(new URL('./desktop-layout.jxa', import.meta.url)), String(id)],
-        { signal, timeout: 5000 },
+      const layout = await readDesktopLayout(
+        (file, args, opts) => this.runner(file, args, opts),
+        id,
+        signal,
       );
       const { move, point } = sessionPoint(
         row.frame,
         state.info?.window?.bounds,
-        JSON.parse(stdout) as DesktopLayout,
+        layout,
         attempt === 0,
       );
       if (move) {
@@ -1086,17 +1044,12 @@ export class SwiftCua {
       return state;
     }
     try {
-      const { stdout } = await this.runner(
-        '/usr/bin/osascript',
-        [
-          '-l',
-          'JavaScript',
-          fileURLToPath(new URL('./desktop-layout.jxa', import.meta.url)),
-          String(mainWin.id),
-        ],
-        { signal, timeout: 5000 },
+      const layout = await readDesktopLayout(
+        (file, args, opts) => this.runner(file, args, opts),
+        mainWin.id,
+        signal,
       );
-      const point = mainWindowPoint(mainWin.bounds, JSON.parse(stdout) as DesktopLayout);
+      const point = mainWindowPoint(mainWin.bounds, layout);
       if (point) {
         await this.call(
           'click',
@@ -2770,6 +2723,28 @@ export class SwiftCua {
     return 'cleaned';
   }
 
+  private async cleanupNativeDraftOrThrow(
+    job: CuaJob,
+    message: string,
+    options: {
+      clearInput: boolean;
+      clearQuote: boolean;
+      expectedMentionCount: number;
+      nativeUiSession?: string;
+    },
+    cause?: unknown,
+  ): Promise<never> {
+    const errorOptions = cause !== undefined ? { cause } : undefined;
+    try {
+      await this.cleanupNativeDraft(job, options);
+    } catch {
+      throw markCleanupHandled(
+        new Error(message + '；半成品草稿无法安全清理，请核对微信输入框', errorOptions),
+      );
+    }
+    throw markCleanupHandled(new Error(message + '；已清理本次未发送的草稿和引用', errorOptions));
+  }
+
   async prepare(
     job: CuaJob,
     signal: AbortSignal,
@@ -2874,32 +2849,28 @@ export class SwiftCua {
       }
       let tryQuote = canNativeQuote;
       const tryMentions = canNativeMentions;
+      const nativeMentions = tryMentions
+        ? nativeMentionTargets.map(({ mention, publicName }) => ({
+            wxid: mention.id,
+            name: publicName,
+          }))
+        : undefined;
       let nativeResult = await this.nativeCompose!(
         {
           session,
           ...(tryQuote ? { quoteServerId } : {}),
-          ...(tryMentions
-            ? {
-                mentions: nativeMentionTargets.map(({ mention, publicName }) => ({
-                  wxid: mention.id,
-                  name: publicName,
-                })),
-              }
-            : {}),
+          ...(nativeMentions ? { mentions: nativeMentions } : {}),
         },
         signal,
       );
       if (!nativeResult.ok && nativeResult.code === 'quote_not_found' && tryQuote) {
         job = dropReplyTo(job, '原消息未在微信本地库找到，已取消引用并直接回复');
         tryQuote = false;
-        if (tryMentions) {
+        if (nativeMentions) {
           nativeResult = await this.nativeCompose!(
             {
               session,
-              mentions: nativeMentionTargets.map(({ mention, publicName }) => ({
-                wxid: mention.id,
-                name: publicName,
-              })),
+              mentions: nativeMentions,
             },
             signal,
           );
@@ -2942,19 +2913,12 @@ export class SwiftCua {
       } else if (!nativeResult.ok) {
         const message = `微信原生编辑失败（${nativeResult.code}${nativeResult.detail ? `：${nativeResult.detail}` : ''}）`;
         if (nativeResult.quoteApplied || nativeResult.mentionsApplied > 0) {
-          try {
-            await this.cleanupNativeDraft(job, {
-              clearInput: nativeResult.mentionsApplied > 0,
-              clearQuote: nativeResult.quoteApplied,
-              expectedMentionCount: nativeResult.mentionsApplied,
-              nativeUiSession,
-            });
-          } catch {
-            throw markCleanupHandled(
-              new Error(message + '；半成品草稿无法安全清理，请核对微信输入框'),
-            );
-          }
-          throw markCleanupHandled(new Error(message + '；已清理本次未发送的草稿和引用'));
+          await this.cleanupNativeDraftOrThrow(job, message, {
+            clearInput: nativeResult.mentionsApplied > 0,
+            clearQuote: nativeResult.quoteApplied,
+            expectedMentionCount: nativeResult.mentionsApplied,
+            nativeUiSession,
+          });
         }
         throw new Error(message);
       } else {
@@ -2964,19 +2928,12 @@ export class SwiftCua {
         ) {
           const message = '微信原生引用或 @ 返回结果不完整';
           if (nativeResult.quoteApplied || nativeResult.mentionsApplied > 0) {
-            try {
-              await this.cleanupNativeDraft(job, {
-                clearInput: nativeResult.mentionsApplied > 0,
-                clearQuote: nativeResult.quoteApplied,
-                expectedMentionCount: nativeResult.mentionsApplied,
-                nativeUiSession,
-              });
-            } catch {
-              throw markCleanupHandled(
-                new Error(message + '；半成品草稿无法安全清理，请核对微信输入框'),
-              );
-            }
-            throw markCleanupHandled(new Error(message + '；已清理本次未发送的草稿和引用'));
+            await this.cleanupNativeDraftOrThrow(job, message, {
+              clearInput: nativeResult.mentionsApplied > 0,
+              clearQuote: nativeResult.quoteApplied,
+              expectedMentionCount: nativeResult.mentionsApplied,
+              nativeUiSession,
+            });
           }
           throw new Error(message);
         }
@@ -3010,22 +2967,16 @@ export class SwiftCua {
           } catch (verifyError) {
             const message =
               verifyError instanceof Error ? verifyError.message : String(verifyError);
-            try {
-              await this.cleanupNativeDraft(job, {
+            await this.cleanupNativeDraftOrThrow(
+              job,
+              message,
+              {
                 clearInput: nativeResult.mentionsApplied > 0,
                 clearQuote: nativeResult.quoteApplied,
                 expectedMentionCount: nativeResult.mentionsApplied,
                 nativeUiSession,
-              });
-            } catch {
-              throw markCleanupHandled(
-                new Error(message + '；半成品草稿无法安全清理，请核对微信输入框', {
-                  cause: verifyError,
-                }),
-              );
-            }
-            throw markCleanupHandled(
-              new Error(message + '；已清理本次未发送的草稿和引用', { cause: verifyError }),
+              },
+              verifyError,
             );
           }
         }
@@ -3159,11 +3110,7 @@ export class SwiftCua {
     if (nativeUiSession) {
       one(
         this.chat(prepared, job.rule.title).nodes,
-        (n) =>
-          n.role === 'AXButton' &&
-          n.title === '发送' &&
-          Boolean(n.states?.includes('enabled')) &&
-          !n.states?.includes('disabled'),
+        isEnabledSendButton,
         '找不到唯一可用的发送按钮',
       );
     }
@@ -3198,13 +3145,7 @@ export class SwiftCua {
           button,
           nativeUi: Boolean(nativeUiSession),
         });
-        if (gate === false || (gate && typeof gate === 'object' && gate.allow === false)) {
-          const reason =
-            gate && typeof gate === 'object' && typeof gate.reason === 'string' && gate.reason.trim()
-              ? gate.reason.trim()
-              : '发送前校验拦截，未点击发送';
-          throw new Error(reason);
-        }
+        assertSendAllowed(gate);
       }
       const occurrences = (s: CuaAppState): number =>
         flatten(s.accessibility?.nodes).filter(
@@ -3220,24 +3161,13 @@ export class SwiftCua {
       await this.clickFrame(button.frame, commitSignal);
       await this.pause(700, commitSignal);
       if (nativeUiSession) {
-        let after = await this.nativeUi!(
-          { action: 'read_input', expectedSession: nativeUiSession },
+        const after = await pollNativeInputAfterClick(
+          (req, sig) => this.nativeUi!(req, sig),
+          nativeUiSession,
+          (ms, sig) => this.pause(ms, sig),
           commitSignal,
         );
-        if (after.ok && after.draftText !== '') {
-          await this.pause(500, commitSignal);
-          after = await this.nativeUi!(
-            { action: 'read_input', expectedSession: nativeUiSession },
-            commitSignal,
-          );
-        }
-        const confirmed = Boolean(
-          after.ok &&
-            after.sessionWxid === nativeUiSession &&
-            after.inputVisible &&
-            after.draftText === '' &&
-            !after.hasRefer,
-        );
+        const confirmed = isNativeInputCleared(after, nativeUiSession);
         return {
           confirmed,
           ...(job.deliveryDetail ? { detail: job.deliveryDetail } : {}),

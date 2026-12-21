@@ -11,58 +11,23 @@ import type {
   WatcherService,
 } from '@local/dsh-hub/contracts';
 import { resolveOwnerId } from './admin.js';
-import {
-  AgentBridge,
-  OWNER_GROUP_CROSS_READ_TOOLS,
-  WXARC_CHAT_PRESET_ID,
-  collectEventQueryText,
-  isOwnerGroupAtMentionTurn,
-  isSafePublicWebSearchAfterCrossRead,
-  type AgentBridgeHubLike,
-  type MemoCallerPrincipal,
-} from './agent.js';
+import { AgentBridge, collectEventQueryText } from './agent.js';
 import { decide } from './ai.js';
 import { ArticleReader } from './article.js';
-import {
-  Automation,
-  MAX_PROACTIVE_MENTIONS,
-  normalizeProactiveMentions,
-} from './automation.js';
-import {
-  WxarcBridge,
-  createWxarcBridge,
-  type WxarcBridgeOptions,
-  type WxarcBridgeRecentParams,
-  type WxarcBridgeSendInput,
-  type WxarcBridgeStatus,
-} from './bridge.js';
+import { Automation } from './automation.js';
+import { createWxarcBridge } from './bridge.js';
 import { Listener, Store } from './core.js';
 import { SwiftCua } from './cua.js';
 import {
   WxarcHostBridge,
   createWxarcHostBridge,
   ensureHostBridgeTables,
-  type HostBridgeAutomationLike,
-  type HostBridgeDeliverContext,
-  type HostBridgeDeliverResult,
-  type HostBridgeListenerLike,
-  type HostBridgeMessage,
-  type HostBridgeOptions,
-  type HostBridgeRecentParams,
-  type HostBridgeRecentResponse,
-  type HostBridgeSendRequest,
-  type HostBridgeSendResponse,
-  type HostBridgeStatusResponse,
 } from './host-side-bridge.js';
 import { DEFAULT_THUMB_GRACE_SECONDS, ImageReader, loadReferenceCardPart } from './images.js';
 import {
   readWechatMedia,
   type ReadWechatMediaArgs,
-  type ReadWechatMediaDeps,
-  type ReadWechatMediaDownloadStatus,
   type ReadWechatMediaItem,
-  type ReadWechatMediaOptions,
-  type ReadWechatMediaResult,
 } from './media-lookup.js';
 import {
   NAS_PHOTO_URL_RE,
@@ -74,14 +39,6 @@ import {
   DEFAULT_AUDIO_HELPER_PATH,
   DEFAULT_FFMPEG_PATH,
   MediaPreprocessor,
-  buildCircleMultimodalRule,
-  buildStaticMultimodalRules,
-  buildTurnMultimodalContext,
-  isVideoEvent,
-  isVoiceEvent,
-  type EnrichedVideo,
-  type EnrichedVoice,
-  type MediaPreprocessorOptions,
 } from './media.js';
 import {
   DEFAULT_NAS_ARCHIVE_URL,
@@ -89,99 +46,26 @@ import {
   UNTRUSTED_NAS_MATERIAL_WARNING,
   assertNasSearchAuthorized,
   formatNasSearchToolOutput,
-  getNasArchiveContext,
   isDirectNasChatId,
-  listNasSessions,
-  normalizeNasSessionKey,
-  resolveNasSessions,
   searchNasArchive,
-  validateNasArchiveUrl,
-  type NasContextEntry,
-  type NasContextInput,
-  type NasContextResult,
-  type NasPrincipalContext,
-  type NasScannedRange,
-  type NasSearchCompactItem,
-  type NasSearchInput,
-  type NasSearchItem,
-  type NasSearchOptions,
-  type NasSearchResult,
-  type NasSearchToolOutput,
-  type NasSessionEntry,
 } from './nas-search.js';
-import {
-  DEFAULT_NATIVE_COMPOSE_TIMEOUT_MS,
-  MAX_NATIVE_COMPOSE_MENTIONS,
-  NATIVE_COMPOSE_OUTER_GRACE_MS,
-  createNativeCompose,
-  isNotifyAllMention,
-  isValidServerId,
-  parseNativeComposeOutput,
-  shouldFallbackToOcr,
-  type NativeComposeCode,
-  type NativeComposeConfig,
-  type NativeComposeFn,
-  type NativeComposeMention,
-  type NativeComposeRequest,
-  type NativeComposeResult,
-} from './native-compose.js';
-import {
-  DEFAULT_NATIVE_UI_TIMEOUT_MS,
-  NATIVE_UI_OUTER_GRACE_MS,
-  createNativeUiRunner,
-  defaultNativeUiHelperPath,
-  parseNativeUiOutput,
-  type NativeUiAction,
-  type NativeUiCode,
-  type NativeUiConfig,
-  type NativeUiFn,
-  type NativeUiRequest,
-  type NativeUiResult,
-  type NativeUiState,
-} from './native-ui.js';
+import { createNativeCompose } from './native-compose.js';
+import { createNativeUiRunner, defaultNativeUiHelperPath } from './native-ui.js';
 import { Personas } from './personas.js';
 import {
-  WXARC_PROACTIVE_SEND_TOOL,
-  WXARC_SEND_SINK_ID,
   createWechatSendSink,
   registerWechatSendTool,
-  type ExtendedWechatSinkInput,
   type ToolExecutionContext,
   type ToolsRegistryLike,
   type WechatSendSinkConfig,
 } from './send-sink.js';
-import {
-  createGroupMembersResolver,
-  createSenderEnricher,
-  resolvePublicMentionName,
-} from './sender.js';
+import { createGroupMembersResolver, createSenderEnricher } from './sender.js';
 import { contactTarget } from './source.js';
 import { loadLocalImage } from './outgoing-image.js';
+import { OutgoingStickerSender, validateStickerGifFile } from './outgoing-sticker.js';
 import {
-  OutgoingStickerSender,
-  validateStickerGifFile,
-  type OutgoingStickerJob,
-  type OutgoingStickerSendResult,
-  type OutgoingStickerSenderOptions,
-} from './outgoing-sticker.js';
-import {
-  STORYBOARD_DEFAULT_CELL_SIZE,
-  STORYBOARD_DEFAULT_GAP,
-  STORYBOARD_DEFAULT_PADDING,
-  STORYBOARD_MAX_BYTES,
-  formatGifStoryboardPromptNote,
-  inspectGifTimeline,
-  planGifStoryboard,
-  renderGifStoryboard,
   tryRenderGifStoryboard,
   type GifStoryboardMetadata,
-  type GifStoryboardRenderRequest,
-  type GifStoryboardRenderResponse,
-  type GifStoryboardRenderer,
-  type GifStoryboardResult,
-  type GifTimelineInfo,
-  type RenderGifStoryboardOptions,
-  type StoryboardPlan,
 } from './gif-storyboard.js';
 import {
   inspectGifHeader,
@@ -190,81 +74,37 @@ import {
   STICKER_MAX_BYTES,
   STICKER_MAX_DIM,
 } from './sticker-gif.js';
+import { StickerAutoTagger } from './sticker-autotag.js';
 import {
-  StickerAutoTagger,
-  parseStickerAutoTagOutput,
-  type StaticGifToPngConverter,
-  type StickerAutoTagAttachmentRef,
-  type StickerAutoTagAttachments,
-  type StickerAutoTagBatchResult,
-  type StickerAutoTagGenerated,
-  type StickerAutoTagLlm,
-  type StickerAutoTagResult,
-  type StickerAutoTagSkipReason,
-  type StickerAutoTaggerOptions,
-} from './sticker-autotag.js';
-import {
-  DEFAULT_LIBRARY_MAX_BYTES,
   DEFAULT_LIBRARY_MAX_COUNT,
   StickerLibrary,
-  sanitizeStickerTags,
-  type StickerHarvestInput,
-  type StickerHarvestResult,
   type StickerLibraryItem,
-  type StickerLibraryOptions,
-  type StickerLibraryStats,
-  type StickerQueryPageResult,
-  type StickerQueryParams,
-  type StickerSearchHit,
   type StickerSource,
 } from './sticker-library.js';
-import {
-  handleStickerHttpRequest,
-  toPublicStickerItem,
-  type PublicStickerItem,
-  type PublicStickerStats,
-} from './sticker-http.js';
+import { handleStickerHttpRequest } from './sticker-http.js';
 import { Stickers } from './stickers.js';
 import {
   listRoomTargets,
   resolveMemoTarget,
   resolveUniqueTarget,
-  type MemoTargetBinding,
   type MemoTargetQuery,
-  type MemoTargetResolution,
-  type TargetDirectoryEntry,
-  type TargetLookupResult,
 } from './targets.js';
 import {
   DEFAULT_BRIDGE_TOKEN_CREDENTIAL,
   DEFAULT_REMOTE_BASE_URL,
   DualModeWechatTransport,
-  WxarcBridgeHttpError,
   WxarcBridgeSecurityError,
-  computeAtmosphere,
   createWechatTransport,
-  validateBridgeBaseUrl,
   type BridgeCredentialStoreLike,
   type CordisWxarcBridgeLike,
-  type CreateWechatTransportOptions,
-  type GetAtmosphereOptions,
-  type GetAtmosphereParams,
-  type RichWechatAtmosphere,
   type WechatTransportConfig,
   type WechatTransportMode,
 } from './transport.js';
 import {
-  VAULT_WXARC_DEFAULT_LIMIT,
-  VAULT_WXARC_MAX_LIMIT,
-  VAULT_WXARC_SNIPPET_MAX,
-  compactVaultSnippet,
   createNasVaultProvider,
   createWechatTargetDirectoryProvider,
   createWechatVaultProvider,
   resolveWechatVaultCircle,
-  type NasVaultProviderOptions,
-  type VaultVisibilityResolverLike,
-  type WechatVaultProviderOptions,
 } from './vault-provider.js';
 
 export const name = 'connector-wxarc';
@@ -849,8 +689,9 @@ async function saveLibraryPreviews(
         mediaType,
         name,
       });
-      if (sb) {
-        storyboards.set(item.id, toPublicStoryboardMeta(sb));
+      const sbMeta = sb ? toPublicStoryboardMeta(sb) : undefined;
+      if (sbMeta) {
+        storyboards.set(item.id, sbMeta);
       }
       saved.push({
         stickerId: item.id,
@@ -860,7 +701,7 @@ async function saveLibraryPreviews(
         width: ref.width,
         height: ref.height,
         ...(ref.name ? { name: ref.name } : {}),
-        ...(sb ? { storyboard: toPublicStoryboardMeta(sb) } : {}),
+        ...(sbMeta ? { storyboard: sbMeta } : {}),
       });
     } catch {
       void 0;
@@ -1768,7 +1609,24 @@ export function apply(
                 },
               };
             } catch (e) {
-              await stickers.release(AbortSignal.timeout(3000));
+              const releaseScope = { ticket: value.ticket };
+              const timeoutSignal = AbortSignal.timeout(3000);
+              if (stickers.needsGuiRelease(releaseScope)) {
+                try {
+                  await automation.withGuiLock(
+                    { signal: timeoutSignal, waitTimeoutMs: 3000 },
+                    async (guiAbort) => {
+                      const releaseSignal = AbortSignal.any([timeoutSignal, guiAbort.signal]);
+                      releaseSignal.throwIfAborted();
+                      await stickers.release(releaseSignal, releaseScope);
+                    },
+                  );
+                } catch {
+                  stickers.dropTickets(releaseScope);
+                }
+              } else {
+                await stickers.release(timeoutSignal, releaseScope);
+              }
               throw e;
             }
           },
@@ -1852,38 +1710,7 @@ export function apply(
             if (action === 'stats') {
               return { action, ...stickerLibrary.stats() };
             }
-            if (action === 'list') {
-              const limit =
-                typeof args.limit === 'number' && Number.isFinite(args.limit)
-                  ? Math.max(1, Math.min(50, Math.floor(args.limit)))
-                  : 20;
-              const offset =
-                typeof args.offset === 'number' && Number.isFinite(args.offset)
-                  ? Math.max(0, Math.floor(args.offset))
-                  : 0;
-              const source =
-                args.source === 'harvest' || args.source === 'search' || args.source === 'manual'
-                  ? (args.source as StickerSource)
-                  : undefined;
-              const items = stickerLibrary.list({ limit, offset, source });
-              const { images, storyboards } = await saveLibraryPreviews(
-                ctx.attachments,
-                items,
-                6,
-                exec?.signal,
-              );
-              return {
-                action,
-                count: items.length,
-                items: items.map((item) => {
-                  const sb = storyboards.get(item.id);
-                  return { ...mapItem(item), ...(sb ? { storyboard: sb } : {}) };
-                }),
-                images,
-                ...(storyboards.size > 0 ? { storyboardNote: STORYBOARD_PREVIEW_NOTE } : {}),
-              };
-            }
-            if (action === 'search') {
+            if (action === 'list' || action === 'search') {
               const limit =
                 typeof args.limit === 'number' && Number.isFinite(args.limit)
                   ? Math.max(1, Math.min(50, Math.floor(args.limit)))
@@ -1892,12 +1719,22 @@ export function apply(
                 args.source === 'harvest' || args.source === 'search' || args.source === 'manual'
                   ? (args.source as StickerSource)
                   : undefined;
-              const items = stickerLibrary.search({
-                query: typeof args.query === 'string' ? args.query : '',
-                limit,
-                source,
-                animatedOnly: args.animatedOnly === true,
-              });
+              const items =
+                action === 'list'
+                  ? stickerLibrary.list({
+                      limit,
+                      offset:
+                        typeof args.offset === 'number' && Number.isFinite(args.offset)
+                          ? Math.max(0, Math.floor(args.offset))
+                          : 0,
+                      source,
+                    })
+                  : stickerLibrary.search({
+                      query: typeof args.query === 'string' ? args.query : '',
+                      limit,
+                      source,
+                      animatedOnly: args.animatedOnly === true,
+                    });
               const { images, storyboards } = await saveLibraryPreviews(
                 ctx.attachments,
                 items,
@@ -2529,6 +2366,7 @@ export {
   DEFAULT_AUDIO_HELPER_PATH,
   DEFAULT_BRIDGE_TOKEN_CREDENTIAL,
   DEFAULT_FFMPEG_PATH,
+  DEFAULT_LIBRARY_MAX_COUNT,
   DEFAULT_NAS_ARCHIVE_URL,
   DEFAULT_REMOTE_BASE_URL,
   DualModeWechatTransport,
@@ -2536,26 +2374,20 @@ export {
   MediaPreprocessor,
   NAS_PHOTO_URL_RE,
   NAS_STICKER_URL_RE,
-  OWNER_GROUP_CROSS_READ_TOOLS,
+  OutgoingStickerSender,
+  STICKER_MAX_BYTES,
+  STICKER_MAX_DIM,
+  StickerAutoTagger,
+  StickerLibrary,
   Store,
   UNTRUSTED_NAS_MATERIAL_WARNING,
-  VAULT_WXARC_DEFAULT_LIMIT,
-  VAULT_WXARC_MAX_LIMIT,
-  VAULT_WXARC_SNIPPET_MAX,
-  WXARC_CHAT_PRESET_ID,
-  WXARC_PROACTIVE_SEND_TOOL,
-  WXARC_SEND_SINK_ID,
-  WxarcBridge,
-  WxarcBridgeHttpError,
   WxarcBridgeSecurityError,
   WxarcHostBridge,
   assertNasSearchAuthorized,
-  buildCircleMultimodalRule,
-  buildStaticMultimodalRules,
-  buildTurnMultimodalContext,
-  compactVaultSnippet,
-  computeAtmosphere,
+  createGroupMembersResolver,
   createNasVaultProvider,
+  createNativeCompose,
+  createNativeUiRunner,
   createWechatSendSink,
   createWechatTargetDirectoryProvider,
   createWechatTransport,
@@ -2563,139 +2395,91 @@ export {
   createWxarcBridge,
   createWxarcHostBridge,
   decodeMediaCursor,
-  DEFAULT_NATIVE_COMPOSE_TIMEOUT_MS,
-  MAX_NATIVE_COMPOSE_MENTIONS,
-  MAX_PROACTIVE_MENTIONS,
-  NATIVE_COMPOSE_OUTER_GRACE_MS,
-  createGroupMembersResolver,
-  createNativeCompose,
-  createNativeUiRunner,
   defaultNativeUiHelperPath,
-  DEFAULT_NATIVE_UI_TIMEOUT_MS,
-  NATIVE_UI_OUTER_GRACE_MS,
-  parseNativeUiOutput,
   encodeMediaCursor,
   ensureHostBridgeTables,
   formatNasSearchToolOutput,
-  getNasArchiveContext,
+  handleStickerHttpRequest,
+  inspectGifHeader,
   isDirectNasChatId,
-  isOwnerGroupAtMentionTurn,
-  isNotifyAllMention,
-  isSafePublicWebSearchAfterCrossRead,
-  isValidServerId,
-  isVideoEvent,
-  isVoiceEvent,
-  listNasSessions,
   listRoomTargets,
   loadReferenceCardPart,
-  normalizeNasSessionKey,
-  normalizeProactiveMentions,
-  parseNativeComposeOutput,
+  normalizeStickerGif,
   readWechatMedia,
   registerWechatSendTool,
   resolveMemoTarget,
-  resolveNasSessions,
   resolveOwnerId,
-  resolvePublicMentionName,
   resolveUniqueTarget,
   resolveWechatVaultCircle,
   searchNasArchive,
-  shouldFallbackToOcr,
-  DEFAULT_LIBRARY_MAX_BYTES,
-  DEFAULT_LIBRARY_MAX_COUNT,
-  OutgoingStickerSender,
-  STICKER_MAX_BYTES,
-  STICKER_MAX_DIM,
-  STORYBOARD_DEFAULT_CELL_SIZE,
-  STORYBOARD_DEFAULT_GAP,
-  STORYBOARD_DEFAULT_PADDING,
-  STORYBOARD_MAX_BYTES,
-  StickerAutoTagger,
-  StickerLibrary,
-  formatGifStoryboardPromptNote,
-  handleStickerHttpRequest,
-  inspectGifHeader,
-  inspectGifTimeline,
-  normalizeStickerGif,
-  parseStickerAutoTagOutput,
-  planGifStoryboard,
-  renderGifStoryboard,
-  sanitizeStickerTags,
   stageStickerForWechat,
-  toPublicStickerItem,
   tryRenderGifStoryboard,
-  validateBridgeBaseUrl,
-  validateNasArchiveUrl,
   validateStickerGifFile,
-  type GifStoryboardMetadata,
-  type GifStoryboardRenderRequest,
-  type GifStoryboardRenderResponse,
-  type GifStoryboardRenderer,
-  type GifStoryboardResult,
-  type GifTimelineInfo,
-  type OutgoingStickerJob,
-  type OutgoingStickerSendResult,
-  type OutgoingStickerSenderOptions,
-  type PublicStickerItem,
-  type PublicStickerStats,
-  type RenderGifStoryboardOptions,
-  type StaticGifToPngConverter,
-  type StickerAutoTagAttachmentRef,
-  type StickerAutoTagAttachments,
-  type StickerAutoTagBatchResult,
-  type StickerAutoTagGenerated,
-  type StickerAutoTagLlm,
-  type StickerAutoTagResult,
-  type StickerAutoTagSkipReason,
-  type StickerAutoTaggerOptions,
-  type StickerHarvestInput,
-  type StickerHarvestResult,
-  type StickerLibraryItem,
-  type StickerLibraryOptions,
-  type StickerLibraryStats,
-  type StickerQueryPageResult,
-  type StickerQueryParams,
-  type StickerSearchHit,
-  type StickerSource,
-  type StoryboardPlan,
-  type NativeComposeCode,
-  type NativeComposeConfig,
-  type NativeComposeFn,
-  type NativeComposeMention,
-  type NativeComposeRequest,
-  type NativeComposeResult,
-  type NativeUiAction,
-  type NativeUiCode,
-  type NativeUiConfig,
-  type NativeUiFn,
-  type NativeUiRequest,
-  type NativeUiResult,
-  type NativeUiState,
-  type AgentBridgeHubLike,
   type BridgeCredentialStoreLike,
   type CordisWxarcBridgeLike,
-  type CreateWechatTransportOptions,
+  type GifStoryboardMetadata,
+  type MemoTargetQuery,
+  type ReadWechatMediaArgs,
+  type ReadWechatMediaItem,
+  type StickerLibraryItem,
+  type StickerSource,
+  type ToolExecutionContext,
+  type ToolsRegistryLike,
+  type WechatSendSinkConfig,
+  type WechatTransportConfig,
+  type WechatTransportMode,
+};
+export {
+  OWNER_GROUP_CROSS_READ_TOOLS,
+  WXARC_CHAT_PRESET_ID,
+  isOwnerGroupAtMentionTurn,
+  isSafePublicWebSearchAfterCrossRead,
+  type AgentBridgeHubLike,
+  type MemoCallerPrincipal,
+} from './agent.js';
+export { MAX_PROACTIVE_MENTIONS, normalizeProactiveMentions } from './automation.js';
+export {
+  WxarcBridge,
+  type WxarcBridgeOptions,
+  type WxarcBridgeRecentParams,
+  type WxarcBridgeSendInput,
+  type WxarcBridgeStatus,
+} from './bridge.js';
+export type {
+  HostBridgeAutomationLike,
+  HostBridgeDeliverContext,
+  HostBridgeDeliverResult,
+  HostBridgeListenerLike,
+  HostBridgeMessage,
+  HostBridgeOptions,
+  HostBridgeRecentParams,
+  HostBridgeRecentResponse,
+  HostBridgeSendRequest,
+  HostBridgeSendResponse,
+  HostBridgeStatusResponse,
+} from './host-side-bridge.js';
+export type {
+  ReadWechatMediaDeps,
+  ReadWechatMediaDownloadStatus,
+  ReadWechatMediaOptions,
+  ReadWechatMediaResult,
+} from './media-lookup.js';
+export {
+  buildCircleMultimodalRule,
+  buildStaticMultimodalRules,
+  buildTurnMultimodalContext,
+  isVideoEvent,
+  isVoiceEvent,
   type EnrichedVideo,
   type EnrichedVoice,
-  type ExtendedWechatSinkInput,
-  type GetAtmosphereOptions,
-  type GetAtmosphereParams,
-  type HostBridgeAutomationLike,
-  type HostBridgeDeliverContext,
-  type HostBridgeDeliverResult,
-  type HostBridgeListenerLike,
-  type HostBridgeMessage,
-  type HostBridgeOptions,
-  type HostBridgeRecentParams,
-  type HostBridgeRecentResponse,
-  type HostBridgeSendRequest,
-  type HostBridgeSendResponse,
-  type HostBridgeStatusResponse,
   type MediaPreprocessorOptions,
-  type MemoCallerPrincipal,
-  type MemoTargetBinding,
-  type MemoTargetQuery,
-  type MemoTargetResolution,
+} from './media.js';
+export {
+  getNasArchiveContext,
+  listNasSessions,
+  normalizeNasSessionKey,
+  resolveNasSessions,
+  validateNasArchiveUrl,
   type NasContextEntry,
   type NasContextInput,
   type NasContextResult,
@@ -2708,25 +2492,111 @@ export {
   type NasSearchResult,
   type NasSearchToolOutput,
   type NasSessionEntry,
-  type NasVaultProviderOptions,
-  type ReadWechatMediaArgs,
-  type ReadWechatMediaDeps,
-  type ReadWechatMediaDownloadStatus,
-  type ReadWechatMediaItem,
-  type ReadWechatMediaOptions,
-  type ReadWechatMediaResult,
+} from './nas-search.js';
+export {
+  DEFAULT_NATIVE_COMPOSE_TIMEOUT_MS,
+  MAX_NATIVE_COMPOSE_MENTIONS,
+  NATIVE_COMPOSE_OUTER_GRACE_MS,
+  isNotifyAllMention,
+  isValidServerId,
+  parseNativeComposeOutput,
+  shouldFallbackToOcr,
+  type NativeComposeCode,
+  type NativeComposeConfig,
+  type NativeComposeFn,
+  type NativeComposeMention,
+  type NativeComposeRequest,
+  type NativeComposeResult,
+} from './native-compose.js';
+export {
+  DEFAULT_NATIVE_UI_TIMEOUT_MS,
+  NATIVE_UI_OUTER_GRACE_MS,
+  parseNativeUiOutput,
+  type NativeUiAction,
+  type NativeUiCode,
+  type NativeUiConfig,
+  type NativeUiFn,
+  type NativeUiRequest,
+  type NativeUiResult,
+  type NativeUiState,
+} from './native-ui.js';
+export {
+  WXARC_PROACTIVE_SEND_TOOL,
+  WXARC_SEND_SINK_ID,
+  type ExtendedWechatSinkInput,
+} from './send-sink.js';
+export { resolvePublicMentionName } from './sender.js';
+export type {
+  OutgoingStickerJob,
+  OutgoingStickerSendResult,
+  OutgoingStickerSenderOptions,
+} from './outgoing-sticker.js';
+export {
+  STORYBOARD_DEFAULT_CELL_SIZE,
+  STORYBOARD_DEFAULT_GAP,
+  STORYBOARD_DEFAULT_PADDING,
+  STORYBOARD_MAX_BYTES,
+  formatGifStoryboardPromptNote,
+  inspectGifTimeline,
+  planGifStoryboard,
+  renderGifStoryboard,
+  type GifStoryboardRenderRequest,
+  type GifStoryboardRenderResponse,
+  type GifStoryboardRenderer,
+  type GifStoryboardResult,
+  type GifTimelineInfo,
+  type RenderGifStoryboardOptions,
+  type StoryboardPlan,
+} from './gif-storyboard.js';
+export {
+  parseStickerAutoTagOutput,
+  type StaticGifToPngConverter,
+  type StickerAutoTagAttachmentRef,
+  type StickerAutoTagAttachments,
+  type StickerAutoTagBatchResult,
+  type StickerAutoTagGenerated,
+  type StickerAutoTagLlm,
+  type StickerAutoTagResult,
+  type StickerAutoTagSkipReason,
+  type StickerAutoTaggerOptions,
+} from './sticker-autotag.js';
+export {
+  DEFAULT_LIBRARY_MAX_BYTES,
+  sanitizeStickerTags,
+  type StickerHarvestInput,
+  type StickerHarvestResult,
+  type StickerLibraryOptions,
+  type StickerLibraryStats,
+  type StickerQueryPageResult,
+  type StickerQueryParams,
+  type StickerSearchHit,
+} from './sticker-library.js';
+export {
+  toPublicStickerItem,
+  type PublicStickerItem,
+  type PublicStickerStats,
+} from './sticker-http.js';
+export type {
+  MemoTargetBinding,
+  MemoTargetResolution,
+  TargetDirectoryEntry,
+  TargetLookupResult,
+} from './targets.js';
+export {
+  WxarcBridgeHttpError,
+  computeAtmosphere,
+  validateBridgeBaseUrl,
+  type CreateWechatTransportOptions,
+  type GetAtmosphereOptions,
+  type GetAtmosphereParams,
   type RichWechatAtmosphere,
-  type TargetDirectoryEntry,
-  type TargetLookupResult,
-  type ToolExecutionContext,
-  type ToolsRegistryLike,
+} from './transport.js';
+export {
+  VAULT_WXARC_DEFAULT_LIMIT,
+  VAULT_WXARC_MAX_LIMIT,
+  VAULT_WXARC_SNIPPET_MAX,
+  compactVaultSnippet,
+  type NasVaultProviderOptions,
   type VaultVisibilityResolverLike,
-  type WechatSendSinkConfig,
-  type WechatTransportConfig,
-  type WechatTransportMode,
   type WechatVaultProviderOptions,
-  type WxarcBridgeOptions,
-  type WxarcBridgeRecentParams,
-  type WxarcBridgeSendInput,
-  type WxarcBridgeStatus,
-};
+} from './vault-provider.js';
